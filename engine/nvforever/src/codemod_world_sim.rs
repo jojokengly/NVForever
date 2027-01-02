@@ -1,6 +1,6 @@
 //! Code Mods 0.3 Pillar 8 (`world-sim` / `world.sim`) engine adapter (`engine/nvforever`).
 //!
-//! Connects `nvf_play::codemod_p3h::Phase3hBridge` to:
+//! Connects `nvf_codemods::codemod_p3h::Phase3hBridge` to:
 //! - Deterministic off-screen A-Life simulation stepping (`step_simulation`)
 //! - Live in-world materialization & dematerialization of streaming A-Life agents
 //!   (caravans, patrol squads, convoy vehicles, creatures, economy nodes) grounded
@@ -10,11 +10,11 @@
 //! - `events-v03` dispatch (`sim-agent-tick`, `sim-agent-materialized`, `sim-agent-dematerialized`)
 
 use bevy::prelude::*;
-use nvf_play::codemod_p3h::fnv_codemod::modifiers::OwnerScope;
-use nvf_play::codemod_p3h::fnv_codemod::owned_handles::HandleToken;
-use nvf_play::codemod_p3h::fnv_codemod::phase3a::EventV03;
-use nvf_play::codemod_p3h::fnv_codemod::phase3h::{SimAgentEventKind, SimAgentKind, SimAgentSpec};
-use nvf_play::codemod_p3h::{Phase3hBridge, Phase3hEngineOp};
+use nvf_codemods::codemod_p3h::fnv_codemod::modifiers::OwnerScope;
+use nvf_codemods::codemod_p3h::fnv_codemod::owned_handles::HandleToken;
+use nvf_codemods::codemod_p3h::fnv_codemod::phase3a::EventV03;
+use nvf_codemods::codemod_p3h::fnv_codemod::phase3h::{SimAgentEventKind, SimAgentKind, SimAgentSpec};
+use nvf_codemods::codemod_p3h::{Phase3hBridge, Phase3hEngineOp};
 use nvf_play::phys::PhysState;
 use nvf_play::player::Player;
 use nvf_play::reverb::RoomReverb;
@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 
 /// Marker component for materialized Code Mods 0.3 A-Life agent root entities.
 #[derive(Component)]
+#[require(crate::place_layers::InCurrentPlace)]
 pub struct CodemodSimAgentRoot;
 
 #[derive(Resource, Default)]
@@ -382,7 +383,7 @@ fn evaluate_reverb_zones_system(
         let (target, clear_fade_ms) = bridge.active_listener_override_and_clear_fade();
         let target_preset = target.map(|(preset_params, fade_ms)| {
             (
-                *nvf_play::codemod_audio_live::params_to_preset(preset_params),
+                *nvf_codemods::codemod_audio_live::params_to_preset(preset_params),
                 fade_ms,
             )
         });
@@ -446,7 +447,7 @@ fn dispatch_world_sim_events_system(
             SimAgentEventKind::Materialized => EventV03::SimAgentMaterialized(ev),
             SimAgentEventKind::Dematerialized => EventV03::SimAgentDematerialized(ev),
         };
-        nvf_play::codemods::dispatch_event_v03(rt, sim, wrapped);
+        nvf_codemods::codemods::dispatch_event_v03(rt, sim, wrapped);
     }
 }
 
@@ -454,11 +455,11 @@ fn dispatch_world_sim_events_system(
 mod tests {
     use super::*;
     use nvf_play::audio_decide::{DecideCtx, SoundInfo, decide, next_sound_id};
-    use nvf_play::codemod_p3h::fnv_codemod::{RetireReason, ScopeEvent};
-    use nvf_play::codemod_p3h::fnv_codemod::modifiers::{
+    use nvf_codemods::codemod_p3h::fnv_codemod::{RetireReason, ScopeEvent};
+    use nvf_codemods::codemod_p3h::fnv_codemod::modifiers::{
         InstanceGeneration, SessionEpoch, TierKind,
     };
-    use nvf_play::codemod_p3h::fnv_codemod::phase3h::{
+    use nvf_codemods::codemod_p3h::fnv_codemod::phase3h::{
         Phase3hAction, Phase3hCommand, Phase3hHost, ReverbPresetParams,
     };
     use nvf_play::reverb::{RoomSend, preset};

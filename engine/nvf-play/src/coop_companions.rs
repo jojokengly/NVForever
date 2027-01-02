@@ -837,7 +837,7 @@ fn host(
                 actor,
                 info,
                 with_world(rt, sim, |rt| {
-                    rt.game.coop_companion_line(ch, FormId(actor), FormId(info))
+                    rt.game.coop_companion_line_from(Some(from), ch, FormId(actor), FormId(info))
                 })
                 .map(|joined| if joined { Answer::Joined } else { Answer::Left }),
             ),
@@ -1581,11 +1581,11 @@ mod tests {
     fn a_refusal_has_words_for_the_guest() {
         for w in Why::ALL {
             assert!(
-                !answer_words(Answer::Refused(w), "Boone").is_empty(),
+                !answer_words(Answer::Refused(w), "Brock").is_empty(),
                 "{w:?}"
             );
         }
-        assert!(answer_words(Answer::Joined, "Boone").contains("Boone"));
-        assert!(answer_words(Answer::Done, "Boone").is_empty());
+        assert!(answer_words(Answer::Joined, "Brock").contains("Brock"));
+        assert!(answer_words(Answer::Done, "Brock").is_empty());
     }
 }

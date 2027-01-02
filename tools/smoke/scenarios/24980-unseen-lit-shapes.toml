@@ -1,0 +1,15 @@
+[[scenario]]
+name = "unseen-lit-shapes"
+source = "#8838 (player report, a mod's helper shapes drawn as black sheets in Goodsprings): a lit shape stored with material alpha 0, no alpha property and no controller is not drawn [observed in the original, 2027-01-02; docs/spec-notes/nif.md section 6, 'Lit shapes stored with alpha 0']"
+note = "Honest Hearts' nvdlc02xanderroot.nif is the base game's only model of the kind and no record uses it; only the plugins named here, as Lonesome Road's copy of the file has alpha 1 and is drawn. The console gives it to a static of a Goodsprings house (the vase TenpennyVase01) and goes there: a cell read after SetModelPath takes the path. The loader names the shapes it hides; before, no such line and the root was drawn"
+areas = ["renderer", "models"]
+paths = ["engine/nvf-assets/src/nif_spawn.rs", "engine/nvf-assets/src/model.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = '10:SetModelPath "nvdlc02\clutter\nvdlc02xanderroot.nif" TenpennyVase01;10.3:coc GSHouseInterior03;10.6:close' }
+args = ["--cell", "Goodsprings", "--play", "--plugins", "FalloutNV.esm", "HonestHearts.esm", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 24
+expect = [
+  { re = '(?i)nvdlc02xanderroot\.nif: 2 lit shape\(s\) stored with alpha 0 and no alpha property, not drawn: XanderRootNew:0, XanderPlantRootNewRoot:0', label = "both shapes of the root are hidden" },
+]
+forbid = [
+  { re = "NVF_PLAY_TEST_CONSOLE: .*: (?:expected <seconds>:<line>|bad seconds)" },
+]

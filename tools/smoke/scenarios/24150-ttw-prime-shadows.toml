@@ -1,0 +1,16 @@
+[[scenario]]
+name = "ttw-prime-shadows"
+source = "#10714 (owner playthrough, TTW Take It Back!): shadows flickered on Liberty Prime's body while the player followed him; docs/design/frame-rate-audit.md §17"
+note = "Needs Tale of Two Wastelands' Data folder in NVF_TTW_DATA. The march is started as in ttw-prime-first-gate-fades; at 14:00 he walks along the bridge from about 10 to 17 s, the player behind him looking up at his sunlit back, Sun shadows on Quality. He is taller than shadow_rate.rs LARGE_ACTOR, so the cascades he reaches into leave the staggered schedule while he is in view. The log shows the rule at work, not the picture; NVF_PLAY_TEST_SHADOW_LARGE_ACTORS=0 turns it off for a comparison"
+areas = ["renderer", "graphics"]
+paths = ["engine/nvforever/src/shadow_rate.rs", "engine/nvforever/src/shadow_anchor.rs"]
+requires = ["NVF_TTW_DATA"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.5", NVF_PLAY_TEST_LOOK = "11:90:30", NVF_PLAY_TEST_CONSOLE = "4:setstage 0A06023F 1;4.4:close;6:setstage 0A06023F 10;6.4:close;8:0A05FD25.moveto 0A060A3C -1500 0 0;8.4:close;9:set MQ11.LDSequenceStart to 1;9.4:close;10:0A05FD25.evp;10.4:close" }
+args = ["--data", "{env:NVF_TTW_DATA}", "--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "Wasteland", "--pos", "40450,-43340,11700", "--play", "--no-voice", "--no-messages", "--hour", "14", "--sun-shadows"]
+run_seconds = 18
+timeout = 1500
+expect = [
+  { text = "sun shadows: a frame kept its farther cascades' maps (staggered schedule", label = "without him in view the farther cascades keep their schedule" },
+  { re = 'sun shadows: a large actor \((?P<n>\d+) tall\) is in view, the cascades it reaches into are drawn every frame', range = [500, 1000], label = "Prime's cascades are drawn every frame" },
+]
+forbid = [{ text = "Caught rendering error", label = "a rendering (validation) error" }]

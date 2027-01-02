@@ -51,7 +51,6 @@
 //! the first real ones. Nothing here is a fact about the original game.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bevy::camera::{Exposure, RenderTarget, ScalingMode, visibility::RenderLayers};
@@ -59,13 +58,11 @@ use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::image::CompressedImageFormatSupport;
 use bevy::light::EnvironmentMapLight;
 use bevy::prelude::*;
-use bevy::render::camera::ExtractedCamera;
-use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
 use bevy::render::gpu_readback::{ReadbackComplete, ReadbackOnce};
-use bevy::render::render_resource::{TextureFormat, TextureUsages};
-use bevy::render::{Render, RenderApp, RenderSystems};
+use bevy::render::render_resource::TextureUsages;
 
 use super::{create_file, mesh, new_output_in, owned_data_of, rgba};
+use crate::field_clock::{FieldClock, TARGET_FORMAT};
 use crate::nif_material::TransmissionAnchor;
 use crate::nif_spawn::{Props, shape_material};
 use crate::reflection_cube::{light_unit, ReflectionCube, SPECULAR_LEVELS};
@@ -188,13 +185,6 @@ pub(super) fn cube_colour(d: Vec3, level: u32) -> Vec3 {
 #[derive(Component)]
 struct ReflectOwned;
 
-#[derive(Component, Clone, ExtractComponent)]
-#[extract_app(RenderApp)]
-struct ReflectCameraA;
-
-#[derive(Resource, Clone, Default)]
-struct ReflectFrames(Arc<AtomicU64>);
-
 #[derive(Resource)]
 struct ReflectField {
     started: Option<Instant>,
@@ -222,24 +212,12 @@ pub(crate) fn install(app: &mut App) {
         error!("pbr reflect field: FAIL expected NVF_PLAY_TEST_PBR_REFLECT_FIELD=1");
         return;
     }
-    let frames = ReflectFrames::default();
-    let Some(render) = app.get_sub_app_mut(RenderApp) else {
+    if !FieldClock::<ReflectField>::install(app) {
         error!("pbr reflect field: FAIL missing normal RenderApp");
         return;
-    };
-    render.insert_resource(frames.clone()).add_systems(Render, count_rendered.in_set(RenderSystems::Cleanup));
-    app.add_plugins(ExtractComponentPlugin::<ReflectCameraA>::default())
-        .insert_resource(frames)
-        .insert_resource(ReflectField { started: None, output: None, scene: None, on: false, attached_at: None, pending: [None, None], received: [None, None], completed: 0, after_frame: 0, done: false })
-        .add_systems(Update, tick);
-}
-
-fn count_rendered(views: Query<&ExtractedCamera, With<ReflectCameraA>>, frames: Res<ReflectFrames>) {
-    if let Ok(camera) = views.single() {
-        if camera.physical_target_size == Some(UVec2::new(WIDTH as u32, HEIGHT as u32)) {
-            frames.0.fetch_add(1, Ordering::AcqRel);
-        }
     }
+    app.insert_resource(ReflectField { started: None, output: None, scene: None, on: false, attached_at: None, pending: [None, None], received: [None, None], completed: 0, after_frame: 0, done: false })
+        .add_systems(Update, tick);
 }
 
 fn tick(world: &mut World) {
@@ -266,7 +244,8 @@ fn tick(world: &mut World) {
 
 fn advance(world: &mut World, field: &mut ReflectField, elapsed: Duration) -> Result<(), String> {
     if elapsed >= Duration::from_secs(45) {
-        return Err(if field.attached_at.is_none() { "timeout before camera A's cube was attached".into() } else { "timeout before two completed rendered comparisons".into() });
+        let waited = world.resource::<FieldClock<ReflectField>>().waited_for();
+        return Err(if field.attached_at.is_none() { format!("timeout before camera A's cube was attached; {waited}") } else { format!("timeout before two completed rendered comparisons; {waited}") });
     }
     check_layer(world)?;
     if field.scene.is_none() {
@@ -287,10 +266,13 @@ fn advance(world: &mut World, field: &mut ReflectField, elapsed: Duration) -> Re
         let local = owned_data_of(&output, data.schema.clone(), &fixture())?;
         field.on = crate::reflection_cube::enabled();
         info!("pbr reflect field: evidence directory {}", output.display());
-        field.scene = Some(make_scene(world, &local, field.on)?);
+        let scene = make_scene(world, &local, field.on)?;
+        let (panels, cameras) = scene.entities.split_at(PANELS.len());
+        world.resource::<FieldClock<ReflectField>>().watch(cameras, panels, UVec2::new(WIDTH as u32, HEIGHT as u32));
+        field.scene = Some(scene);
         field.output = Some(output);
     }
-    let frame = world.resource::<ReflectFrames>().0.load(Ordering::Acquire);
+    let frame = world.resource::<FieldClock<ReflectField>>().frames();
     let camera_a = field.scene.as_ref().ok_or("missing owned scene")?.camera_a;
     if field.attached_at.is_none() {
         if !world.get_entity(camera_a).is_ok_and(|e| e.contains::<EnvironmentMapLight>()) {
@@ -302,6 +284,9 @@ fn advance(world: &mut World, field: &mut ReflectField, elapsed: Duration) -> Re
     let attached = field.attached_at.unwrap_or(frame);
     let idle = field.pending.iter().all(Option::is_none) && field.received.iter().all(Option::is_none);
     if idle && elapsed >= Duration::from_secs(8) && frame >= attached + 20 && frame >= field.after_frame + 10 {
+        if field.completed == 0 {
+            info!("pbr reflect field: pictures asked for {:.1} s after the start, every panel's pipeline ready", elapsed.as_secs_f32());
+        }
         let targets = field.scene.as_ref().ok_or("missing owned scene")?.targets.clone();
         for (slot, target) in targets.into_iter().enumerate() {
             let entity = world.spawn((ReflectOwned, ReadbackOnce::texture(target))).observe(received).id();
@@ -379,7 +364,7 @@ pub(super) fn make_scene(world: &mut World, data: &GameData, on: bool) -> Result
     let names: Vec<&str> = PANELS.iter().map(|p| p.name).collect();
     info!("pbr reflect field: actual NIF material source, {} panels ({}), switch {}, gate {:?}, cube on camera A", PANELS.len(), names.join(", "), if on { "on" } else { "off" }, crate::reflection_cube::gate_state());
     let target = |world: &mut World| {
-        let mut image = Image::new_target_texture(WIDTH as u32, HEIGHT as u32, TextureFormat::Rgba8Unorm, None);
+        let mut image = Image::new_target_texture(WIDTH as u32, HEIGHT as u32, TARGET_FORMAT, None);
         image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
         world.resource_mut::<Assets<Image>>().add(image)
     };
@@ -406,13 +391,13 @@ pub(super) fn make_scene(world: &mut World, data: &GameData, on: bool) -> Result
             (Tonemapping::None, DebandDither::Disabled, Msaa::Sample4, RenderLayers::layer(LAYER)),
         )
     };
-    let camera_a = world.spawn((camera(-103, targets[0].clone(), "PBR reflect field camera A (cube)"), ReflectCameraA, cube)).id();
+    let camera_a = world.spawn((camera(-103, targets[0].clone(), "PBR reflect field camera A (cube)"), cube)).id();
     entities.push(camera_a);
     entities.push(world.spawn(camera(-102, targets[1].clone(), "PBR reflect field camera B (no cube)")).id());
     Ok(Scene { entities, camera_a, targets })
 }
 
-fn received(event: On<ReadbackComplete>, mut field: ResMut<ReflectField>, frames: Res<ReflectFrames>, layers: Query<(&RenderLayers, Option<&TransmissionAnchor>), Without<ReflectOwned>>, mut commands: Commands) {
+fn received(event: On<ReadbackComplete>, mut field: ResMut<ReflectField>, clock: Res<FieldClock<ReflectField>>, layers: Query<(&RenderLayers, Option<&TransmissionAnchor>), Without<ReflectOwned>>, mut commands: Commands) {
     if field.done {
         return;
     }
@@ -425,7 +410,7 @@ fn received(event: On<ReadbackComplete>, mut field: ResMut<ReflectField>, frames
     }
     let [Some(a), Some(b)] = std::mem::take(&mut field.received) else { return };
     let ordinal = field.completed + 1;
-    let frame = frames.0.load(Ordering::Acquire);
+    let frame = clock.frames();
     let measured = measure(&a).and_then(|ra| measure(&b).map(|rb| (ra, rb)));
     if let Ok((ra, rb)) = &measured {
         info!("pbr reflect field: readback {ordinal} {}", describe(ra, rb));

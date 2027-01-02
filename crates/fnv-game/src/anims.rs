@@ -11,8 +11,7 @@
 //! reference is saved ([`ObjectAnims::asked`]): a gate a script opened and left open is
 //! drawn, and collides, open after a load (issue #1396) [design].
 //!
-//! `LoopGroup` is not here: no script in the masters calls it and its opcode is not
-//! known [observed: docs/spec-notes/script-functions-catalogue.md].
+//! LoopGroup uses the same queue with a finite actor pass count (activators.md §5).
 
 use crate::functions::{none, yes, Args, Ctx};
 use crate::game::Game;
@@ -67,6 +66,9 @@ pub struct AnimRequest {
     /// spelling.
     pub name: Option<String>,
     pub start: Start,
+    /// Finite actor loop count. Otherwise the clip determines how long it plays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passes: Option<u32>,
 }
 
 /// What scripts asked of objects' animations and what the engine reports they play.
@@ -184,7 +186,8 @@ impl ObjectAnims {
 impl Game<'_> {
     /// Queue `r` for the engine and trace it. Fires JIP's `SetOnPlayGroupEventHandler`
     /// (`playgroup`) for real animation group codes unless a flag-0 request repeats the
-    /// group already playing (`ObjectAnims::playing`).
+    /// group already playing (`ObjectAnims::playing`) or this object is handling a
+    /// remote mechanism press without a guest character.
     pub fn ask_anim(&mut self, r: AnimRequest) {
         let (on, group, start) = (r.on, r.group, r.start);
         let already_playing = self.anims.playing(on) == Some(group);
@@ -201,7 +204,8 @@ impl Game<'_> {
             }
         }
         // A co-op host's: its guests' copies play it too [design].
-        if let Some(out) = self.coop_effects.as_mut().filter(|o| o.len() < crate::sound::MAX_PENDING) {
+        // The co-op wire has no count. Do not turn a finite request into an endless loop.
+        if let Some(out) = self.coop_effects.as_mut().filter(|o| r.passes.is_none() && o.len() < crate::sound::MAX_PENDING) {
             out.push(crate::sound::CoopEffect::Anim { on: r.on, group: r.group, flag: r.start.flag() });
         }
         let q = &mut self.anims.requests;
@@ -209,7 +213,8 @@ impl Game<'_> {
             q.remove(0);
         }
         q.push(r);
-        if !(start == Start::Normal && already_playing) {
+        let repeat = start == Start::Normal && already_playing;
+        if self.party.mechanism_run != Some(on) && !repeat {
             self.fire_play_group(on, group);
         }
     }
@@ -249,7 +254,7 @@ impl Game<'_> {
             // engine plays by name; IsAnimPlaying compares codes].
             let group = self.anim_group_code(name).unwrap_or(if open { OPEN_GROUP } else { CLOSE_GROUP });
             tracing::info!("activator: {r} {} (its {name} sequence)", if open { "opens" } else { "closes" });
-            self.ask_anim(AnimRequest { on: r, group, name: Some(name.to_string()), start: Start::Immediate });
+            self.ask_anim(AnimRequest { passes: None, on: r, group, name: Some(name.to_string()), start: Start::Immediate });
         }
         Ok(true)
     }
@@ -277,7 +282,29 @@ pub fn play_group(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let group = group_code(a, 0).ok_or("parameter 1 is not an animation group")?;
     let start = Start::from_flag(a.num_or(1, 0.0) as i32);
     let name = g.anim_group_name(group);
-    g.ask_anim(AnimRequest { on, group, name, start });
+    g.ask_anim(AnimRequest { passes: None, on, group, name, start });
+    none()
+}
+
+/// Actor-only finite playback [hypothesis: activators.md §5].
+pub fn loop_group(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    let on = ctx.subject()?;
+    if !crate::functions::base_of(g, on).is_some_and(|base| crate::functions::actor::is_actor_base(g, base)) {
+        return none();
+    }
+    // A saturating cast of a negative or non-finite number could select Idle.
+    let group = match a.get(0) {
+        Some(ArgValue::Enum(code)) => *code,
+        Some(ArgValue::Value(Value::Num(n))) if (0.0..=f64::from(u16::MAX)).contains(n) && n.fract() == 0.0 => *n as u16,
+        _ => return none(),
+    };
+    let Some(name) = g.anim_group_name(group) else { return none() };
+    let count = a.num_or(1, 0.0) as i32;
+    if count <= 0 {
+        return none();
+    }
+    let start = Start::from_flag(a.num_or(2, 0.0) as i32);
+    g.ask_anim(AnimRequest { on, group, name: Some(name), start, passes: Some(count as u32) });
     none()
 }
 
@@ -342,7 +369,7 @@ pub const SEQUENCE: u16 = u16::MAX;
 /// groups do not load one [not built]. A door, drawn by the engine's door system, does not
 /// play it either (its Open and Close sequences play only as it opens and closes) [not
 /// built].
-pub(crate) fn call_ext(g: &mut Game, name: &str, subject: Option<FormId>, args: &[fnv_script::vm::XVal]) -> Option<Result<fnv_script::vm::XVal, String>> {
+pub fn call_ext(g: &mut Game, name: &str, subject: Option<FormId>, args: &[fnv_script::vm::XVal]) -> Option<Result<fnv_script::vm::XVal, String>> {
     if name != "playanimsequence" {
         return None;
     }
@@ -351,7 +378,7 @@ pub(crate) fn call_ext(g: &mut Game, name: &str, subject: Option<FormId>, args: 
         _ => return Some(Ok(fnv_script::vm::XVal::Num(0.0))),
     };
     let Some(on) = subject else { return Some(Ok(fnv_script::vm::XVal::Num(0.0))) };
-    g.ask_anim(AnimRequest { on, group: SEQUENCE, name: Some(seq), start: Start::Immediate });
+    g.ask_anim(AnimRequest { passes: None, on, group: SEQUENCE, name: Some(seq), start: Start::Immediate });
     Some(Ok(fnv_script::vm::XVal::Num(0.0)))
 }
 
@@ -387,9 +414,9 @@ pub fn is_anim_playing(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Strin
             }
         }
     }
-    let Some(body) = g.anim_state(on).and_then(|s| s.group) else { return none() };
+    let Some(body) = g.anim_state(on).filter(|s| s.group.is_some() || s.jump.is_some() || s.weapon_clip.is_some()) else { return none() };
     yes(match group_code(a, 0) {
-        Some(want) => g.anim_group_name(want).is_some_and(|n| n.eq_ignore_ascii_case(body)),
+        Some(want) => g.anim_group_name(want).is_some_and(|n| body.plays_group(&n)),
         None => true,
     })
 }

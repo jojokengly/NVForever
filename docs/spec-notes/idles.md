@@ -102,22 +102,80 @@ below 30).
 - **Loop stretch** [hypothesis]: a looping idle plays to its `EndLoop` key and goes back
   to its `StartLoop` key; without the keys the whole clip repeats. On its last pass it
   plays on to the end of the clip.
-- **Fades** [hypothesis]: `Blend:N` and `BlendIn:N` give the fade in and `BlendOut:N` the
-  fade out, N in frames at 30 a second (as for movement clips, animation.md §9.3); the
+- **Fades**: `Blend:N` gives the fade in and the fade out, `BlendIn:N` and `BlendOut:N` one
+  each, N in frames at 30 a second (as for movement clips, animation.md §9.3) [observed: the
+  lengths below; hypothesis: `BlendOut:N` wins over `Blend:N` where a clip has both]; the
   time a key sits at means nothing (the Bedsit clip's `BlendOut` key comes before its
-  loop). Without a key: 0.2 s [design].
-- **End** [design]: a one-shot idle ends at the end of its clip, holds its last pose
-  and fades out over its fade-out time; an idle that starts meanwhile fades in over it,
-  so two idles in a row cross-fade (the sit-up into sitting on the bed).
+  loop). Without a key: 0.2 s, as the two clips below without one last [hypothesis: a
+  default for all].
+- **Length: the fade-in, the clip, the fade-out, one after the other** (#10179). The actor
+  holds the clip's first pose while the idle fades in, the clip then plays whole, and its last
+  pose is held while the idle fades out. By `PlayIdle` on a standing actor, in game seconds
+  from the first `IsIdlePlaying` to the first without it, three trials each; readings run up
+  to 0.08 s over [observed: p98b_end_idle_length_point_9506,
+  p98d_end_idle_length_rest_9506, p98e_idle_length_and_fades_9506,
+  p98f_idle_length_and_fades_9506, p99c_idle_length_no_blend_key_10179,
+  p99d_idle_length_blendout_only_10179]:
+
+  | idle | clip | fades in / out | sum | measured |
+  |---|---|---|---|---|
+  | `LooseWaveHello` | 2.03 | 0.67 / 0.67 | 3.37 | 3.47, 3.41, 3.41 |
+  | `LoosePointingAllert` | 1.67 | 0.50 / 0.50 | 2.67 | 2.73, 2.73, 2.73 |
+  | `MS12GreatJobKid` | 5.20 | 0.07 / 0.07 | 5.33 | 5.40, 5.40, 5.41 |
+  | `LoosettnpcANGRHandsFreeTalkA` | 5.67 | 1.00 / 1.00 | 7.67 | 7.71, 7.73, 7.73 |
+  | `VCG01DocWhoaThere` | 11.50 | 0.33 / 0.67 | 12.50 | 12.56, 12.58, 12.54 |
+  | `VCG01DocGiveMirror` | 3.00 | no key | 3.40 | 3.47, 3.47, 3.47 |
+  | `LooseVCG01PlayerSitup` | 5.40 | no key / 0.33 | 5.93 | 5.98, 6.01, 5.94 |
+
+  The poses, both elbows' angles against the clip's keys [observed:
+  p99a_idle_pose_during_fades_10179, p99b_idle_pose_during_fades_10179]:
+  `LoosettnpcANGRHandsFreeTalkA`'s clip starts 0.99 to 1.02 s after the idle and matches
+  within 0.4°, and the way back to the stand begins at about 6.7 s; `VCG01DocWhoaThere`'s
+  starts at 0.33 to 0.34 s, so the fade-in alone sets the delay. Only that clip has two
+  different fades. The fade-in is close to linear. The fade-out runs ahead of a line in the
+  one trial read (0.67 s long: 16 % back after 0.1 s, 60 % after 0.3, 83 % after 0.45); ours
+  is linear [design]. Text keys (sounds, attach and detach) sit in the clip's time, so they
+  come later by the fade-in [hypothesis]. A key at the clip's very start fires here as the
+  idle appears; the original's clip starts after the fade-in, and when such a key fires there
+  was not measured.
+
+  Not measured, and the same rule here [hypothesis]: a package's idles' pose (their length
+  is measured, §15.1), an idle with a loop played more than once, one that follows another,
+  one on a moving or seated actor, and the player's. Clips that are not played from an IDLE
+  record (script animation groups, emotes, the slot machine's and the arm wrestler's, a
+  co-op player's Pip-Boy) keep their timing.
+
+  An NPC's stimpak idle lasts by the same rule and heals when it ends (#10288): 5.41 to
+  5.42 s from its start, four trials, the 5.0 s stempak clip with 0.2 s for each fade
+  [observed: p117c_npc_stimpak_10179; that it was that clip is read from its length].
+  Health and the number of stimpaks stay as they were until then and change at once, in the
+  sample in which the idle ends; the next attack begins 0.25 to 0.45 s later. An attack
+  already under way runs on for up to 1 s into the idle, and no new one begins before its
+  end. The original's NPC stops walking for it; ours keeps its legs (combat-ai.md §21)
+  [design: the owner's choice].
+
+  **Left as it was**: the player's getting up after a knockdown (`GetUpFaceUp`,
+  `GetUpFaceDown`), which starts from the ragdoll's pose: its clip runs from the first moment,
+  with no time for the fades around it, so it is about 0.2 s shorter than the original's.
+  [design] During the rise this clip has no fade-in over the standing pose (unconscious.md
+  §5.4). An NPC gets up on a clip of its movement set, no idle here. Observer check
+  `docs/handoff/observer-checks/10179-get-up-and-stimpak-idles.md`.
+- **End**: `IsIdlePlaying` holds to the end of the fade-out [observed: as above], unless the
+  idle is stopped. One stopped before its clip's end fades out over its `BlendOut:N`, or
+  0.2 s without one, whatever its `Blend:N`: the original's actor walks within about 0.1 s
+  of its idle being cut (§15.1) [design]. The next idle may start as soon as the clip has ended, and fades in over
+  the last pose, so two idles in a row cross-fade (the sit-up into sitting on the bed)
+  [design].
 - **Asked again** [hypothesis: owner report 2026-10-18, the game hands the mirror over
   once]: the opening asks Doc Mitchell for `VCG01DocGiveMirror` twice, by stage 30's
   `PlayIdle` and 3 s later (the stage's `fQuestTimer`, then stage 35's `SayTo`) as the
-  speaker idle of "How'd I do?" (INFO 0x00104BF8) [observed: VCG01 stage scripts, INFO
+  speaker idle of his question (INFO 0x00104BF8) [observed: VCG01 stage scripts, INFO
   0x00104BF7 end script `SetStage VCG01 30`]. The clip lasts 3.00 s, so the second ask
   comes while the first holds its last pose and fades out; started over, Doc handed the
   mirror over a second time. Ours: an idle asked by a script or a dialogue line while
   the same idle still shows is not started over: one under way plays on, one that ended
-  shows in full again and holds its last pose for another clip's length
+  or is within 0.4 s of its clip's end (the mirror's clip ends 3.2 s in since #10179)
+  [design] shows in full again and holds its last pose for another clip's length
   (`IdlePlay::again`; log `idle: … plays … again: not started over`). Collections,
   fidgets and gestures that pick the same idle again still play it again [design].
 - Not read: the `Sound:` keys and every other text key.
@@ -137,8 +195,14 @@ below 30).
   two errors below were fixed].
 - **The rig's other clips** [hypothesis]: the clips share priority 20 with the standing
   idle on most bones, so both cannot play; a special idle takes the place of what the
-  body does by itself. Ours keeps the body's own clips under an idle only while the first
-  one fades in.
+  body does by itself. Ours keeps the body's own clips under an idle in first person only
+  while the first one fades in; in third person they play on under it on the nodes the idle
+  has no track for, and give it the others (`stance_under_idle`, `Animator::give_way`);
+  walking and a jump keep those they have a higher priority on (`gives_up`), and an idle
+  started while the player sneaks leaves the hips and legs to the crouch when it keys them
+  below the walk's 30 (`crouch_keeps`: §15's rule for what poses the legs).
+  Before, a script's idle of one arm (B42 Interact, Inject) put the other arm, the legs and
+  the hips' height in the bind pose once it had faded in [observed in ours].
 - **Looking round** [design: the owner's wish, playtest of 2026-10-11]: while an idle
   drives the first-person view, the camera node alone places the view; mouse look, the
   look test aid and the movement keys are ignored (`nvf_play::player::ViewDriven`, set by
@@ -331,8 +395,9 @@ words, with where ours stands:
   time, so an idle on a group ends what played on that group. Whole Body ends all other
   animations; Upper Body ends those of the upper body's groups; most idles use Special
   Idle. Ours: an NPC's idle is laid over its other clips by track priority whatever its
-  group; the player's idle stops the rig's other clips once it covers the rig, also for
-  the Special Idle group (§4). Neither follows the group yet.
+  group; the player's idle takes the nodes it drives once it covers the rig, and in first
+  person stops the rig's other clips, also for the Special Idle group (§4). Neither follows
+  the group yet.
 - **Looping**: Loop Forever, minimum, maximum (§3). **Replay delay**: the time between
   replays; not used by ours.
 - **No Attacking**: no attacking while the idle plays. Built 2026-10-25 for fighters
@@ -412,7 +477,7 @@ words, with where ours stands:
   `SpecialIdle_NVCG01DocGiveMirror.kf` (3.00 s, text keys start and end only) has,
   beside the body tracks, a `Weapon` track and a track for `##Dummy01_Reflectron01`
   (B-spline translation, rotation and scale). Drawn rigid, the mirror hung 2 m from his
-  hand, out of sight (owner report 2026-10-18: not shown before "How'd I do?"). Ours:
+  hand, out of sight (owner report 2026-10-18: not shown before that question). Ours:
   the node of an object's model that the idle's clip has a track for is posed by that
   track every frame, under the `Prn` bone with the transforms above it in the model
   (`anim_objects.rs`; log `anim object: … node ##Dummy01_Reflectron01 follows the
@@ -438,15 +503,25 @@ words, with where ours stands:
   - **The clip's `Bip01 NonAccum`** [observed: `fnvtool nif decode`]: the eating clip
     holds `Bip01 NonAccum` at a constant 36.8 units up, turned by the quaternion
     (w 0.627, x 0.318, y −0.287, z 0.651). The meal's root rotation is exactly that
-    turn's inverse: under `Bip01 NonAccum` the plate lies flat, 41.5 units in front of
-    the actor's feet point and 92.4 above it.
+    turn's inverse: with that turn the plate lies flat, 41.5 units in front of the
+    actor's feet point.
+  - **Its height is the object's own, without the clip's** (#8593) [hypothesis for the
+    rule]. The model holds the plate 55.6 above its root. The table tops stand 55.2 above
+    the floor at the Prospector Saloon's booths (0x001083A6 to 0x001083A9) and 56.5 in the
+    Hoover Dam mess hall (0x00137BF2, 0x00137C79) [observed: `fnvtool phys cell --ray`].
+    With the node's 36.8 added, as ours did until 2026-12-27, it came to 92.4: a plate at
+    head height over every table (three player reports). What a lift of the body would add
+    is taken off with the pose of each frame, so the seat's height does not matter; the
+    turn, and any shift across the ground, stay (`OnRoot`, `keep_height`). The log gives
+    the height once the pose has come to rest: `anim object: …'s …aogenericmeal.nif lies
+    55.… above the root`. The exam paper has the same root and comes to 55.6 too; the height
+    of a school desk was not measured.
   - **Ours** (`hang_node`) [hypothesis: the object was linked to the biped's root in the
     authoring tool, whose pose the game splits into `Bip01` and `Bip01 NonAccum`]: an
     object whose `Prn` is the playing clip's accumulation root hangs from that root's
     `NonAccum` child (`<root> NonAccum`), else from the root. The log names the node:
     `anim object: … holds meshes\animobjects\aogenericmeal.nif on Bip01 NonAccum`.
-    Seen in NVForever, 2026-12-08: Easy Pete's plate lies flat on his booth table in
-    front of him (smoke `meal-flat-on-table`).
+    Smoke `meal-flat-on-table`, `meal-after-talk`, `mess-hall-meals-on-tables`.
   - Mr House's `Bip01 NonAccum` is the identity throughout `WakeUp.kf` (its keys are
     all zero), so the chamber effects do not move.
 
@@ -566,15 +641,16 @@ record order; `GetRandomPercent` in percent):
   the weapon out below the roots (`NPCWeaponIdles`, `PlayerOrNPCIdles`), judging its own
   conditions and those below, so the player gets the people's rifle fidgets. Only in
   third person (a fidget would sway the first-person view, which follows the body), with
-  the feet still, the weapon ready and not aiming, firing or reloading, and no script
-  package.
+  the feet still, not sneaking (`GeneralIdles` wants `IsSneaking` 0, §11.1, but the walk
+  starts below it, so the player's stance is asked before it), the weapon ready and not
+  aiming, firing or reloading, and no script package.
 - **When** [design]: an NPC standing still (no walking velocity) with its weapon in the
   hand, not in an idle collection and not playing another idle, is checked every 2 s;
   with the rifle branch's three 5% leaves that is a fidget about every 14 s, an automatic
   rifle's about every 40 s.
 - **Replay delay** [hypothesis: seconds]: a leaf is skipped for its replay delay after
   the same actor last started it.
-- **Ends** [design]: a fidget fades out when its actor moves or puts the weapon away
+- **Ends** [design]: a fidget fades out when its actor moves, crouches or puts the weapon away
   (the player also: aims, fires, reloads, goes to first person, or a script package
   starts).
 - **IsWeaponOut and GetWeaponAnimType on NPCs**: the rules are now told each drawn
@@ -661,7 +737,9 @@ nails) and never smoked, a Goodsprings settler (neither) none.
   often [documented: GECK wiki, Idle Animations], with no numbers given; Energy is not
   used here. Observer check 116 asks the original's cadence; `docs/owner-review.md`
   has the choice.
-- **Ends** [design]: the fidget fades out when its actor moves, draws its weapon (or
+- **Ends** [design]: the fidget fades out when its actor moves, crouches (`GeneralIdles`
+  wants `IsSneaking` 0, §11.1; the drawn stance is asked, which on a co-op guest is the one
+  the network gives, and none starts on a crouched actor), draws its weapon (or
   starts to), is alerted, dies, is drawn into a conversation (so it can turn to the
   other and gesture, as a collection's idle does), or something with idles of its own
   takes over: furniture, a package with an idle collection or flagged No Idle Anims, an
@@ -1052,6 +1130,15 @@ sessions; the frame rate was lower, the clock normal):
   (docs/design/combat-ai.md §17.1). How often the original's Ghosts hop, and whether a
   hop moves them, is observer check 8449-ghost-people-dodges-and-throws.
 
+### 14.5 Switched off: the powered-down pose (#1977, #9167)
+
+A creature that a script set unconscious stands in its tree's idle that asks
+GetUnconscious, looping until SetUnconscious 0 (`Game::unconscious_idle`), as its standing
+look. It starts no fidget meanwhile. Knocked out or knocked down as well, or dead, it lies
+and takes no look (`idles.rs`, `lies_fallen`). Between #7043 and #9167 the filter for the
+fidgets kept the look from the switched-off too, and TTW's protectrons stood in their pods
+in the waking stance [observed: report R-LEUUB352].
+
 ## 15. Idles that hold their actor in place (issue #1072, 2026-10-31)
 
 **The case** [observed in the data, `fnvtool esm decode`, FalloutNV.esm]: Oliver Swanick
@@ -1101,14 +1188,118 @@ searching: it breaks out at once); `StopIdle` / `ForceStopIdle`; another idle as
 (it replaces it); a stagger (the hit reaction plays over it and holds the actor anyway).
 A conversation that does not move holds the actor anyway, and its dialogue idles play.
 
-[design] The script catalogue accepts `ref.StopIdle [idleForm:form]` for the call shape
-reported in #3580. With or without the optional form, NVForever queues an actor-wide
-stop using the existing idle stop path.
+The script catalogue accepts `ref.StopIdle [idleForm:form]` for the call shape reported in
+#3580, and NVForever queues an actor-wide stop (clearing active and pending idles for the
+actor) with or without a trailing argument. A live clean-room probe confirmed that original
+Fallout: New Vegas behaves the same way [observed 2026-12-29, Fallout: New Vegas 1.4.0.525
+(`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 5.28 (528)` +
+`ShowOffNVSE 1.84 (184)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`),
+isolated clean-room staging, catalog
+`tools/capture/nvse/catalogs/w4_stopidle_specific_form_20261229.json`; no DLL, PDB, or
+third-party source consulted]: `StopIdle` compiled with 0, 1, or 2 trailing arguments
+(`cBare=1|cArg=1|cTwo=1`), and while actor `0x00104C0F` was playing `IDLE` `0x00171DBB`
+(`p1=1|ex1=1`), calling `StopIdle` with an unrelated `IDLE` form (`0x00003AF0`,
+`pOth=0|exOth=0`) or a non-`IDLE` form (`0x00015169`, `pNon=0|exNon=0`) stopped the active
+idle unconditionally, matching bare `StopIdle` (`p2=1|pBare=0`).
+`PROBE|w4_stopidle_specific_form|cBare=1|cArg=1|cTwo=1|p1=1|ex1=1|pOth=0|exOth=0|pNon=0|exNon=0|p2=1|pBare=0`
 
 **Log**: `idle: <name> plays <idle> (...) (<source>), its legs held`, then `idle hold:
 <name> (<ref>) stands while its idle shows`, `idle hold: <name> (<ref>) breaks out of its
 idle to walk` (or `for combat`) and `idle hold: <name> (<ref>) may walk again: its idle
 has gone`. Smoke `idle-hold-oliver`.
+
+**Liberty Prime's gate idle** (#8288; Tale of Two Wastelands, MQ11LD). At the last gate of
+his march the package 0x0A078828 ends with `LPpylonShake` (0x0008F7BD), asked for while he
+is still in combat. In NVForever it is not held (no `, its legs held` in its line), so
+combat does not break it off: he walked on 15.7 s after it began, the clip's length
+[observed in NVForever, 2026-12-24, smoke `ttw-prime-gate-idle-in-combat`]. Whether the
+original lets a package's end idle that *does* pose the legs play on through the combat it
+was asked for in is open: observer check
+[8288-package-end-idle-in-combat](../handoff/observer-checks/8288-package-end-idle-in-combat.md).
+
+### 15.1 A package's end idle and the next package (#9506)
+
+What the next package is decides (`engine/nvforever/src/end_idles.rs`).
+
+**In the original** [observed: p87a_package_end_idle_then_walk_9506,
+p87c_next_package_during_the_end_idle_9506], a stock Travel package with an end idle given to
+an NPC by script; some 0.7 s into the idle a script either took that package off, so that the
+NPC's own list took over, or added a second Travel package. Each case twice, alike:
+
+| next package | Must Complete set | cleared |
+|---|---|---|
+| one of the NPC's own list | it stands till the idle has ended, with no current package, then walks | it walks at once; the idle still reads as playing |
+| one a script added | the idle stops and it walks, within about 0.1 s | the same |
+
+That idle has leg tracks, but of a lower priority than the walk's (`WaveHello.kf` 13, the walk
+30) [observed: FalloutNV.esm IDLE 0x00089448 and the clips, `fnvtool nif decode`]: by §15 it
+does not pose the legs, and the NPC stood for it all the same.
+
+**How long the idle lasts** there, in game seconds, three trials each, read from the first
+`IsIdlePlaying` to the first without it (it can have begun up to 0.08 s earlier) [observed:
+p98a_end_idle_length_wave_9506, p98b_end_idle_length_point_9506,
+p98c_end_idle_length_rest_9506, p98d_end_idle_length_rest_9506]:
+
+| case | wave, IDLE 0x00089448 (clip 2.03 s) | pointing, IDLE 0x0005DB32 (clip 1.67 s, no loop) |
+|---|---|---|
+| the package left alone | 3.35, 3.42, 3.33 | 2.73, 2.67, 2.73 |
+| taken off 0.7 s into the idle | 3.35, 3.39, 3.33 | 2.66, 2.67, 2.67 |
+| taken off 2.5 s into the idle | 3.34, 3.39, 3.33 | not run |
+| `PlayIdle`, no package | 3.47, 3.41, 3.41 | 2.73, 2.73, 2.73 |
+
+A waiting package does not change the length, and the actor stands for all of it: its own
+package comes in at the end of the idle, and it walks within about 0.07 s. Both idles outlast
+their clips: an idle lasts its clip, its fade-in and its fade-out together (3.37 and 2.67 s for
+these two, whose one key, `Blend: 20` and `blend: 15`, gives both fades [observed: the clips,
+`fnvtool nif decode`]), as three more idles by `PlayIdle` show [observed:
+p98e_idle_length_and_fades_9506, p98f_idle_length_and_fades_9506]. Of the five only
+`VCG01DocWhoaThere` has two different fades and tells this from twice the one or the other.
+Ours last as long since #10179 (§3).
+
+**The rules here:**
+
+1. **A Must Complete package's end idle plays to its end** before a package of the actor's own
+   list walks it off, whether or not it poses the legs; one that loops ends with the pass
+   under way [observed, as above; that loop: design]. The wiki says so too: "On End idle will
+   finish playing before starting the next package" [documented: GECK wiki,
+   Category:Packages]. Only the walk waits: the next package is chosen at once (#7376 part 5),
+   where the original has none until the idle is over.
+2. **A package a script adds while an end idle plays stops it at once**, with the flag or
+   without [observed, as above]. Not measured, and [hypothesis]: that this holds for a package
+   that does not walk; and that one already there as the idle begins (the ended package's end
+   script added it) does not stop it: §15's rule applies then, or rule 3.
+3. **An end idle whose clip ends in a held pose** plays to it whatever its package's flags, and
+   holds it for up to 15 s, from when the next package takes over or wants to walk; then the
+   actor gets up and goes [design]. Such a clip poses the legs, is at most 15 s long [design],
+   and its loop is at most 0.5 s long, closes within 0.1 s of the clip's end and comes after a
+   lead-in (`IdleKeys::ends_in_pose`) [design]. Rule 2 cuts it too.
+4. **Every other end idle keeps §15's rule** [design: owner 2026-10-31]: posing the legs, it
+   is broken out of to walk; else the actor walks and it plays on, as the original's did.
+
+**Rule 3's case** is Dad at Project Purity (Tale of Two Wastelands). His death package, which
+is not Must Complete, ends with `LooseDadsDeath` (8.00 s, loop 7.67 to 7.97 s); its end script
+makes the package invalid, and his next one walks him back to his mark. Under §15 he broke out
+0.57 s in, stood, and fell from standing when the timer killed him some 14.65 s after the idle
+began [observed: player report R-NXC7T555's log]. In the original he stayed where he was from
+the start of the idle to the end of the timer, 15 s; his own next package became current only
+13 s after the idle began, and did not move him in the 2 s left [observed:
+p87b_dads_death_scene_9506, one run, staged by script]. That he lies on the floor was not
+seen [hypothesis]. What keeps him there without the flag is not known.
+
+**What lets rules 1 and 3 go early** [design]: combat (alerted, fighting, searching), a hit, a
+conversation with the player or another actor (a line the actor says by itself does not),
+a script's move (or a door used after the player), and Disable. §15's rule is then its rule
+too. `StopIdle` and another idle asked for end it as they end any idle.
+
+**Killed in rule 3's idle** by a script (no hit), the actor's ragdoll starts from the pose it
+is in (`deaths.rs`). Any other scripted kill is shown as before: the death pose, or the body
+turned on its back, which would stand a lying body upright.
+
+Still open: observer check `docs/handoff/observer-checks/9506-package-end-idle-walk.md`.
+
+**Log**: `..., played out: its package must complete`, or `..., its legs held, played out to
+its last pose`; let go early,
+`idle hold: <name> (<ref>) does not play its package's end idle out: <why>`.
 
 ## 16. Activating: the drinking idles (issue #2349, 2026-11-14)
 
@@ -1201,6 +1392,8 @@ the original plays one. The tree holds it under a root of its own that nothing a
     so the crossing's snapshot holds the drink's bits, `release_ended` keeps them while the
     drink goes on, and `lock_holder` still names the crossing first for overlapping groups
     [design].
+  - The player's Cannibal act is held by the same system, in third person and with looking
+    about left free (`control::HeldBy::Devour`; perk-activation.md §3, #9523).
   - The log says `idle: the player's drink holds controls until it ends (Activate)` and
     `idle: the player's drink lets go of controls`. Unlike a scripted idle that drives the
     camera node (§4), it does not hold the position (`PlayerIdles::held` stays empty): the
@@ -1240,6 +1433,40 @@ own clock when Inspect is interrupted during the blend.
 
 [hypothesis] Original-game Inspect cancellation timing and blending remain
 unprobed and may differ for these three interruptions.
+
+## The held weapon under a script's first-person idle (#9284)
+
+- **The report** [observed: player report R-V7RL463Y, 0.10.1, a TTW install with B42 Loot,
+  Interact and Inject]: a frag mine held in first person shows through the hands while
+  those mods' idles play on the first-person rig.
+- **What the sources say.** A visibility track (`NiVisController`) shows and hides its node
+  and everything under it [documented: nif.xml; nif.md "Visibility controllers"], and the
+  held weapon hangs under the skeleton's `Weapon` node. No text key and no function page in
+  our notes says that an idle, or `ForcePlayIdle`, puts the weapon away or hides it.
+- **As built** (`player_body.rs` `show_weapon_parts`, both rigs): a playing clip whose
+  visibility track switches the `Weapon` node off hides the weapon's model while it does;
+  before #9284 such a track was read and dropped, and only the model's `##` nodes were
+  asked for (animation.md §9.7). With no playing clip speaking for the node the weapon is
+  shown [design: so an idle that ends hidden does not take the weapon away for good]. The
+  shapes on a bone of their own are not under the node and stay. The three mods' clips have
+  no such track (next point); whether a clip of the game's own has was not measured.
+- **What the three mods' clips do with the `Weapon` node** [observed: `fnvtool nif decode`
+  of their 320 first-person clips, add-on packs included, 2026-12-28]: about 120 scale it to
+  nothing (B42 Inject's stimpak among them), 13 only move it away, 136 keep it near the hand
+  at normal size (B42 Loot's basic clip) and 51 have no track for it (most of B42 Interact's
+  own). None switches it off; the only visibility tracks, on two plasma pistol clips, are on
+  a `##` node.
+- **Scaled to nothing** (`NO_WEAPON_SCALE`, under a hundredth of its size [design]) the
+  weapon counts as gone: its model is hidden, so its particles and shadow go too, and it has
+  no muzzle, casing or line of sights, so a shot then leaves from the eye as with no muzzle
+  known [design]. In first person the weapon of the third-person body, which casts the
+  player's shadow there, is hidden with the arms' [design].
+- **Not settled**: whether the original draws the weapon under a clip that keeps it in the
+  hand or says nothing of it (Loot's, Interact's). It stays drawn here, as before (observer check 9284-held-weapon-under-a-script-idle).
+- **Log**: `idle: <idle> says of the held weapon: …` when a script's idle starts on the
+  first-person rig (whether its clip moves the `Weapon` node, how small it scales it, which
+  nodes it switches off), and `player First rig: a clip hides the weapon in the hand` /
+  `… no longer hides …` when that changes.
 
 ## A first-person idle while sneaking (#8917)
 

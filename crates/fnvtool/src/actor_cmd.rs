@@ -55,6 +55,16 @@ pub fn run(cmd: ActorCmd) -> anyhow::Result<Value> {
             let vfs = fnv_vfs::Vfs::open_for_plugins(&lo.data_dir, &lo.resolved()?).with_context(|| lo.data_dir.display().to_string())?;
             Ok(crate::actor_creator::report(&actors, |p| vfs.read(p).and_then(Result::ok)))
         }
+        ActorCmd::FacegenMaps { lo, schema, body, stride, per_npc } => {
+            let schema = Schema::load_dir(&schema).with_context(|| schema.display().to_string())?;
+            let plugins = open_load_order(&lo)?;
+            let order = LoadOrder::new(&plugins)?;
+            let actors = ActorForms::build(&order, &schema);
+            let names: Vec<String> = plugins.iter().map(|p| p.name.clone()).collect();
+            let vfs = fnv_vfs::Vfs::open_for_plugins(&lo.data_dir, &lo.resolved()?).with_context(|| lo.data_dir.display().to_string())?;
+            let kind = if body { crate::actor_facegen_maps::Kind::Body } else { crate::actor_facegen_maps::Kind::Face };
+            Ok(crate::actor_facegen_maps::report(&actors, &names, |p| vfs.read(p).and_then(Result::ok), kind, stride, per_npc))
+        }
         ActorCmd::Appearance { lo, schema, reference, cell, all, deterministic } => {
             let schema = Schema::load_dir(&schema).with_context(|| schema.display().to_string())?;
             let plugins = open_load_order(&lo)?;

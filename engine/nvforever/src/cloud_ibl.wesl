@@ -6,8 +6,8 @@
 // 1. `cloud_ibl_compose` (32x32x6): composites a lightweight 10-step macro volumetric cloud
 //    + 8 km cirrus pass over the CPU-synthesized clear-sky+ground `base_sky` cubemap,
 //    attenuating the specular sun disc/aureole by actual cloud transmittance along each ray.
-// 2. `cloud_ibl_diffuse` (16x16x6): 32-tap cosine-weighted Fibonacci hemisphere irradiance
-//    convolution matching `physical_ibl.rs::convolve_diffuse`.
+// 2. `cloud_ibl_diffuse` (16x16x6): the cosine-weighted mean over every cell of the cube (what
+//    `physical_ibl.rs::convolve_diffuse` takes 32 samples of, from its smooth clear sky).
 // 3. `cloud_ibl_specular` (mips 1..4): GGX importance-sampled specular prefilter matching
 //    `physical_ibl.rs::prefilter_specular`.
 
@@ -78,7 +78,6 @@ struct CloudArchetypeUniform {
 @group(1) @binding(8) var vc_shadow_field: texture_2d<f32>;
 
 const IBL_TAU: f32 = 6.28318530718;
-const IBL_GOLDEN_ANGLE: f32 = 2.3999632;
 const IBL_SPEC_MIPS: u32 = 5u;
 const IBL_LIP: f32 = 780.0;
 const IBL_RAMP_FLOOR: f32 = 0.15;
@@ -789,6 +788,26 @@ fn ibl_radical_inverse_vdc(bits_in: u32) -> f32 {
     return f32(bits) * 2.3283064e-10;
 }
 
+// The whole source cube as IBL_CELLS x IBL_CELLS cells a face, each the exact mean of its 2 x 2
+// texels (one bilinear read at the corner they share) with its solid angle. The lit clouds
+// have edges a texel wide, and at a low sun they are many times brighter than the sky behind
+// them: a few point samples hit or miss them from one normal to the next, which drew light and
+// dark bands over every curved surface in the shade (#10284). Summing every cell cannot miss
+// one, and the weights are smooth in the normal, so the light is as well [design].
+const IBL_CELLS: u32 = 16u;
+
+struct IblCell {
+    dir: vec3<f32>,
+    solid_angle: f32,
+}
+
+fn ibl_cell(x: u32, y: u32, face: u32) -> IblCell {
+    let uv = (vec2<f32>(f32(x), f32(y)) + 0.5) / f32(IBL_CELLS);
+    let p = 2.0 * uv - 1.0;
+    let r2 = 1.0 + dot(p, p);
+    return IblCell(ibl_face_world_dir(uv.x, uv.y, face), 1.0 / (r2 * sqrt(r2)));
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cloud_ibl_diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= 16u || gid.y >= 16u || gid.z >= 6u {
@@ -797,19 +816,21 @@ fn cloud_ibl_diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
     let u = (f32(gid.x) + 0.5) / 16.0;
     let v = (f32(gid.y) + 0.5) / 16.0;
     let n = ibl_face_world_dir(u, v, gid.z);
-    let basis = ibl_tangent_basis(n);
-    let t = basis[0];
-    let b = basis[1];
     var sum = vec3<f32>(0.0);
-    for (var i: u32 = 0u; i < 32u; i++) {
-        let r2 = (f32(i) + 0.5) / 32.0;
-        let sin_theta = sqrt(r2);
-        let cos_theta = sqrt(max(1.0 - r2, 0.0));
-        let phi = f32(i) * IBL_GOLDEN_ANGLE;
-        let l = normalize(t * (sin_theta * cos(phi)) + b * (sin_theta * sin(phi)) + n * cos_theta);
-        sum += textureSampleLevel(conv_src, cube_sampler, ibl_world_to_cube(l), 0.0).rgb;
+    var weight = 0.0;
+    for (var face = 0u; face < 6u; face++) {
+        for (var y = 0u; y < IBL_CELLS; y++) {
+            for (var x = 0u; x < IBL_CELLS; x++) {
+                let cell = ibl_cell(x, y, face);
+                let w = max(dot(n, cell.dir), 0.0) * cell.solid_angle;
+                if w > 0.0 {
+                    sum += textureSampleLevel(conv_src, cube_sampler, ibl_world_to_cube(cell.dir), 0.0).rgb * w;
+                    weight += w;
+                }
+            }
+        }
     }
-    textureStore(conv_dst, vec2<i32>(gid.xy), i32(gid.z), vec4<f32>(sum / 32.0, 1.0));
+    textureStore(conv_dst, vec2<i32>(gid.xy), i32(gid.z), vec4<f32>(sum / weight, 1.0));
 }
 
 @compute @workgroup_size(8, 8, 1)

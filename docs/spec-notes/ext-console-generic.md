@@ -2,7 +2,7 @@
 
 Three small xNVSE families: the `Con_…` functions (a console command run from a script),
 the base actor's animation list (AddAnimation …) and the generic embedded-list functions
-(Generic…Form). Built in `crates/fnv-game/src/nvse_console.rs` and `nvse_lists.rs`
+(Generic…Form). Built in `crates/fnv-extender/src/nvse_console.rs` and `nvse_lists.rs`
 (commit dc19c50e); this note is the plain-language account they follow (issues #913,
 #914). Sources: the GECK wiki export, `functions.xml` [documented: the page named], and
 the in-game probe set nvse-eighth [observed] (`docs/handoff/probe-sets.md`).
@@ -108,13 +108,17 @@ generic.5.ref.0 and generic.5.base.0 both give Doc Mitchell's first package].
   and `w4d_04_generic_form_neg_idx` (#3802 / PR #3803: `flstC1(g=0,a=-1,r=0,d=0,n=36)`,
   confirming FLST + code 1 rejection across Get, Add, Replace, and Delete); `CREA` and
   codes 6/7/10 follow [documented: GenericGetForm's list codes] / [hypothesis]].
+- **Code 7 takes the same index edges as code 13** (above), on fresh copies of an actor base
+  with 0, 1 and 3 leveled spells; code 5 refuses a leveled spell (`-1`, nothing added), as its
+  list holds packages [observed: `p89a_generic_form_leveled_spells_7902`]. The other codes with
+  forms of their own type were not tried.
 - Delete takes out the form at the index and gives it [documented]; past the end (`>= len`)
   or on an empty list returns `0`, while negative indices (`-1`, `-2`, `-3`) on a
   non-empty list each remove an entry (returning a non-zero form and decrementing the
   count `39 -> 38 -> 37 -> 36`) [observed: `w4d_04_generic_form_neg_idx` (#3802 / PR
-  #3803): `emp(...,d=0/0/0/0:0,...)` and `ne(...,d=1:38/1:37/1:36/0:36)`]. Removing
-  index `0` (head of the list) for negative indices is [hypothesis] (`w4d_04` checks
-  non-zero return and decremented counts, not which position was removed).
+  #3803): `emp(...,d=0/0/0/0:0,...)` and `ne(...,d=1:38/1:37/1:36/0:36)`]. A negative index takes
+  out the **first** entry, on a form list and on an actor base's leveled spells alike
+  [observed: `o45n_generic_form_7902`, `p89a_generic_form_leveled_spells_7902`].
 - Replace puts the new form at the index and gives the old one [documented]
   [observed: generic.10.replace and its restore]; `-2` replaces the last entry on a
   non-empty list (returning the previous last form) and on an empty list returns `0` while
@@ -136,6 +140,13 @@ returning `0` on out-of-range (`999`) or empty lists [observed: 2026-11-25,
 JIP LN NVSE 57.30 (5730), 10 official base masters, read-only `PrintToConsole` probe
 `w6d11_03_listremove_and_listremoventh_edges`
 (`tools/capture/nvse/catalogs/wave6d11_lists_arrays_strings_aux_math.json`):
-`nth(n1=1,c2=2,m1=1,c3=1,m2=1,c4=2)|big=1,clr=0,emp=1,bad=0`; no DLL or source consulted].
-Removing the last element specifically for negative (or omitted) indices is [hypothesis]
-(`w6d11_03` checks non-zero return and decremented counts, not which position was removed).
+`nth(n1=1,c2=2,m1=1,c3=1,m2=1,c4=2)|big=1,clr=0,emp=1,bad=0`; no DLL or source consulted]
+(`w6d11_03` checked non-zero return and decremented counts, not which position was removed;
+`t15_03_listremoventhform` below disproves the earlier hypothesis that negative/omitted
+indices remove the last element).
+
+- **Top-15 Real-Mod Review Live Observation (`ListRemoveNthForm`, 2026-12-28)** [observed 2026-12-28, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 5.28 (528)` + `ShowOffNVSE 1.84 (184)` + `SUP NVSE 8.55 (855)` + `ClimateControl 1.0`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (`harness.py emit`), catalog `tools/capture/nvse/catalogs/review_grad_top15_real_mods_20261228.json`; no DLL, PDB, or third-party source consulted, probe `t15_03_listremoventhform`: `PROBE|t15_03_listremoventhform|ord=15|m2=1(c=3)|m1=2(c=2)|om=3(c=1)|z0=4(c=0)|emp=1|oob=1`]: on a four-entry list (`ord=15`), `ListRemoveNthForm` with `-2`, `-1`, and omitted index each removed **index `0` (the first element)** (`1`, then `2`, then `3`, then `4` on `0`), while empty and positive OOB (`99`) returned `0`.
+- **Top-15 Real-Mod Review Live Observation (`ListRemoveNthForm`, 2026-12-28)** [observed 2026-12-28, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (`harness.py emit`), catalog `tools/capture/nvse/catalogs/fix_list_remove_nth_form_20261228.json`; no DLL, PDB, or third-party source consulted, probe `fix_qf_02_listremoventhform`: `PROBE|fix_qf_02_listremoventhform|ord=15|m2=1(c=3)|m1=2(c=2)|om=3(c=1)|z0=4(c=0)|emp=1|oob=1`]: on a four-entry list (`ord=15`), `ListRemoveNthForm` with `-2`, `-1`, and omitted index each removed **index `0` (the first element)** (`1`, then `2`, then `3`, then `4` on `0`), while empty and positive OOB (`99`) returned `0`. NVForever (`crates/fnv-extender/src/nvse.rs`) matches this behavior for `ListRemoveNthForm` and its `ListRemoveNth` alias.
+- **Wave 4 Live Observation (`TempCloneForm` `FLST` inheritance and isolation, 2026-12-29)** [observed 2026-12-29, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 5.28 (528)`, 10 official base masters, isolated clean-room staging, catalog `tools/capture/nvse/catalogs/w4_flst_temp_clone_20261229.json`; no DLL, PDB, or third-party source consulted, probe `w4_flst_nonempty`]: cloning a two-member `FLST` with `TempCloneForm` copies all current source members onto the clone (`cl0=2`, `s0=1`, `s1=1`, `idxB=1`, `inA=0`), isolates subsequent `ListAddForm`/`ListRemoveForm` edits on either list (`cl1=3`, `src1=2`, `rem=0`, `cl2=2`, `src2=2`, `src3=3`, `cl3=2`, `clHasD=-1`), and `AssignKeyword` expands the temporary list clone's current members (`kwA=0`, `kwB=1`, `kwC=1`, `kwD=0`).
+  `PROBE|w4_flst_nonempty|src0=2|cl0=2|s0=1|s1=1|idxB=1|inA=0|cl1=3|src1=2|rem=0|cl2=2|src2=2|clHasD=-1`
+  `PROBE|w4_flst_nonempty_kw|src3=3|cl3=2|kwA=0|kwB=1|kwC=1|kwD=0`

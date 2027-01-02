@@ -93,6 +93,7 @@ const GANGER_B_REF: u32 = 0x32C;
 const COWARD_REF: u32 = 0x32D;
 const LURKER_REF: u32 = 0x32E;
 const NAMELESS_REF: u32 = 0x32F;
+const GUEST_REF: u32 = 0x330;
 /// Sixteen references of the creature whose template list holds a wolf and a rat.
 const MIXED_REFS: std::ops::Range<u32> = 0x340..0x350;
 const PLAYER: u32 = 0x14;
@@ -247,6 +248,7 @@ fn plugin_bytes() -> Vec<u8> {
         placed(b"ACRE", COWARD_REF, COWARD),
         placed(b"ACRE", LURKER_REF, LURKER),
         placed(b"ACRE", NAMELESS_REF, NAMELESS),
+        placed(b"ACHR", GUEST_REF, LOAFER),
         placed(b"ACRE", HOUND_REF, HOUND),
     ]
     .concat();
@@ -301,7 +303,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     g
 }
@@ -570,7 +572,7 @@ fn the_package_list_comes_from_the_same_source() {
 /// Every placed actor of the cell but `keep` stands 50,000 units off: alarms reach the
 /// loaded cells' actors too, not only those measured (`Game::raise_alarms`).
 fn only_near(g: &mut Game, keep: &[u32]) {
-    let all = (LEADER_REF..=NAMELESS_REF).chain(MIXED_REFS);
+    let all = (LEADER_REF..=GUEST_REF).chain(MIXED_REFS);
     for r in all.filter(|r| !keep.contains(r)) {
         g.world.get(FormId(r)).unwrap().pos = [50_000.0, 0.0, 0.0];
     }
@@ -692,6 +694,156 @@ fn an_ally_that_sees_a_fight_helps() {
     fighting(&mut g, OWN_REF, SPAWN_HIGH_REF);
     assert_eq!(g.call_allies(), 0);
     assert!(!g.would_attack(helper, FormId(SPAWN_HIGH_REF)));
+}
+
+/// A detection round keeps each actor's Aggression and kinship facts while allies take up
+/// fights (`Game::call_allies`); outside a round each is read afresh. Random fights among
+/// the fixture's actors, with grudges, teammates, cowards and frenzied actors among them:
+/// who joins, in what order, and everything noted is the same.
+#[test]
+fn allies_join_the_same_fights_with_the_rounds_kept_facts_and_without() {
+    const SET_AV: u16 = 0x100F;
+    const ACTORS: [u32; 16] = [
+        LEADER_REF, MEMBER_REF, SECOND_REF, OWN_REF, SPAWN_REF, SPAWN_HIGH_REF, LIST_REF, HELPER_REF, BANDIT_REF, WATCHMAN_REF, LOAFER_REF, GANGER_A_REF, GANGER_B_REF, COWARD_REF, LURKER_REF,
+        HOUND_REF,
+    ];
+    let f = fixture();
+    let (mut joins, mut cowards, mut dangers) = (0, 0, 0);
+    for seed in 0..300u64 {
+        let run = |in_round: bool| {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut below = |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 16) % n
+            };
+            let mut g = game(&f);
+            for r in ACTORS {
+                // Mostly aggressive, now and then frenzied; every Assistance; cowards too.
+                let aggression = [0, 1, 1, 2, 2, 3][below(6) as usize];
+                for (code, v) in [(av::AGGRESSION, aggression), (av::ASSISTANCE, below(3)), (av::CONFIDENCE, below(4))] {
+                    call(&mut g, SET_AV, r, &[ArgValue::Enum(code), ArgValue::Value(Value::Num(v as f64))]);
+                }
+                match below(16) {
+                    0 => g.extra.entry(FormId(r)).or_default().teammate = true,
+                    1 => g.extra.entry(FormId(r)).or_default().dead = true,
+                    _ => {}
+                }
+            }
+            let any = |n: u64| if n == 16 { PLAYER } else { ACTORS[n as usize] };
+            for _ in 0..8 {
+                let (a, b) = (any(below(16)), any(below(17)));
+                if a != b {
+                    fighting(&mut g, a, b);
+                }
+            }
+            for _ in 0..3 {
+                let (a, b) = (any(below(16)), any(below(17)));
+                g.provocations.grudges.insert((FormId(a), FormId(b)), Grudge { why: Why::Assault, since: g.time });
+            }
+            for a in ACTORS {
+                for b in ACTORS.into_iter().chain([PLAYER]) {
+                    if a != b && below(3) > 0 {
+                        g.detection.pairs.insert((FormId(a), FormId(b)), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+                    }
+                }
+            }
+            g.provocations.take_notes();
+            let mut joined = Vec::new();
+            // The second time finds the grudges of the first.
+            for _ in 0..2 {
+                if in_round {
+                    g.begin_detection_round();
+                    g.end_detection_hostility();
+                }
+                joined.push(g.call_allies());
+                // Nothing kept outlasts the step: the rest of the round reads afresh.
+                let kept: Vec<bool> = ACTORS.iter().flat_map(|&a| ACTORS.map(|b| (a, b))).map(|(a, b)| g.would_attack(FormId(a), FormId(b))).collect();
+                g.end_detection_round();
+                let afresh: Vec<bool> = ACTORS.iter().flat_map(|&a| ACTORS.map(|b| (a, b))).map(|(a, b)| g.would_attack(FormId(a), FormId(b))).collect();
+                assert_eq!(kept, afresh, "seed {seed}");
+            }
+            (joined, g.provocations.grudges.clone(), g.provocations.stayed_out.clone(), g.provocations.take_notes(), g.awareness.actors.clone())
+        };
+        let (kept, afresh) = (run(true), run(false));
+        assert_eq!(kept, afresh, "seed {seed}");
+        joins += kept.0.iter().sum::<usize>();
+        cowards += kept.2.len();
+        dangers += kept.1.values().filter(|g| matches!(g.why, Why::Assault)).count().saturating_sub(3);
+    }
+    assert!(joins > 1000 && cowards > 100 && dangers > 10, "too little happened: {joins} joins, {cowards} cowards, {dangers} dangers");
+}
+
+/// Who takes no side for whom (`Game::kin_takes_no_side`) is the same from the facts a
+/// detection round keeps, after the round dropped them and outside a round: every two of the
+/// fixture's actors, with random factions given to them. It is what it is defined as: kin that
+/// share no base, of whom just one has a faction that names reactions, by divided factions only.
+#[test]
+fn kin_take_no_side_alike_from_kept_facts_and_fresh_ones() {
+    const ACTORS: [u32; 16] = [
+        LEADER_REF, MEMBER_REF, SECOND_REF, OWN_REF, SPAWN_REF, SPAWN_HIGH_REF, LIST_REF, HELPER_REF, BANDIT_REF, WATCHMAN_REF, LOAFER_REF, GANGER_A_REF, GANGER_B_REF, COWARD_REF, LURKER_REF,
+        HOUND_REF,
+    ];
+    let f = fixture();
+    let (mut without, mut kin) = (0, 0);
+    for seed in 0..100u64 {
+        let mut state = (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) % n
+        };
+        let mut g = game(&f);
+        only_near(&mut g, &ACTORS);
+        for r in ACTORS {
+            if below(3) == 0 {
+                let faction = [RAIDERS, RATS, IDLERS, IDLERS, GANG_A, GANG_B, HOUNDS][below(7) as usize];
+                call(&mut g, ADD_TO_FACTION, r, &[form(faction), ArgValue::Value(Value::Num(0.0))]);
+            }
+        }
+        let everyone: Vec<FormId> = ACTORS.iter().map(|r| FormId(*r)).chain([FormId::PLAYER_REF]).collect();
+        let pairs: Vec<(FormId, FormId)> = everyone.iter().flat_map(|a| everyone.iter().map(move |b| (*a, *b))).collect();
+        let no_side = |g: &Game| -> Vec<bool> { pairs.iter().map(|&(a, b)| g.kin_takes_no_side(a, b)).collect() };
+        let outside = no_side(&g);
+        g.begin_detection_round();
+        g.prepare_round_hostility(&everyone);
+        let kept = no_side(&g);
+        g.end_detection_hostility();
+        assert_eq!(kept, no_side(&g), "seed {seed}: after the round dropped its facts");
+        g.end_detection_round();
+        assert_eq!(kept, outside, "seed {seed}: outside a round");
+        for (&(a, b), &no) in pairs.iter().zip(&kept) {
+            assert_eq!(no, g.kin_takes_no_side(b, a), "seed {seed}: both ways");
+            assert!(!no || g.kin(a, b), "seed {seed}: only kin");
+            kin += usize::from(g.kin(a, b));
+            without += usize::from(no);
+        }
+    }
+    assert!(without > 0 && kin > without, "too little happened: {kin} kin, {without} without a side");
+}
+
+/// An actor in Combat ignores a detection event however well it hears it, and nothing of it
+/// is kept: the engine casts no line of sight for it.
+#[test]
+fn a_fighter_ignores_an_event_whatever_it_hears_of_it() {
+    use fnv_game::awareness::{DetectionEvent, EventType};
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, player) = (FormId(OWN_REF), FormId::PLAYER_REF);
+    assert!(g.attacked_by(own, player), "an enemy of the player's");
+    let heard = [(90.0, Band::Detected), (5.0, Band::Detected), (-10.0, Band::Noticed), (-50.0, Band::Hidden)].map(|(value, band)| Detection { value, band, ..Default::default() });
+    let events = [false, true].map(|scripted| DetectionEvent { owner: player, at: [100.0, 0.0, 0.0], level: 50.0, kind: EventType::Bullet, scripted });
+    assert!(g.hear_event(own, &events[0], &heard[0]), "not fighting yet, it hears it");
+    fighting(&mut g, OWN_REF, PLAYER);
+    let before = (g.awareness.actors.clone(), g.detection.pairs.clone());
+    for ev in &events {
+        for det in &heard {
+            assert!(!g.hear_event(own, ev, det));
+        }
+    }
+    assert_eq!(before, (g.awareness.actors.clone(), g.detection.pairs.clone()));
 }
 
 #[test]
@@ -882,9 +1034,9 @@ fn an_actor_hit_by_another_fights_it_but_not_an_ally() {
 fn an_actor_that_starts_fighting_alarms_its_allies_near_it() {
     // Alarms (combat-ai.md §12.3): Own starts fighting the player; the helper, its ally
     // that Helps Allies, 1,000 units off, is alarmed (Cause::Ally) and takes up the fight;
-    // a second rat 3,000 units off is beyond ALARM_RADIUS.
+    // a second rat is just beyond its alarm reach (`Game::alarm_reach`).
     use fnv_game::awareness::Change;
-    use fnv_game::combat_group::{GroupNote, ALARM_RADIUS};
+    use fnv_game::combat_group::GroupNote;
     let f = fixture();
     let mut g = game(&f);
     let (own, helper, far, player) = (FormId(OWN_REF), FormId(HELPER_REF), FormId(SPAWN_HIGH_REF), FormId::PLAYER_REF);
@@ -894,17 +1046,80 @@ fn an_actor_that_starts_fighting_alarms_its_allies_near_it() {
     let now = g.time;
     g.awareness.changes.push(Change { actor: own, from: State::Normal, to: State::Combat, time: now, about: Some(player), cause: None, at: Some([500.0, 0.0, 0.0]), value: Some(5.0) });
     let near: std::collections::BTreeMap<FormId, [f32; 3]> =
-        [(own, [0.0, 0.0, 0.0]), (helper, [1000.0, 0.0, 0.0]), (far, [ALARM_RADIUS + 1000.0, 0.0, 0.0]), (player, [500.0, 0.0, 0.0])].into_iter().collect();
+        [(own, [0.0, 0.0, 0.0]), (helper, [1000.0, 0.0, 0.0]), (far, [g.alarm_reach(own) + 1000.0, 0.0, 0.0]), (player, [500.0, 0.0, 0.0])].into_iter().collect();
     assert_eq!(g.raise_alarms(&near), 1);
     assert!(g.awareness.get(helper).is_some_and(|a| a.alarms.iter().any(|x| x.owner == player && x.cause == Cause::Ally)));
     assert!(g.would_attack(helper, player));
     assert!(g.awareness.get(far).is_none());
-    assert!(g.awareness.tactics.take_notes().iter().any(|n| matches!(n, GroupNote::Alarm { receiver, combat: true, .. } if *receiver == helper)));
+    assert!(g.awareness.tactics.take_notes().iter().any(|n| matches!(n, GroupNote::Alarm { receiver, .. } if *receiver == helper)));
     // The helper's own change (cause Ally) is not passed on again.
     g.awareness.changes.clear();
     g.settle_awareness();
     assert_eq!(g.awareness.state(helper), State::Alert);
     assert_eq!(g.raise_alarms(&near), 0);
+}
+
+#[test]
+fn an_alarm_stops_at_the_measured_distance() {
+    // #8021 (#2341's check): one enemy pulled every one of its kind within 9,216 units. A
+    // kinsman just inside the reach is alarmed when Own starts fighting, one just beyond it
+    // is not, whether the kinsman was measured this round or is only placed in a loaded cell. The distance counts from Own: the player
+    // stands beyond the reach of the kinsman that hears it.
+    use fnv_game::awareness::Change;
+    use fnv_game::combat_group::{ALARM_REACH_EXTERIOR, ALARM_REACH_INTERIOR};
+    let (own, helper, player) = (FormId(OWN_REF), FormId(HELPER_REF), FormId::PLAYER_REF);
+    // The fixture's cell is an interior.
+    assert_eq!((ALARM_REACH_INTERIOR, ALARM_REACH_EXTERIOR), (1500.0, 3000.0));
+    for measured in [true, false] {
+        for (distance, alarmed) in [(1450.0, true), (1550.0, false)] {
+            let what = format!("measured {measured}, {distance} units");
+            let f = fixture();
+            let mut g = game(&f);
+            only_near(&mut g, &[OWN_REF, HELPER_REF]);
+            assert!(g.kin(helper, own), "kin");
+            assert_eq!(g.alarm_reach(own), ALARM_REACH_INTERIOR);
+            g.world.get(helper).unwrap().pos = [distance, 0.0, 0.0];
+            assert!(g.attacked_by(own, player));
+            fighting(&mut g, OWN_REF, PLAYER);
+            g.awareness.changes.clear();
+            let now = g.time;
+            g.awareness.changes.push(Change { actor: own, from: State::Normal, to: State::Combat, time: now, about: Some(player), cause: None, at: Some([-500.0, 0.0, 0.0]), value: Some(5.0) });
+            let mut near: std::collections::BTreeMap<FormId, [f32; 3]> = [(own, [0.0; 3]), (player, [-500.0, 0.0, 0.0])].into_iter().collect();
+            if measured {
+                near.insert(helper, [distance, 0.0, 0.0]);
+            }
+            assert_eq!(g.raise_alarms(&near), usize::from(alarmed), "{what}");
+            assert_eq!(g.awareness.get(helper).is_some_and(|a| a.alarms.iter().any(|x| x.owner == player && x.cause == Cause::Ally)), alarmed, "{what}");
+        }
+    }
+}
+
+#[test]
+fn an_actor_that_only_notices_calls_nobody_until_it_detects() {
+    // #8021 (combat-groups.md §1): Own, at whose side the helper stands, notices the player
+    // (above -20, not detected) and goes Alert: the helper stays out. Once Own detects the
+    // player it goes to Combat and the same helper is called.
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, helper, player) = (FormId(OWN_REF), FormId(HELPER_REF), FormId::PLAYER_REF);
+    only_near(&mut g, &[OWN_REF, HELPER_REF]);
+    g.world.get(helper).unwrap().pos = [500.0, 0.0, 0.0];
+    assert!(g.attacked_by(own, player), "an enemy of the player's");
+    g.awareness.actors.clear();
+    g.awareness.changes.clear();
+    let at = [-500.0, 0.0, 0.0];
+    let near: std::collections::BTreeMap<FormId, [f32; 3]> = [(own, [0.0; 3]), (helper, [500.0, 0.0, 0.0]), (player, at)].into_iter().collect();
+    let called = |g: &Game| g.awareness.get(helper).is_some_and(|a| a.alarms.iter().any(|x| x.owner == player && x.cause == Cause::Ally));
+    g.observe_threat(own, player, &Detection { value: -10.0, band: Band::Noticed, ..Default::default() }, at);
+    g.settle_awareness();
+    assert_eq!(g.awareness.state(own), State::Alert);
+    assert_eq!((g.raise_alarms(&near), called(&g)), (0, false), "noticed");
+    assert!(!g.would_attack(helper, player), "no grudge either");
+    g.awareness.changes.clear();
+    g.observe_threat(own, player, &Detection { value: 10.0, band: Band::Detected, ..Default::default() }, at);
+    g.settle_awareness();
+    assert_eq!(g.awareness.state(own), State::Combat);
+    assert_eq!((g.raise_alarms(&near), called(&g)), (1, true), "detected");
 }
 
 #[test]
@@ -959,23 +1174,24 @@ fn an_ally_on_a_package_without_observe_combat_takes_no_alarm() {
 
 #[test]
 fn an_alarm_reaches_far_allies_and_those_not_measured() {
-    // #972 (docs/spec-notes/combat-groups.md §1): the helper 6,000 units off, beyond the
-    // old 4,096, hears Own's alarm; so does it when the round did not measure it (not in
-    // `near`), from where the world has it.
+    // #972 (docs/spec-notes/combat-groups.md §1): the helper near the edge of Own's alarm
+    // reach (`Game::alarm_reach`, #8021) hears Own's alarm; so does it when the round did
+    // not measure it (not in `near`), from where the world has it.
     use fnv_game::awareness::Change;
     let (own, helper, player) = (FormId(OWN_REF), FormId(HELPER_REF), FormId::PLAYER_REF);
     for measured in [true, false] {
         let f = fixture();
         let mut g = game(&f);
         only_near(&mut g, &[OWN_REF, HELPER_REF]);
-        g.world.get(helper).unwrap().pos = [6000.0, 0.0, 0.0];
+        let edge = g.alarm_reach(own) - 100.0;
+        g.world.get(helper).unwrap().pos = [edge, 0.0, 0.0];
         assert!(g.attacked_by(own, player));
         fighting(&mut g, OWN_REF, PLAYER);
         let now = g.time;
         g.awareness.changes.push(Change { actor: own, from: State::Normal, to: State::Combat, time: now, about: Some(player), cause: None, at: Some([500.0, 0.0, 0.0]), value: Some(5.0) });
         let mut near: std::collections::BTreeMap<FormId, [f32; 3]> = [(own, [0.0; 3]), (player, [500.0, 0.0, 0.0])].into_iter().collect();
         if measured {
-            near.insert(helper, [6000.0, 0.0, 0.0]);
+            near.insert(helper, [edge, 0.0, 0.0]);
         }
         assert_eq!(g.raise_alarms(&near), 1, "measured: {measured}");
         assert!(g.awareness.get(helper).is_some_and(|a| a.alarms.iter().any(|x| x.owner == player && x.cause == Cause::Ally)));
@@ -1001,6 +1217,8 @@ fn a_joiner_is_called_against_the_first_of_the_foes_to_start() {
     assert_eq!(g.first_starter(FormId::PLAYER_REF), FormId::PLAYER_REF, "nobody of its side fighting: itself");
     fighting(&mut g, OWN_REF, LIST_REF);
     let now = g.time;
+    // Own detects the wolf itself, or it would call nobody (#9213).
+    g.detection.record(own, wolf, Detection { value: 5.0, band: Band::Detected, ..Default::default() }, now);
     g.awareness.changes.push(Change { actor: own, from: State::Normal, to: State::Combat, time: now, about: Some(wolf), cause: None, at: Some([500.0, 0.0, 0.0]), value: Some(5.0) });
     let near: std::collections::BTreeMap<FormId, [f32; 3]> = [(own, [0.0; 3]), (helper, [1000.0, 0.0, 0.0]), (wolf, [500.0, 0.0, 0.0]), (leader, [800.0, 0.0, 0.0])].into_iter().collect();
     assert!(!g.would_attack(helper, wolf) && !g.would_attack(helper, leader), "the helper (Rats) is neutral to the Raiders");
@@ -1033,6 +1251,8 @@ fn a_starter_out_cold_is_passed_over() {
     assert_eq!(g.first_starter(wolf), wolf, "the leader lies out cold: the wolf is the first still fighting");
     fighting(&mut g, OWN_REF, LIST_REF);
     let now = g.time;
+    // Own detects the wolf itself, or it would call nobody (#9213).
+    g.detection.record(own, wolf, Detection { value: 5.0, band: Band::Detected, ..Default::default() }, now);
     g.awareness.changes.push(Change { actor: own, from: State::Normal, to: State::Combat, time: now, about: Some(wolf), cause: None, at: Some([500.0, 0.0, 0.0]), value: Some(5.0) });
     let near: std::collections::BTreeMap<FormId, [f32; 3]> = [(own, [0.0; 3]), (helper, [1000.0, 0.0, 0.0]), (wolf, [500.0, 0.0, 0.0]), (leader, [800.0, 0.0, 0.0])].into_iter().collect();
     assert_eq!(g.raise_alarms(&near), 1);
@@ -1263,9 +1483,127 @@ fn a_teammates_stray_hit_counts_as_the_players_friendly_fire() {
 }
 
 #[test]
+fn a_stray_hit_on_the_players_teammate_starts_no_fight_with_the_players_friends() {
+    // #10679: the loafer is the player's teammate, its factions naming nobody. A stray hit
+    // on it, fighting or not, is judged by how the shooter stands to the player: the
+    // watchman (of the player's faction) may hit it any number of times, Own (neutral)
+    // 3 times within fFriendHitTimer. Before, the first hit was a grudge.
+    let f = fixture();
+    let (loafer, own, watchman, player) = (FormId(LOAFER_REF), FormId(OWN_REF), FormId(WATCHMAN_REF), FormId::PLAYER_REF);
+    let mut g = game(&f);
+    g.extra.entry(loafer).or_default().teammate = true;
+    for i in 0..5 {
+        g.time += 1.0;
+        assert!(!g.attacked_by(loafer, watchman));
+        assert_eq!(g.attacked_by(loafer, own), i == 3, "hit {i}");
+    }
+    assert!(!g.would_attack(loafer, watchman) && !g.would_attack(watchman, loafer));
+    assert!(g.would_attack(loafer, own) && !g.would_attack(loafer, player));
+    // One told to ignore friendly hits lets them all pass.
+    let mut g = game(&f);
+    let e = g.extra.entry(loafer).or_default();
+    (e.teammate, e.ignore_friendly_hits) = (true, true);
+    for _ in 0..6 {
+        g.time += 1.0;
+        assert!(!g.attacked_by(loafer, own));
+    }
+    // A hit by the player's enemy, or meant for the teammate, is no stray.
+    let mut g = game(&f);
+    g.extra.entry(loafer).or_default().teammate = true;
+    assert!(g.attacked_by(own, player));
+    assert!(g.would_attack(loafer, own), "the player's foe is its foe");
+    let mut g = game(&f);
+    g.extra.entry(loafer).or_default().teammate = true;
+    fighting(&mut g, OWN_REF, LOAFER_REF);
+    assert!(g.attacked_by(loafer, own));
+}
+
+#[test]
+fn the_players_friends_and_teammates_do_not_join_a_fight_against_each_other() {
+    // #10679: Own holds a grudge against the player's teammate, the loafer, and the helper
+    // (Own's faction, Assistance 1) detects Own. Neutral to the player it helps Own; as the
+    // player's ally it does not, though the loafer's own factions name nobody.
+    let f = fixture();
+    let (loafer, own, helper) = (FormId(LOAFER_REF), FormId(OWN_REF), FormId(HELPER_REF));
+    for ally in [false, true] {
+        let mut g = game(&f);
+        g.extra.entry(loafer).or_default().teammate = true;
+        if ally {
+            g.forms.faction_reactions.entry(FormId(RATS)).or_default().insert(FormId(PLAYER_FACTION), 2);
+        }
+        assert_eq!(g.comrades(helper, loafer), ally);
+        assert_eq!(g.comrades(loafer, helper), ally);
+        assert_eq!(g.help_reaction(helper, loafer), fnv_game::provocation::NEUTRAL, "it recruits nobody");
+        g.provocations.grudges.insert((own, loafer), Grudge { why: Why::Assault, since: 0.0 });
+        fighting(&mut g, OWN_REF, LOAFER_REF);
+        g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+        g.call_allies();
+        assert_eq!(g.provocations.holds(helper, loafer), !ally);
+        // A Very Aggressive teammate attacks neutrals, not the player's allies.
+        call(&mut g, 0x100F, LOAFER_REF, &[ArgValue::Enum(av::AGGRESSION), ArgValue::Value(Value::Num(2.0))]);
+        assert_eq!(g.would_attack(loafer, helper), !ally);
+    }
+}
+
+#[test]
+fn a_friend_or_ally_that_turned_on_the_player_is_the_teammates_foe() {
+    // #10679: the helper's faction names the player's a friend (3) or an ally (2); the
+    // loafer is the player's teammate. Once the helper holds a grudge against the player or a
+    // script set it on the player, it is the teammate's friend no more: the teammate fights
+    // it, does not hold fire for it, and its stray hits count.
+    let f = fixture();
+    let (mate, helper, player) = (FormId(LOAFER_REF), FormId(HELPER_REF), FormId::PLAYER_REF);
+    for relation in [2, 3] {
+        for scripted in [false, true] {
+            let what = format!("relation {relation}, scripted {scripted}");
+            let friend = || {
+                let mut g = game(&f);
+                g.forms.faction_reactions.entry(FormId(RATS)).or_default().insert(FormId(PLAYER_FACTION), relation);
+                g.extra.entry(mate).or_default().teammate = true;
+                g
+            };
+            let turn = |g: &mut Game| {
+                if scripted {
+                    g.awareness.forced.insert((helper, player));
+                } else {
+                    g.provocations.grudges.insert((helper, player), Grudge { why: Why::Assault, since: 0.0 });
+                }
+                fighting(g, HELPER_REF, PLAYER);
+            };
+            let mut g = friend();
+            assert!(g.comrades(mate, helper) && g.holds_fire_for(mate, helper) && !g.would_attack(mate, helper), "{what}");
+            assert!(!g.attacked_by(mate, helper), "{what}: a friend's stray hit");
+            turn(&mut g);
+            assert!(!g.comrades(mate, helper) && !g.comrades(helper, mate), "{what}");
+            assert!(g.would_attack(mate, helper), "{what}: the teammate fights it");
+            assert!(!g.holds_fire_for(mate, helper), "{what}: its shots are not held back");
+            // The teammate takes the fight up when it detects the player.
+            g.detection.pairs.insert((mate, player), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+            g.teammates_assist();
+            assert!(g.awareness.get(mate).is_some_and(|a| a.targets.contains_key(&helper) || a.alarms.iter().any(|x| x.owner == helper)), "{what}: joins");
+            // Hits either way are between foes: no allowance lets them pass.
+            g.provocations.notes.clear();
+            g.attacked_by(mate, helper);
+            g.attacked_by(helper, mate);
+            assert!(!g.provocations.notes.iter().any(|n| matches!(n, Note::Tolerated { .. } | Note::Ignored { .. })), "{what}: {:?}", g.provocations.notes);
+        }
+        // A coward a script set on the player is not the teammate's foe (#6091), but no
+        // friend either: its first hit on the teammate counts.
+        let mut g = game(&f);
+        g.forms.faction_reactions.entry(FormId(RATS)).or_default().insert(FormId(PLAYER_FACTION), relation);
+        g.extra.entry(mate).or_default().teammate = true;
+        call(&mut g, 0x100F, HELPER_REF, &[ArgValue::Enum(av::CONFIDENCE), ArgValue::Value(Value::Num(0.0))]);
+        g.awareness.forced.insert((helper, player));
+        assert!(!g.would_attack(mate, helper) && !g.comrades(mate, helper) && !g.holds_fire_for(mate, helper), "relation {relation}");
+        assert!(g.attacked_by(mate, helper), "relation {relation}: the first hit counts");
+        assert!(g.provocations.holds(mate, helper));
+    }
+}
+
+#[test]
 fn a_teammate_takes_up_only_the_fights_within_its_reach() {
     // #3456: a foe of the player's in another space, or in the same one but beyond
-    // `ALARM_RADIUS` of both the teammate and the player, gives the teammate no alarm; a
+    // `FAR_ALARM_RADIUS` of both the teammate and the player, gives the teammate no alarm; a
     // near one does, near the teammate or near the player only.
     let f = fixture();
     let (loafer, own, player) = (FormId(LOAFER_REF), FormId(OWN_REF), FormId::PLAYER_REF);
@@ -1350,7 +1688,7 @@ fn a_teammate_takes_up_a_fight_against_another_teammate() {
 #[test]
 fn a_teammate_does_not_go_for_a_foe_left_behind_for_good() {
     // #3390: the foe fighting the player is measured no more (its cell unloaded, here within
-    // `ALARM_RADIUS` in the same space). It loses the player and calms down on the timers,
+    // `FAR_ALARM_RADIUS` in the same space). It loses the player and calms down on the timers,
     // and with it the alarms that send the teammate after it end.
     let f = fixture();
     let mut g = game(&f);
@@ -1762,6 +2100,501 @@ fn allies_stay_out_of_a_scripted_fight_the_player_did_not_provoke() {
     assert!(!g.unprovoked_scripted_fight(own, player));
     assert_eq!(g.call_allies(), 1);
     assert!(g.would_attack(helper, player));
+}
+
+/// The fighter `own` measured the player at `at` once more: `band`.
+fn measured(g: &mut Game, own: FormId, band: Band) {
+    let value = if band == Band::Detected { 50.0 } else { -50.0 };
+    let det = Detection { value, band, ..Default::default() };
+    g.detection.pairs.insert((own, FormId::PLAYER_REF), (det, g.time));
+    g.observe_threat(own, FormId::PLAYER_REF, &det, [500.0, 0.0, 0.0]);
+}
+
+/// One round after the measurements, as the engine runs it: allies, states, alarms.
+/// How many joined or were alarmed.
+fn round(g: &mut Game) -> usize {
+    let near: std::collections::BTreeMap<FormId, [f32; 3]> =
+        [(FormId(OWN_REF), [0.0; 3]), (FormId(HELPER_REF), [300.0, 0.0, 0.0]), (FormId::PLAYER_REF, [500.0, 0.0, 0.0])].into_iter().collect();
+    let joined = g.call_allies();
+    g.settle_awareness();
+    let alarmed = g.raise_alarms(&near);
+    g.awareness.take_changes();
+    joined + alarmed
+}
+
+/// `own` given StartCombat on the player, its ally `helper` watching it (or, not
+/// `watched`, only near it).
+fn scripted_fight(g: &mut Game, watched: bool) -> (FormId, FormId) {
+    let (own, helper) = (FormId(OWN_REF), FormId(HELPER_REF));
+    only_near(g, &[OWN_REF, HELPER_REF]);
+    g.start_combat(own, FormId::PLAYER_REF);
+    if watched {
+        g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+    }
+    (own, helper)
+}
+
+#[test]
+fn allies_join_a_scripted_fight_once_the_fighter_detects_the_player() {
+    // #9901, the thug's row: he notices the player at once and the others join. Whether
+    // they saw him (call_allies) or only stood near him (his alarm, held back till then).
+    for watched in [true, false] {
+        let f = fixture();
+        let mut g = game(&f);
+        let (own, helper) = scripted_fight(&mut g, watched);
+        // His OnStartCombat blocks have not run: nobody joins, whatever he detects.
+        measured(&mut g, own, Band::Detected);
+        assert_eq!(round(&mut g), 0, "watched {watched}");
+        g.tick();
+        assert!(g.awareness.state(own).in_combat());
+        measured(&mut g, own, Band::Detected);
+        assert!(!g.unprovoked_scripted_fight(own, FormId::PLAYER_REF));
+        assert_eq!(round(&mut g), 1, "watched {watched}");
+        assert!(g.would_attack(helper, FormId::PLAYER_REF));
+        // His alarm goes out once.
+        assert_eq!(round(&mut g), 0);
+    }
+}
+
+#[test]
+fn allies_wait_as_long_as_the_scripted_fighter_does_not_detect_the_player() {
+    // #9901, the volunteer's rows: made brave, he noticed the player after 7.5 s, and
+    // nobody joined before; as he is, he never did, and nobody joined at all. The
+    // Detected band StartCombat writes itself is no detection.
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, helper) = scripted_fight(&mut g, true);
+    let player = FormId::PLAYER_REF;
+    g.tick();
+    for _ in 0..15 {
+        assert_eq!(round(&mut g), 0);
+        assert!(g.unprovoked_scripted_fight(own, player) && !g.would_attack(helper, player));
+        g.time += 0.5;
+        g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+        measured(&mut g, own, Band::Hidden);
+    }
+    // The order given again in the same fight is no detection either.
+    g.start_combat(own, player);
+    assert_eq!(round(&mut g), 0);
+    measured(&mut g, own, Band::Detected);
+    g.tick();
+    assert_eq!(round(&mut g), 1);
+    assert!(g.would_attack(helper, player));
+    // A fight begun anew starts from nothing.
+    g.stop_combat(own);
+    g.start_combat(own, player);
+    assert!(g.unprovoked_scripted_fight(own, player));
+}
+
+#[test]
+fn a_scripted_fighter_sent_off_by_its_script_leaves_the_fight_at_once() {
+    // #9901, the customer's row (the Silver Rush intro): his OnStartCombat gives him a
+    // Travel package that goes on during combat, and his fight ends about 0.1 s in. Ours
+    // may detect the player in that time: nobody joins all the same.
+    use fnv_game::package::{flags, PackageDef, PackageType};
+    const OUT_PACK: u32 = 0x8F6;
+    let pack = |ty, flags| PackageDef { ty, flags, ..Default::default() };
+    let player = FormId::PLAYER_REF;
+    let mut f = fixture();
+    f.data.package_defs.insert(FormId(OUT_PACK), pack(PackageType::Travel, flags::CONTINUE_DURING_COMBAT));
+    let mut g = game(&f);
+    let (own, helper) = scripted_fight(&mut g, true);
+    g.tick();
+    call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+    measured(&mut g, own, Band::Detected);
+    assert_eq!(round(&mut g), 0);
+    g.time += 0.11;
+    g.tick();
+    assert_eq!(g.awareness.state(own), State::Normal);
+    assert!(!g.would_attack(own, player) && !g.fighting.contains(&own));
+    assert!(g.provocations.take_notes().iter().any(|n| matches!(n, Note::RunsOut { actor, after } if *actor == own && *after < 0.5)));
+    // He notices the player a second after his fight has ended, as in the original (0.8 to
+    // 1.3 s): no ally joins and no fight starts again.
+    g.time += 1.0;
+    g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+    measured(&mut g, own, Band::Detected);
+    let sees = |n: &Note| matches!(n, Note::RunawaySees { actor, after } if *actor == own && (0.9..1.5).contains(after));
+    assert_eq!(g.provocations.take_notes().iter().filter(|n| sees(n)).count(), 1);
+    assert_eq!(round(&mut g), 0);
+    g.tick();
+    assert_eq!(round(&mut g), 0);
+    assert_eq!(g.awareness.state(own), State::Normal);
+    assert!(!g.would_attack(helper, player));
+
+    // Hit by the player he stays in the fight, and his allies help him.
+    let mut g = game(&f);
+    let (own, helper) = scripted_fight(&mut g, true);
+    g.tick();
+    call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+    g.attacked_by(own, player);
+    assert!(g.hurt_by(own, player, [500.0, 0.0, 0.0]));
+    g.time += 0.11;
+    g.tick();
+    assert!(g.awareness.state(own).in_combat());
+    assert_eq!(round(&mut g), 1);
+    assert!(g.would_attack(helper, player));
+
+    // Without the flag his fight goes on, and so it does on a script package that fights.
+    for def in [pack(PackageType::Travel, 0), pack(PackageType::Guard, flags::CONTINUE_DURING_COMBAT)] {
+        let mut f = fixture();
+        f.data.package_defs.insert(FormId(OUT_PACK), def);
+        let mut g = game(&f);
+        let (own, helper) = scripted_fight(&mut g, true);
+        g.tick();
+        call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+        g.time += 0.11;
+        g.tick();
+        assert!(g.awareness.state(own).in_combat());
+        measured(&mut g, own, Band::Detected);
+        assert_eq!(round(&mut g), 1);
+        assert!(g.would_attack(helper, player));
+    }
+}
+
+/// A Travel package that goes on during combat, valid only for an actor in combat
+/// (IsInCombat 1), the shape the Silver Rush customer's is taken to have.
+fn combat_only_travel() -> fnv_game::package::PackageDef {
+    use fnv_game::cond::{Cmp, Condition, Operand, RunOn};
+    use fnv_game::package::{flags, PackageDef, PackageType};
+    const IS_IN_COMBAT: u16 = 289;
+    let in_combat = Condition { cmp: Cmp::Eq, or: false, run_on: RunOn::Subject, function: IS_IN_COMBAT, params: vec![], rhs: Operand::Value(1.0) };
+    PackageDef { ty: PackageType::Travel, flags: flags::CONTINUE_DURING_COMBAT, conditions: vec![in_combat], ..Default::default() }
+}
+
+#[test]
+fn a_script_package_ends_a_scripted_fight_only_if_it_was_valid() {
+    // #9952: the same package given after StartCombat ends the fight; given before it, its
+    // condition fails and the actor fights on, with its allies.
+    const OUT_PACK: u32 = 0x8F6;
+    let player = FormId::PLAYER_REF;
+    let mut f = fixture();
+    f.data.package_defs.insert(FormId(OUT_PACK), combat_only_travel());
+
+    // After the order.
+    let mut g = game(&f);
+    let (own, helper) = scripted_fight(&mut g, true);
+    g.tick();
+    call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+    assert!(!g.passes_over_script_package(own, FormId(OUT_PACK)));
+    measured(&mut g, own, Band::Detected);
+    assert_eq!(round(&mut g), 0);
+    g.time += 0.11;
+    g.tick();
+    assert_eq!(g.awareness.state(own), State::Normal);
+    assert_eq!(round(&mut g), 0);
+    assert!(!g.would_attack(helper, player));
+
+    // Before the order.
+    let mut g = game(&f);
+    call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+    let (own, helper) = scripted_fight(&mut g, true);
+    assert!(g.passes_over_script_package(own, FormId(OUT_PACK)));
+    for _ in 0..5 {
+        g.tick();
+        g.time += 0.5;
+    }
+    g.tick();
+    assert!(g.awareness.state(own).in_combat(), "it fights on");
+    assert!(!g.continues_during_combat(own), "and the package does not hold it in the fight");
+    g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+    measured(&mut g, own, Band::Detected);
+    assert_eq!(round(&mut g), 1);
+    assert!(g.would_attack(helper, player));
+
+    // Given again in the fight, it is valid now.
+    let mut g = game(&f);
+    call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+    let (own, _) = scripted_fight(&mut g, true);
+    g.tick();
+    call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+    g.time += 0.11;
+    g.tick();
+    assert_eq!(g.awareness.state(own), State::Normal);
+}
+
+#[test]
+fn a_script_package_ends_a_scripted_fight_only_given_after_the_order() {
+    // #9952, #10064: one without conditions, too (0x0010747C). It had it before: it stays
+    // the actor's package, and holds it on its way, but the fight goes on.
+    use fnv_game::package::PackageDef;
+    const OUT_PACK: u32 = 0x8F6;
+    let mut f = fixture();
+    f.data.package_defs.insert(FormId(OUT_PACK), PackageDef { conditions: vec![], ..combat_only_travel() });
+    for before in [false, true] {
+        let mut g = game(&f);
+        if before {
+            call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+        }
+        let (own, _) = scripted_fight(&mut g, true);
+        g.tick();
+        if !before {
+            call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+        }
+        for _ in 0..5 {
+            g.time += 0.11;
+            g.tick();
+        }
+        assert_eq!(g.awareness.state(own).in_combat(), before, "before {before}");
+        assert_eq!(g.extra[&own].script_package, Some(FormId(OUT_PACK)));
+        if before {
+            assert!(!g.passes_over_script_package(own, FormId(OUT_PACK)));
+        }
+    }
+}
+
+#[test]
+fn an_ordinary_package_that_goes_on_during_combat_ends_no_scripted_fight() {
+    // #9901: only the package a script put on the fighter takes it out of its fight. One of
+    // its own schedule with the same type and flag is for an actor that fights on its way.
+    use fnv_game::package::{flags, PackageDef, PackageType};
+    const ROUTE_PACK: u32 = 0x8F6;
+    let mut f = fixture();
+    f.data.package_defs.insert(FormId(ROUTE_PACK), PackageDef { ty: PackageType::Travel, flags: flags::CONTINUE_DURING_COMBAT, ..Default::default() });
+    let mut g = game(&f);
+    let (own, helper) = scripted_fight(&mut g, true);
+    let on_route = |g: &mut Game| g.extra.entry(own).or_default().current_package = Some(FormId(ROUTE_PACK));
+    g.tick();
+    on_route(&mut g);
+    g.time += 0.11;
+    g.tick();
+    on_route(&mut g);
+    assert!(g.continues_during_combat(own) && g.awareness.state(own).in_combat());
+    measured(&mut g, own, Band::Detected);
+    assert_eq!(round(&mut g), 1);
+    assert!(g.would_attack(helper, FormId::PLAYER_REF));
+}
+
+#[test]
+fn a_companion_is_not_taken_for_the_attacker_in_a_scripted_fight() {
+    // #9901: the fighter a script set on the player is after the player's companion only
+    // by that order, so its allies stay out of that side of it too, until it detects the
+    // player or the companion hits it.
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, helper) = scripted_fight(&mut g, true);
+    let mate = FormId(LOAFER_REF);
+    g.world.get(mate).unwrap().pos = [100.0, 0.0, 0.0];
+    g.extra.entry(mate).or_default().teammate = true;
+    g.tick();
+    let seen = Detection { value: 50.0, band: Band::Detected, ..Default::default() };
+    g.observe_threat(own, mate, &seen, [100.0, 0.0, 0.0]);
+    assert!(g.would_attack(own, mate) && g.unprovoked_scripted_fight(own, mate));
+    assert_eq!(round(&mut g), 0);
+    assert!(!g.would_attack(helper, mate) && !g.would_attack(helper, FormId::PLAYER_REF));
+    g.hurt_by(own, mate, [100.0, 0.0, 0.0]);
+    assert!(!g.unprovoked_scripted_fight(own, mate));
+}
+
+#[test]
+fn allies_stay_out_of_a_scripted_fight_against_a_guest_the_guest_did_not_provoke() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, helper, guest) = (FormId(OWN_REF), FormId(HELPER_REF), FormId(GUEST_REF));
+    only_near(&mut g, &[OWN_REF, HELPER_REF, GUEST_REF]);
+    g.coop_actors.insert(guest, "P2".into());
+    g.start_combat(own, FormId::PLAYER_REF);
+    g.awareness.actors.get_mut(&own).unwrap().targets.clear();
+    fighting(&mut g, OWN_REF, GUEST_REF);
+    assert!(g.unprovoked_scripted_fight(own, guest));
+    g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+    assert_eq!(g.call_allies(), 0);
+    assert!(!g.would_attack(helper, guest));
+
+    g.attacked_by(own, guest);
+    assert!(g.hurt_by(own, guest, [0.0; 3]));
+    assert!(!g.unprovoked_scripted_fight(own, guest));
+    assert_eq!(g.call_allies(), 1);
+    assert!(g.would_attack(helper, guest));
+}
+
+#[test]
+fn allies_stay_out_when_start_combat_targets_the_guest_directly() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, helper, guest) = (FormId(OWN_REF), FormId(HELPER_REF), FormId(GUEST_REF));
+    only_near(&mut g, &[OWN_REF, HELPER_REF, GUEST_REF]);
+    g.coop_actors.insert(guest, String::new());
+    assert!(g.start_combat(own, guest));
+    assert!(!g.awareness.forced.contains(&(own, FormId::PLAYER_REF)));
+    assert!(g.would_attack(own, guest));
+    g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+
+    assert!(g.unprovoked_scripted_fight(own, guest));
+    assert_eq!(g.call_allies(), 0);
+    assert!(!g.would_attack(helper, guest));
+}
+
+#[test]
+fn a_scripted_fight_uses_the_guests_own_faction_disguise() {
+    let mut f = fixture();
+    let (gear, _, enemy) = fnv_game::coop_disguises::FACTION_OUTFITS[0];
+    let outfit = FormId(0x8800);
+    f.data.form_lists.insert(gear, vec![outfit]);
+    f.data.faction_reactions.entry(FormId(RATS)).or_default().push((enemy, 1));
+
+    let mut g = game(&f);
+    let (own, player, guest) = (FormId(OWN_REF), FormId::PLAYER_REF, FormId(GUEST_REF));
+    const SET_AV: u16 = 0x100F;
+    call(&mut g, SET_AV, OWN_REF, &[ArgValue::Enum(av::AGGRESSION), ArgValue::Value(Value::Num(1.0))]);
+    g.coop_actors.insert(guest, String::new());
+    g.coop_standing.on = true;
+    g.coop_standing.worn.insert(guest, vec![outfit]);
+    assert!(!g.would_attack(own, player));
+    assert!(g.would_attack(own, guest), "the outfit marks the guest as an enemy");
+
+    assert!(g.start_combat(own, player));
+    g.awareness.actors.get_mut(&own).unwrap().targets.clear();
+    fighting(&mut g, OWN_REF, GUEST_REF);
+    assert!(!g.unprovoked_scripted_fight(own, guest));
+    assert!(g.unprovoked_scripted_fight(own, player));
+
+    g.coop_standing.worn.remove(&guest);
+    assert!(g.unprovoked_scripted_fight(own, guest));
+    assert!(g.would_attack(own, guest), "the script order still holds");
+}
+
+/// `own` measured the guest's stand-in once more: detected.
+fn sees_guest(g: &mut Game, own: FormId) {
+    let det = Detection { value: 50.0, band: Band::Detected, ..Default::default() };
+    g.detection.pairs.insert((own, FormId(GUEST_REF)), (det, g.time));
+    g.observe_threat(own, FormId(GUEST_REF), &det, [500.0, 0.0, 0.0]);
+}
+
+/// `own` given StartCombat on the guest's stand-in (`direct`) or on the player, in a co-op
+/// game, its ally watching it or only near it.
+fn scripted_fight_in_coop(g: &mut Game, direct: bool, watched: bool) -> (FormId, FormId, FormId) {
+    let (own, helper, guest) = (FormId(OWN_REF), FormId(HELPER_REF), FormId(GUEST_REF));
+    only_near(g, &[OWN_REF, HELPER_REF, GUEST_REF]);
+    g.coop_actors.insert(guest, String::new());
+    g.start_combat(own, if direct { guest } else { FormId::PLAYER_REF });
+    if watched {
+        g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+    }
+    (own, helper, guest)
+}
+
+#[test]
+fn allies_join_a_scripted_fight_against_the_guest_the_fighter_detects() {
+    // #9901's rule for a guest: its own detection counts, whether the order names the
+    // guest or the player, and the player it has not detected is left alone.
+    for (direct, watched) in [(true, true), (true, false), (false, true), (false, false)] {
+        let f = fixture();
+        let mut g = game(&f);
+        let (own, helper, guest) = scripted_fight_in_coop(&mut g, direct, watched);
+        assert_eq!(round(&mut g), 0, "direct {direct}, watched {watched}");
+        g.tick();
+        assert_eq!(round(&mut g), 0);
+        assert!(g.unprovoked_scripted_fight(own, guest) && !g.would_attack(helper, guest));
+        sees_guest(&mut g, own);
+        assert!(!g.unprovoked_scripted_fight(own, guest));
+        assert_eq!(g.unprovoked_scripted_fight(own, FormId::PLAYER_REF), !direct);
+        assert_eq!(round(&mut g), 1, "direct {direct}, watched {watched}");
+        assert!(g.would_attack(helper, guest) && !g.would_attack(helper, FormId::PLAYER_REF));
+        assert_eq!(round(&mut g), 0);
+        // A fight begun anew starts from nothing for the guest too.
+        g.stop_combat(own);
+        g.start_combat(own, if direct { guest } else { FormId::PLAYER_REF });
+        assert!(g.unprovoked_scripted_fight(own, guest));
+    }
+}
+
+#[test]
+fn a_scripted_fighter_sends_an_alarm_for_each_player_it_detects() {
+    // The guest first: the alarm about the player still waits for the player.
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, _, guest) = scripted_fight_in_coop(&mut g, false, false);
+    let player = FormId::PLAYER_REF;
+    g.tick();
+    assert_eq!(round(&mut g), 0);
+    sees_guest(&mut g, own);
+    assert_eq!(round(&mut g), 1);
+    assert_eq!(g.provocations.held_alarms.iter().copied().collect::<Vec<_>>(), [(own, player)]);
+    measured(&mut g, own, Band::Detected);
+    round(&mut g);
+    assert!(g.provocations.held_alarms.is_empty());
+
+    // The player first: the guest has one when it is detected, and only then.
+    let mut g = game(&f);
+    let (own, _, guest_too) = scripted_fight_in_coop(&mut g, false, false);
+    assert_eq!(guest, guest_too);
+    g.tick();
+    assert_eq!(round(&mut g), 0);
+    measured(&mut g, own, Band::Detected);
+    assert_eq!(round(&mut g), 1);
+    assert!(g.provocations.held_alarms.is_empty());
+    sees_guest(&mut g, own);
+    assert!(g.provocations.held_alarms.contains(&(own, guest)));
+    round(&mut g);
+    assert!(g.provocations.held_alarms.is_empty());
+    sees_guest(&mut g, own);
+    assert!(g.provocations.held_alarms.is_empty(), "once for each player");
+}
+
+#[test]
+fn a_new_order_forgets_a_guest_who_left() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, _, guest) = scripted_fight_in_coop(&mut g, false, false);
+    g.tick();
+    sees_guest(&mut g, own);
+    assert!(!g.unprovoked_scripted_fight(own, guest));
+    g.coop_actors.remove(&guest);
+    assert!(g.provocations.held_alarms.contains(&(own, guest)));
+    g.provocations.held_alarms.insert((own, FormId::PLAYER_REF));
+    g.forget_guest_detection(guest);
+    assert!(!g.provocations.held_alarms.contains(&(own, guest)));
+    assert!(g.provocations.held_alarms.contains(&(own, FormId::PLAYER_REF)));
+    assert!(!g.awareness.found_out.contains(&(own, guest)));
+    g.stop_combat(own);
+    g.start_combat(own, FormId::PLAYER_REF);
+    g.coop_actors.insert(guest, String::new());
+    assert!(g.unprovoked_scripted_fight(own, guest));
+}
+
+#[test]
+fn a_scripted_fighter_on_the_player_does_not_find_a_guest_out_by_detecting_the_player() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, _, guest) = scripted_fight_in_coop(&mut g, false, true);
+    g.tick();
+    measured(&mut g, own, Band::Detected);
+    assert!(!g.unprovoked_scripted_fight(own, FormId::PLAYER_REF));
+    assert!(g.unprovoked_scripted_fight(own, guest));
+}
+
+#[test]
+fn a_scripted_fighter_sent_off_by_its_script_leaves_a_guest_alone_too() {
+    // The Silver Rush intro's customer with a guest in the shop (#8571, #9901).
+    use fnv_game::package::{flags, PackageDef, PackageType};
+    const OUT_PACK: u32 = 0x8F6;
+    for direct in [true, false] {
+        let mut f = fixture();
+        f.data.package_defs.insert(FormId(OUT_PACK), PackageDef { ty: PackageType::Travel, flags: flags::CONTINUE_DURING_COMBAT, ..Default::default() });
+        let mut g = game(&f);
+        let (own, helper, guest) = scripted_fight_in_coop(&mut g, direct, true);
+        g.tick();
+        call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+        sees_guest(&mut g, own);
+        assert_eq!(round(&mut g), 0, "direct {direct}");
+        g.time += 0.11;
+        g.tick();
+        assert_eq!(g.awareness.state(own), State::Normal, "direct {direct}");
+        assert!(!g.would_attack(own, guest) && !g.would_attack(helper, guest));
+
+        // The guest hit it: it stays in its fight.
+        let mut g = game(&f);
+        let (own, helper, guest) = scripted_fight_in_coop(&mut g, direct, true);
+        g.tick();
+        call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+        g.attacked_by(own, guest);
+        assert!(g.hurt_by(own, guest, [500.0, 0.0, 0.0]));
+        g.time += 0.11;
+        g.tick();
+        assert!(g.awareness.state(own).in_combat());
+        assert_eq!(round(&mut g), 1);
+        assert!(g.would_attack(helper, guest));
+    }
 }
 
 #[test]
@@ -2212,8 +3045,7 @@ fn only_an_explosion_that_hurts_the_victims_kind_kills() {
 
 #[test]
 fn a_planted_explosive_does_not_go_live_on_an_essential_actor() {
-    // Fallout Wiki, Fallout 3 Pickpocket: a child just gets the explosive, no explosion;
-    // New Vegas and essential actors: hypothesis (observer-checks.md).
+    // [hypothesis: observer check 98] A child or an essential actor just gets the item.
     use fnv_game::pickpocket::NotLive;
     let essential = FormId(WATCHMAN_REF);
     let f = fixture();
@@ -2229,9 +3061,9 @@ fn a_planted_explosive_does_not_go_live_on_an_essential_actor() {
 
 #[test]
 fn a_planted_kill_is_seen_by_whoever_saw_the_player_while_it_was_live() {
-    // Fallout Wiki, New Vegas Pickpocket: staying hidden from the plant to the blast, no
-    // one turns hostile and no infamy is gained; the kill is judged with those who
-    // detected the player while it was live (pickpocket.md §5).
+    // [hypothesis: observer check 9672-planted-explosive-kill] The kill is judged with
+    // those who detected the player while it was live, so a player hidden from the plant
+    // to the blast turns no one hostile and gains no infamy (pickpocket.md §5).
     use fnv_game::crime::{Kind, Note as CrimeNote};
     let (victim, witness, player) = (FormId(LOAFER_REF), FormId(GANGER_A_REF), FormId::PLAYER_REF);
     let rules = fnv_game::pickpocket::Rules::default();
@@ -2267,8 +3099,8 @@ fn a_planted_kill_is_seen_by_whoever_saw_the_player_while_it_was_live() {
 
 #[test]
 fn a_planted_kill_counts_for_the_weapon_the_player_holds() {
-    // Fallout Wiki, New Vegas Pickpocket: the kill counts as one with the weapon type
-    // the player has equipped. Here the player holds nothing (fists, Unarmed), and the
+    // [hypothesis: observer check 9672-planted-explosive-kill] The kill counts for the
+    // weapon the player holds. Here the player holds nothing (fists, Unarmed), and the
     // victim's last hit by the player was with a gun: the fists get the kill.
     use fnv_game::challenges::{kind, ChallengeDef};
     const UNARMED: u32 = 45;
@@ -2292,7 +3124,7 @@ fn a_planted_kill_counts_for_the_weapon_the_player_holds() {
 fn restore_plants<'a>(f: &'a Fixture, g: &Game) -> Game<'a> {
     let snap: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&g.snapshot()).unwrap()).unwrap();
     let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    Game::restore(&f.data, world, g.cfg, &snap).unwrap()
+    fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap()
 }
 
 #[test]
@@ -2467,7 +3299,7 @@ fn live_units_follow_the_saved_plants() {
     let inv = snap.sim.refs.get_mut(&victim).unwrap().inventory.as_mut().unwrap();
     assert_eq!(inv.set_live_count(item, 0), 0);
     let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    let mut h = Game::restore(&f.data, world, g.cfg, &snap).unwrap();
+    let mut h = fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap();
     assert_eq!(units(&h, victim, item), (2, 1, 1));
     h.time += 10.0;
     assert_eq!(h.tick_planted().len(), 1);
@@ -2477,7 +3309,7 @@ fn live_units_follow_the_saved_plants() {
     let mut snap = g.snapshot();
     snap.planted.clear();
     let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    let h = Game::restore(&f.data, world, g.cfg, &snap).unwrap();
+    let h = fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap();
     assert_eq!(units(&h, victim, item), (2, 0, 2));
     // A plant whose unit is not carried still loads, reserving nothing.
     let mut g = game(&f);
@@ -2503,7 +3335,7 @@ fn an_old_save_reserves_a_planted_grenade_its_victim_had_put_on() {
     assert!(inv.set_equipped(item));
     assert!(!serde_json::to_string(&*inv).unwrap().contains("live"), "the old format");
     let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    let mut h = Game::restore(&f.data, world, g.cfg, &snap).unwrap();
+    let mut h = fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap();
     assert_eq!(units(&h, victim, item), (1, 1, 0));
     assert!(!h.world.peek(victim).unwrap().inventory.as_ref().unwrap().is_equipped(item), "taken off");
     h.time += 10.0;
@@ -2543,7 +3375,7 @@ fn an_old_save_has_no_live_plants_and_empty_plants_are_omitted() {
     assert!(value.as_object_mut().unwrap().remove("planted").is_some());
     let snap: fnv_game::game::GameSnapshot = serde_json::from_value(value).unwrap();
     let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    let mut h = Game::restore(&f.data, world, g.cfg, &snap).unwrap();
+    let mut h = fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap();
     assert!(h.pickpocket.planted.is_empty());
     h.time += 10.0;
     assert!(h.tick_planted().is_empty());
@@ -2781,8 +3613,8 @@ fn a_flag_on_the_friendly_faction_itself_still_counts() {
 fn an_alarm_about_a_disguised_player_turns_nobody_the_disguise_fools() {
     // #2611: Own (Rats, and GangA, flagged) would attack the player and notices it; the
     // helper (Rats too, Helps Allies) is in the disguise faction (Idlers here, the
-    // player's friend), so it takes the player for a friend: neither the noticed alarm
-    // nor the fight's gives it a grudge (`comrades`). Without the disguise faction the same
+    // player's friend), so it takes the player for a friend: neither Own's notice, which
+    // calls nobody, nor the fight's alarm gives it a grudge (`comrades`). Without the disguise faction the same
     // fight's alarm brings it in (an_actor_that_starts_fighting_alarms_its_allies_near_it).
     use fnv_game::awareness::Change;
     let f = fixture();
@@ -2958,11 +3790,11 @@ fn set_combat_disabled_blocks_combat_entry_allows_being_attacked_and_resets_on_l
     let snap = g.snapshot();
     let session = g.take_session();
 
-    let mut fresh = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), GameConfig { strict: true, ..GameConfig::default() }, &snap).unwrap();
+    let mut fresh = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), GameConfig { strict: true, ..GameConfig::default() }, &snap).unwrap();
     assert_eq!(eval_on(&mut fresh, bandit, "GetCombatDisabled"), 0.0);
     assert!(fresh.would_attack(bandit, player));
 
-    let mut same_run = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), GameConfig { strict: true, ..GameConfig::default() }, &snap).unwrap();
+    let mut same_run = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), GameConfig { strict: true, ..GameConfig::default() }, &snap).unwrap();
     same_run.put_session(session);
     assert_eq!(eval_on(&mut same_run, bandit, "GetCombatDisabled"), 0.0);
     assert!(same_run.would_attack(bandit, player));
@@ -3074,22 +3906,23 @@ fn shared_faction_bridge_does_not_relay_assist_fight_to_neutral_third_party_fact
     call(&mut g, SET_AV, HELPER_REF, &[ArgValue::Enum(av::ASSISTANCE), ArgValue::Value(Value::Num(2.0))]);
     g.extra.entry(mate).or_default().teammate = true;
     g.world.get(hound).unwrap().pos = [0.0, 0.0, 0.0];
-    g.world.get(bridge).unwrap().pos = [6000.0, 0.0, 0.0];
-    g.world.get(pack_mate).unwrap().pos = [10000.0, 0.0, 0.0];
-    g.world.get(trooper).unwrap().pos = [6200.0, 0.0, 0.0];
-    g.world.get(player).unwrap().pos = [5600.0, 0.0, 0.0];
-    g.world.get(mate).unwrap().pos = [5650.0, 0.0, 0.0];
+    g.world.get(bridge).unwrap().pos = [1000.0, 0.0, 0.0];
+    g.world.get(pack_mate).unwrap().pos = [2200.0, 0.0, 0.0];
+    g.world.get(trooper).unwrap().pos = [1100.0, 0.0, 0.0];
+    g.world.get(player).unwrap().pos = [700.0, 0.0, 0.0];
+    g.world.get(mate).unwrap().pos = [750.0, 0.0, 0.0];
 
     assert!(!g.would_attack(bridge, player) && !g.would_attack(trooper, player) && !g.would_attack(pack_mate, player));
     assert!(!g.would_attack(trooper, hound));
 
     // Step 1: hound enters Combat against the player and alarms its HOUNDS ally `bridge`
-    // (within ALARM_RADIUS), not `trooper` (Neutral) and not `pack_mate` (out of hound's
-    // 9,216-unit alarm radius).
+    // (within its alarm reach), not `trooper` (Neutral) and not `pack_mate` (out of hound's
+    // 1,500-unit alarm reach in the fixture's interior, #8021).
+    assert_eq!(g.alarm_reach(hound), 1500.0);
     let seen = Detection { value: 85.0, band: Band::Detected, ..Default::default() };
     let near: std::collections::BTreeMap<FormId, [f32; 3]> =
-        [(hound, [0.0, 0.0, 0.0]), (bridge, [6000.0, 0.0, 0.0]), (pack_mate, [10000.0, 0.0, 0.0]), (trooper, [6200.0, 0.0, 0.0]), (player, [5600.0, 0.0, 0.0]), (mate, [5650.0, 0.0, 0.0])].into_iter().collect();
-    g.observe_threat(hound, player, &seen, [5600.0, 0.0, 0.0]);
+        [(hound, [0.0, 0.0, 0.0]), (bridge, [1000.0, 0.0, 0.0]), (pack_mate, [2200.0, 0.0, 0.0]), (trooper, [1100.0, 0.0, 0.0]), (player, [700.0, 0.0, 0.0]), (mate, [750.0, 0.0, 0.0])].into_iter().collect();
+    g.observe_threat(hound, player, &seen, [700.0, 0.0, 0.0]);
     g.settle_awareness();
     assert_eq!(g.awareness.state(hound), State::Combat);
     assert_eq!(g.raise_alarms(&near), 1, "hound alarms bridge (shared HOUNDS)");
@@ -3102,8 +3935,8 @@ fn shared_faction_bridge_does_not_relay_assist_fight_to_neutral_third_party_fact
     g.settle_awareness();
     assert_eq!(g.awareness.state(bridge), State::Alert);
     g.awareness.changes.clear();
-    g.observe_threat(bridge, player, &seen, [5600.0, 0.0, 0.0]);
-    g.observe_threat(bridge, mate, &seen, [5650.0, 0.0, 0.0]);
+    g.observe_threat(bridge, player, &seen, [700.0, 0.0, 0.0]);
+    g.observe_threat(bridge, mate, &seen, [750.0, 0.0, 0.0]);
     g.settle_awareness();
     assert_eq!(g.awareness.state(bridge), State::Combat);
 
@@ -3168,7 +4001,7 @@ fn shared_faction_bridge_does_not_relay_assist_fight_to_neutral_third_party_fact
     g3.world.get(player).unwrap().pos = [600.0, 0.0, 0.0];
     let near3: std::collections::BTreeMap<FormId, [f32; 3]> =
         [(raider_npc, [0.0, 0.0, 0.0]), (bridge_npc, [1000.0, 0.0, 0.0]), (trooper, [1200.0, 0.0, 0.0]), (player, [600.0, 0.0, 0.0])].into_iter().collect();
-    g3.awareness.changes.push(Change { actor: raider_npc, from: State::Normal, to: State::Alert, time: g3.time, about: Some(player), cause: Some(Cause::Noticed), at: Some([600.0, 0.0, 0.0]), value: Some(-10.0) });
+    g3.awareness.changes.push(Change { actor: raider_npc, from: State::Normal, to: State::Combat, time: g3.time, about: Some(player), cause: None, at: Some([600.0, 0.0, 0.0]), value: Some(10.0) });
     assert_eq!(g3.raise_alarms(&near3), 1, "raider NPC alarms bridge NPC");
     g3.awareness.changes.clear();
     g3.settle_awareness();
@@ -3306,6 +4139,12 @@ fn frenzied_actor_attacks_own_faction_and_forms_no_combat_group() {
     assert!(!g2.would_attack(leader, member));
 }
 
+/// A moment on: an actor on its feet has the target a script's StartCombat gave it (#10064).
+fn target_given(g: &mut Game) {
+    g.time += 0.13;
+    g.tick();
+}
+
 /// #5554 (docs/spec-notes/npc-behaviour-compare.md §16.4): the StartCombat script
 /// function does not start combat when the caller is in a faction making it an Ally
 /// or Friend of the target, unless either actor is Frenzied; non-script callers such
@@ -3334,6 +4173,7 @@ fn start_combat_ignores_allies_and_friends_unless_frenzied() {
     // Asymmetric relation: GangB has no Friend/Ally reaction toward GangA, so GangB -> GangA works.
     call(&mut g, START_COMBAT, GANGER_B_REF, &[form(GANGER_A_REF)]);
     assert_eq!(g.awareness.state(ganger_b), State::Combat);
+    target_given(&mut g);
     assert_eq!(g.combat_target_of(ganger_b), Some(ganger_a));
     g.stop_combat(ganger_b);
 
@@ -3341,6 +4181,7 @@ fn start_combat_ignores_allies_and_friends_unless_frenzied() {
     g.forms.faction_reactions.entry(FormId(GANG_A)).or_default().insert(FormId(GANG_B), 0);
     call(&mut g, START_COMBAT, GANGER_A_REF, &[form(GANGER_B_REF)]);
     assert_eq!(g.awareness.state(ganger_a), State::Combat);
+    target_given(&mut g);
     assert_eq!(g.combat_target_of(ganger_a), Some(ganger_b));
 
     // Player allied to GangA: StartCombat player is ignored until the player becomes a crime enemy.
@@ -3351,10 +4192,11 @@ fn start_combat_ignores_allies_and_friends_unless_frenzied() {
     g.player.enemy_of.insert(FormId(GANG_A));
     call(&mut g, START_COMBAT, GANGER_A_REF, &[form(PLAYER)]);
     assert_eq!(g.awareness.state(ganger_a), State::Combat);
+    target_given(&mut g);
     assert_eq!(g.combat_target_of(ganger_a), Some(player));
 
     // Non-script caller: ITR2 ForceCombatTarget still forces combat against an Ally.
-    let res = fnv_game::nvse::call(
+    let res = fnv_extender::nvse::call(
         &mut g,
         &Default::default(),
         "forcecombattarget",
@@ -3365,6 +4207,7 @@ fn start_combat_ignores_allies_and_friends_unless_frenzied() {
     .unwrap();
     assert_eq!(res, fnv_script::vm::XVal::Num(1.0));
     assert_eq!(g.awareness.state(leader), State::Combat);
+    target_given(&mut g);
     assert_eq!(g.combat_target_of(leader), Some(member));
     g.stop_combat(leader);
 
@@ -3372,9 +4215,11 @@ fn start_combat_ignores_allies_and_friends_unless_frenzied() {
     call(&mut g, SET_AV, LEADER_REF, &[ArgValue::Enum(av::AGGRESSION), ArgValue::Value(Value::Num(3.0))]);
     call(&mut g, START_COMBAT, LEADER_REF, &[form(MEMBER_REF)]);
     assert_eq!(g.awareness.state(leader), State::Combat);
+    target_given(&mut g);
     assert_eq!(g.combat_target_of(leader), Some(member));
     call(&mut g, START_COMBAT, MEMBER_REF, &[form(LEADER_REF)]);
     assert_eq!(g.awareness.state(member), State::Combat);
+    target_given(&mut g);
     assert_eq!(g.combat_target_of(member), Some(leader));
 }
 
@@ -3400,6 +4245,7 @@ fn start_combat_from_another_space_does_nothing() {
     g.world.get(ganger).unwrap().cell = Some(FormId(CELL));
     call(&mut g, START_COMBAT, GANGER_A_REF, &[form(PLAYER)]);
     assert_eq!(g.awareness.state(ganger), State::Combat, "same space");
+    target_given(&mut g);
     assert_eq!(g.combat_target_of(ganger), Some(player));
 }
 
@@ -3445,4 +4291,71 @@ fn healed_at_its_flee_spot_it_checks_again_without_a_boost() {
     g.start_flight(helper, player, [0.0; 3]);
     let hurt = g.recheck_at_flee_spot(helper, spot_check(5.0, 60.0, false, false).unwrap(), 0.0);
     assert_eq!(hurt.rating, first.rating + 1);
+}
+
+/// `own` given StartCombat on the player by a script, as [`scripted_fight`] otherwise.
+fn ordered_fight(g: &mut Game) -> (FormId, FormId) {
+    let (own, helper) = (FormId(OWN_REF), FormId(HELPER_REF));
+    only_near(g, &[OWN_REF, HELPER_REF]);
+    let start = g.data.table.by_name("StartCombat").unwrap();
+    call(g, start, OWN_REF, &[form(FormId::PLAYER_REF.0)]);
+    g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+    (own, helper)
+}
+
+#[test]
+fn a_standing_actors_target_follows_a_scripts_startcombat() {
+    // #10064: in combat at once; the target, the weapon and the allies' help a moment later.
+    let player = FormId::PLAYER_REF;
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, helper) = ordered_fight(&mut g);
+    for _ in 0..2 {
+        assert!(g.awareness.state(own).in_combat());
+        assert!(g.combat_target_of(own).is_none() && g.fighting_target_of(own).is_none());
+        assert!(!g.draws_weapon(own));
+        g.tick();
+        measured(&mut g, own, Band::Detected);
+        assert_eq!(round(&mut g), 0, "nobody joins before it has its target");
+        g.time += 0.05;
+    }
+    g.time += 0.05;
+    g.tick();
+    assert_eq!(g.combat_target_of(own), Some(player));
+    assert!(g.draws_weapon(own));
+    measured(&mut g, own, Band::Detected);
+    assert_eq!(round(&mut g), 1);
+    assert!(g.would_attack(helper, player));
+}
+
+#[test]
+fn a_seated_actors_target_waits_until_it_has_stood_up() {
+    // #10064: however long the getting up takes; a hit ends the wait.
+    let player = FormId::PLAYER_REF;
+    let seat = |state| Some(fnv_game::game::FurnitureUse { reference: FormId(0x8F0), marker_id: 11, state });
+    let f = fixture();
+    for up_after in [1.5, 6.0] {
+        let mut g = game(&f);
+        g.set_furniture_use(FormId(OWN_REF), seat(3));
+        let (own, _) = ordered_fight(&mut g);
+        g.tick();
+        g.set_furniture_use(own, seat(4));
+        g.time += up_after;
+        g.tick();
+        assert!(g.awareness.state(own).in_combat() && g.combat_target_of(own).is_none(), "{up_after}");
+        measured(&mut g, own, Band::Detected);
+        assert_eq!(round(&mut g), 0);
+        g.set_furniture_use(own, None);
+        g.tick();
+        assert_eq!(g.combat_target_of(own), Some(player), "{up_after}");
+        measured(&mut g, own, Band::Detected);
+        assert_eq!(round(&mut g), 1);
+    }
+    let mut g = game(&f);
+    g.set_furniture_use(FormId(OWN_REF), seat(3));
+    let (own, _) = ordered_fight(&mut g);
+    g.tick();
+    g.hurt_by(own, player, [500.0, 0.0, 0.0]);
+    g.tick();
+    assert_eq!(g.combat_target_of(own), Some(player), "hit while seated");
 }

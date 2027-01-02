@@ -1,0 +1,48 @@
+slots_rule.py luck_slots11.log luck_slots12.log luck_slots13.log   (the test, 2026-12-29)
+Luck  2: 3000 spins, won 16.0% (rule 15.1%), chi-squared 2.2 with 3, p 0.53
+    lost 2521 (rule 2546), one cherry 433 (rule 413), two cherries 37 (rule 34), three alike 9 (rule 7)
+Luck  3: 3000 spins, won 17.2% (rule 17.3%), chi-squared 0.5 with 3, p 0.92
+    lost 2483 (rule 2481), one cherry 466 (rule 472), two cherries 42 (rule 39), three alike 9 (rule 8)
+Luck  4: 3000 spins, won 19.2% (rule 19.5%), chi-squared 1.8 with 3, p 0.62
+    lost 2423 (rule 2416), one cherry 531 (rule 531), two cherries 36 (rule 44), three alike 10 (rule 9)
+Luck  6: 4500 spins, won 23.1% (rule 23.2%), chi-squared 6.3 with 5, p 0.28
+    lost 3462 (rule 3454), one cherry 843 (rule 863), one, lucky 84 (rule 75), two cherries 80 (rule 77), three alike 21 (rule 15), three, lucky 10 (rule 16)
+Luck  7: 4500 spins, won 26.1% (rule 25.3%), chi-squared 7.0 with 5, p 0.22
+    lost 3325 (rule 3363), one cherry 876 (rule 835), one, lucky 173 (rule 169), two cherries 87 (rule 80), three alike 10 (rule 16), three, lucky 29 (rule 37)
+Luck  8: 4500 spins, won 28.8% (rule 28.1%), chi-squared 8.7 with 5, p 0.12
+    lost 3202 (rule 3235), one cherry 812 (rule 797), one, lucky 331 (rule 300), two cherries 91 (rule 86), three alike 12 (rule 18), three, lucky 52 (rule 65)
+Luck  9: 4500 spins, won 31.8% (rule 31.8%), chi-squared 0.5 with 5, p 0.99
+    lost 3068 (rule 3071), one cherry 740 (rule 747), one, lucky 479 (rule 469), two cherries 91 (rule 92), three alike 18 (rule 20), three, lucky 104 (rule 102)
+all: chi-squared 27.0 with 29 degrees of freedom, p 0.57
+
+slots_rule.py luck_reels1.log luck_reels2.log luck_reels4.log luck_pay1.log   (Luck 1, 5 and 10; the spins that were photographed, and those at other bets)
+Luck  1: 2700 spins, won 13.4% (rule 13.0%), chi-squared 2.8 with 3, p 0.42
+    lost 2337 (rule 2350), one cherry 323 (rule 319), two cherries 32 (rule 27), three alike 8 (rule 5)
+Luck  5: 2700 spins, won 21.1% (rule 22.0%), chi-squared 1.7 with 3, p 0.64
+    lost 2129 (rule 2105), one cherry 516 (rule 539), two cherries 42 (rule 45), three alike 13 (rule 11)
+Luck 10: 11600 spins, won 35.9% (rule 36.2%), chi-squared 5.4 with 5, p 0.36
+    lost 7431 (rule 7399), one cherry 1784 (rule 1769), one, lucky 1669 (rule 1740), two cherries 269 (rule 259), three alike 50 (rule 57), three, lucky 397 (rule 377)
+all: chi-squared 10.0 with 11 degrees of freedom, p 0.53
+
+slots_rule.py luck_slots1.log ... luck_slots10.log   (90,000 of the spins the rule was made from)
+Luck  1: 6000 spins, won 13.2% (rule 13.0%), chi-squared 1.2 with 3, p 0.76
+    lost 5205 (rule 5222), one cherry 717 (rule 708), two cherries 64 (rule 59), three alike 14 (rule 11)
+Luck  2: 6000 spins, won 15.5% (rule 15.1%), chi-squared 4.8 with 3, p 0.18
+    lost 5069 (rule 5092), one cherry 856 (rule 826), two cherries 57 (rule 69), three alike 18 (rule 13)
+Luck  3: 6000 spins, won 17.1% (rule 17.3%), chi-squared 3.5 with 3, p 0.32
+    lost 4971 (rule 4962), one cherry 919 (rule 944), two cherries 93 (rule 79), three alike 17 (rule 15)
+Luck  4: 6000 spins, won 18.9% (rule 19.5%), chi-squared 1.6 with 3, p 0.67
+    lost 4865 (rule 4832), one cherry 1027 (rule 1062), two cherries 89 (rule 88), three alike 19 (rule 17)
+Luck  5: 6000 spins, won 23.1% (rule 22.0%), chi-squared 6.6 with 3, p 0.086
+    lost 4617 (rule 4678), one cherry 1247 (rule 1197), two cherries 116 (rule 99), three alike 20 (rule 25)
+Luck  6: 12000 spins, won 23.5% (rule 23.2%), chi-squared 2.3 with 5, p 0.81
+    lost 9180 (rule 9211), one cherry 2347 (rule 2301), one, lucky 189 (rule 200), two cherries 202 (rule 205), three alike 43 (rule 41), three, lucky 39 (rule 43)
+Luck  7: 12000 spins, won 25.6% (rule 25.3%), chi-squared 10.4 with 5, p 0.063
+    lost 8922 (rule 8968), one cherry 2211 (rule 2227), one, lucky 498 (rule 450), two cherries 229 (rule 214), three alike 54 (rule 43), three, lucky 86 (rule 98)
+Luck  8: 12000 spins, won 28.0% (rule 28.1%), chi-squared 12.0 with 5, p 0.035
+    lost 8640 (rule 8627), one cherry 2172 (rule 2124), one, lucky 752 (rule 800), two cherries 247 (rule 228), three alike 49 (rule 47), three, lucky 140 (rule 173)
+Luck  9: 12000 spins, won 32.0% (rule 31.8%), chi-squared 4.4 with 5, p 0.49
+    lost 8156 (rule 8189), one cherry 1984 (rule 1992), one, lucky 1262 (rule 1250), two cherries 239 (rule 246), three alike 58 (rule 52), three, lucky 301 (rule 271)
+Luck 10: 12000 spins, won 36.0% (rule 36.2%), chi-squared 3.2 with 5, p 0.67
+    lost 7686 (rule 7654), one cherry 1854 (rule 1830), one, lucky 1772 (rule 1800), two cherries 249 (rule 267), three alike 64 (rule 59), three, lucky 375 (rule 390)
+all: chi-squared 50.0 with 40 degrees of freedom, p 0.13

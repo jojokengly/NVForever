@@ -323,6 +323,25 @@ pub const WEAPON_FLAGS1_BITS: [(u8, &str); 8] = [
     (7, "Non-Playable"),
 ];
 
+/// WEAP `DNAM/flags2` bit names in bit order (0..=13) [documented: xEdit WEAP DNAM,
+/// `schemas/fnv/objects.json` `WeaponDNAM.flags2`].
+pub const WEAPON_FLAGS2_BITS: [(u8, &str); 14] = [
+    (0, "Player Only"),
+    (1, "NPCs Use Ammo"),
+    (2, "No Jam After Reload"),
+    (3, "Override - Action Points"),
+    (4, "Minor Crime"),
+    (5, "Range - Fixed"),
+    (6, "Not Used In Normal Combat"),
+    (7, "Override - Damage to Weapon Mult"),
+    (8, "Don't Use 3rd Person IS Animations"),
+    (9, "Short Burst"),
+    (10, "Rumble Alternate"),
+    (11, "Long Burst"),
+    (12, "Scope has NightVision"),
+    (13, "Scope from Mod"),
+];
+
 /// PROJ `DATA/flags` named bits in bit order (0..=11; bit 4 is unnamed in xEdit)
 /// [documented: xEdit PROJ DATA, `schemas/fnv/combat.json` `ProjectileData.flags`].
 pub const PROJECTILE_FLAGS_BITS: [(u8, &str); 11] = [
@@ -439,6 +458,14 @@ impl WeaponStats {
             self.embedded_limb = None;
         }
         self.playable = flags1 & (1 << 7) == 0;
+    }
+
+    /// Project a session `DNAM/flags2` bitmask onto this weapon's `flags`, preserving the
+    /// `flags1` names. The two override values behind bits 3 and 7 are the caller's
+    /// [design].
+    pub fn apply_flags2(&mut self, flags2: u32) {
+        self.flags.retain(|name| !WEAPON_FLAGS2_BITS.iter().any(|(_, f2)| f2 == name));
+        self.flags.extend(WEAPON_FLAGS2_BITS.iter().filter(|(bit, _)| flags2 & (1u32 << bit) != 0).map(|(_, name)| (*name).to_string()));
     }
 
     /// The scope's overlay model (MOD3) when the weapon is scoped: "Has Scope", and for a
@@ -774,6 +801,28 @@ struct CombatRuntimeOriginals {
     sigs: BTreeMap<FormId, Option<[u8; 4]>>,
 }
 
+/// The weapons whose stats scripts changed this session, as they were without the scripts
+/// (`None`: not in the table), so a sync starts from them again and nothing adds up
+/// (docs/spec-notes/weapon-stat-bridge.md).
+#[derive(Default)]
+struct ScriptWeapons {
+    originals: BTreeMap<FormId, Option<WeaponStats>>,
+    /// The state of the scripts the table was last synced to.
+    key: Option<(u64, u64)>,
+}
+
+#[derive(Default)]
+struct ScriptFormLists {
+    originals: BTreeMap<FormId, Option<Vec<FormId>>>,
+    key: Option<(u64, u64)>,
+}
+
+#[derive(Default)]
+struct ScriptAmmo {
+    originals: BTreeMap<FormId, Option<AmmoStats>>,
+    key: Option<(u64, u64)>,
+}
+
 #[derive(Default)]
 pub struct CombatForms {
     pub weapons: BTreeMap<FormId, WeaponStats>,
@@ -787,6 +836,7 @@ pub struct CombatForms {
     /// Every FLST (weapons name their ammo through them).
     pub form_lists: HashMap<FormId, Vec<FormId>>,
     pub armor: HashMap<FormId, ArmorStats>,
+    pub(crate) script_armor: crate::script_armor::ScriptArmor,
     /// DEBR: gore and other debris models (docs/spec-notes/dismemberment.md §2.3).
     pub debris: HashMap<FormId, Vec<DebrisModel>>,
     /// CREA `PNAM`: a creature's body part data (step C8) [documented: xEdit CREA].
@@ -798,6 +848,9 @@ pub struct CombatForms {
     pub edids: HashMap<String, FormId>,
     pub issues: Issues,
     runtime_originals: CombatRuntimeOriginals,
+    script_weapons: ScriptWeapons,
+    script_form_lists: ScriptFormLists,
+    script_ammo: ScriptAmmo,
 }
 
 /// IPDS is only registered (its signature), so references to it can be checked.
@@ -931,7 +984,119 @@ impl CombatForms {
     pub fn original_weapon(&self, id: FormId) -> Option<&WeaponStats> {
         match self.runtime_originals.weapons.get(&id) {
             Some(orig) => orig.as_ref(),
+            None => self.unscripted_weapon(id),
+        }
+    }
+
+    /// The weapon without this session's script changes (Code Mods' stay).
+    pub fn unscripted_weapon(&self, id: FormId) -> Option<&WeaponStats> {
+        match self.script_weapons.originals.get(&id) {
+            Some(orig) => orig.as_ref(),
             None => self.weapons.get(&id),
+        }
+    }
+
+    /// [design] Last applied list and clone revisions.
+    pub fn script_form_lists_key(&self) -> Option<(u64, u64)> {
+        self.script_form_lists.key
+    }
+
+    /// [design] Undo the prior projection, including session-only lists.
+    pub fn begin_script_form_lists(&mut self, key: (u64, u64)) {
+        for (id, original) in std::mem::take(&mut self.script_form_lists.originals) {
+            if let Some(members) = original {
+                self.form_lists.insert(id, members);
+            } else {
+                self.form_lists.remove(&id);
+            }
+        }
+        self.script_form_lists.key = Some(key);
+    }
+
+    /// [design] Retain the first pre-script value even across repeated writes.
+    pub fn set_script_form_list(&mut self, id: FormId, members: Vec<FormId>) {
+        let before = self.form_lists.insert(id, members);
+        self.script_form_lists.originals.entry(id).or_insert(before);
+    }
+
+    /// The key of the last [`Self::begin_script_weapons`]; `None` when there was none or a
+    /// Code Mod changed a weapon since, so the script changes must be laid on again.
+    pub fn script_weapons_key(&self) -> Option<(u64, u64)> {
+        self.script_weapons.key
+    }
+
+    /// Take every script change off the weapons and note the script state `key` that the
+    /// [`Self::set_script_weapon`] calls after this one stand for.
+    pub fn begin_script_weapons(&mut self, key: (u64, u64)) {
+        for (id, orig) in std::mem::take(&mut self.script_weapons.originals) {
+            self.put_weapon(id, orig);
+        }
+        self.script_weapons.key = Some(key);
+    }
+
+    /// Give weapon `id` the stats scripts made of it, over its unscripted ones.
+    pub fn set_script_weapon(&mut self, id: FormId, stats: WeaponStats) {
+        let before = self.weapons.insert(id, stats);
+        self.script_weapons.originals.entry(id).or_insert(before);
+    }
+
+    /// Before a Code Mod changes `id`: its unscripted stats back, and the next sync due.
+    fn unscript_weapon(&mut self, id: FormId) {
+        if let Some(orig) = self.script_weapons.originals.remove(&id) {
+            self.put_weapon(id, orig);
+        }
+        self.script_weapons.key = None;
+    }
+
+    fn put_weapon(&mut self, id: FormId, stats: Option<WeaponStats>) {
+        match stats {
+            Some(w) => {
+                self.weapons.insert(id, w);
+            }
+            None => {
+                self.weapons.remove(&id);
+            }
+        }
+    }
+
+    pub fn unscripted_ammo(&self, id: FormId) -> Option<&AmmoStats> {
+        match self.script_ammo.originals.get(&id) {
+            Some(orig) => orig.as_ref(),
+            None => self.ammo.get(&id),
+        }
+    }
+
+    pub fn script_ammo_key(&self) -> Option<(u64, u64)> {
+        self.script_ammo.key
+    }
+
+    pub fn begin_script_ammo(&mut self, key: (u64, u64)) {
+        for (id, orig) in std::mem::take(&mut self.script_ammo.originals) {
+            self.put_ammo(id, orig);
+        }
+        self.script_ammo.key = Some(key);
+    }
+
+    pub fn set_script_ammo(&mut self, id: FormId, stats: AmmoStats) {
+        let before = self.ammo.insert(id, stats);
+        self.script_ammo.originals.entry(id).or_insert(before);
+    }
+
+    fn unscript_ammo(&mut self, id: FormId) {
+        if let Some(orig) = self.script_ammo.originals.remove(&id) {
+            self.put_ammo(id, orig);
+        }
+        self.script_ammo.key = None;
+    }
+
+    fn put_ammo(&mut self, id: FormId, stats: Option<AmmoStats>) {
+        match stats {
+            Some(a) => {
+                self.ammo.insert(id, a);
+            }
+            None => {
+                self.ammo.remove(&id);
+            }
         }
     }
 
@@ -939,7 +1104,7 @@ impl CombatForms {
     pub fn original_armor(&self, id: FormId) -> Option<&ArmorStats> {
         match self.runtime_originals.armor.get(&id) {
             Some(orig) => orig.as_ref(),
-            None => self.armor.get(&id),
+            None => self.unscripted_armor(id),
         }
     }
 
@@ -947,12 +1112,13 @@ impl CombatForms {
     pub fn original_ammo(&self, id: FormId) -> Option<&AmmoStats> {
         match self.runtime_originals.ammo.get(&id) {
             Some(orig) => orig.as_ref(),
-            None => self.ammo.get(&id),
+            None => self.unscripted_ammo(id),
         }
     }
 
     /// Insert or patch a weapon in place, snapshotting any original vanilla entry on first write.
     pub fn upsert_runtime_weapon(&mut self, id: FormId, stats: WeaponStats) {
+        self.unscript_weapon(id);
         self.runtime_originals
             .weapons
             .entry(id)
@@ -967,6 +1133,7 @@ impl CombatForms {
 
     /// Insert or patch ammo in place, snapshotting any original vanilla entry on first write.
     pub fn upsert_runtime_ammo(&mut self, id: FormId, stats: AmmoStats) {
+        self.unscript_ammo(id);
         self.runtime_originals
             .ammo
             .entry(id)
@@ -981,6 +1148,7 @@ impl CombatForms {
 
     /// Insert or patch armor in place, snapshotting any original vanilla entry on first write.
     pub fn upsert_runtime_armor(&mut self, id: FormId, stats: ArmorStats) {
+        self.unscript_armor(id);
         self.runtime_originals
             .armor
             .entry(id)
@@ -996,35 +1164,19 @@ impl CombatForms {
     /// Revert any runtime definition or layered patch on `id`, restoring the original vanilla
     /// entry (if one existed) or removing the runtime-only entry cleanly.
     pub fn remove_runtime_form(&mut self, id: FormId) {
+        if self.runtime_originals.weapons.contains_key(&id) {
+            self.unscript_weapon(id);
+        }
         if let Some(orig) = self.runtime_originals.weapons.remove(&id) {
-            match orig {
-                Some(w) => {
-                    self.weapons.insert(id, w);
-                }
-                None => {
-                    self.weapons.remove(&id);
-                }
-            }
+            self.put_weapon(id, orig);
         }
         if let Some(orig) = self.runtime_originals.ammo.remove(&id) {
-            match orig {
-                Some(a) => {
-                    self.ammo.insert(id, a);
-                }
-                None => {
-                    self.ammo.remove(&id);
-                }
-            }
+            self.unscript_ammo(id);
+            self.put_ammo(id, orig);
         }
         if let Some(orig) = self.runtime_originals.armor.remove(&id) {
-            match orig {
-                Some(a) => {
-                    self.armor.insert(id, a);
-                }
-                None => {
-                    self.armor.remove(&id);
-                }
-            }
+            self.unscript_armor(id);
+            self.put_armor(id, orig);
         }
         if let Some(orig) = self.runtime_originals.sigs.remove(&id) {
             match orig {
@@ -1110,10 +1262,18 @@ impl CombatForms {
     /// the first choice. The lists put the plain round first (AmmoList10mm: 10mm,
     /// 10mm Hollow Point, 10mm JHP) [observed]; owner's account of the game 2026-10-09:
     /// a weapon defaults to the plain round unless only another type is carried, going
-    /// down the list [hypothesis until captured].
+    /// down the list [hypothesis until captured]. That it is asked anew on every equip,
+    /// so that a type the player picked is lost on a weapon switch, is the original's
+    /// behaviour [documented: docs/spec-notes/combat-data.md §2, #9778].
     pub fn ammo_for(&self, weapon: FormId, mut has: impl FnMut(FormId) -> bool) -> Option<FormId> {
         let choices = self.ammo_choices(self.weapons.get(&weapon)?);
         choices.iter().copied().find(|&a| has(a)).or_else(|| choices.first().copied())
+    }
+
+    /// Whether a carrier (`has`) has rounds for `weapon`: any it accepts, or it needs none.
+    pub fn has_rounds(&self, weapon: FormId, has: impl FnMut(FormId) -> bool) -> bool {
+        let choices = self.weapons.get(&weapon).map(|w| self.ammo_choices(w)).unwrap_or_default();
+        choices.is_empty() || choices.into_iter().any(has)
     }
 
     /// The next ammo for Ammo Swap: the next choice down the list (wrapping) that the

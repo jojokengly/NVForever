@@ -3,6 +3,7 @@
 
 use fnv_collide::ragdoll::{JointKind, Ragdoll, RagdollBody, RagdollJoint};
 use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+use fnv_phys::ragdoll::calm::{all_calm, calm_for, net_motion, Past, CALM_TIME, CALM_WINDOW};
 use fnv_phys::*;
 use fnv_world::land::SIDE;
 use std::sync::Arc;
@@ -59,6 +60,15 @@ fn joint(a: usize, b: usize, pivot_a: [f32; 3], pivot_b: [f32; 3], kind: JointKi
 
 fn start<'a>(form_id: u32, ragdoll: &'a Arc<Ragdoll>, nodes: &'a [Iso]) -> RagdollStart<'a> {
     RagdollStart { form_id, ragdoll, scale: 1.0, nodes, velocity: [0.0; 3], parts: &[], asleep: false }
+}
+
+/// A hollow box of triangles, `h` from its centre to each side.
+fn box_shell(h: f32) -> Shape {
+    let vertices = (0..8).map(|i| [0, 1, 2].map(|b| if i >> b & 1 == 1 { h } else { -h })).collect();
+    // The corners of each side, around it.
+    let sides = [[0u32, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]];
+    let triangles: Vec<_> = sides.iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect();
+    Shape::TriMesh { vertices, materials: vec![0; triangles.len()], triangles }
 }
 
 fn nodes(w: &PhysWorld, id: u32) -> Vec<Iso> {
@@ -598,6 +608,9 @@ fn a_ragdoll_set_aside_is_built_again_with_its_cuts() {
     assert!(w.set_ragdoll_aside(0x10));
     assert!(!w.has_ragdoll(0x10));
     assert_eq!(w.ragdoll_cut(0x10), vec![2], "kept while set aside");
+    // Set aside once more (a script moves it while the player is away, #10272).
+    assert!(!w.set_ragdoll_aside(0x10), "nothing in the world to set aside");
+    assert_eq!(w.ragdoll_cut(0x10), vec![2], "kept all the same");
     w.add_ragdoll(&start(0x10, &rag, &poses));
     assert_eq!(w.ragdoll_cut(0x10), vec![2], "cut again in the new build");
     for _ in 0..120 {
@@ -615,6 +628,17 @@ fn a_ragdoll_set_aside_is_built_again_with_its_cuts() {
     let whole: Vec<Iso> = rag.bodies.iter().map(|b| at([100.0, 100.0, 6.0]).compose(&b.rest())).collect();
     w.add_ragdoll(&start(0x10, &rag, &whole));
     assert!(w.ragdoll_cut(0x10).is_empty());
+    // Told what is cut, as of a corpse from a save (#10272): not while it is in the world.
+    w.keep_ragdoll_cuts(0x10, &[2]);
+    w.add_ragdoll(&start(0x10, &rag, &whole));
+    assert!(w.ragdoll_cut(0x10).is_empty(), "the one in the world knows better");
+    assert!(w.remove_ragdoll(0x10));
+    let cut = fnv_phys::ragdoll::cut_joints(&rag, &[3, 4]);
+    assert_eq!(cut, vec![2]);
+    w.keep_ragdoll_cuts(0x10, &cut);
+    w.add_ragdoll(&start(0x10, &rag, &poses));
+    assert_eq!(w.ragdoll_cut(0x10), vec![2]);
+    assert_eq!(w.cut_ragdoll(0x10, &[3, 4]), 0, "cut already");
 }
 
 /// A whole pose holds its joints' pivots together; a leg pulled away opens its hip,
@@ -635,6 +659,95 @@ fn a_torn_pose_shows_in_its_widest_joint_gap() {
     // At twice the size the whole pose (twice as far apart) is still whole.
     let big: Vec<Option<Iso>> = rag.bodies.iter().map(|b| { let mut r = b.rest(); r.translation = r.translation.map(|v| v * 2.0); Some(r) }).collect();
     assert!(fnv_phys::ragdoll::widest_joint_gap(&rag, 2.0, &[], &big).unwrap().1 < 2.0);
+}
+
+/// Which bodies still belong to the trunk (part 0) after dismemberment, and which lie apart:
+/// an uncut ragdoll is one part, and so is a body its stored joints never held (#9270).
+#[test]
+fn a_severed_part_is_told_from_the_trunk() {
+    use fnv_phys::ragdoll::cut_parts;
+    let rag = figure();
+    assert_eq!(cut_parts(&rag, &[]), vec![0; 7]);
+    // The neck (joint 1): the head alone.
+    assert_eq!(cut_parts(&rag, &[1]), vec![0, 0, 1, 0, 0, 0, 0]);
+    // And the left hip (joint 2): the thigh with its calf, still joined to each other.
+    assert_eq!(cut_parts(&rag, &[1, 2]), vec![0, 0, 1, 2, 2, 0, 0]);
+    // The knee of that severed leg too: two pieces.
+    assert_eq!(cut_parts(&rag, &[2, 3]), vec![0, 0, 0, 1, 2, 0, 0]);
+    // The trunk is the heaviest body's side (the chest), not the first body's.
+    assert_eq!(cut_parts(&rag, &[0]), vec![1, 0, 0, 1, 1, 1, 1]);
+    // A head no joint holds in the data is not a severed one.
+    let mut loose = (*rag).clone();
+    loose.joints.remove(1);
+    assert_eq!(cut_parts(&loose, &[]), vec![0; 7]);
+    assert_eq!(cut_parts(&Ragdoll { bodies: vec![], joints: vec![], problems: vec![] }, &[]), Vec::<usize>::new());
+}
+
+/// A severed leg under the ground is raised alone, stopped and whole, and lands; the corpse
+/// it came from stays where it lies (#9270).
+#[test]
+fn a_severed_part_is_raised_without_the_corpse() {
+    let mut w = ground();
+    let rag = figure();
+    let lying = Iso { translation: [0.0, 0.0, 12.0], rotation: [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0] };
+    let poses: Vec<Iso> = rag
+        .bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let mut p = lying.compose(&b.rest());
+            if i == 3 || i == 4 {
+                p.translation[0] += 300.0;
+                p.translation[2] -= 200.0;
+            }
+            p
+        })
+        .collect();
+    w.add_ragdoll(&start(0x10, &rag, &poses));
+    assert_eq!(w.cut_ragdoll(0x10, &[3, 4]), 1);
+    for _ in 0..10 {
+        w.step();
+    }
+    let before = nodes(&w, 0x10);
+    assert!(before[3].translation[2] < -190.0, "the leg falls under the ground: {:?}", before[3].translation);
+    for up in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 0.0] {
+        assert_eq!(w.raise_ragdoll_bodies(0x10, &[3, 4], up), 0, "{up}");
+    }
+    assert!(nodes(&w, 0x10).iter().zip(&before).all(|(a, b)| a.translation == b.translation), "left where they were");
+    assert_eq!(w.raise_ragdoll_bodies(0x10, &[3, 4], 230.0), 2);
+    let after = nodes(&w, 0x10);
+    for (i, (a, b)) in after.iter().zip(&before).enumerate() {
+        let up = if i == 3 || i == 4 { 230.0 } else { 0.0 };
+        assert!((a.translation[2] - b.translation[2] - up).abs() < 1e-2, "body {i}: {:?} from {:?}", a.translation, b.translation);
+    }
+    let still = w.ragdoll_nodes(0x10).unwrap()[3].unwrap();
+    assert_eq!(still.linvel, [0.0; 3], "stopped, not falling on");
+    for _ in 0..120 {
+        w.step();
+    }
+    let landed = nodes(&w, 0x10);
+    for (i, p) in landed.iter().enumerate() {
+        assert!(p.translation[2] > 0.0 && p.translation[2] < 45.0, "body {i} at {:?}", p.translation);
+    }
+    assert!(rag.joints[3].pivot_gap(&landed[4], &landed[3]) < 1.5, "the knee holds");
+    // Held at rest it is not moved.
+    assert!(w.set_ragdoll_at_rest(0x10));
+    assert_eq!(w.raise_ragdoll_bodies(0x10, &[3, 4], 230.0), 0);
+    assert_eq!(w.raise_ragdoll_bodies(0x99, &[0], 230.0), 0);
+}
+
+/// A throw told after the fall moves the whole body, not one limb.
+#[test]
+fn a_fallen_ragdoll_is_thrown_whole() {
+    let mut w = ground();
+    let rag = figure();
+    let poses: Vec<Iso> = rag.bodies.iter().map(|b| at([0.0, 0.0, 400.0]).compose(&b.rest())).collect();
+    w.add_ragdoll(&start(0x10, &rag, &poses));
+    w.step();
+    assert!(!w.launch_ragdoll(0x99, [0.0; 3]));
+    assert!(w.launch_ragdoll(0x10, [-320.0, 0.0, 180.0]));
+    assert!((w.ragdoll_center_speed(0x10).unwrap() - 320.0_f32.hypot(180.0)).abs() < 0.01);
+    assert_eq!(w.cap_ragdoll_speed(0x10, 350.0, 1000.0), rag.bodies.len());
 }
 
 /// A ragdoll's bodies slowed to a speed limit, its spin too; one held at rest is left.
@@ -815,6 +928,33 @@ fn gore_pieces_float() {
     assert!((z - 400.0).abs() < 5.0, "the piece floats: z {z}");
 }
 
+#[test]
+fn vehicle_pass_through_covers_object_ragdoll_anchors() {
+    let mut w = PhysWorld::new(PhysParams::default());
+    let anchor = body("gate", Shape::Box { half_extents: [80.0, 40.0, 5.0] }, 0.0, [0.0; 3]);
+    let rag = Arc::new(Ragdoll { bodies: vec![anchor], joints: vec![], problems: vec![] });
+    assert_eq!(w.add_object_ragdoll(&start(42, &rag, &[Iso::IDENTITY])).bodies, 1);
+    let car = VEHICLE_PHYS_ID_BASE;
+    for (id, x) in [(car, -30.0), (car + 1, 30.0)] {
+        w.add_vehicle(id, VehicleSpawnSpec {
+            drive_kind: DriveKind::Wheeled,
+            mass: 900.0,
+            half_extents: [10.0; 3],
+            com_offset: [0.0; 3],
+            wheels: vec![],
+            tuning: VehicleTuning::default(),
+            position: [x, 0.0, 14.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        }).unwrap();
+    }
+    assert!(w.set_vehicle_pass_through(car, [42]));
+    w.step();
+    assert_eq!(w.ragdoll_contacts(42, None).refs, [car + 1]);
+    assert!(w.set_vehicle_pass_through(car, []));
+    w.step();
+    assert!(w.ragdoll_contacts(42, None).refs.contains(&car));
+}
+
 /// A placed object's jointed bodies (a swinging trap, `add_object_ragdoll`): its
 /// keyframed anchor stays fixed in the air while its dynamic arm, held out level, swings
 /// down on the joint.
@@ -838,6 +978,34 @@ fn an_object_ragdoll_swings_from_its_fixed_anchor() {
         assert!((n[1].translation[2] - 300.0).abs() < 1e-3, "the anchor stays: {:?}", n[1].translation);
     }
     assert!(lowest < 260.0, "the arm swung down: lowest end at z {lowest}");
+}
+
+/// #10116: a chain whose top link starts inside the fixed body its own reference keeps (a
+/// hollow mesh, as the game's are) falls free of it, and still lands on the ground; inside
+/// another reference's body it is held as before.
+#[test]
+fn an_object_ragdoll_falls_out_of_its_own_fixed_body() {
+    const CHAIN: u32 = 0x0010_0AAA;
+    let run = |around: u32| {
+        let mut w = ground();
+        let mut mount = body("mount", box_shell(8.0), 0.0, [0.0; 3]).object;
+        mount.motion = Motion::Static;
+        w.add_ref(&RefPose { form_id: around, position: [0.0, 0.0, 300.0], rotation: Iso::IDENTITY.rotation, scale: 1.0 }, &[mount]);
+        let mut link = body("link", Shape::Sphere { radius: 5.0 }, 5.0, [0.0, 0.0, 300.0]);
+        let mut weight = body("weight", Shape::Sphere { radius: 10.0 }, 100.0, [0.0, 0.0, 270.0]);
+        (link.object.motion, weight.object.motion) = (Motion::Dynamic, Motion::Dynamic);
+        let rag = Arc::new(Ragdoll { bodies: vec![link, weight], joints: vec![joint(0, 1, [0.0, 0.0, -30.0], [0.0; 3], JointKind::Ball)], problems: vec![] });
+        let rest: Vec<Iso> = rag.bodies.iter().map(|b| b.rest()).collect();
+        w.add_object_ragdoll(&start(CHAIN, &rag, &rest));
+        for _ in 0..90 {
+            w.step();
+        }
+        nodes(&w, CHAIN)[1].translation[2]
+    };
+    let own = run(CHAIN);
+    assert!((0.0..60.0).contains(&own), "the weight lies on the ground: z {own}");
+    let other = run(0x0010_0BBB);
+    assert!(other > 200.0, "held up by another reference's body: z {other}");
 }
 
 /// A placed object's joint that starts outside its limits (the swinging log's rear chain
@@ -1388,28 +1556,42 @@ fn a_living_rig_reports_its_mass_centre_and_what_it_stands_on() {
     assert!(w.ragdoll_mass_center(99).is_none() && w.ragdoll_touches(99).is_empty());
 }
 
-/// How long after it starts a ragdoll's bones all stay under 12 units/s and 0.6 rad/s,
-/// measured as the engine does (net motion over 0.25 s windows, calm for 1.5 s: ragdoll.md
-/// §4 "Rest"); `None` when not within `seconds`.
+/// What [`calm_by`] judges a corpse by.
+#[derive(Clone, Copy, PartialEq)]
+enum Rule {
+    /// The flat limits before #9261: every bone under 12 units/s and 0.6 rad/s.
+    Flat,
+    /// The game's calm rule, its limbs left where furniture holds them (before #8921).
+    Limbs,
+    /// All of it, as the game does each window.
+    Game,
+}
+
+/// How long after it starts a ragdoll is calm by the game's rule (ragdoll.md §4 "Rest");
+/// `None` when not within `seconds`.
 fn calm_after(w: &mut PhysWorld, id: u32, hz: f32, seconds: f32) -> Option<f32> {
-    let window = (0.25 * hz).round() as usize;
-    let mut prev = nodes(w, id);
-    let mut calm = 0.0;
+    calm_by(Rule::Game, w, id, hz, seconds)
+}
+
+fn calm_by(rule: Rule, w: &mut PhysWorld, id: u32, hz: f32, seconds: f32) -> Option<f32> {
+    let window = (CALM_WINDOW * hz).round() as usize;
+    let some = |w: &PhysWorld| nodes(w, id).into_iter().map(Some).collect::<Vec<_>>();
+    let (mut prev, mut past, mut calm) = (some(w), Past::default(), 0.0);
     for i in 1..=(seconds * hz) as usize {
         w.step();
         if i % window != 0 {
             continue;
         }
-        let now = nodes(w, id);
-        let moving = prev.iter().zip(&now).any(|(a, b)| {
-            let d = (0..3).map(|k| (a.translation[k] - b.translation[k]).powi(2)).sum::<f32>().sqrt();
-            let trace: f32 = a.rotation.iter().zip(&b.rotation).map(|(x, y)| x * y).sum();
-            let turn = ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
-            d / 0.25 >= 12.0 || turn / 0.25 >= 0.6
-        });
+        let now = some(w);
+        let moved = net_motion(&prev, &now, CALM_WINDOW);
+        let reach = if rule == Rule::Flat { Vec::new() } else { w.ragdoll_reach(id) };
+        let nowhere = rule != Rule::Flat && past.going_nowhere(&now, CALM_WINDOW, &reach);
+        if rule == Rule::Game {
+            w.free_parted_limbs(id);
+        }
+        calm = calm_for(calm, CALM_WINDOW, all_calm(&moved, &reach), nowhere);
         prev = now;
-        calm = if moving { 0.0 } else { calm + 0.25 };
-        if calm >= 1.5 {
+        if calm >= CALM_TIME {
             return Some(i as f32 / hz);
         }
     }
@@ -1441,4 +1623,944 @@ fn a_dropped_person_comes_to_rest_by_itself() {
     let by = |t: f32| times.iter().filter(|&&x| x <= t).count();
     eprintln!("calm by 3 s: {} of 16, by 4 s: {}; {times:?}", by(3.0), by(4.0));
     assert!(by(3.0) >= 10, "calm by 3 s: {} of 16 ({times:?})", by(3.0));
+}
+
+fn rot_angle(a: &Iso, b: &Iso) -> f32 {
+    let trace: f32 = a.rotation.iter().zip(&b.rotation).map(|(x, y)| x * y).sum();
+    ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos()
+}
+
+/// Displacement of body a's pivot from body b's pivot, split into the signed component along
+/// body b's world sliding axis and the perpendicular lateral drift (game units).
+fn prismatic_offset(a: &Iso, b: &Iso, j: &RagdollJoint, scale: f32, sliding_b: [f32; 3]) -> (f32, f32) {
+    let pa = a.apply(j.pivot_a.map(|v| v * scale));
+    let pb = b.apply(j.pivot_b.map(|v| v * scale));
+    let axis = b.rotate(sliding_b);
+    let d = [pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2]];
+    let along = d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2];
+    let lat = [d[0] - along * axis[0], d[1] - along * axis[1], d[2] - along * axis[2]];
+    let lateral = (lat[0] * lat[0] + lat[1] * lat[1] + lat[2] * lat[2]).sqrt();
+    (along, lateral)
+}
+
+#[test]
+fn prismatic_zero_limits_locks_rotation_and_translation() {
+    use rapier3d::prelude::JointAxesMask;
+
+    // 90 degrees about +Z: local +X -> world +Y, local -Y -> world +X, local +Z -> world +Z.
+    let rot_z_90 = [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let cases = [
+        (
+            "aligned",
+            ID,
+            Shape::Capsule { a: [0.0, 4.0, 0.0], b: [0.0, 26.0, 0.0], radius: 3.0 },
+            JointKind::Prismatic { sliding_a: Z, rotation_a: X, sliding_b: Z, rotation_b: X, min_distance: 0.0, max_distance: 0.0 },
+        ),
+        (
+            "rotated_90",
+            rot_z_90,
+            Shape::Capsule { a: [4.0, 0.0, 0.0], b: [26.0, 0.0, 0.0], radius: 3.0 },
+            JointKind::Prismatic { sliding_a: Z, rotation_a: [0.0, -1.0, 0.0], sliding_b: Z, rotation_b: X, min_distance: 0.0, max_distance: 0.0 },
+        ),
+    ];
+
+    for (label, rot_a, shape_a, kind) in cases {
+        let j = joint(0, 1, [0.0; 3], [0.0, 25.0, 15.0], kind);
+        let built = fnv_phys::ragdoll::joint(&j, 1.0 / 70.0, true);
+        assert_eq!(built.locked_axes, JointAxesMask::LOCKED_FIXED_AXES, "{label}: zero limits must lock all 6 axes");
+
+        let mut w = ground();
+        let mut head = body("upper", shape_a, 2.0, [0.0, 25.0, 39.0]);
+        head.object.node_transform.rotation = rot_a;
+        let base = body("base", Shape::Box { half_extents: [20.0, 20.0, 20.0] }, 2000.0, [0.0, 0.0, 24.0]);
+        let rag = Arc::new(Ragdoll { bodies: vec![head, base], joints: vec![j], problems: vec![] });
+        let rest: Vec<Iso> = rag.bodies.iter().map(|b| b.rest()).collect();
+        let rel0 = rest[1].inverse().compose(&rest[0]);
+        let r = w.add_ragdoll(&start(11, &rag, &rest));
+        assert_eq!((r.bodies, r.joints, r.errors.len()), (2, 1, 0), "{label}");
+        for _ in 0..120 {
+            w.step();
+        }
+        let n = nodes(&w, 11);
+        let gap = rag.joints[0].pivot_gap(&n[0], &n[1]);
+        let rel = n[1].inverse().compose(&n[0]);
+        let turn = rot_angle(&rel, &rel0);
+        assert!(gap < 0.5, "{label}: pivot gap drifted to {gap}");
+        assert!(turn < 0.05, "{label}: relative orientation rotated by {turn} rad");
+    }
+}
+
+#[test]
+fn prismatic_slides_along_axis_within_limits_without_rotating() {
+    use rapier3d::prelude::JointAxesMask;
+
+    let run = |sliding: [f32; 3], min_distance: f32, max_distance: f32, scale: f32| {
+        let kind = JointKind::Prismatic { sliding_a: sliding, rotation_a: X, sliding_b: sliding, rotation_b: X, min_distance, max_distance };
+        let j = joint(0, 1, [0.0; 3], [0.0, 25.0, 15.0], kind);
+        let built = fnv_phys::ragdoll::joint(&j, scale / 70.0, true);
+        assert_eq!(built.locked_axes, JointAxesMask::LOCKED_PRISMATIC_AXES);
+
+        let mut w = ground();
+        // Off-centre capsule puts torque on the joint so any unlocked rotation shows up immediately.
+        let slider = body("slider", Shape::Capsule { a: [0.0, 4.0, 0.0], b: [0.0, 20.0, 0.0], radius: 3.0 }, 2.0, [0.0, 25.0, 39.0]);
+        let base = body("base", Shape::Box { half_extents: [20.0, 20.0, 20.0] }, 2000.0, [0.0, 0.0, 24.0]);
+        let rag = Arc::new(Ragdoll { bodies: vec![slider, base], joints: vec![j], problems: vec![] });
+        let base_pos = [0.0, 0.0, 20.0 * scale + 4.0];
+        let pivot_world = [base_pos[0], base_pos[1] + 25.0 * scale, base_pos[2] + 15.0 * scale];
+        let start_nodes = [at(pivot_world), at(base_pos)];
+        let rel0 = start_nodes[1].inverse().compose(&start_nodes[0]);
+        let r = w.add_ragdoll(&RagdollStart { scale, ..start(12, &rag, &start_nodes) });
+        assert_eq!((r.bodies, r.joints, r.errors.len()), (2, 1, 0));
+        for _ in 0..120 {
+            w.step();
+        }
+        let n = nodes(&w, 12);
+        let (along, lateral) = prismatic_offset(&n[0], &n[1], &rag.joints[0], scale, sliding);
+        let turn = rot_angle(&n[1].inverse().compose(&n[0]), &rel0);
+        (along, lateral, turn)
+    };
+
+    // Gravity along -Z slides in the negative direction along +Z to min_distance.
+    let (along_neg, lat_neg, turn_neg) = run(Z, -14.0, 0.0, 1.0);
+    assert!((along_neg - (-14.0)).abs() < 0.8, "negative travel: {along_neg}");
+    assert!(lat_neg < 0.5 && turn_neg < 0.05, "lateral {lat_neg}, turn {turn_neg}");
+
+    // Flipping the sliding axis to -Z makes gravity slide in the positive direction to max_distance.
+    let (along_pos, lat_pos, turn_pos) = run([0.0, 0.0, -1.0], 0.0, 14.0, 1.0);
+    assert!((along_pos - 14.0).abs() < 0.8, "positive travel: {along_pos}");
+    assert!(lat_pos < 0.5 && turn_pos < 0.05, "lateral {lat_pos}, turn {turn_pos}");
+
+    // Actor scale 2.0 doubles the travel distance along the sliding axis.
+    let (along_2x, lat_2x, turn_2x) = run(Z, -14.0, 0.0, 2.0);
+    assert!((along_2x - (-28.0)).abs() < 1.2, "scaled travel: {along_2x}");
+    assert!(lat_2x < 1.0 && turn_2x < 0.05, "scaled lateral {lat_2x}, turn {turn_2x}");
+}
+
+#[test]
+fn prismatic_edge_cases_equal_nonzero_inverted_degenerate_nonfinite() {
+    use rapier3d::prelude::JointAxesMask;
+
+    let step_locked = |min_distance: f32, max_distance: f32, expected_mid: f32| {
+        let kind = JointKind::Prismatic { sliding_a: Z, rotation_a: X, sliding_b: Z, rotation_b: X, min_distance, max_distance };
+        let j = joint(0, 1, [0.0; 3], [0.0, 25.0, 15.0], kind);
+        assert_eq!(fnv_phys::ragdoll::joint(&j, 1.0 / 70.0, true).locked_axes, JointAxesMask::LOCKED_FIXED_AXES);
+
+        let mut w = ground();
+        let slider = body("slider", Shape::Capsule { a: [0.0, 4.0, 0.0], b: [0.0, 20.0, 0.0], radius: 3.0 }, 2.0, [0.0, 25.0, 39.0 + expected_mid]);
+        let base = body("base", Shape::Box { half_extents: [20.0, 20.0, 20.0] }, 2000.0, [0.0, 0.0, 24.0]);
+        let rag = Arc::new(Ragdoll { bodies: vec![slider, base], joints: vec![j], problems: vec![] });
+        let rest: Vec<Iso> = rag.bodies.iter().map(|b| b.rest()).collect();
+        let rel0 = rest[1].inverse().compose(&rest[0]);
+        let r = w.add_ragdoll(&start(13, &rag, &rest));
+        assert_eq!((r.bodies, r.joints, r.errors.len()), (2, 1, 0));
+        for _ in 0..120 {
+            w.step();
+        }
+        let n = nodes(&w, 13);
+        assert!(n.iter().all(|p| p.translation.iter().all(|v| v.is_finite())));
+        let (along, lateral) = prismatic_offset(&n[0], &n[1], &rag.joints[0], 1.0, Z);
+        let turn = rot_angle(&n[1].inverse().compose(&n[0]), &rel0);
+        assert!((along - expected_mid).abs() < 0.6, "locked offset {along} vs expected {expected_mid}");
+        assert!(lateral < 0.5 && turn < 0.05, "lateral {lateral}, turn {turn}");
+    };
+
+    // Equal non-zero limits lock rigidly at that offset.
+    step_locked(10.5, 10.5, 10.5);
+    // Inverted limits lock stably at the midpoint without blowing up.
+    step_locked(12.0, 4.0, 8.0);
+
+    // Degenerate axes fall back to a ball joint.
+    let zero_sliding = joint(
+        0,
+        1,
+        [0.0; 3],
+        [0.0; 3],
+        JointKind::Prismatic { sliding_a: [0.0; 3], rotation_a: X, sliding_b: Z, rotation_b: X, min_distance: 0.0, max_distance: 5.0 },
+    );
+    let collinear_rot = joint(
+        0,
+        1,
+        [0.0; 3],
+        [0.0; 3],
+        JointKind::Prismatic { sliding_a: Z, rotation_a: X, sliding_b: Z, rotation_b: [0.0, 0.0, -3.0], min_distance: 0.0, max_distance: 5.0 },
+    );
+    assert_eq!(fnv_phys::ragdoll::joint(&zero_sliding, 1.0 / 70.0, true).locked_axes, JointAxesMask::LOCKED_SPHERICAL_AXES);
+    assert_eq!(fnv_phys::ragdoll::joint(&collinear_rot, 1.0 / 70.0, true).locked_axes, JointAxesMask::LOCKED_SPHERICAL_AXES);
+
+    // Non-finite limits are rejected by joint_is_finite and skipped with ConvertError::BadDimension.
+    let nan_min = joint(
+        0,
+        1,
+        [0.0; 3],
+        [0.0, 25.0, 15.0],
+        JointKind::Prismatic { sliding_a: Z, rotation_a: X, sliding_b: Z, rotation_b: X, min_distance: f32::NAN, max_distance: 5.0 },
+    );
+    let inf_max = joint(
+        0,
+        1,
+        [0.0; 3],
+        [0.0, 25.0, 15.0],
+        JointKind::Prismatic { sliding_a: Z, rotation_a: X, sliding_b: Z, rotation_b: X, min_distance: 0.0, max_distance: f32::INFINITY },
+    );
+    assert!(!fnv_phys::ragdoll::joint_is_finite(&nan_min, 1.0 / 70.0));
+    assert!(!fnv_phys::ragdoll::joint_is_finite(&inf_max, 1.0 / 70.0));
+    assert_eq!(fnv_phys::ragdoll::joint(&nan_min, 1.0 / 70.0, true).locked_axes, JointAxesMask::LOCKED_FIXED_AXES);
+
+    let mut w = ground();
+    let rag = Arc::new(Ragdoll {
+        bodies: vec![
+            body("a", Shape::Sphere { radius: 4.0 }, 2.0, [0.0, 25.0, 39.0]),
+            body("b", Shape::Box { half_extents: [20.0, 20.0, 20.0] }, 2000.0, [0.0, 0.0, 24.0]),
+        ],
+        joints: vec![nan_min, inf_max],
+        problems: vec![],
+    });
+    let rest: Vec<Iso> = rag.bodies.iter().map(|b| b.rest()).collect();
+    let r = w.add_ragdoll(&start(14, &rag, &rest));
+    assert_eq!((r.bodies, r.joints), (2, 0));
+    assert_eq!(r.errors, vec![ConvertError::BadDimension, ConvertError::BadDimension]);
+    for _ in 0..60 {
+        w.step();
+    }
+    assert!(nodes(&w, 14).iter().all(|n| n.translation.iter().all(|v| v.is_finite())));
+}
+
+/// A prismatic joint's sliding axis is damped, never held by the stored friction, on an
+/// actor's ragdoll and a placed object's alike (ragdoll.md, Prismatic).
+#[test]
+fn prismatic_sliding_axis_is_damped_not_held() {
+    use rapier3d::prelude::JointAxis;
+    let kind = JointKind::Prismatic { sliding_a: Z, rotation_a: X, sliding_b: Z, rotation_b: X, min_distance: -1.0, max_distance: 1.0 };
+    let lin_x = JointAxis::LinX as usize;
+    let j = joint(0, 1, [0.0; 3], [0.0; 3], kind);
+    assert_eq!(j.max_friction, 100.0);
+    for friction in [true, false] {
+        let built = fnv_phys::ragdoll::joint(&j, 2.0 / 70.0, friction);
+        assert_eq!(built.motors[lin_x].damping, fnv_phys::ragdoll::JOINT_DAMPING, "friction {friction}");
+        assert_eq!(built.motors[lin_x].max_force, f32::MAX, "friction {friction}");
+    }
+}
+
+/// A small insect's corpse (made-up sizes and masses): a trunk, a head, two pairs of thin
+/// legs, and light arms and antennae of two short bones each, its joints with stored
+/// friction; no longer than a hand on any side.
+fn insect() -> Arc<Ragdoll> {
+    let cap = |a: [f32; 3], b: [f32; 3], radius: f32| Shape::Capsule { a, b, radius };
+    let rag = |twist: [f32; 3], plane: [f32; 3], cone: f32| JointKind::Ragdoll { twist_a: twist, plane_a: plane, twist_b: twist, plane_b: plane, cone_max: cone, plane_min: -cone, plane_max: cone, twist_min: -0.3, twist_max: 0.3 };
+    let hinge = |axis: [f32; 3], perp: [f32; 3]| JointKind::Hinge { axis_a: axis, perp_a: perp, axis_b: axis, perp_b: perp, limits: Some([-1.0, 1.0]) };
+    let mut bodies = vec![
+        body("trunk", cap([0.0, -7.0, 0.0], [0.0, 7.0, 0.0], 3.0), 4.0, [0.0, 0.0, 12.0]),
+        body("head", Shape::Sphere { radius: 2.5 }, 0.5, [0.0, 13.0, 14.0]),
+    ];
+    let mut joints = vec![joint(1, 0, [0.0, -3.0, 0.0], [0.0, 10.0, 2.0], rag(Y, Z, 0.5))];
+    for side in [-1.0f32, 1.0] {
+        for y in [-5.0f32, 2.0] {
+            let i = bodies.len();
+            bodies.push(body("thigh", cap([0.0; 3], [side * 6.0, 0.0, 0.0], 0.8), 0.2, [side * 4.0, y, 12.0]));
+            bodies.push(body("shin", cap([0.0; 3], [side * 1.0, 0.0, -9.0], 0.6), 0.1, [side * 11.0, y, 12.0]));
+            joints.push(joint(i, 0, [0.0; 3], [side * 4.0, y, 0.0], rag([side, 0.0, 0.0], Z, 0.7)));
+            joints.push(joint(i + 1, i, [0.0; 3], [side * 7.0, 0.0, 0.0], hinge(Y, Z)));
+        }
+        let arm = bodies.len();
+        bodies.push(body("arm", cap([0.0; 3], [side, 5.0, 0.0], 0.7), 0.15, [side * 3.0, 8.0, 13.0]));
+        bodies.push(body("claw", cap([0.0; 3], [0.0, 6.0, -1.0], 0.6), 0.1, [side * 4.0, 14.0, 13.0]));
+        joints.push(joint(arm, 0, [0.0; 3], [side * 3.0, 8.0, 1.0], rag(Y, Z, 0.9)));
+        joints.push(joint(arm + 1, arm, [0.0; 3], [side, 6.0, 0.0], hinge(X, Z)));
+        let feeler = bodies.len();
+        bodies.push(body("antenna 1", cap([0.0; 3], [side * 0.5, 4.0, 1.0], 0.4), 0.05, [side, 15.0, 16.0]));
+        bodies.push(body("antenna 2", cap([0.0; 3], [side * 0.5, 4.0, 0.0], 0.4), 0.05, [side * 1.6, 20.0, 17.0]));
+        joints.push(joint(feeler, 1, [0.0; 3], [side, 2.0, 2.0], rag(Y, Z, 0.8)));
+        joints.push(joint(feeler + 1, feeler, [0.0; 3], [side * 0.6, 5.0, 1.0], rag(Y, Z, 0.8)));
+    }
+    Arc::new(Ragdoll { bodies, joints, problems: vec![] })
+}
+
+fn placed(rag: &Ragdoll, heading: f32, tilt: f32, to: [f32; 3]) -> Vec<Iso> {
+    let ((sh, ch), (st, ct)) = (heading.sin_cos(), tilt.sin_cos());
+    let place = Iso { translation: to, rotation: [ch, -sh * ct, sh * st, sh, ch * ct, -ch * st, 0.0, st, ct] };
+    rag.bodies.iter().map(|b| place.compose(&b.rest())).collect()
+}
+
+
+/// #9261: a small insect's corpse comes to rest by itself within its 8 s, all but the odd
+/// one before the settle at their end would take over (6 s). By the flat limit on the spin its antennae, claws and
+/// shins, no longer than a finger, broke the calm spell again and again, and some of the
+/// corpses were never calm.
+#[test]
+fn a_small_insects_corpse_comes_to_rest_whatever_its_antennae_do() {
+    let mut never = 0;
+    let mut times = Vec::new();
+    for friction in [100.0f32, 5.0, 0.0] {
+        let mut rag = (*insect()).clone();
+        rag.joints.iter_mut().for_each(|j| j.max_friction = friction);
+        let rag = Arc::new(rag);
+        for scale in [1.0f32, 0.6] {
+            for k in 0..16 {
+                let drop = |rule: Rule| {
+                    let mut w = ground();
+                    let mut poses = placed(&rag, k as f32 * 0.83, 0.2 * k as f32, [100.0, 100.0, 34.0 + (k % 5) as f32 * 6.0]);
+                    poses.iter_mut().for_each(|p| p.translation = p.translation.map(|v| v * scale));
+                    w.add_ragdoll(&RagdollStart { scale, velocity: [40.0, 0.0, 0.0], ..start(0x10, &rag, &poses) });
+                    calm_by(rule, &mut w, 0x10, 60.0, 8.0)
+                };
+                never += usize::from(drop(Rule::Flat).is_none());
+                times.push(drop(Rule::Game).unwrap_or(f32::INFINITY));
+            }
+        }
+    }
+    times.sort_by(f32::total_cmp);
+    println!("{never} of {} never calm by the flat limits; calm after {times:?}", times.len());
+    assert!(never > 0, "the flat limits leave some moving, or the corpse shows nothing");
+    assert!(times[times.len() - 2] < 6.0 && times[times.len() - 1] <= 8.0, "{times:?}");
+}
+
+/// [`PhysWorld::ragdoll_reach`]: from the bone to its shape's farthest point, whatever its
+/// pose, at the ragdoll's scale.
+#[test]
+fn a_bones_reach_is_to_the_far_end_of_its_shape() {
+    let rag = insect();
+    for (scale, turn) in [(1.0f32, 0.0f32), (0.5, 1.2)] {
+        let mut w = ground();
+        let poses = placed(&rag, turn, turn, [100.0, 100.0, 60.0]);
+        w.add_ragdoll(&RagdollStart { scale, ..start(0x10, &rag, &poses) });
+        let reach = w.ragdoll_reach(0x10);
+        // The trunk (7 and its round end of 3, either way), the head (a ball of 2.5 round
+        // its bone), a thigh (from its bone out 6, and 0.8).
+        for (i, far) in [(0, 10.0), (1, 2.5), (2, 6.8)] {
+            assert!((reach[i] - far * scale).abs() < 0.01, "body {i} at {scale}: {reach:?}");
+        }
+    }
+    assert!(ground().ragdoll_reach(0x10).is_empty());
+}
+
+/// A fixed box of a piece of furniture, `half` round `at`.
+fn slab(w: &mut PhysWorld, id: u32, at: [f32; 3], half: [f32; 3]) {
+    let o = CollisionObject {
+        node: None, node_block: 0, node_transform: Iso::IDENTITY, body_transform: Iso::IDENTITY,
+        motion: Motion::Static, layer: layers::STATIC, mass: 0.0, friction: 0.5, restitution: 0.1,
+        shape: Shape::Box { half_extents: half }.into(), shell: 0.0, material: None, wind: false,
+    };
+    w.add_ref(&RefPose { form_id: id, position: at, rotation: ID, scale: 1.0 }, &[o]);
+}
+
+/// A shelf against a wall at y 100: a back, four boards 12 deep, two sides.
+fn shelf(w: &mut PhysWorld, z0: f32) {
+    slab(w, 0x500, [100.0, 104.0, z0 + 64.0], [40.0, 1.0, 64.0]);
+    for (i, z) in [4.0f32, 40.0, 76.0, 112.0].into_iter().enumerate() {
+        slab(w, 0x501 + i as u32, [100.0, 92.0, z0 + z], [40.0, 12.0, 1.0]);
+    }
+    slab(w, 0x510, [59.0, 92.0, z0 + 64.0], [1.0, 12.0, 64.0]);
+    slab(w, 0x511, [141.0, 92.0, z0 + 64.0], [1.0, 12.0, 64.0]);
+}
+
+/// The lowest point of a person's bodies.
+fn lowest(w: &PhysWorld, rag: &Ragdoll) -> f32 {
+    let low = |n: &Iso, of: &RagdollBody| match &*of.object.shape {
+        Shape::Capsule { a, b, radius } => n.apply(*a)[2].min(n.apply(*b)[2]) - radius,
+        Shape::Sphere { radius } => n.translation[2] - radius,
+        s => panic!("{s:?}"),
+    };
+    nodes(w, 0x10).iter().zip(&rag.bodies).map(|(n, b)| low(n, b)).fold(f32::MAX, f32::min)
+}
+
+/// A room's floor that is a placed reference, not terrain, its top at `z`.
+const FLOOR: u32 = 0x600;
+fn floor(w: &mut PhysWorld, z: f32) {
+    slab(w, FLOOR, [100.0, 100.0, z - 1.0], [2000.0, 2000.0, 1.0]);
+}
+
+/// A person killed standing against or partly in a shelf that stands on a reference's
+/// floor, 200 ways: by [`Rule`], how many were calm within 8 s, how many lie with a part
+/// more than 1.5 units under the floor, and how many had a body freed of the floor.
+fn killed_at_a_shelf(rule: Rule) -> (usize, usize, usize) {
+    let rag = person();
+    let (mut calm, mut under, mut freed) = (0, 0, 0);
+    for (y, push) in [(50.0f32, 60.0f32), (60.0, 60.0), (66.0, 60.0), (72.0, 60.0), (80.0, 0.0)] {
+        for k in 0..40 {
+            let mut w = ground();
+            floor(&mut w, 200.0);
+            shelf(&mut w, 200.0);
+            let poses = placed(&rag, k as f32 * 1.4, 0.12 * (k % 5) as f32, [75.0 + 1.4 * k as f32, y, 202.0]);
+            w.add_ragdoll(&RagdollStart { velocity: [0.0, push, 0.0], ..start(0x10, &rag, &poses) });
+            calm += usize::from(calm_by(rule, &mut w, 0x10, 60.0, 8.0).is_some());
+            under += usize::from(lowest(&w, &rag) < 200.0 - 1.5);
+            freed += usize::from(w.ragdoll_passes(0x10).iter().any(|p| p.1 == FLOOR));
+        }
+    }
+    (calm, under, freed)
+}
+
+/// #8921: a corpse against a shelf comes to rest. Its arms and head start across the thin
+/// boards from the trunk; held apart by the board and drawn together by the joint they
+/// shook, up to a tenth of a radian and more a frame, for as long as the corpse moved. The
+/// floor, a reference as the shelf is, stays solid to it: no more corpses end under it
+/// than with no limb freed (the fall itself drives the odd one through its thin box).
+#[test]
+fn a_corpse_against_a_shelf_comes_to_rest() {
+    let (before, now) = (killed_at_a_shelf(Rule::Limbs), killed_at_a_shelf(Rule::Game));
+    println!("of 200 (calm within 8 s, under the floor, freed of it): {before:?} with the limbs held, {now:?} with them freed");
+    assert!(before.0 < 185, "some shake on while a board holds their limbs off: {before:?}");
+    assert!(now.0 >= 192, "{now:?}");
+    assert!(now.1 <= before.1 && now.2 == 0, "{before:?} {now:?}");
+}
+
+/// A person lying on a reference's floor with an arm on the other side of a wall, on the
+/// floor too: the arm comes back through the wall and stays on the floor. Freed of all
+/// that touched either body, the arm and the chest sank into the floor by up to 10 units.
+#[test]
+fn an_arm_behind_a_wall_is_freed_of_the_wall_and_not_the_floor() {
+    let rag = person();
+    for half in [4.0f32, 5.0, 6.0, 7.0] {
+        for back in [1.0f32, -1.0] {
+            let mut w = ground();
+            floor(&mut w, 200.0);
+            slab(&mut w, 0x601, [100.0 - 9.5 - half, 100.0, 240.0], [half, 200.0, 40.0]);
+            let mut poses = placed(&rag, 0.0, std::f32::consts::FRAC_PI_2, [100.0, 200.0, 209.0]);
+            // The left arm along the wall's other side, toward the head or the feet.
+            let rotation = [0.0, back, 0.0, -back, 0.0, 0.0, 0.0, 0.0, 1.0];
+            poses[8] = Iso { translation: [100.0 - 9.5 - 2.0 * half - 4.0, poses[8].translation[1], 204.0], rotation };
+            poses[9] = Iso { translation: poses[8].apply([-26.0, 0.0, 0.0]), rotation };
+            w.add_ragdoll(&start(0x10, &rag, &poses));
+            let calm = calm_after(&mut w, 0x10, 60.0, 8.0);
+            let (low, passes) = (lowest(&w, &rag) - 200.0, w.ragdoll_passes(0x10).to_vec());
+            assert!(calm.is_some() && low > -0.5, "wall {half}, {back}: calm {calm:?}, {low} over the floor, {passes:?}");
+            assert!(!passes.is_empty() && passes.iter().all(|&(i, r)| i != 0 && r == 0x601), "wall {half}, {back}: {passes:?}");
+        }
+    }
+}
+
+/// A person dropped on a reference's floor has nothing to free, and lies on it.
+#[test]
+fn a_corpse_on_a_floor_is_freed_of_nothing() {
+    let rag = person();
+    let mut w = ground();
+    floor(&mut w, 60.0);
+    w.add_ragdoll(&start(0x10, &rag, &placed(&rag, 0.3, 0.2, [100.0, 100.0, 70.0])));
+    for i in 1..=480 {
+        w.step();
+        if i % 15 == 0 {
+            assert_eq!(w.free_parted_limbs(0x10), 0);
+        }
+    }
+    assert!(lowest(&w, &rag) > 59.0);
+}
+
+/// Where a person's ragdoll starts for the steering tests: turned by `heading`, leant back
+/// by `tilt` (a quarter turn back lies face up, one forward face down), its pelvis at `to`.
+fn person_at(rag: &Ragdoll, heading: f32, tilt: f32, to: [f32; 3]) -> Vec<Iso> {
+    let mut poses = placed(rag, heading, tilt, [0.0; 3]);
+    let off: [f32; 3] = std::array::from_fn(|i| to[i] - poses[0].translation[i]);
+    poses.iter_mut().for_each(|p| p.translation = std::array::from_fn(|i| p.translation[i] + off[i]));
+    poses
+}
+
+/// The chest of [`person`], by index.
+const CHEST: usize = 1;
+
+/// Steered to stand still at `at`, its pelvis and chest turned as in `like`.
+fn steer_to(at: [f32; 3], like: &[Iso]) -> RagdollSteer {
+    RagdollSteer { at, velocity: [0.0; 3], turn: like[0].rotation, chest: Some((CHEST, like[CHEST].rotation)) }
+}
+
+/// How far up a person's front points, as the game tells which side is up
+/// (`nvforever` `knockouts::face_up`): left arm less right, across pelvis to head.
+fn front_up(n: &[Iso]) -> f32 {
+    let d = |a: usize, b: usize| -> [f32; 3] { std::array::from_fn(|i| n[a].translation[i] - n[b].translation[i]) };
+    let (side, up) = (d(8, 10), d(3, 0));
+    side[0] * up[1] - side[1] * up[0]
+}
+
+fn level_gap(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+fn joint_gap(w: &PhysWorld, rag: &Ragdoll) -> f32 {
+    let n: Vec<Option<Iso>> = nodes(w, 0x10).into_iter().map(Some).collect();
+    fnv_phys::ragdoll::widest_joint_gap(rag, 1.0, &[], &n).unwrap().1
+}
+
+const FACE_UP: f32 = std::f32::consts::FRAC_PI_2;
+const FACE_DOWN: f32 = -std::f32::consts::FRAC_PI_2;
+
+/// A steered ragdoll gets to a place 100 units off while it falls, never faster than the cap
+/// and never pushed harder; by itself it falls straight down. With a chest and without.
+#[test]
+fn a_steered_ragdoll_reaches_its_place_within_its_caps() {
+    let rag = person();
+    let params = SteerParams::default();
+    let mass: f32 = rag.bodies.iter().map(|b| b.object.mass).sum();
+    let from = [100.0, 100.0, 120.0];
+    let to = [200.0, 100.0, 0.0];
+    let poses = person_at(&rag, 0.0, FACE_DOWN, from);
+    let run = |steer: Option<RagdollSteer>| {
+        let mut w = ground();
+        w.add_ragdoll(&start(0x10, &rag, &poses));
+        if let Some(s) = steer {
+            assert!(w.steer_ragdoll(0x10, &s, params) && w.ragdoll_steered(0x10));
+        }
+        let speed = |w: &PhysWorld| w.ragdoll_mass_center(0x10).map(|(_, v, _)| [v[0], v[1], 0.0]).unwrap();
+        let (mut fastest, mut hardest, mut before) = (0.0f32, 0.0f32, speed(&w));
+        for i in 0..180 {
+            w.step();
+            let now = speed(&w);
+            fastest = fastest.max(level_gap(now, [0.0; 3]));
+            // In the air nothing else pushes it sideways.
+            if i < 20 {
+                hardest = hardest.max(level_gap(now, before) * 60.0 * mass);
+            }
+            before = now;
+        }
+        (level_gap(nodes(&w, 0x10)[0].translation, to), fastest, hardest)
+    };
+    let (alone, ..) = run(None);
+    assert!(alone > 80.0, "by itself it stays where it falls: {alone} units off");
+    let steer = steer_to(to, &poses);
+    for steer in [steer, RagdollSteer { chest: None, ..steer }] {
+        let (off, fastest, hardest) = run(Some(steer));
+        eprintln!("chest {}: {off:.1} units off, at most {fastest:.0} units/s and {hardest:.0} kg units/s²", steer.chest.is_some());
+        assert!(off < 15.0, "{off} units off");
+        assert!(fastest > 100.0 && fastest <= params.max_speed * 1.05, "{fastest} units/s");
+        assert!(hardest <= params.max_force * 1.05, "{hardest} kg units/s²");
+    }
+}
+
+/// A wall between a steered ragdoll and its place stops it: no body gets to the far side,
+/// and its joints open no farther than those of one thrown at the wall as fast and left to
+/// itself.
+#[test]
+fn a_wall_stops_a_steered_ragdoll() {
+    let rag = person();
+    let poses = person_at(&rag, 0.0, FACE_DOWN, [100.0, 100.0, 120.0]);
+    // With `thrown` as its speed towards the wall, or steered; its fastest, the farthest its
+    // joints open, and how it lies.
+    let run = |thrown: Option<f32>| {
+        let mut w = ground();
+        // Its near face at x 200: the outstretched arm reaches to about 163.
+        slab(&mut w, 0x500, [205.0, 100.0, 150.0], [5.0, 300.0, 150.0]);
+        w.add_ragdoll(&RagdollStart { velocity: [thrown.unwrap_or(0.0), 0.0, 0.0], ..start(0x10, &rag, &poses) });
+        if thrown.is_none() {
+            assert!(w.steer_ragdoll(0x10, &steer_to([320.0, 100.0, 0.0], &poses), SteerParams::default()));
+        }
+        let (mut fastest, mut widest) = (0.0f32, 0.0f32);
+        for _ in 0..240 {
+            w.step();
+            fastest = fastest.max(w.ragdoll_mass_center(0x10).unwrap().1[0]);
+            widest = widest.max(joint_gap(&w, &rag));
+        }
+        assert!(!w.ragdoll_steered(0x10), "lying at the wall it is steered no more");
+        (fastest, widest, nodes(&w, 0x10))
+    };
+    let (fastest, widest, n) = run(None);
+    let (_, thrown, _) = run(Some(fastest));
+    let far = n.iter().map(|p| p.translation[0]).fold(f32::MIN, f32::max);
+    let found = format!("at most {fastest:.0} units/s, pelvis at x {:.1}, the farthest bone at {far:.1}, joints open by {widest:.2} at most; thrown as fast {thrown:.2}", n[0].translation[0]);
+    eprintln!("{found}");
+    assert!(n[0].translation[0] > 115.0, "it was drawn to the wall: {found}");
+    assert!(far < 200.0, "a bone beyond the wall's face: {found}");
+    assert!(widest <= thrown + 0.25, "steered, its joints open farther: {found}");
+}
+
+/// Falling face down and steered to lie face up (or the other way), a person turns over in
+/// the air and lies on the told side with its head the told way; by itself it lies as it
+/// fell. Its joints hold together no worse than in the fall alone. A skeleton without a
+/// chest is turned by its pelvis.
+#[test]
+fn a_steered_ragdoll_turns_over_as_it_falls() {
+    let rag = person();
+    let from = [100.0, 100.0, 200.0];
+    let mut failed = Vec::new();
+    for k in 0..4 {
+        let heading = 0.4 + 1.5 * k as f32;
+        let (tilt, up) = if k % 2 == 0 { (FACE_DOWN, 1.0) } else { (FACE_UP, -1.0) };
+        let poses = person_at(&rag, heading, tilt, from);
+        // The head stays where it points: turned over about the body's length.
+        let told = person_at(&rag, heading + std::f32::consts::PI, -tilt, from);
+        let run = |chest: Option<bool>| {
+            let mut w = ground();
+            w.add_ragdoll(&start(0x10, &rag, &poses));
+            let steer = steer_to(from, &told);
+            match chest {
+                Some(true) => assert!(w.steer_ragdoll(0x10, &steer, SteerParams::default())),
+                Some(false) => assert!(w.steer_ragdoll(0x10, &RagdollSteer { chest: None, ..steer }, SteerParams::default())),
+                None => {}
+            }
+            let mut widest = 0.0f32;
+            for _ in 0..240 {
+                w.step();
+                widest = widest.max(joint_gap(&w, &rag));
+            }
+            let n = nodes(&w, 0x10);
+            let head = |n: &[Iso]| -> [f32; 2] { std::array::from_fn(|i| n[3].translation[i] - n[0].translation[i]) };
+            let (is, want) = (head(&n), head(&told));
+            let along = (is[0] * want[0] + is[1] * want[1]) / (is[0].hypot(is[1]) * want[0].hypot(want[1])).max(1e-3);
+            (front_up(&n) * up, along, widest)
+        };
+        let (alone, _, alone_gap) = run(None);
+        if alone >= 0.0 {
+            failed.push(format!("fall {k}: by itself it turned over too, which shows nothing"));
+        }
+        for chest in [true, false] {
+            let (side, along, gap) = run(Some(chest));
+            eprintln!("fall {k}, chest {chest}: told side up {}, head {along:.2} along, joints open by {gap:.2} at most ({alone_gap:.2} by itself)", side > 0.0);
+            if side <= 0.0 || along < 0.7 {
+                failed.push(format!("fall {k}, chest {chest}: side {side}, head {along} along the told way"));
+            }
+            if gap > alone_gap + 1.5 {
+                failed.push(format!("fall {k}, chest {chest}: joints open by {gap}, {alone_gap} by itself"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// [design] Two copies of the same throw. A tenth of a second passes before the
+/// first pair of samples arrives. Try a yaw error and a roll onto the opposite
+/// side. The host's target comes from its own simulated fall.
+#[test]
+fn the_same_throw_from_a_different_turn_lands_on_the_same_side_and_heading() {
+    let rag = person();
+    let throw = |heading, tilt| {
+        let mut w = ground();
+        let pose = person_at(&rag, heading, tilt, [100.0, 100.0, 145.0]);
+        w.add_ragdoll(&RagdollStart { velocity: [40.0, 0.0, 150.0], ..start(0x10, &rag, &pose) });
+        w
+    };
+    let heading = |n: &[Iso]| {
+        let (p, h) = (n[0].translation, n[3].translation);
+        (h[1] - p[1]).atan2(h[0] - p[0])
+    };
+    let apart = |a: &[Iso], b: &[Iso]| (heading(a) - heading(b)).cos().clamp(-1.0, 1.0).acos();
+    for (yaw, tilt) in [(2.0, FACE_UP), (std::f32::consts::PI, FACE_DOWN)] {
+        let (mut host, mut copy) = (throw(0.0, FACE_UP), throw(yaw, tilt));
+        let mut last = nodes(&host, 0x10);
+        let mut widest = 0.0_f32;
+        for step in 0..120 {
+            if step != 0 && step % 6 == 0 {
+                let now = nodes(&host, 0x10);
+                let velocity = std::array::from_fn(|i| (now[0].translation[i] - last[0].translation[i]) * 10.0);
+                let to = RagdollSteer { velocity, ..steer_to(now[0].translation, &now) };
+                let active = copy.steer_ragdoll(0x10, &to, SteerParams::default());
+                assert!(active || step > 6);
+                last = now;
+            }
+            host.step();
+            copy.step();
+            if step < 40 {
+                // In free flight, before the blow against the floor.
+                widest = widest.max(joint_gap(&copy, &rag));
+            }
+            if tilt == FACE_UP && step == 26 {
+                // After 0.35 s of steering the pelvis-to-head line should
+                // already be more than halfway round before impact.
+                let gap = apart(&nodes(&host, 0x10), &nodes(&copy, 0x10));
+                assert!(gap < yaw * 0.5, "heading still {gap} rad off in flight");
+            }
+        }
+        for w in [&mut host, &mut copy] {
+            assert!(calm_after(w, 0x10, 60.0, 6.0).is_some());
+        }
+        let (a, b) = (nodes(&host, 0x10), nodes(&copy, 0x10));
+        assert!(front_up(&a) * front_up(&b) > 0.0, "opposite sides from {yaw}, {tilt}");
+        assert!(apart(&a, &b) < 15_f32.to_radians(), "headings {} and {}", heading(&a), heading(&b));
+        assert!(widest < 1.5, "joint opened {widest} units");
+        assert!(lowest(&copy, &rag) > -1.0, "through the floor");
+    }
+}
+
+/// [design] Start the large turn in clear air and hit a wall before it can finish.
+/// Even the outstretched arms must stay on this side.
+#[test]
+fn a_wall_interrupts_a_large_turn_in_flight() {
+    let rag = person();
+    let mut w = ground();
+    slab(&mut w, 0x500, [205.0, 100.0, 150.0], [5.0, 300.0, 150.0]);
+    let poses = person_at(&rag, 0.0, FACE_DOWN, [100.0, 100.0, 120.0]);
+    let told = person_at(&rag, 2.0, FACE_DOWN, [320.0, 100.0, 120.0]);
+    w.add_ragdoll(&start(0x10, &rag, &poses));
+    assert!(w.steer_ragdoll(0x10, &steer_to(told[0].translation, &told), SteerParams::default()));
+    let mut touched = false;
+    for _ in 0..180 {
+        w.step();
+        touched |= w.ragdoll_touches(0x10).iter().any(|t| t.other == Some(0x500));
+        assert!(nodes(&w, 0x10).iter().all(|b| b.translation[0] < 210.0), "through the far face");
+    }
+    assert!(touched && !w.ragdoll_steered(0x10));
+    assert!(nodes(&w, 0x10).iter().all(|b| b.translation[0] < 200.0), "left in the wall");
+}
+
+/// The case steering is for: two games run the same knockdown a little apart. The second
+/// one's ragdoll, steered to where the first one's was at the same moment, told ten times
+/// a second, comes to lie nearer to it and as often on its side as without, and is calm
+/// about as soon as it is by itself.
+#[test]
+fn a_steered_fall_ends_like_the_one_it_follows_and_rests_as_soon() {
+    let rag = person();
+    let mut alone = (0.0f32, 0, Vec::new());
+    let mut steered = (0.0f32, 0, Vec::new());
+    const FALLS: usize = 12;
+    for k in 0..FALLS {
+        let heading = 0.5 * k as f32;
+        let (s, c) = (heading * 1.7).sin_cos();
+        let fall = |w: &mut PhysWorld, off: f32| {
+            let poses = placed(&rag, heading + off, 0.1 + off, [100.0, 100.0, 4.0]);
+            w.add_ragdoll(&RagdollStart { velocity: [200.0 * c - 150.0 * off, 200.0 * s + 150.0 * off, 100.0], ..start(0x10, &rag, &poses) });
+        };
+        // The first game's fall, a place every tenth of a second.
+        let mut host = ground();
+        fall(&mut host, 0.0);
+        let mut told = vec![nodes(&host, 0x10)];
+        for _ in 0..40 {
+            for _ in 0..6 {
+                host.step();
+            }
+            told.push(nodes(&host, 0x10));
+        }
+        let end = told.last().unwrap();
+        for steer in [false, true] {
+            let mut w = ground();
+            fall(&mut w, 0.2);
+            let mut calm = None;
+            let (mut last, mut quiet, mut past) = (nodes(&w, 0x10).into_iter().map(Some).collect::<Vec<_>>(), 0.0, Past::default());
+            for i in 0..480 {
+                if let (true, Some(b)) = (steer, told.get(i / 6 + 1)) {
+                    // Between the two places round this moment.
+                    let (a, u) = (&told[i / 6], (i % 6) as f32 / 6.0);
+                    let (p, q) = (a[0].translation, b[0].translation);
+                    let near = if u < 0.5 { a } else { b };
+                    let to = RagdollSteer { velocity: std::array::from_fn(|i| (q[i] - p[i]) * 10.0), ..steer_to(std::array::from_fn(|i| p[i] + (q[i] - p[i]) * u), near) };
+                    let steering = w.steer_ragdoll(0x10, &to, SteerParams::default());
+                    assert!(steering || i > 6, "not steered from the start");
+                }
+                w.step();
+                if (i + 1) % 15 == 0 {
+                    let now: Vec<Option<Iso>> = nodes(&w, 0x10).into_iter().map(Some).collect();
+                    let reach = w.ragdoll_reach(0x10);
+                    let nowhere = past.going_nowhere(&now, CALM_WINDOW, &reach);
+                    quiet = calm_for(quiet, CALM_WINDOW, all_calm(&net_motion(&last, &now, CALM_WINDOW), &reach), nowhere);
+                    last = now;
+                    if quiet >= CALM_TIME && calm.is_none() {
+                        calm = Some((i + 1) as f32 / 60.0);
+                    }
+                }
+            }
+            assert!(!w.ragdoll_steered(0x10), "fall {k}: still steered after 8 s");
+            let n = nodes(&w, 0x10);
+            let sums = if steer { &mut steered } else { &mut alone };
+            sums.0 += level_gap(n[0].translation, end[0].translation) / FALLS as f32;
+            sums.1 += usize::from((front_up(&n) > 0.0) == (front_up(end) > 0.0));
+            sums.2.push(calm.unwrap_or(f32::INFINITY));
+        }
+    }
+    let middle = |t: &mut Vec<f32>| {
+        t.sort_by(f32::total_cmp);
+        t[t.len() / 2]
+    };
+    let (calm_alone, calm_steered) = (middle(&mut alone.2), middle(&mut steered.2));
+    let found = format!(
+        "by itself {:.1} units off on average, {} of {FALLS} on the same side, calm after {calm_alone} s; steered {:.1} units, {} of {FALLS}, {calm_steered} s; calm {:?} against {:?}",
+        alone.0, alone.1, steered.0, steered.1, alone.2, steered.2
+    );
+    eprintln!("{found}");
+    assert!(steered.0 < 0.6 * alone.0, "{found}");
+    assert!(steered.1 >= alone.1 && steered.1 * 4 >= FALLS * 3, "{found}");
+    assert!(calm_steered <= calm_alone + 0.75, "{found}");
+}
+
+#[test]
+fn letting_go_does_not_resume_steering() {
+    let rag = person();
+    let poses = person_at(&rag, 0.0, FACE_DOWN, [100.0, 100.0, 120.0]);
+    let mut w = ground();
+    w.add_ragdoll(&start(0x10, &rag, &poses));
+    let to = steer_to([200.0, 100.0, 0.0], &poses);
+    assert!(w.steer_ragdoll(0x10, &to, SteerParams::default()));
+    w.step();
+    assert!(w.ragdoll_steered(0x10));
+    let grip = nodes(&w, 0x10)[0].translation;
+    assert!(w.grab(GripOn::Ragdoll(0x10), grip, HoldParams::default()).is_some());
+    w.set_grip_target([40.0, 100.0, 80.0]);
+    for _ in 0..(5.0 / w.params.dt).ceil() as usize {
+        w.step();
+    }
+    assert!(w.release_grip(None).is_some());
+    w.step();
+    assert!(!w.ragdoll_steered(0x10));
+}
+
+#[test]
+fn steering_follows_a_snapshot_but_not_a_rebuilt_body() {
+    let rag = person();
+    let poses = person_at(&rag, 0.0, FACE_DOWN, [100.0, 100.0, 120.0]);
+    let mut w = ground();
+    w.add_ragdoll(&start(0x10, &rag, &poses));
+    assert!(w.steer_ragdoll(0x10, &steer_to([200.0, 100.0, 0.0], &poses), SteerParams::default()));
+    let invalid = SteerParams { stiffness: f32::NAN, ..SteerParams::default() };
+    assert!(!w.steer_ragdoll(0x10, &steer_to([0.0; 3], &poses), invalid));
+    let mut copy = w.snapshot();
+    assert!(w.set_ragdoll_aside(0x10));
+    w.add_ragdoll(&start(0x10, &rag, &poses));
+    assert!(!w.ragdoll_steered(0x10) && copy.ragdoll_steered(0x10));
+    copy.step();
+    assert!(copy.ragdoll_mass_center(0x10).unwrap().1[0] > 0.0);
+}
+
+/// What cannot be steered is refused, and steering that is over stays over until it is
+/// stopped and begun anew.
+#[test]
+fn steering_is_refused_without_a_fall_and_ends_by_itself() {
+    let rag = person();
+    let poses = person_at(&rag, 0.0, FACE_DOWN, [100.0, 100.0, 60.0]);
+    let to = steer_to([110.0, 100.0, 0.0], &poses);
+    let p = SteerParams::default();
+    let mut w = ground();
+    assert!(!w.steer_ragdoll(0x10, &to, p), "no ragdoll");
+    w.add_ragdoll(&start(0x10, &rag, &poses));
+    for bad in [f32::NAN, f32::INFINITY, -1.0] {
+        assert!(!w.steer_ragdoll(0x10, &to, SteerParams { stiffness: bad, ..p }));
+        assert!(!w.steer_ragdoll(0x10, &to, SteerParams { max_torque: bad, ..p }));
+        assert!(!w.steer_ragdoll(0x10, &to, SteerParams { lying_time: bad, ..p }));
+    }
+    assert!(!w.steer_ragdoll(0x10, &RagdollSteer { at: [f32::NAN, 0.0, 0.0], ..to }, p));
+    assert!(!w.steer_ragdoll(0x10, &RagdollSteer { turn: [0.0; 9], ..to }, p));
+    assert!(!w.steer_ragdoll(0x10, &RagdollSteer { chest: Some((CHEST, [f32::NAN; 9])), ..to }, p));
+    assert!(!w.ragdoll_steered(0x10) && !w.stop_steering(0x10));
+    // A chest the skeleton does not have is left out.
+    assert!(w.steer_ragdoll(0x10, &RagdollSteer { chest: Some((99, to.turn)), ..to }, p));
+    for _ in 0..180 {
+        w.step();
+    }
+    assert!(!w.ragdoll_steered(0x10), "it lies");
+    assert!(!w.steer_ragdoll(0x10, &to, p), "over");
+    assert!(!w.stop_steering(0x10));
+    if !w.ragdoll_asleep(0x10) {
+        assert!(w.steer_ragdoll(0x10, &to, p), "begun anew");
+        assert!(w.stop_steering(0x10));
+    }
+    assert!(w.set_ragdoll_at_rest(0x10));
+    assert!(!w.steer_ragdoll(0x10, &to, p), "at rest");
+    let mut w = ground();
+    w.add_object_ragdoll(&start(0x10, &rag, &poses));
+    assert!(!w.steer_ragdoll(0x10, &to, p), "a placed object's");
+    let mut w = ground();
+    w.add_living_ragdoll(&start(0x10, &rag, &poses));
+    assert!(!w.steer_ragdoll(0x10, &to, p), "a living actor's rig");
+}
+
+/// A resting pair keeps its last solver contacts (rapier count-clears only the pair's
+/// solver hint when the bodies sleep), so the stats must count only pairs with a
+/// dynamic awake side: asleep corpses add no solver load.
+#[test]
+fn stats_count_solver_contacts_of_awake_bodies_only() {
+    let mut w = ground();
+    let rag = figure();
+    let lean = Iso { translation: [100.0, 100.0, 6.0], rotation: { let (s, c) = 0.12f32.sin_cos(); [1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c] } };
+    let poses: Vec<Iso> = rag.bodies.iter().map(|b| lean.compose(&b.rest())).collect();
+    w.add_ragdoll(&start(0x10, &rag, &poses));
+    let mut saw_awake = false;
+    for _ in 0..(20.0 * 60.0) as usize {
+        w.step();
+        saw_awake |= w.dynamic_bodies_awake() > 0 && w.stats().solver_contacts > 0;
+        if w.ragdoll_asleep(0x10) {
+            break;
+        }
+    }
+    assert!(saw_awake, "the falling figure reports its contacts");
+    assert!(w.ragdoll_asleep(0x10), "the figure comes to rest");
+    let s = w.stats();
+    assert_eq!((s.contact_pairs, s.manifolds, s.solver_contacts), (0, 0, 0), "an asleep pair holds no solver load");
+}
+
+/// Two pairs of jointed bones that overlap the ground a little where they were placed, as
+/// a clutter skeleton's do (#9288).
+fn two_bones() -> (Arc<Ragdoll>, Vec<Iso>) {
+    let bone = |name: &str, x: f32| {
+        let mut b = body(name, Shape::Capsule { a: [0.0; 3], b: [20.0, 0.0, 0.0], radius: 3.0 }, 40.0, [x, 100.0, 2.0]);
+        b.object.motion = Motion::Dynamic;
+        b.object.layer = 4;
+        b
+    };
+    let bodies = vec![bone("thigh", 100.0), bone("calf", 120.0), bone("arm", 300.0), bone("hand", 320.0)];
+    let pair = |a, b| joint(a, b, [20.0, 0.0, 0.0], [0.0; 3], JointKind::Ball);
+    let rest = bodies.iter().map(|b| b.rest()).collect();
+    (Arc::new(Ragdoll { bodies, joints: vec![pair(0, 1), pair(2, 3)], problems: vec![] }), rest)
+}
+
+fn moved(w: &PhysWorld, id: u32, from: &[Iso]) -> Vec<f32> {
+    nodes(w, id).iter().zip(from).map(|(a, b)| (0..3).map(|i| (a.translation[i] - b.translation[i]).powi(2)).sum::<f32>().sqrt()).collect()
+}
+
+/// #9288: a clutter skeleton laid down asleep stays exactly as placed; a shot and a blast
+/// move the parts they reach and the parts joined to those, which stay joined; then it lies
+/// still again.
+#[test]
+fn a_laid_object_rests_until_struck_and_moves_by_its_joined_parts() {
+    const BONES: u32 = 0x0015_3170;
+    let (rag, rest) = two_bones();
+    let seconds = |w: &mut PhysWorld, s: f32| (0..(s * 60.0) as usize).for_each(|_| w.step());
+    let mut w = ground();
+    w.lay_object_ragdoll(&start(BONES, &rag, &rest));
+    seconds(&mut w, 3.0);
+    assert!(w.ragdoll_asleep(BONES));
+    assert!(moved(&w, BONES, &rest).iter().all(|&d| d < 1e-3), "untouched: {:?}", moved(&w, BONES, &rest));
+    // A shot on the calf.
+    assert!(w.push_ref(BONES, [130.0, 100.0, 5.0], [0.0, 40.0 * 120.0, 0.0], 300.0).is_some());
+    seconds(&mut w, 3.0);
+    let m = moved(&w, BONES, &rest);
+    assert!(m[1] > 2.0 && m[2] < 1e-3 && m[3] < 1e-3, "the group that was hit alone: {m:?}");
+    // A blast by the other pair.
+    assert!(w.push_dynamic([310.0, 60.0, 0.0], 120.0, 400.0) >= 2);
+    seconds(&mut w, 0.5);
+    assert!(moved(&w, BONES, &rest)[2] > 5.0);
+    seconds(&mut w, 6.0);
+    w.rest_object_ragdoll(BONES);
+    seconds(&mut w, 0.2);
+    assert!(w.ragdoll_asleep(BONES));
+    let now: Vec<Option<Iso>> = nodes(&w, BONES).into_iter().map(Some).collect();
+    let gap = fnv_phys::ragdoll::widest_joint_gap(&rag, 1.0, &[], &now).unwrap().1;
+    assert!(gap < 1.0, "joined still: {gap}");
+    // A trap's or a wreck's parts, not laid down, take no shot, as before.
+    w.add_object_ragdoll(&start(BONES + 1, &rag, &rest));
+    assert!(w.push_ref(BONES + 1, [130.0, 100.0, 5.0], [0.0, 4800.0, 0.0], 300.0).is_none());
+}
+
+/// #9288: a shot at a placed object's jointed bodies finds the model's surface material,
+/// as one at its held bodies does; without one it would look and sound like dirt.
+#[test]
+fn an_objects_jointed_bodies_keep_their_surface_material() {
+    const BONES: u32 = 0x0015_3170;
+    let (rag, rest) = two_bones();
+    let mut rag = (*rag).clone();
+    rag.bodies[1].object.material = Some(6);
+    rag.bodies[2].object.shape = box_shell(5.0).into();
+    let rag = Arc::new(rag);
+    let mut w = ground();
+    w.lay_object_ragdoll(&start(BONES, &rag, &rest));
+    w.update_queries();
+    let mut under = |x: f32| {
+        let hit = w.queries().ray([x, 100.0, 50.0], [0.0, 0.0, -1.0], 100.0, &Filter::default()).expect("a bone");
+        assert!(matches!(hit.owner, Owner::Ref { form_id: BONES, .. }), "{:?}", hit.owner);
+        hit.material
+    };
+    assert_eq!(under(130.0), Some(6), "a convex shape: the object's");
+    assert_eq!(under(301.0), Some(0), "a mesh: its triangle's");
+    assert_eq!(under(110.0), None, "the model names none");
+}
+
+/// #9288: a laid skeleton does not stop a character, who shoves the bones in the way aside
+/// and leaves the others.
+#[test]
+fn a_character_walks_through_a_laid_object_and_shoves_it() {
+    const BONES: u32 = 0x0015_3170;
+    let (rag, rest) = two_bones();
+    let mut w = ground();
+    w.lay_object_ragdoll(&start(BONES, &rag, &rest));
+    let mut c = w.add_character(1, CharacterParams::default(), [115.0, 30.0, 3.5]);
+    for _ in 0..120 {
+        w.move_character(&mut c, CharacterInput { velocity: [0.0, 200.0], ..Default::default() });
+        w.step();
+    }
+    assert!(c.feet[1] > 300.0, "stopped at {:?}", c.feet);
+    let m = moved(&w, BONES, &rest);
+    assert!(m[0].max(m[1]) > 1.0, "shoved: {m:?}");
+    assert!(m[2] < 1e-3 && m[3] < 1e-3, "the others lie still: {m:?}");
 }

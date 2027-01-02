@@ -175,7 +175,7 @@ What the records hold [observed: `fnvtool esm decode`, FalloutNV.esm]:
   actor whose base has no script of its own but may run one through its template chain
   (a list's pick, a list placed directly, or an actor on the way kept when its list
   yields no entry) gets the lifecycle blocks OnLoad and OnReset, so the placeholder's
-  OnLoad runs at each load of its cell, the reset one included. Before, only references
+  OnLoad runs each time its cell is read, the reset one included (scripts.md §7.2.1). Before, only references
   whose own base has `SCRI` got them: the placeholder's OnLoad never ran, a reset left
   it alive at health 1, and as a herd mate (the same base) it heard its herd's alarms,
   ran OnStartCombat, hit the player for 0.3 and kept the detection meter at Caution,
@@ -287,6 +287,25 @@ resting pose it feeds. Surveyed with a private script over FalloutNV.esm (not co
   awake in that pose and settles under physics, as one lifted out of the ground already
   did. The three Arefu brahmin then lie on their sides on the ground (trunk 22 to 24 units
   over the lowest bone) [observed: same day].
+- **Creature corpses whose pose fits** (#9511): `fnvtool world posed-corpses` puts the bodies
+  of every placed corpse with an `XRGD` where the reading says and measures whether they
+  still meet at the skeleton's joints and turn within the joints' limits. Over TTW's load
+  order 205 of the 349 creature corpses are on a skeleton whose root body is `Bip01 NonAccum`.
+  On 24 of these the joints meet within 2 units and no joint is more than 0.3 radians past
+  a limit: both failed FEV subjects, robots, a giant ant, a radroach, a mirelurk king, a
+  creeper [observed]. The deathclaws that floated (#5765) do not fit: their arms hang 4 and
+  8 units off. Most brahmin's joints meet as well, though read so they hang upside down: the
+  fit says nothing about how the whole body lies, and on a skeleton with another root body
+  entry 0 is not understood [hypothesis]. **In NVForever** [design]: a creature's stored pose
+  is held at rest, like a human's, when its root body is `Bip01 NonAccum` and the pose fits
+  (`authored_pose::fits_joints`); any other settles as before. The 24 were looked at in
+  the game [observed in NVForever 2027-01-01]: one is alive and disabled at first, and the
+  23 that start dead lie or stand on something, none in the air: the FEV subjects on the
+  gurney and on the floor, ED-E on the workbench, a second eyebot on a wall, a robobrain with
+  its hand on a step, the broken Mister Gutsies and Handies on the floor or on a desk. Two
+  sentry bots lie oddly but are carried: 0x0D0080A7 upside down on its head between barrels,
+  0x040090A9 on its side over a fallen computer and its own gun; neither is compared with
+  the original yet. Nor are the others.
 
 ### 5.1 Clutter skeletons (`REFR` with `XRGD`) [2026-10-16, playtest list 5 item 71]
 
@@ -322,12 +341,37 @@ owner's screenshot of the original shows one lying on the floor.
   keeping the file's. The body's own offset under its node is unchanged. The same rule
   and the same entries as the drawing (`fnv_world::xrgd`), so the two cannot part.
   The posed bodies are held where they lie (keyframed, `hold_jointed`) like any jointed
-  clutter: the game's constraints are not modelled [hypothesis that the original keeps
-  them at rest until touched; not checked]. Such a reference has no drawn-floor
+  clutter, but for the clutter skeletons, which lie loose (below, #9288). Such a reference
+  has no drawn-floor
   surfaces (`DrawnFloors`, read from the file's unposed geometry). Tallied
   `xrgd_posed` in the physics loader, which logs `phys: 0x… <model>: collision posed from
   XRGD (N bodies)` for each. When the entries do not fit (count or a body without
   a node) neither the drawing nor the collision is posed.
+- **In the original the clutter skeletons are loose bodies** (#9288) [observed 2027-01-01 by
+  script, six launches: four skeletons of `SLGoodspringsCaveINT`, two of Fallout 3's
+  `DunwichBuilding01` in Tale of Two Wastelands; the measurement is on the issue]. The
+  player running through one is not stopped and shoves the groups of joined bones in the
+  way, not the others; a shot moves the group it hits; a grenade's blast moves every group;
+  within a group the bones stay joined. After a cell change they lie where they were left,
+  and after saving and loading too, within about 1 unit (the pose is in the save; loading it
+  after the game was closed was not tried) [observed 2027-01-01, one launch, one grenade: #11275].
+  Untouched, two of the four in the cave lay dead still and two settled and crept a little;
+  what starts those is not known. Not measured: grabbing one (observer check
+  9288-clutter-skeletons-touched), a cell reset, and any other held jointed model.
+- **In NVForever** [design] (`engine/nvforever/src/loose_skeletons.rs`): a moveable static
+  under `clutter\skeleton\` of three or more bodies, drawn in its `XRGD` pose with rigid
+  shapes only, is laid down asleep as the model's bodies and constraints in place of the
+  held ones (`PhysWorld::lay_object_ragdoll`), so that none moves until it is touched. Calm
+  again, or after 20 s, it sleeps where it is, still loose. Its pose is kept over a cell
+  change and in saves (the engine's part `loose_skeletons`, save-load.md §3.3); one still on
+  its way down or up as the cell is left or the game saved is kept where it last lay. Many are placed partly in the floor, and
+  one of those can be pushed out under it once stirred [observed in NVForever: the piles of
+  a mirelurk nest]: one with a bone over nothing, or torn apart at a joint, is put back where
+  it last lay and held. It is not held for good: a blast sets it loose again, and after a
+  cell change it is laid down loose; the same check then puts it back if it has to. A shot
+  at one finds the model's surface material. The grab key does not take it. Gory
+  parts, whose skins are baked in the pose, containers and every other jointed model stay
+  held.
 - Not checked: whether the original's bodies are solid in exactly this pose (no capture
   taken); the 1,570 REFR were not sorted by base type, so `XRGD` on other types is not
   posed.
@@ -490,9 +534,14 @@ of the models [observed, private scripts, not committed]:
   of 75 `offrmlightoff01` and is stale on the rest (up to 825 units off).
 - [hypothesis] The editor stores every body's place when the pose is captured, the root
   body's in world space; references swapped to another base keep the old base's entries.
-  Not checked against the original: whether it draws a root body at the reference
-  (`DATA`) or at its entry when the two differ, and whether the five turned globes show
-  their ball turned (observer check `docs/handoff/observer-checks/6068-root-body-pose.md`).
+  The original draws a root body at the reference (`DATA`) where its entry differs: the
+  Whetstone 0x001062BB, whose entry is turned 45° from its `DATA`, lies at the `DATA`
+  angle [observed: capture job `o45s_root_pose_doc_6068`, 2026-12-15]. It turns a
+  globe's ball by its entry: seen from the south at the same distance, both stands at angle 0,
+  0x00103B28 shows Africa and Madagascar in the middle, and the plain 0x00105C95 has Madagascar
+  at its left edge and Australia right of the middle [observed: `p89d_turned_globe_6068`,
+  `p89c_plain_globe_6068`, 2026-12-27]. That is a turn of very roughly 90° by eye; the entry
+  says 75°.
 - **In NVForever** [design, #6068]: a body on the mesh root keeps the reference's place
   and its entry is not used, in the drawing (`clutter_pose::pose`, `BodyNode::Root`) and
   the collision (`NodeTree::pose_objects`); the bodies below it take their entries as in
@@ -505,3 +554,32 @@ of the models [observed, private scripts, not committed]:
   refused 353 → 10 (all "the model has no bodies"), `root_only` 138.
 - Smoke: `posed-clutter-root-body` (the Sunset Sarsaparilla factory floor, `SSHQ01`:
   the turned globe and the hanging lights posed, no refusal logged).
+
+### 5.5 Skinned shapes of a posed reference [2026-12-19, issue #8961]
+
+A player's screenshot (0.10.0, TTW, Seward Square) showed a headless gory torso standing
+upright in the air above the street [reported: the issue]. `gorycorpseparts.nif` is one
+skinned `NiTriShape` on the root, bound to `Spine01` and `Spine02`, each node carrying a
+dynamic body; its bind pose stands it upright [observed: `fnvtool nif decode`, the issue].
+The drawing posed only the shapes hanging on the body nodes, so a skinned shape on the root
+kept its bind pose while its collision lay where the `XRGD` put it. `fnvtool world
+posed-clutter` finds 328 skinned `posed` references in Fallout3.esm and 178 in
+FalloutNV.esm (teddy bears, flat mops, gore intestines, deathclaw belts, gory corpse
+parts) [observed: the issue].
+
+- **In NVForever** [design, #8961]: a skinned shape of a model with Havok bodies keeps its
+  skin (bones as model nodes, inverse binds, four weights per vertex) and its bind-pose
+  mesh with the prepared model (`nvf_assets::model::ShapeSkin`). A reference drawn posed
+  (§5.1, §5.4) skins each such shape once at spawn from the posed nodes, by the skin rule
+  of nif.md §6 (`posed bone · inverse bind · v`, blended by weight), into a mesh of its own
+  in the model's root space (`clutter_pose::shape_mesh`), in both drawing paths (render
+  streaming and `script_draw`, §5.3). With the bones where the file has them this is the
+  bind pose, so only the pose moves the skin. Unposed references, and a skin bound to a
+  node that is not in the model, keep the shared bind-pose mesh as before.
+- Baked once rather than skinned on the GPU each frame: the pose never changes once drawn
+  (the collision is held where it lies), the shapes are small, and a baked mesh needs no
+  joint entities, skinned copy or skinned bounds; the price is one mesh per posed skinned
+  reference in the loaded cells instead of a shared one.
+- The log says `clutter pose: 0x… <path>: N skinned shape(s) drawn from the posed bones`.
+- Not checked against the original: how it draws these references (no capture; observer
+  check `docs/handoff/observer-checks/8961-posed-skinned-clutter.md`).

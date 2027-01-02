@@ -183,7 +183,7 @@ local units, times the reference's scale.
 
 ## 9. NVForever's own choices [design]
 
-Implemented in `crates/fnv-game/src/pool.rs` (rules, physics, opponent), nvf-play
+Implemented in `crates/fnv-game/src/pool.rs` (rules, physics, opponent), nvf-minigames
 `pool.rs` (the screen, co-op) and nvforever `pool_world.rs` (models).
 
 - The menu is keys, not the mod's clickable panel: 1 challenge, 2 practice, Q/E the bet,

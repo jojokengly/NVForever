@@ -103,7 +103,7 @@ fn production_runtime(play: PlayData, forms: &'static fnv_sim::FormStore, refs: 
         .init_resource::<nvf_play::terminal::TerminalScreen>()
         .init_resource::<nvf_play::lockpick::LockpickScreen>()
         .init_resource::<nvf_play::console::Console>()
-        .init_resource::<nvf_play::poker::PokerScreen>()
+        .init_resource::<nvf_minigames::poker::PokerScreen>()
         .init_resource::<nvf_play::credits::Credits>()
         .init_resource::<Assets<Image>>()
         .add_message::<bevy::input::mouse::MouseWheel>()
@@ -286,7 +286,8 @@ fn hit(value: Option<u16>, critical: bool) -> f64 {
         assert_eq!((last.attacker, last.weapon, last.critical), (Some(SHOOTER), Some(CLUB), critical));
     }
     assert_jip_hit(&mut a, SHOOTER, CLUB, before - after, critical);
-    assert_eq!(a.world().resource::<Combat>().forms.weapons[&CLUB].crit_damage, 11);
+    // The script's value reaches the combat table too (#2272), and the strike counts it once.
+    assert_eq!(a.world().resource::<Combat>().forms.weapons[&CLUB].crit_damage, value.map_or(11, u32::from));
     assert_eq!(a.world().resource::<Shooters>().stats.landed, 1);
     assert_eq!(a.world().resource::<CombatStats>().actor_strikes, 1);
     before - after

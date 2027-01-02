@@ -17,11 +17,14 @@
   matching. Honor the actual materialized list state, not the original's members,
   when ListClear/ListAddForm has supplied one. Wrong record types and unresolved
   alias origins must not become empty-list wildcards.
-- [design] An unmaterialized clone must not become a universal filter merely
-  because the current ordinary list reader does not inherit its original's
-  contents. Full copied-list membership and the timing of original/clone edits
-  are separate work. This candidate must preserve the nonempty-original negative
-  boundary instead of claiming that feature is implemented.
+- [design] Every `TempCloneForm` of an `FLST` now starts with a snapshot of its
+  source's current members in `list_edits` (`Game::snapshot_form_list`; source
+  member inheritance and post-clone edit isolation observed in `w4_flst_nonempty`,
+  `docs/spec-notes/ext-console-generic.md`). Consequently, an untouched clone of
+  a populated list matches its copied members rather than acting as a wildcard,
+  and an untouched clone of an *empty* list becomes an "any actor" wildcard
+  [design]. Unmaterialized clones without a `list_edits` or `form_lists` entry
+  still fail closed rather than treating an absent copied list as a wildcard.
 - [design] A local, allocation-free alias walk is bounded by the actual clone-map
   size plus the terminal lookup. It refuses an unresolved or cyclic graph rather
   than introducing an unbounded walk in event dispatch. It adds no arbitrary

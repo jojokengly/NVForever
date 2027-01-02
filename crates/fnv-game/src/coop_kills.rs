@@ -67,11 +67,18 @@ pub struct HitCredit {
     pub player: FormId,
     pub target: FormId,
     pub weapon: Option<FormId>,
-    /// The body part hit (`crate::challenges::body_part`).
+    /// The body part hit (`crate::challenges::body_part`), or 0 for a separate knockdown credit.
     pub part: Option<u32>,
     pub dealt: f64,
     pub critical: bool,
     pub crippled: bool,
+}
+
+impl HitCredit {
+    /// A fall alone. Older guests count no damage, hit, critical or cripple for it.
+    pub fn knockdown(player: FormId, target: FormId, weapon: FormId) -> Self {
+        Self { player, target, weapon: Some(weapon), part: Some(0), dealt: 0.0, critical: false, crippled: false }
+    }
 }
 
 /// The players' hits per target and the guests' credits waiting for the engine. Not saved.
@@ -185,6 +192,9 @@ impl Game<'_> {
                 .map(|p| p.to_string())
                 .collect();
             tracing::info!("co-op: {target} killed by {killer}: {xp} XP for the killer, a share of {share} for [{}]", owed.join(", "));
+            if xp <= 0.0 {
+                tracing::info!("co-op: {}", self.no_kill_xp_because(target));
+            }
         }
         let base = crate::functions::base_of(self, target);
         let npc = base.and_then(|b| self.data.actors.get(&b)).is_some_and(|d| &d.sig == b"NPC_");
@@ -200,6 +210,19 @@ impl Game<'_> {
             }
         }
         crate::experience::award(self, crate::experience::Source::Kill, host)
+    }
+
+    /// Why `target`'s death is worth no XP, for the log: what [`Game::kill_xp`] reads.
+    fn no_kill_xp_because(&self, target: FormId) -> String {
+        let (players, all) = self.extra.get(&target).map_or((0.0, 0.0), |e| (e.player_damage, e.total_damage));
+        format!(
+            "no XP for {target}: {players:.1} of the {all:.1} damage it took was the players' ({:.0}% is asked), its level is {}, kill XP x{:.2}, the tweak by level {:+.2} from the host's level {}",
+            crate::combat::setting(self, "iXPDeathRewardHealthThreshold", 40.0),
+            self.actor_level(target),
+            self.kill_xp_mult(),
+            self.tweaks.kill_xp_per_level,
+            self.player_level()
+        )
     }
 
     /// The guests' kill credits since the last call, for the engine to send.
@@ -237,7 +260,11 @@ impl Game<'_> {
 
     /// A guest takes its hit on the host for its hit and damage challenges.
     pub fn take_coop_hit_credit(&mut self, h: &HitCredit) {
-        self.challenge_hit(h.target, h.weapon, h.part, h.dealt, h.critical, h.crippled);
+        if h.part == Some(0) && h.dealt == 0.0 && !h.critical && !h.crippled {
+            self.challenge_knockdown_with(h.target, h.weapon);
+        } else {
+            self.challenge_hit(h.target, h.weapon, h.part, h.dealt, h.critical, h.crippled);
+        }
     }
 }
 

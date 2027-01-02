@@ -6,8 +6,8 @@
 mod common;
 #[path = "script_runner/ln_order.rs"]
 mod ln_order;
-#[path = "script_runner/realtime_withheld.rs"]
-mod realtime_withheld;
+#[path = "script_runner/realtime_override.rs"]
+mod realtime_override;
 
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
@@ -180,7 +180,7 @@ fn files() -> std::sync::MutexGuard<'static, ()> {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig::default())
+    fnv_extender::new_game(&f.data, world, GameConfig::default())
 }
 
 fn value(g: &mut Game, expr: &str) -> f64 {

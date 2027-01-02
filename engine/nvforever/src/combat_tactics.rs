@@ -147,6 +147,39 @@ pub fn steps_back(near: bool, sees: bool) -> bool {
     near && sees
 }
 
+/// A creature that runs no faster than this is slow: a person's walk, game units a second
+/// [design, #9221; the reported protectron ran 83 at its full Speed Mult, observed in that
+/// report's log].
+pub const SLOW_RUN: f32 = fnv_ai::NPC_WALK;
+
+/// A gunman whose target is near enough to step back from ([`steps_back`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Pressed {
+    /// Its target fights in close combat, not with a gun.
+    pub melee: bool,
+    /// Its Confidence is Foolhardy.
+    pub foolhardy: bool,
+    /// It is a robot, or a creature no faster than [`SLOW_RUN`].
+    pub slow: bool,
+    /// How far its target is, and the distance it keeps for its own blast
+    /// (`GunReach::clearance`, 0 without one).
+    pub away: f32,
+    pub clearance: f32,
+    /// It is on a step back now.
+    pub stepping: bool,
+}
+
+/// Whether a gunman pressed so stands and fires instead of stepping back [design, #9221]:
+/// its target is in melee and it is Foolhardy, a robot or a slow creature. Walking
+/// backwards from a melee attacker it cannot outrun gains it nothing and looks like
+/// fleeing (player report R-EB9TP39G: a Foolhardy protectron at Dupont Circle). Everyone
+/// else steps back as the owner's rule has it ([`BACK_OFF_WITHIN`]), and so does it from a
+/// gunman, and from a target inside its own weapon's blast, where it could not fire.
+pub fn stands_ground(p: &Pressed) -> bool {
+    let in_blast = p.clearance > 0.0 && (p.stepping || p.away < p.clearance);
+    p.melee && (p.foolhardy || p.slow) && !in_blast
+}
+
 /// Where a gunman steps back from its target and how far it goes on: (within, until),
 /// flat distances [design, #2351]. `clearance`: its blast's ([`npc_combat::GunReach::clearance`],
 /// 0 without one); `stop`: where its gun stops closing in (`GunReach::engage`'s first);
@@ -291,6 +324,9 @@ pub struct Tactic {
     /// to ([`LINE_CLEAR_FOR`]); a wall that stops its shot ([`Wall`]).
     pub shot_line: Option<(u32, f32, [f32; 3])>,
     pub wall: Option<Wall>,
+    /// It stands and fires at a melee target it would else step back from
+    /// ([`stands_ground`]).
+    pub stands: bool,
 }
 
 impl Tactic {
@@ -342,6 +378,21 @@ pub fn flank_point(target: [f32; 3], from: [f32; 3], radius: f32, turn_deg: f32)
     let base = (from[1] - target[1]).atan2(from[0] - target[0]);
     let a = base + turn_deg.to_radians();
     [target[0] + radius * a.cos(), target[1] + radius * a.sin(), target[2]]
+}
+
+/// The flank place of the `index`-th gunman of a `group` (where they stand, in the order of
+/// their turns), `radius` from `target`: turned from the side the group's first is on. Not
+/// from their middle, which turns with each of them that walks: its place then stayed 35°
+/// ahead of it and it went round its target for good. None for an empty group.
+pub fn flank_place(target: [f32; 3], group: &[[f32; 3]], index: usize, radius: f32) -> Option<[f32; 3]> {
+    group.first().map(|lead| flank_point(target, *lead, radius, flank_turn(index)))
+}
+
+/// Whether a fighter at `feet` leaves its flank place `at`: it is there, does not see its
+/// target, and no line of sight leads to it (`clear`, asked only then). Not merely unseen:
+/// a creature faces the way it goes, and sees its target once it has turned to it.
+pub fn blind_flank(at: [f32; 3], feet: [f32; 3], sees: bool, clear: impl FnOnce() -> bool) -> bool {
+    !sees && flat(at, feet) < AT_POST && !clear()
 }
 
 /// Whether `other` stands in the line of fire from `from` to `to` (within `width` of the
@@ -698,6 +749,9 @@ pub struct Battle {
     pub flanks: usize,
     pub sidesteps: usize,
     pub back_offs: usize,
+    /// Times a fighter stood and fired where another would have stepped back
+    /// ([`stands_ground`]).
+    pub stands: usize,
     pub held_fire: usize,
     /// Shots held for a wall in the way (times a fighter began holding), steps aside
     /// for it, and times it found its line clear again.
@@ -795,9 +849,9 @@ fn notes(mut script: Option<ResMut<ScriptState>>, mut battle: ResMut<Battle>) {
     }
     for n in notes {
         match n {
-            GroupNote::Alarm { sender, receiver, about, combat } => {
+            GroupNote::Alarm { sender, receiver, about } => {
                 battle.alarms += 1;
-                info!("combat group: {} alarms {} about {} ({})", name(sender), name(receiver), name(about), if combat { "started fighting" } else { "noticed it" });
+                info!("combat group: {} alarms {} about {} (started fighting)", name(sender), name(receiver), name(about));
             }
             GroupNote::NoAlarm { sender, about, ratio, alarm_confidence } => {
                 battle.no_alarms += 1;
@@ -841,7 +895,7 @@ fn report(mut exit: MessageReader<AppExit>, battle: Res<Battle>) {
         None => "still going at exit".to_string(),
     };
     info!(
-        "battle summary: {} sides, {actors} actors; {}; {} flights ({} by a door, {} to cover, {} away; {} cornered), {} confidence boosts, {} back to the fight; {} cover taken ({} from a gunman firing at it), {} peeks out of it; {} flank posts, {} steps aside, {} steps back, {} shots held for someone in the line of fire; {} held for a wall ({} steps aside, {} clear again); {} alarms, {} not sent; {} complete searches; {} fights started by a hit between actors; first fighter at {first:.1} s, {resolved}; cover spots: {} with room, {} moved to have room, {} without room; cover searches: {} ({} edges: {} out of range ({} near the target, {} beyond reach, {} near the one hidden from), {} taken, {} seen from behind, {} without a peek)",
+        "battle summary: {} sides, {actors} actors; {}; {} flights ({} by a door, {} to cover, {} away; {} cornered), {} confidence boosts, {} back to the fight; {} cover taken ({} from a gunman firing at it), {} peeks out of it; {} flank posts, {} steps aside, {} steps back, {} stood instead, {} shots held for someone in the line of fire; {} held for a wall ({} steps aside, {} clear again); {} alarms, {} not sent; {} complete searches; {} fights started by a hit between actors; first fighter at {first:.1} s, {resolved}; cover spots: {} with room, {} moved to have room, {} without room; cover searches: {} ({} edges: {} out of range ({} near the target, {} beyond reach, {} near the one hidden from), {} taken, {} seen from behind, {} without a peek)",
         b.sides.len(),
         b.line(),
         b.flights.iter().sum::<usize>(),
@@ -857,6 +911,7 @@ fn report(mut exit: MessageReader<AppExit>, battle: Res<Battle>) {
         b.flanks,
         b.sidesteps,
         b.back_offs,
+        b.stands,
         b.held_fire,
         b.wall_holds,
         b.wall_steps,
@@ -883,6 +938,27 @@ fn report(mut exit: MessageReader<AppExit>, battle: Res<Battle>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #9221: who stands and fires at a target it would step back from. The reported
+    /// protectron (Foolhardy, a robot, a run of 83) against a mutant with a bat stands;
+    /// everyone else keeps the owner's step back.
+    #[test]
+    fn the_foolhardy_and_the_slow_stand_against_melee() {
+        let p = Pressed { melee: true, foolhardy: true, slow: true, away: 253.0, clearance: 0.0, stepping: false };
+        assert!(stands_ground(&p));
+        assert!(stands_ground(&Pressed { slow: false, ..p }), "a Foolhardy person");
+        assert!(stands_ground(&Pressed { foolhardy: false, ..p }), "a robot or slow creature of any Confidence");
+        assert!(!stands_ground(&Pressed { foolhardy: false, slow: false, ..p }), "anyone else steps back");
+        assert!(!stands_ground(&Pressed { melee: false, ..p }), "from a gunman it steps back");
+        assert!(stands_ground(&Pressed { stepping: true, ..p }), "a target that takes up a bat ends the step back");
+        // A launcher: inside its own blast it could not fire, so it steps clear of it,
+        // and goes on to the end of that step back.
+        let l = Pressed { clearance: 200.0, away: 150.0, ..p };
+        assert!(!stands_ground(&l));
+        assert!(!stands_ground(&Pressed { away: 220.0, stepping: true, ..l }));
+        assert!(stands_ground(&Pressed { away: 220.0, ..l }), "clear of it, it stands");
+        const { assert!(SLOW_RUN > 83.0 && SLOW_RUN < fnv_ai::NPC_RUN / 2.0) };
+    }
 
     /// A collision world with a static box (a wall) of half extents `half` centred at `at`.
     fn wall(at: [f32; 3], half: [f32; 3]) -> PhysState {
@@ -1110,6 +1186,37 @@ mod tests {
         assert!((p[0] - 500.0).abs() < 1e-3 && p[1].abs() < 1e-3);
         let q = flank_point(t, [1000.0, 0.0, 0.0], 500.0, flank_turn(1));
         assert!((q[1] - 500.0 * 35f32.to_radians().sin()).abs() < 1e-2);
+    }
+
+    #[test]
+    fn a_group_that_walks_to_its_flank_places_comes_to_rest() {
+        // Three gunmen side by side 900 units east; each walks up to 400 units towards its
+        // place between two looks at it.
+        let t = [0.0, 0.0, 0.0];
+        let mut group = [[900.0, 0.0, 0.0], [900.0, 60.0, 0.0], [900.0, -60.0, 0.0]];
+        for look in 0..20 {
+            let places: Vec<_> = (0..group.len()).map(|i| flank_place(t, &group, i, 900.0).unwrap()).collect();
+            for (p, at) in group.iter_mut().zip(places) {
+                let d = [at[0] - p[0], at[1] - p[1]];
+                let far = d[0].hypot(d[1]);
+                assert!(look < 5 || far < FLANK_MIN_MOVE, "still {far:.0} units to go at look {look}");
+                let k = if far > 400.0 { 400.0 / far } else { 1.0 };
+                *p = [p[0] + d[0] * k, p[1] + d[1] * k, p[2]];
+            }
+        }
+        let bearing = group.map(|p| p[1].atan2(p[0]).to_degrees().round());
+        assert_eq!(bearing, [0.0, 35.0, -35.0]);
+        assert_eq!(flank_place(t, &[], 0, 900.0), None);
+    }
+
+    #[test]
+    fn a_flank_place_with_no_view_of_the_target_is_left() {
+        let (at, there, on_its_way) = ([500.0, 0.0, 0.0], [490.0, 10.0, -150.0], [300.0, 0.0, 0.0]);
+        assert!(blind_flank(at, there, false, || false));
+        // Turned away from its target but with a clear line, seeing it, or still walking.
+        assert!(!blind_flank(at, there, false, || true));
+        assert!(!blind_flank(at, there, true, || false));
+        assert!(!blind_flank(at, on_its_way, false, || false));
     }
 
     #[test]

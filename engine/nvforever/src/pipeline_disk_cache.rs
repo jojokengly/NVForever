@@ -67,18 +67,22 @@
 //! [observed 2026-11-19, `pipeline timing:` lines]. This needs wgpu's error scopes per
 //! thread (its `std` feature, vendored bevy_render's Cargo.toml).
 //!
-//! **On Metal** (macOS, 2026-12-03): pipelines compile on the render thread (a compile pool
-//! faulted the GPU there) and there is no list pool, so the list was never built ahead ("0
-//! built from it" at every screen) and each launch made every pipeline again the first time
-//! the game asked for it, during play for those first asked after a screen (a conversation,
-//! the weather, a new area). Metal has no pipeline cache wgpu can hand out (`the device has
-//! none`), but macOS keeps its own compiled-shader cache, so a pipeline made in an earlier
-//! launch of the same build takes about 0.2 ms instead of 50-600 ms. So while a start's or a
-//! travel's screen is up the render thread builds the list itself (vendored bevy_render
+//! **On Metal** (macOS): pipelines compile on the compile pool, as elsewhere, since #5899 gates
+//! GPU preprocessing on its whole pipeline chain (before it, that faulted the GPU);
+//! `NVF_ASYNC_PIPELINES=0` goes back to the render thread. There is no list pool, so the render
+//! thread builds the list: under a start's or a travel's screen (vendored bevy_render
 //! `nvf_build_list_inline`, one at a time in what is left of the screen's 50 ms a frame after
 //! the game's own pipelines, `nvf_set_loading_screen`), and the screen waits for it like for
 //! its own pipelines (`pipeline_gate::count`, within `PIPELINE_CAP_SECS`), for at most 3 s of
-//! the render thread's time a screen (`NVF_LIST_SCREEN_BUDGET`); the rest waits for later screens.
+//! the render thread's time a screen (`NVF_LIST_SCREEN_BUDGET`); and while the player idles in
+//! a menu ([`list_idle`]). The rest waits for later screens. The list outlives a build change
+//! ([`keeps_list_across_builds`]).
+//!
+//! Metal has no pipeline cache wgpu can hand out (`the device has none`). macOS keeps a
+//! compiled-shader cache of its own, but one the player's other programs may share and that
+//! does not last, so the vendored wgpu-hal also keeps the compiled libraries and GPU archives in
+//! folders of this cache (its `metal/nvf_shader_folder.rs`), and a set beside the program
+//! (libraries, list, compositions) serves a first launch where a release ships one.
 //!
 //! **Which home:** the cache folder of the home this run uses (`EngineHome::cache`). An
 //! unattended run without its own `NVFOREVER_HOME` reads and writes none, as it reads no
@@ -101,16 +105,21 @@
 //! `warming` is written while the list is being built from (removed once its pool has built
 //! everything, or the first loading screen came down when there is no list, or at a normal
 //! exit): left there, the run before ended in that window, and the folder is emptied too, so
-//! a bad cache costs a player one crash, not every start. A file that cannot be removed then
-//! (another instance holding it) is read as it is that run, and the folder is left unstamped,
+//! a bad cache costs a player one crash, not every start. It holds its run's process id: the
+//! mark of the run that hands over to this one (a save loaded during play) is no crash while
+//! that run was not seen to end ([`drop_old_runs_mark`]), and a run removes only its own
+//! ([`remove_own_mark`]). Where no run's end can be waited for (macOS, Linux), a crash of the
+//! old run during the hand-over thus goes unnoticed, and costs one more. A file that cannot be
+//! removed then (another instance holding it) is read as it is that run, and the folder is left unstamped,
 //! so the next start empties it again; the file's trailer shows its body is whole, not which
 //! build wrote it (#7549). ([`prepare_dir`].)
 //!
 //! **When they are saved:** once every pipeline asked for has been ready for
 //! [`QUIET_SECS`], at most every [`MIN_GAP_SECS`], when more were asked for since the last
-//! save (`pipeline_gate::PipelineGate`; a run that does not reach the world saves nothing),
+//! save (`pipeline_gate::PipelineGate`),
 //! so a loading screen's and a new place's compiles are kept soon after they finish and a
-//! quiet game writes nothing. A dedicated worker serializes and writes each cache to a
+//! quiet game writes nothing. On AppExit we share SAVE_LIMIT across joining any worker and flushing dirty
+//! caches without waiting for quiet or a minimum interval. A dedicated worker normally serializes and writes each cache to a
 //! temporary file of this
 //! process's own (its PID and a count in the name, so two instances on one home never write
 //! the same one) that is renamed over the old one, so a crash mid-write leaves the previous
@@ -126,7 +135,7 @@ use bevy::render::RenderApp;
 use bevy::shader::nvf_composed::ComposedStore;
 use bevy::tasks::{futures::check_ready, IoTaskPool, Task};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -172,9 +181,13 @@ const WARMING_FILE: &str = "warming";
 
 /// This build, as the cache folder's stamp says it: NVForever's build (the version, a
 /// nightly's id with it: docs/design/nightly-channel.md §3), and its commit when the build
-/// carries one (`NVF_GIT_COMMIT`, as the player reports).
+/// carries one. The executable also embeds the Git ref resolved by build.rs.
 fn this_build() -> String {
-    match nvf_build::commit() {
+    build_stamp(nvf_build::commit(), crate::BUILT_FROM.get().copied().flatten())
+}
+
+fn build_stamp(explicit: Option<&str>, embedded: Option<&str>) -> String {
+    match explicit.or(embedded) {
         Some(commit) => format!("{} {commit}", nvf_build::describe()),
         None => nvf_build::describe().to_string(),
     }
@@ -193,15 +206,56 @@ enum Found {
 
 /// Before anything in `dir` is read: empty it when another build wrote it or the run before
 /// ended during its warm-up (module notes), then stamp it with `build` and mark the warm-up
-/// begun. Errors are left: a file that cannot go (another instance holding it) is read as
-/// before, and the folder is then not stamped, so the next start empties it again.
-fn prepare_dir(dir: &Path, build: &str) -> (Found, usize, usize) {
-    prepare_dir_with(dir, build, |path| std::fs::remove_file(path))
+/// begun. With `keep_list` the pipeline list stays across a build change (not across a crashed
+/// warm-up: [`keeps_list_across_builds`]). Errors are left: a file that cannot go (another
+/// instance holding it) is read as before, and the folder is then not stamped, so the next
+/// start empties it again.
+fn prepare_dir(dir: &Path, build: &str, keep_list: bool) -> (Found, usize, usize) {
+    prepare_dir_with(dir, build, keep_list, |path| std::fs::remove_file(path))
+}
+
+/// Whether the pipeline list outlives a build change: on macOS, unless `NVF_PIPELINE_KEEP_LIST=0`
+/// (`setting`) [design, 2026-12-17]. The wipe on a build change is for #5480, a crash in AMD's
+/// driver on a cache an earlier build left; on Metal wgpu has no driver cache (`the device has
+/// none`), and the list is only recipes (shader paths, defs, layouts, states), which the new
+/// build compiles from its own shaders. An entry the update made stale fails inside its error
+/// scope, or is never asked for again, and leaves the file within 30 runs (vendored
+/// `nvf_manifest.rs` `KEEP_RUNS`) (built ahead for at most `REBUILD_RUNS` of them). The composed shaders still go (each
+/// keeps its sources and is checked against them, but the wipe is what the #5480 fix
+/// promises), and a leftover `warming` mark still empties everything, the list too.
+/// Without it each update made every pipeline cold again during play [observed: the first
+/// v0.10.0 session, about 660 pipelines asked, 466 not in the list].
+fn keeps_list_across_builds(macos: bool, setting: Option<&str>) -> bool {
+    macos && setting.map(str::trim) != Some("0")
+}
+
+/// The process id in the warm-up's mark, if there is one.
+fn mark_owner(mark: &Path) -> Option<u32> {
+    std::fs::read_to_string(mark).ok()?.trim().parse().ok()
+}
+
+/// Before [`prepare_dir`]: take away the mark of the run that hands over to this one, if it was
+/// not seen to end (`handoff::before_gpu` cannot wait for it on macOS and Linux, and gives up
+/// on one that hangs on Windows): it may still be building, and its mark would be taken for a
+/// crash. A run seen to end is not given here, as a normal end removes the mark. Only that very
+/// run's: whether some process with the mark's id lives says nothing, as ids are used again.
+/// Returns whether it was there.
+fn drop_old_runs_mark(dir: &Path, old_run: Option<u32>) -> bool {
+    let mark = dir.join(WARMING_FILE);
+    old_run.is_some() && mark_owner(&mark) == old_run && std::fs::remove_file(&mark).is_ok()
+}
+
+/// Remove the warm-up's mark if it is the run's with this process id: an old run that ends after
+/// the new one has written its own leaves that one there.
+fn remove_own_mark(mark: &Path, pid: u32) {
+    if mark_owner(mark) == Some(pid) {
+        let _ = std::fs::remove_file(mark);
+    }
 }
 
 /// [`prepare_dir`] with the removal given, so a test can make one fail. Returns what was
 /// found, the files removed and the files that could not be removed.
-fn prepare_dir_with(dir: &Path, build: &str, remove: impl Fn(&Path) -> std::io::Result<()>) -> (Found, usize, usize) {
+fn prepare_dir_with(dir: &Path, build: &str, keep_list: bool, remove: impl Fn(&Path) -> std::io::Result<()>) -> (Found, usize, usize) {
     let stamp = std::fs::read_to_string(dir.join(STAMP_FILE)).ok().map(|s| s.trim().to_string());
     let others = || std::fs::read_dir(dir).map(|r| r.flatten().any(|e| e.file_name() != STAMP_FILE && e.path().is_file())).unwrap_or(false);
     let found = if dir.join(WARMING_FILE).is_file() {
@@ -215,10 +269,11 @@ fn prepare_dir_with(dir: &Path, build: &str, remove: impl Fn(&Path) -> std::io::
     };
     let (mut removed, mut left) = (0, 0);
     if found != Found::Kept {
+        let keep_list = keep_list && matches!(found, Found::OtherBuild(_));
         if let Ok(read) = std::fs::read_dir(dir) {
             for entry in read.flatten() {
                 let path = entry.path();
-                if !path.is_file() {
+                if !path.is_file() || (keep_list && entry.file_name() == LIST_FILE) {
                     continue;
                 }
                 let ours = entry.file_name() == WARMING_FILE || entry.file_name() == STAMP_FILE;
@@ -243,9 +298,56 @@ fn prepare_dir_with(dir: &Path, build: &str, remove: impl Fn(&Path) -> std::io::
     (found, removed, left)
 }
 
+/// Remove this player's Metal GPU archives (`gpu-*.bin` in the vendored wgpu-hal's shader folder):
+/// after a run that ended while pipelines were being built ([`Found::Warming`]) the same ones
+/// would be opened again. Their names' hash finds a damaged file, not a whole one the driver
+/// cannot take. The libraries stay: GPU-independent code, no driver's output. Returns how many.
+#[cfg(any(target_os = "macos", test))]
+fn drop_gpu_archives(dir: &Path) -> usize {
+    let Ok(read) = std::fs::read_dir(dir) else { return 0 };
+    read.flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("gpu-") && n.ends_with(".bin")))
+        .filter(|e| match std::fs::remove_file(e.path()) {
+            Ok(()) => true,
+            Err(err) => {
+                warn!("pipeline cache: {} not removed: {err}", e.path().display());
+                false
+            }
+        })
+        .count()
+}
+
+/// Take the pipeline list and the composed shaders shipped beside the program's Metal libraries
+/// (macOS) where the player's cache has none: with the libraries alone a first launch has every
+/// shader but does not know which to make under its first screen. Only a set made by this very
+/// build (its own [`STAMP_FILE`]) is taken. Returns the files taken; one that cannot be copied
+/// is left out, and the start goes on as without it.
+#[cfg(any(target_os = "macos", test))]
+fn take_shipped(dir: &Path, shipped: &Path, build: &str, kept: Kept) -> Vec<&'static str> {
+    if std::fs::read_to_string(shipped.join(STAMP_FILE)).ok().is_none_or(|s| s.trim() != build) {
+        return Vec::new();
+    }
+    [(LIST_FILE, kept.list), (COMPOSED_FILE, kept.composed)]
+        .into_iter()
+        .filter(|(file, wanted)| *wanted && !dir.join(file).exists() && shipped.join(file).is_file())
+        .filter(|(file, _)| {
+            // Renamed once whole, so a cut-off copy is never read as the player's own file.
+            let part = dir.join(format!("{file}.shipped-{}", std::process::id()));
+            let copied = std::fs::copy(shipped.join(file), &part).and_then(|_| std::fs::rename(&part, dir.join(file)));
+            if let Err(e) = &copied {
+                warn!("pipeline cache: the shipped {file} was not taken: {e}");
+                let _ = std::fs::remove_file(&part);
+            }
+            copied.is_ok()
+        })
+        .map(|(file, _)| file)
+        .collect()
+}
+
 /// What this run keeps, and what was saved of it.
-#[derive(Resource)]
+#[derive(Resource, Default)]
 struct DiskCache {
+    unattended: bool,
     driver: Option<(wgpu::PipelineCache, PathBuf)>,
     composed: Option<(Arc<ComposedStore>, PathBuf)>,
     list: Option<(Arc<PipelineManifest>, PathBuf)>,
@@ -256,13 +358,27 @@ struct DiskCache {
     last_save: Option<Instant>,
     last_composed_save: Option<Instant>,
     quiet_since: Option<Instant>,
-    writing: Arc<AtomicBool>,
+    writer: Arc<SaveSlot>,
     /// The hash of the driver cache's contents last written.
     driver_saved: Arc<AtomicU64>,
     /// The warm-up's mark ([`prepare_dir`]) until [`end_warming`] removes it.
     warming: Option<PathBuf>,
     /// A loading screen has come down this run.
     screen_done: bool,
+    /// macOS: the player idles in a menu ([`list_idle`]) since then, with the list's counts then.
+    idle_since: Option<IdleSpan>,
+    /// The last frame with input from the player ([`list_idle`]).
+    last_input: Option<Instant>,
+}
+
+/// One stretch of idling in a menu ([`list_idle`]).
+#[derive(Clone, Copy)]
+struct IdleSpan {
+    menu: IdleMenu,
+    began: Instant,
+    replayed: u32,
+    failed: u32,
+    idle_ms: f64,
 }
 
 /// What this run keeps (`NVF_PIPELINE_CACHE`, `NVF_PIPELINE_MANIFEST`, module notes).
@@ -323,7 +439,12 @@ fn start_cache_reads(dir: PathBuf, composed: bool, driver_key: Option<String>) -
     })
 }
 
-pub struct PipelineDiskCachePlugin;
+#[derive(Default)]
+pub struct PipelineDiskCachePlugin {
+    /// The process id of the run that hands over to this one (`--handoff`), unless it was seen
+    /// to end (`handoff::old_run_ended`).
+    pub old_run: Option<u32>,
+}
 
 impl Plugin for PipelineDiskCachePlugin {
     fn build(&self, app: &mut App) {
@@ -340,11 +461,16 @@ impl Plugin for PipelineDiskCachePlugin {
         }
         let Some(dir) = cache_dir() else { return };
         let build = this_build();
-        let prepared = prepare_dir(&dir, &build);
+        let keep_list = keeps_list_across_builds(cfg!(target_os = "macos"), std::env::var("NVF_PIPELINE_KEEP_LIST").ok().as_deref());
+        if drop_old_runs_mark(&dir, self.old_run) {
+            info!("pipeline cache: kept; the run that hands over was still building pipelines from it");
+        }
+        let prepared = prepare_dir(&dir, &build, keep_list);
         match &prepared {
             (Found::Kept, ..) => {}
             (Found::OtherBuild(old), n, _) => {
-                info!("pipeline cache: cleared ({n} files), written by {}; this is {build}", old.as_deref().unwrap_or("an earlier build"))
+                let list = if keep_list && dir.join(LIST_FILE).is_file() { "; the pipeline list kept (macOS: recipes only, no driver cache)" } else { "" };
+                info!("pipeline cache: cleared ({n} files), written by {}; this is {build}{list}", old.as_deref().unwrap_or("an earlier build"))
             }
             (Found::Warming, n, _) => warn!(
                 "pipeline cache: cleared ({n} files): the run before ended while pipelines were being built from it (a crash in the graphics driver?, #5480)"
@@ -352,6 +478,33 @@ impl Plugin for PipelineDiskCachePlugin {
         }
         if let (_, _, left @ 1..) = prepared {
             warn!("pipeline cache: {left} files could not be removed (another instance holding them?): read as they are, cleared again next start");
+        }
+        // macOS: the vendored wgpu-hal keeps compiled Metal shaders in folders of the game's own
+        // (`metal/nvf_shader_folder.rs`). This player's is a subfolder here: [`prepare_dir`] removes
+        // files only, and each is named by its source, so an update reuses every shader it did not
+        // change. A set shipped beside the program needs no compiler on the player's Mac.
+        #[cfg(target_os = "macos")]
+        if kept.driver {
+            if std::env::var_os("NVF_METAL_SHADERS").is_none() {
+                std::env::set_var("NVF_METAL_SHADERS", dir.join("metal-shaders"));
+            }
+            let shipped = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("metal-shaders")));
+            if let Some(shipped) = shipped.filter(|_| std::env::var_os("NVF_METAL_SHADERS_SHIPPED").is_none()) {
+                std::env::set_var("NVF_METAL_SHADERS_SHIPPED", shipped);
+            }
+            // A crash while building from the cache is not answered with the same files again.
+            if prepared.0 == Found::Warming {
+                if let Some(own) = std::env::var_os("NVF_METAL_SHADERS").map(PathBuf::from) {
+                    warn!("pipeline cache: {} GPU archives of this player's removed too", drop_gpu_archives(&own));
+                }
+            } else {
+                if let Some(shipped) = std::env::var_os("NVF_METAL_SHADERS_SHIPPED").map(PathBuf::from) {
+                    let taken = take_shipped(&dir, &shipped, &build, kept);
+                    if !taken.is_empty() {
+                        info!("pipeline cache: {} taken from the set shipped with the game", taken.join(", "));
+                    }
+                }
+            }
         }
         if app.get_sub_app(RenderApp).is_some() {
             app.insert_resource(StartupCache { kept, dir, reads: Mutex::default() });
@@ -435,28 +588,23 @@ impl Plugin for PipelineDiskCachePlugin {
             pipelines.set_pipeline_manifest(list.as_ref().map(|(l, _)| l.clone()));
         }
         app.insert_resource(DiskCache {
+            unattended: unattended_run(),
             driver,
             composed,
             list,
-            at_screen_end: None,
-            screen_up: false,
-            saved_asked: 0,
-            last_save: None,
-            last_composed_save: None,
-            quiet_since: None,
-            writing: Arc::default(),
-            driver_saved: Arc::default(),
             warming: Some(dir.join(WARMING_FILE)),
-            screen_done: false,
+            ..default()
         })
-        .add_systems(Last, (note_screen_end, save_when_quiet, end_warming).chain());
+        // Last runs after Update, where Bevy's ExitSystems can emit AppExit. The .after()
+        // constraint only applies within Last and adds no ordering across schedules.
+        .add_systems(Last, (note_screen_end, list_idle, save_when_quiet, end_warming).chain().after(bevy::window::ExitSystems));
     }
 }
 
 /// The warm-up is over: the list's pool has built everything it read (or, without a list,
 /// the first loading screen came down), or the run ends normally. Its mark goes.
 fn end_warming(mut exit: MessageReader<AppExit>, mut disk: ResMut<DiskCache>) {
-    let exiting = exit.read().next().is_some();
+    let exiting = exit.read().count() > 0;
     if disk.warming.is_none() {
         return;
     }
@@ -466,8 +614,165 @@ fn end_warming(mut exit: MessageReader<AppExit>, mut disk: ResMut<DiskCache>) {
     };
     if built || exiting {
         if let Some(mark) = disk.warming.take() {
-            let _ = std::fs::remove_file(mark);
+            remove_own_mark(&mark, std::process::id());
         }
+    }
+}
+
+/// A menu that holds the game, where the pipeline list may be built ([`list_idle`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleMenu {
+    Main,
+    Pause,
+    /// The Pip-Boy (not the live glance, which is play) and the other tile menus: barter,
+    /// containers, the screen menus. Not a conversation: the actor's lines and face go on.
+    Tile,
+}
+
+impl IdleMenu {
+    fn name(self) -> &'static str {
+        match self {
+            IdleMenu::Main => "the main menu",
+            IdleMenu::Pause => "the pause menu",
+            IdleMenu::Tile => "a menu (Pip-Boy, barter, container)",
+        }
+    }
+}
+
+/// Where the pipeline list is built at idle (`NVF_LIST_IDLE`): `0` nowhere, `main` the main
+/// menu, `pause` (the default) it and the pause menu, `menus` the tile menus too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum IdleWhere {
+    Nowhere,
+    Main,
+    Pause,
+    Menus,
+}
+
+impl IdleWhere {
+    fn parse(setting: Option<&str>) -> IdleWhere {
+        match setting.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "off") => IdleWhere::Nowhere,
+            Some("main") => IdleWhere::Main,
+            Some("menus" | "all") => IdleWhere::Menus,
+            _ => IdleWhere::Pause,
+        }
+    }
+
+    /// The idle menu up now, if this setting builds there; never under a loading screen.
+    fn menu(self, screen_up: bool, main_menu: bool, paused: bool, state: Option<nvf_play::PlayState>) -> Option<IdleMenu> {
+        if screen_up {
+            return None;
+        }
+        let menu = if main_menu {
+            IdleMenu::Main
+        } else if paused {
+            IdleMenu::Pause
+        } else if state == Some(nvf_play::PlayState::Menu) {
+            IdleMenu::Tile
+        } else {
+            return None;
+        };
+        let allowed = match menu {
+            IdleMenu::Main => IdleWhere::Main,
+            IdleMenu::Pause => IdleWhere::Pause,
+            IdleMenu::Tile => IdleWhere::Menus,
+        };
+        (self >= allowed).then_some(menu)
+    }
+}
+
+static IDLE_WHERE: std::sync::LazyLock<IdleWhere> = std::sync::LazyLock::new(|| IdleWhere::parse(std::env::var("NVF_LIST_IDLE").ok().as_deref()));
+
+/// How long the player must have left the keys, mouse and pads alone before the list is built at
+/// idle [observed 2026-12-17, bench `C-keepidle`/`P-pause`/`T-pipboy`: with a cold Metal cache
+/// one listed pipeline takes 300-600 ms (once 2.9 s) and cannot be split, so a menu building
+/// the list drew a frame of about 0.6 s every second; built only once input has stopped, the
+/// player meets at most the one in flight when they reach for the menu again].
+const IDLE_QUIET_SECS: f64 = 1.0;
+
+/// Whether the list may be built now at idle: in an idle menu, and no input for
+/// [`IDLE_QUIET_SECS`] (`since_input`: seconds since the last; `None`, none this run).
+fn idle_build_allowed(menu: Option<IdleMenu>, since_input: Option<f64>) -> bool {
+    menu.is_some() && since_input.is_none_or(|s| s >= IDLE_QUIET_SECS)
+}
+
+/// What the player can touch: keys, mouse buttons, the mouse and its wheel, pads ([`list_idle`]).
+#[derive(bevy::ecs::system::SystemParam)]
+struct PlayerInput<'w, 's> {
+    keys: Option<Res<'w, ButtonInput<KeyCode>>>,
+    buttons: Option<Res<'w, ButtonInput<MouseButton>>>,
+    motion: Option<Res<'w, bevy::input::mouse::AccumulatedMouseMotion>>,
+    scroll: Option<Res<'w, bevy::input::mouse::AccumulatedMouseScroll>>,
+    pads: Query<'w, 's, &'static Gamepad>,
+}
+
+impl PlayerInput<'_, '_> {
+    /// The player touched any of it this frame.
+    fn touched(&self) -> bool {
+        self.keys.as_ref().is_some_and(|k| k.get_pressed().next().is_some() || k.get_just_released().next().is_some())
+            || self.buttons.as_ref().is_some_and(|b| b.get_pressed().next().is_some() || b.get_just_released().next().is_some())
+            || self.motion.as_ref().is_some_and(|m| m.delta != Vec2::ZERO)
+            || self.scroll.as_ref().is_some_and(|s| s.delta != Vec2::ZERO)
+            || self.pads.iter().any(|p| p.get_pressed().next().is_some() || p.left_stick().length() > 0.25 || p.right_stick().length() > 0.25)
+    }
+}
+
+/// macOS: while the player idles in a menu that holds the game (`NVF_LIST_IDLE`) and has left
+/// the input alone for [`IDLE_QUIET_SECS`], the render thread builds the pipeline list in what
+/// is left of the frame (vendored bevy_render `nvf_set_list_idle`, `nvf_build_list_inline`,
+/// `NVF_LIST_IDLE_MS` a frame), so an update's cold pipelines are made at the main menu or a
+/// pause before play asks for them, not mid-walk. Logs
+/// each stay in such a menu that built any: `pipeline list: built N at idle in <menu> (M ms of
+/// the render thread, S s there), F failed, L left` (also as the run ends there: a Continue
+/// hands over to a new run).
+#[allow(clippy::too_many_arguments)]
+fn list_idle(
+    mut exit: MessageReader<AppExit>,
+    loading: Option<Res<nvf_play::loading::Loading>>,
+    main_menu: Option<Res<nvf_play::main_menu::MainMenu>>,
+    paused: Option<Res<nvf_play::pause::Paused>>,
+    state: Option<Res<State<nvf_play::PlayState>>>,
+    input: PlayerInput,
+    mut disk: ResMut<DiskCache>,
+) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let exiting = exit.read().next().is_some();
+    let Some(list) = disk.list.as_ref().map(|(l, _)| l.clone()) else { return };
+    let now = Instant::now();
+    if input.touched() {
+        disk.last_input = Some(now);
+    }
+    let screen_up = loading.is_some_and(|l| l.starting() || l.travelling());
+    let menu = if exiting || !list.loaded() || list.queued() == 0 {
+        None
+    } else {
+        IDLE_WHERE.menu(screen_up, main_menu.is_some_and(|m| m.open), paused.is_some_and(|p| p.0), state.map(|s| *s.get()))
+    };
+    let since_input = disk.last_input.map(|t| now.duration_since(t).as_secs_f64());
+    bevy::render::render_resource::nvf_set_list_idle(idle_build_allowed(menu, since_input));
+    let stats = list.stats();
+    let span_menu = disk.idle_since.map(|s| s.menu);
+    if span_menu == menu {
+        return;
+    }
+    if let Some(span) = disk.idle_since.take() {
+        let built = stats.replayed.saturating_sub(span.replayed);
+        let failed = stats.failed.saturating_sub(span.failed);
+        if built + failed > 0 {
+            info!(
+                "pipeline list: built {built} at idle in {} ({:.0} ms of the render thread, {:.1} s there), {failed} failed, {} left",
+                span.menu.name(),
+                list.idle_ms() - span.idle_ms,
+                now.duration_since(span.began).as_secs_f64(),
+                list.queued()
+            );
+        }
+    }
+    if let Some(menu) = menu {
+        disk.idle_since = Some(IdleSpan { menu, began: now, replayed: stats.replayed, failed: stats.failed, idle_ms: list.idle_ms() });
     }
 }
 
@@ -491,7 +796,7 @@ fn note_screen_end(loading: Option<Res<nvf_play::loading::Loading>>, mut disk: R
         s.fresh,
         s.failed,
         list.queued(),
-        if cfg!(target_os = "macos") { format!("; {:.0} ms building it on the render thread so far", list.inline_ms()) } else { String::new() }
+        if cfg!(target_os = "macos") { format!("; {:.0} ms building it on the render thread so far ({:.0} ms of it at idle in menus)", list.inline_ms(), list.idle_ms()) } else { String::new() }
     );
     disk.at_screen_end = Some(s);
 }
@@ -650,11 +955,12 @@ fn cache_dir() -> Option<PathBuf> {
     Some(fnv_install::EngineHome::user()?.cache().join("pipelines"))
 }
 
-/// Whether this run keeps a cache folder (module notes).
+fn unattended_run() -> bool {
+    std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(nvf_play::drives_run))
+}
+
 fn keeps() -> bool {
-    // Unattended: a test aid drives this run (as nvf_play's test_aid::Unattended).
-    let unattended = std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(nvf_play::drives_run));
-    keeps_cache(unattended, std::env::var_os(fnv_install::HOME_ENV).is_some_and(|h| !h.is_empty()))
+    keeps_cache(unattended_run(), std::env::var_os(fnv_install::HOME_ENV).is_some_and(|h| !h.is_empty()))
 }
 
 /// This run's cache folder, under the same rule as the pipelines' (an unattended run without its own
@@ -682,51 +988,55 @@ fn composed_save_due(changed: bool, pending_new: u32, since_composed: Option<f64
     changed && (since_composed.is_none_or(|s| s >= COMPOSED_MIN_GAP_SECS) || pending_new >= COMPOSED_NEW_BATCH)
 }
 
-fn save_when_quiet(gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>) {
-    let Some(gate) = gate else { return };
+fn save_when_quiet(mut exit: MessageReader<AppExit>, gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>) {
+    let exiting = exit.read().count() > 0;
     let now = Instant::now();
-    if gate.busy() > 0 {
-        disk.quiet_since = None;
+    let asked = gate.as_ref().map_or(0, |g| g.asked()).saturating_add(OUTSIDE.load(Relaxed));
+    if !exiting {
+        if gate.is_none_or(|g| g.busy() > 0) {
+            disk.quiet_since = None;
+            return;
+        }
+        let quiet_since = *disk.quiet_since.get_or_insert(now);
+        let since_save = disk.last_save.map(|t| now.duration_since(t).as_secs_f64());
+        if !due(asked, disk.saved_asked, Some(now.duration_since(quiet_since).as_secs_f64()), since_save) {
+            return;
+        }
+    }
+    // Finish the older snapshot before checking dirty flags or replacing its files.
+    if !exiting && disk.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|t| !t.is_finished()) {
         return;
     }
-    let quiet_since = *disk.quiet_since.get_or_insert(now);
-    let since_save = disk.last_save.map(|t| now.duration_since(t).as_secs_f64());
-    let asked = gate.asked().saturating_add(OUTSIDE.load(Relaxed));
-    if disk.writing.load(Relaxed) || !due(asked, disk.saved_asked, Some(now.duration_since(quiet_since).as_secs_f64()), since_save) {
+    // Never start a second write over a timed-out snapshot.
+    if !wait_for(&disk.writer, SAVE_LIMIT) {
         return;
     }
-    disk.saved_asked = asked;
-    disk.last_save = Some(now);
-    // The driver cache's contents (up to MAX_DRIVER_BYTES) are copied out on a dedicated
-    // background save thread, not on the main thread or IoTaskPool.
+    if exiting && disk.unattended {
+        return;
+    }
+    let driver_dirty = asked > disk.saved_asked;
     // Once over the cap (`save_driver`) nothing more is written this run: the contents are
     // not copied out only to be thrown away.
-    let driver = disk.driver.clone().filter(|_| disk.driver_saved.load(Relaxed) != OVER_CAP);
+    let driver = disk.driver.clone().filter(|_| driver_dirty && disk.driver_saved.load(Relaxed) != OVER_CAP);
     let since_composed = disk.last_composed_save.map(|t| now.duration_since(t).as_secs_f64());
     let composed = disk.composed.clone().filter(|(store, _)| {
-        composed_save_due(store.changed(), store.pending_new(), since_composed)
+        composed_save_due(store.changed(), store.pending_new(), if exiting { None } else { since_composed })
     });
-    let list = disk.list.clone().filter(|(list, _)| list.changed());
+    let list = disk.list.clone().filter(|(list, _)| list.loaded() && list.changed());
     let at_screen_end = disk.at_screen_end;
     if driver.is_none() && composed.is_none() && list.is_none() {
         return;
     }
-    if composed.is_some() {
-        disk.last_composed_save = Some(now);
-    }
-    let (writing, driver_saved) = (disk.writing.clone(), disk.driver_saved.clone());
-    writing.store(true, Relaxed);
-    // Run disk serialization & ~96 MiB writes on a dedicated background thread rather than
-    // `IoTaskPool` so asset/texture/sound streaming never queues behind cache flushes [design].
-    let spawned = std::thread::Builder::new().name("nvf-pipeline-cache-save".into()).spawn(move || {
-        // Cleared however the task ends, a panic included: else no save would run again.
-        let _writing = ClearOnDrop(writing);
+    let saving_composed = composed.is_some();
+    let driver_saved = disk.driver_saved.clone();
+    let save = move || {
         // `get_data` is a driver call: not while the device is being switched (the gate
         // bevy_render's compile tasks hold for the same reason).
         let data = driver.and_then(|(cache, file)| {
             let _gate = bevy::render::render_resource::RENDER_DEVICE_API_GATE
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _inside = nvf_play::waits::PIPELINE_CACHE_DATA.enter();
             cache.get_data().map(|d| (d, file))
         });
         if let Some((data, file)) = data {
@@ -752,20 +1062,31 @@ fn save_when_quiet(gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>)
         if let Some((list, file)) = list {
             save_list(&list, &file, at_screen_end);
         }
-    });
-    match spawned {
-        // Kept for `wait_for_save`: one save at a time (`writing`), so the handle replaced
-        // here is of a save that has ended.
-        Ok(thread) => *SAVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(thread),
+    };
+    let writer = match std::thread::Builder::new().name("nvf-pipeline-cache-save".into()).spawn(save) {
+        Ok(writer) => writer,
         Err(e) => {
-            disk.writing.store(false, Relaxed);
             warn!("pipeline cache: could not start save thread: {e}");
+            return;
         }
+    };
+    *disk.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(writer);
+    *SAVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(disk.writer.clone());
+    if exiting {
+        // Share the exit budget with the preceding snapshot.
+        wait_for(&disk.writer, SAVE_LIMIT.saturating_sub(now.elapsed()));
+    }
+    disk.saved_asked = asked;
+    disk.last_save = Some(now);
+    if saving_composed {
+        disk.last_composed_save = Some(now);
     }
 }
 
-/// The last save thread started (`nvf-pipeline-cache-save`), for [`wait_for_save`].
-static SAVE: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+type SaveSlot = Mutex<Option<std::thread::JoinHandle<()>>>;
+
+/// Keep the active writer reachable after the app drops its resources.
+static SAVE: Mutex<Option<Arc<SaveSlot>>> = Mutex::new(None);
 
 /// The longest the exit waits for a save under way [our choice: the driver cache's contents
 /// are capped at `MAX_DRIVER_BYTES`; a save that has not ended by then is lost, which costs
@@ -779,22 +1100,17 @@ pub const SAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// (exit_wait.rs); the files are then left as they were (`write_replacing` renames a
 /// finished temporary file only, so no half-written cache is kept).
 pub fn wait_for_save() {
-    wait_for(&SAVE, SAVE_LIMIT);
-}
-
-fn wait_for(save: &std::sync::Mutex<Option<std::thread::JoinHandle<()>>>, limit: std::time::Duration) -> bool {
-    let thread = save.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-    thread.is_none_or(|t| crate::exit_wait::join_within(t, limit, "the pipeline cache save thread"))
-}
-
-/// Clears a flag when dropped.
-struct ClearOnDrop(Arc<AtomicBool>);
-
-impl Drop for ClearOnDrop {
-    fn drop(&mut self) {
-        self.0.store(false, Relaxed);
+    let slot = SAVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(slot) = slot {
+        wait_for(&slot, SAVE_LIMIT);
     }
 }
+
+fn wait_for(save: &SaveSlot, limit: std::time::Duration) -> bool {
+    let mut slot = save.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    slot.take().is_none_or(|t| crate::exit_wait::join_within(t, limit, "the pipeline cache save thread"))
+}
+
 
 /// `DiskCache::driver_saved` once the driver cache passed [`MAX_DRIVER_BYTES`] this run.
 const OVER_CAP: u64 = u64::MAX;
@@ -860,6 +1176,7 @@ fn save_list(
 /// never write the same temporary file.
 fn write_replacing(file: &Path, data: &[u8]) -> std::io::Result<()> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
+    let _inside = nvf_play::waits::PIPELINE_CACHE_FILE.enter();
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -874,6 +1191,29 @@ fn write_replacing(file: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     /// #8480: the exit waits for a save still running, and no longer than its limit.
+    #[test]
+    fn a_shipped_list_is_taken_once_and_only_from_this_build() {
+        let root = std::env::temp_dir().join(format!("nvf-shipped-list-{}", std::process::id()));
+        let (dir, shipped) = (root.join("cache"), root.join("shipped"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&shipped).unwrap();
+        std::fs::write(shipped.join(LIST_FILE), "list").unwrap();
+        std::fs::write(shipped.join(COMPOSED_FILE), "composed").unwrap();
+        let all = Kept { composed: true, driver: true, list: true };
+        assert!(take_shipped(&dir, &shipped, "1", all).is_empty(), "no stamp");
+        std::fs::write(shipped.join(STAMP_FILE), "2\n").unwrap();
+        assert!(take_shipped(&dir, &shipped, "1", all).is_empty(), "another build's");
+        // The player's own file is never replaced.
+        std::fs::write(dir.join(LIST_FILE), "own").unwrap();
+        assert_eq!(take_shipped(&dir, &shipped, "2", all), [COMPOSED_FILE]);
+        assert_eq!(std::fs::read_to_string(dir.join(LIST_FILE)).unwrap(), "own");
+        std::fs::remove_file(dir.join(LIST_FILE)).unwrap();
+        assert!(take_shipped(&dir, &shipped, "2", Kept { list: false, ..all }).is_empty());
+        assert_eq!(take_shipped(&dir, &shipped, "2", all), [LIST_FILE]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no part left");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn the_exit_waits_for_a_running_save_within_a_limit() {
         use std::sync::{mpsc, Mutex};
@@ -897,7 +1237,7 @@ mod tests {
 
     fn wait_for_startup_reads(app: &App) {
         let give_up = Instant::now() + std::time::Duration::from_secs(5);
-        while !PipelineDiskCachePlugin.ready(app) {
+        while !PipelineDiskCachePlugin::default().ready(app) {
             assert!(Instant::now() < give_up, "startup cache worker timed out");
             std::thread::yield_now();
         }
@@ -963,7 +1303,7 @@ mod tests {
             });
 
             wait_for_startup_reads(&app);
-            PipelineDiskCachePlugin.finish(&mut app);
+            PipelineDiskCachePlugin::default().finish(&mut app);
             assert!(!app.world().contains_resource::<StartupCache>());
             let composed = &app.world().resource::<DiskCache>().composed.as_ref().unwrap().0;
             assert_eq!(composed.len(), usize::from(!corrupt));
@@ -1051,7 +1391,7 @@ mod tests {
                 assert_eq!(driver.data.as_deref(), (!corrupt).then_some(body.as_slice()));
             }
             let validation = device.wgpu_device().push_error_scope(wgpu::ErrorFilter::Validation);
-            PipelineDiskCachePlugin.finish(&mut app);
+            PipelineDiskCachePlugin::default().finish(&mut app);
             assert!(block_on(validation.pop()).is_none(), "pipeline cache creation must validate");
             assert!(!app.world().contains_resource::<StartupCache>());
             let disk = app.world().resource::<DiskCache>();
@@ -1066,6 +1406,38 @@ mod tests {
             assert_eq!(cache.wgpu_pipeline_cache(), Some(installed));
             let pipeline = cache.queue_compute_pipeline(ComputePipelineDescriptor::default());
             assert!(matches!(cache.get_compute_pipeline_state(pipeline), CachedPipelineState::Queued));
+
+            // A real compute request dirties the manifest even with the noop backend.
+            let list = Arc::new(PipelineManifest::new());
+            let mut cache = PipelineCache::new(device.clone(), true);
+            cache.set_pipeline_manifest(Some(list.clone()));
+            let descriptor = ComputePipelineDescriptor::default();
+            cache.set_shader(descriptor.shader.id(), Shader::from_wgsl("@compute @workgroup_size(1) fn main() {}", "exit.wgsl"));
+            let _ = cache.queue_compute_pipeline(descriptor);
+            cache.process_queue();
+            assert!(list.changed());
+            // Simulate an exit while the startup reader still owns the previous file.
+            assert!(!list.loaded());
+            let path = dir.join(LIST_FILE);
+            std::fs::write(&path, b"previous manifest").unwrap();
+            app.world_mut().resource_mut::<DiskCache>().list = Some((list.clone(), path.clone()));
+            app.world_mut().write_message(AppExit::Success);
+            app.world_mut().write_message(AppExit::Success);
+            app.world_mut().run_schedule(Last);
+            assert_eq!(std::fs::read(&path).unwrap(), b"previous manifest");
+            assert!(list.changed());
+
+            list.load(&[]);
+            app.world_mut().run_schedule(Last);
+            assert_eq!(std::fs::read(&path).unwrap(), b"previous manifest", "both exits were consumed");
+            outside_pipelines_made();
+            app.world_mut().write_message(AppExit::Success);
+            app.world_mut().run_schedule(Last);
+            assert_eq!(PipelineManifest::new().load(&std::fs::read(dir.join(LIST_FILE)).unwrap()), 1);
+            std::fs::remove_file(dir.join(LIST_FILE)).unwrap();
+            if check_vulkan {
+                assert!(read_driver(file.clone()).data.is_some());
+            }
         }
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(dir).unwrap();
@@ -1107,6 +1479,67 @@ mod tests {
     }
 
     #[test]
+    fn local_commit_changes_invalidate_even_same_version_recipes() {
+        let dir = scratch("local-stamp");
+        let old = build_stamp(None, Some("1234567"));
+        let new = build_stamp(None, Some("abcdef0"));
+        assert_eq!(build_stamp(Some("1234567"), Some("abcdef0")), old);
+        assert_eq!(build_stamp(None, None), nvf_build::describe());
+        left_by(&dir, &old);
+        assert_eq!(prepare_dir(&dir, &new, false), (Found::OtherBuild(Some(old)), 3, 0));
+        assert_eq!(std::fs::read_to_string(dir.join(STAMP_FILE)).unwrap(), new);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exit_waits_for_the_writer_and_saves_even_a_single_new_composition() {
+        let dir = scratch("exit");
+        let file = dir.join(COMPOSED_FILE);
+        let store = Arc::new(ComposedStore::from_bytes(&[]));
+        let list = Arc::new(PipelineManifest::new());
+        list.load(&[]);
+        let mut app = App::new();
+        app.init_resource::<PipelineGate>().insert_resource(DiskCache {
+            composed: Some((store.clone(), file.clone())),
+            list: Some((list, dir.join(LIST_FILE))),
+            last_save: Some(Instant::now()),
+            last_composed_save: Some(Instant::now()),
+            writer: Arc::new(Mutex::new(Some(std::thread::spawn(move || {
+                store.put("k".into(), "fn main() {}".into(), vec![("m".into(), Some(1))]);
+            })))),
+            ..default()
+        }).add_systems(Last, save_when_quiet);
+        app.update();
+        assert!(!file.exists());
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        assert_eq!(read_composed(file.clone()).0.len(), 1);
+        assert!(!dir.join(LIST_FILE).exists());
+        std::fs::remove_file(&file).unwrap();
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        assert!(!file.exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn unattended_exit_leaves_dirty_compositions_alone() {
+        let dir = scratch("unattended");
+        let store = Arc::new(ComposedStore::default());
+        store.put("fixture".into(), "fn main() {}".into(), default());
+        let mut app = App::new();
+        app.insert_resource(DiskCache {
+            unattended: true,
+            composed: Some((store.clone(), dir.join(COMPOSED_FILE))),
+            ..default()
+        }).add_systems(Last, save_when_quiet);
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        assert!(store.changed());
+        assert!(!dir.exists());
+    }
+
+    #[test]
     fn saves_after_new_pipelines_once_quiet_and_not_too_often() {
         assert!(due(10, 0, Some(QUIET_SECS), None), "the first save, once quiet");
         assert!(!due(10, 0, Some(QUIET_SECS - 0.1), None), "not while pipelines just finished");
@@ -1114,6 +1547,36 @@ mod tests {
         assert!(!due(10, 10, Some(60.0), Some(60.0)), "nothing new asked for");
         assert!(!due(11, 10, Some(60.0), Some(MIN_GAP_SECS - 1.0)), "too soon after the last");
         assert!(due(11, 10, Some(QUIET_SECS), Some(MIN_GAP_SECS)));
+    }
+
+    #[test]
+    fn the_mark_of_the_run_that_hands_over_is_no_crash_and_a_run_removes_only_its_own() {
+        let dir = std::env::temp_dir().join(format!("nvf-pipeline-cache-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mark, me) = (dir.join(WARMING_FILE), std::process::id());
+        let old = me + 1;
+        // No mark yet.
+        assert!(!drop_old_runs_mark(&dir, Some(old)));
+        prepare_dir(&dir, "0.10.2", false);
+        std::fs::write(dir.join(LIST_FILE), b"list").unwrap();
+        // The old run is still building while it hands over: the cache stays.
+        std::fs::write(&mark, old.to_string()).unwrap();
+        assert!(drop_old_runs_mark(&dir, Some(old)));
+        assert_eq!(prepare_dir(&dir, "0.10.2", false), (Found::Kept, 0, 0));
+        assert!(dir.join(LIST_FILE).is_file());
+        // The old run ends after this one wrote its mark: it stays until this one removes it.
+        remove_own_mark(&mark, old);
+        assert_eq!(mark_owner(&mark), Some(me));
+        remove_own_mark(&mark, me);
+        assert!(!mark.exists());
+        // Another run's mark, no hand-over, or a mark without an id: a crash, as before.
+        for (text, old_run) in [((old + 1).to_string(), Some(old)), (old.to_string(), None), (String::new(), None), (String::new(), Some(old))] {
+            std::fs::write(dir.join(LIST_FILE), b"list").unwrap();
+            std::fs::write(&mark, &text).unwrap();
+            assert!(!drop_old_runs_mark(&dir, old_run), "{text:?} {old_run:?}");
+            assert_eq!(prepare_dir(&dir, "0.10.2", false), (Found::Warming, 1, 0), "{text:?} {old_run:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1126,29 +1589,110 @@ mod tests {
             n
         };
         // A new install: nothing to clear; stamped, warm-up marked.
-        assert_eq!(prepare_dir(&dir, "0.9.1"), (Found::Kept, 0, 0));
+        assert_eq!(prepare_dir(&dir, "0.9.1", false), (Found::Kept, 0, 0));
         assert_eq!(names(&dir), ["build.txt", "warming"]);
         // The run's caches, then its warm-up ends (end_warming).
         std::fs::write(dir.join(LIST_FILE), b"list").unwrap();
         std::fs::write(dir.join("key.bin"), b"driver").unwrap();
         std::fs::remove_file(dir.join(WARMING_FILE)).unwrap();
         // The same build: kept.
-        assert_eq!(prepare_dir(&dir, "0.9.1"), (Found::Kept, 0, 0));
+        assert_eq!(prepare_dir(&dir, "0.9.1", false), (Found::Kept, 0, 0));
         assert!(dir.join(LIST_FILE).is_file() && dir.join("key.bin").is_file());
         // That run crashed during its warm-up: emptied, whatever the build.
-        assert_eq!(prepare_dir(&dir, "0.9.1"), (Found::Warming, 2, 0));
+        assert_eq!(prepare_dir(&dir, "0.9.1", false), (Found::Warming, 2, 0));
         assert_eq!(names(&dir), ["build.txt", "warming"]);
         // Another build's cache: emptied, and stamped with this one.
         std::fs::write(dir.join(LIST_FILE), b"list").unwrap();
         std::fs::remove_file(dir.join(WARMING_FILE)).unwrap();
-        assert_eq!(prepare_dir(&dir, "0.9.2 abc123"), (Found::OtherBuild(Some("0.9.1".into())), 1, 0));
+        assert_eq!(prepare_dir(&dir, "0.9.2 abc123", false), (Found::OtherBuild(Some("0.9.1".into())), 1, 0));
         assert_eq!(std::fs::read_to_string(dir.join(STAMP_FILE)).unwrap(), "0.9.2 abc123");
         // A cache from before the stamp (v0.9.0 and earlier): emptied.
         std::fs::remove_file(dir.join(WARMING_FILE)).unwrap();
         std::fs::remove_file(dir.join(STAMP_FILE)).unwrap();
         std::fs::write(dir.join(COMPOSED_FILE), b"composed").unwrap();
-        assert_eq!(prepare_dir(&dir, "0.9.2 abc123"), (Found::OtherBuild(None), 1, 0));
+        assert_eq!(prepare_dir(&dir, "0.9.2 abc123", false), (Found::OtherBuild(None), 1, 0));
         assert!(!dir.join(COMPOSED_FILE).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_list_is_built_at_idle_only_in_the_menus_asked_for() {
+        use nvf_play::PlayState::{Dialogue, Loading, Menu, Playing};
+        let d = IdleWhere::parse(None);
+        assert_eq!(d, IdleWhere::Pause, "the default: main and pause menus");
+        assert_eq!(d.menu(false, true, false, Some(Playing)), Some(IdleMenu::Main));
+        assert_eq!(d.menu(false, false, true, Some(Playing)), Some(IdleMenu::Pause));
+        assert_eq!(d.menu(false, false, false, Some(Menu)), None, "the Pip-Boy only with `menus`");
+        assert_eq!(d.menu(false, false, false, Some(Playing)), None, "play");
+        assert_eq!(d.menu(false, false, false, Some(Dialogue)), None, "a conversation goes on");
+        assert_eq!(d.menu(true, true, false, Some(Loading)), None, "a screen has its own budget");
+        let m = IdleWhere::parse(Some("menus"));
+        assert_eq!(m.menu(false, false, false, Some(Menu)), Some(IdleMenu::Tile));
+        assert_eq!(m.menu(false, false, false, Some(Dialogue)), None);
+        let main = IdleWhere::parse(Some("main"));
+        assert_eq!(main.menu(false, true, false, None), Some(IdleMenu::Main));
+        assert_eq!(main.menu(false, false, true, None), None);
+        let off = IdleWhere::parse(Some(" OFF "));
+        assert_eq!(off.menu(false, true, false, None), None);
+        assert_eq!(IdleWhere::parse(Some("0")), IdleWhere::Nowhere);
+        assert_eq!(IdleWhere::parse(Some("what")), IdleWhere::Pause, "not known: the default");
+    }
+
+    #[test]
+    fn the_list_is_built_at_idle_only_once_input_has_stopped() {
+        assert!(idle_build_allowed(Some(IdleMenu::Main), None), "no input yet this run");
+        assert!(!idle_build_allowed(Some(IdleMenu::Main), Some(0.0)), "input this frame");
+        assert!(!idle_build_allowed(Some(IdleMenu::Pause), Some(IDLE_QUIET_SECS - 0.01)));
+        assert!(idle_build_allowed(Some(IdleMenu::Pause), Some(IDLE_QUIET_SECS)));
+        assert!(!idle_build_allowed(None, Some(60.0)), "not in an idle menu");
+    }
+
+    #[test]
+    fn the_list_outlives_a_build_change_on_macos_only() {
+        assert!(keeps_list_across_builds(true, None));
+        assert!(keeps_list_across_builds(true, Some("1")));
+        assert!(!keeps_list_across_builds(true, Some("0")), "the A/B switch");
+        assert!(!keeps_list_across_builds(true, Some(" 0 ")));
+        assert!(!keeps_list_across_builds(false, None), "elsewhere the #5480 wipe stays whole");
+    }
+
+    /// The list stays across a build change with `keep_list` (macOS): the compositions and any
+    /// driver cache go, the folder is stamped with the new build; a crashed warm-up still
+    /// empties everything, the list too; and the same build keeps all, as before.
+    #[test]
+    fn with_keep_list_an_update_keeps_the_list_and_drops_the_rest() {
+        let dir = scratch("keep-list");
+        left_by(&dir, "0.10.0");
+        let (found, removed, left) = prepare_dir(&dir, "0.10.1", true);
+        assert_eq!((found, removed, left), (Found::OtherBuild(Some("0.10.0".into())), 2, 0), "the compositions and the driver cache");
+        assert_eq!(std::fs::read_to_string(dir.join(LIST_FILE)).unwrap(), "list by 0.10.0");
+        assert!(!dir.join(COMPOSED_FILE).exists() && !dir.join("wgpu_pipeline_cache_vulkan_1_2.bin").exists());
+        assert_eq!(std::fs::read_to_string(dir.join(STAMP_FILE)).unwrap(), "0.10.1", "stamped: nothing was left that should go");
+        // Its warm-up ends; the same build's next start keeps all.
+        std::fs::write(dir.join(COMPOSED_FILE), "composed by 0.10.1").unwrap();
+        warm_up_ends(&dir);
+        assert_eq!(prepare_dir(&dir, "0.10.1", true), (Found::Kept, 0, 0));
+        assert!(dir.join(LIST_FILE).is_file() && dir.join(COMPOSED_FILE).is_file());
+        // That run crashed during its warm-up: everything goes, the kept list too.
+        assert_eq!(prepare_dir(&dir, "0.10.1", true), (Found::Warming, 2, 0));
+        assert!(!dir.join(LIST_FILE).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // A crashed warm-up across a build change: the warm-up wins, the list goes.
+        let dir = scratch("keep-list-warming");
+        left_by(&dir, "0.10.0");
+        std::fs::write(dir.join(WARMING_FILE), "1").unwrap();
+        assert_eq!(prepare_dir(&dir, "0.10.1", true), (Found::Warming, 3, 0));
+        assert!(!dir.join(LIST_FILE).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // A folder from before the stamp: the list is kept there too (the list's own header
+        // drops entries of other crate versions, `nvf_manifest.rs` `producer`).
+        let dir = scratch("keep-list-unstamped");
+        left_by(&dir, "x");
+        std::fs::remove_file(dir.join(STAMP_FILE)).unwrap();
+        assert_eq!(prepare_dir(&dir, "0.10.1", true), (Found::OtherBuild(None), 2, 0));
+        assert!(dir.join(LIST_FILE).is_file());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1167,6 +1711,19 @@ mod tests {
         std::fs::write(dir.join(COMPOSED_FILE), format!("composed by {build}")).unwrap();
         std::fs::write(dir.join(LIST_FILE), format!("list by {build}")).unwrap();
         std::fs::write(dir.join("wgpu_pipeline_cache_vulkan_1_2.bin"), format!("driver by {build}")).unwrap();
+    }
+
+    #[test]
+    fn a_crashed_warm_ups_gpu_archives_go_and_the_libraries_stay() {
+        let dir = scratch("gpu-archives");
+        assert_eq!(drop_gpu_archives(&dir), 0, "no folder yet");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["gpu-k-0001-0-0123.bin", "gpu-other-0001-0-0123.bin", "00ff-0123.metallib"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        assert_eq!(drop_gpu_archives(&dir), 2);
+        assert!(dir.join("00ff-0123.metallib").is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The run's warm-up ends (`end_warming`).
@@ -1192,7 +1749,7 @@ mod tests {
         // The failed deletion: 0.9.1's folder, first start of 0.9.2.
         let dir = scratch("retry");
         left_by(&dir, "0.9.1");
-        let first = prepare_dir_with(&dir, "0.9.2", stuck);
+        let first = prepare_dir_with(&dir, "0.9.2", false, stuck);
         assert_eq!(first, (Found::OtherBuild(Some("0.9.1".into())), 2, 1), "the list and the driver cache go; the compositions stay");
         // What this start reads: 0.9.1's compositions (their trailer would pass: it proves the
         // body, not the build), no list and no driver cache.
@@ -1203,7 +1760,7 @@ mod tests {
         std::fs::write(dir.join(LIST_FILE), "list by 0.9.2").unwrap();
         warm_up_ends(&dir);
         // Second start of 0.9.2, the lock released: the cleanup is tried again.
-        let second = prepare_dir(&dir, "0.9.2");
+        let second = prepare_dir(&dir, "0.9.2", false);
         assert_ne!(second.0, Found::Kept, "the file the first start could not remove is not kept");
         assert_eq!(second.2, 0);
         assert!(!dir.join(COMPOSED_FILE).exists(), "0.9.1's compositions are gone");
@@ -1211,17 +1768,17 @@ mod tests {
         // Third start: clean and stamped, so kept.
         std::fs::write(dir.join(COMPOSED_FILE), "composed by 0.9.2").unwrap();
         warm_up_ends(&dir);
-        assert_eq!(prepare_dir(&dir, "0.9.2"), (Found::Kept, 0, 0));
+        assert_eq!(prepare_dir(&dir, "0.9.2", false), (Found::Kept, 0, 0));
         assert!(dir.join(COMPOSED_FILE).is_file());
         std::fs::remove_dir_all(&dir).unwrap();
 
         // Control: every file removed. The second start keeps what the first run wrote.
         let dir = scratch("retry-ok");
         left_by(&dir, "0.9.1");
-        assert_eq!(prepare_dir(&dir, "0.9.2"), (Found::OtherBuild(Some("0.9.1".into())), 3, 0));
+        assert_eq!(prepare_dir(&dir, "0.9.2", false), (Found::OtherBuild(Some("0.9.1".into())), 3, 0));
         std::fs::write(dir.join(LIST_FILE), "list by 0.9.2").unwrap();
         warm_up_ends(&dir);
-        assert_eq!(prepare_dir(&dir, "0.9.2"), (Found::Kept, 0, 0));
+        assert_eq!(prepare_dir(&dir, "0.9.2", false), (Found::Kept, 0, 0));
         assert_eq!(std::fs::read_to_string(dir.join(LIST_FILE)).unwrap(), "list by 0.9.2");
         std::fs::remove_dir_all(&dir).unwrap();
 
@@ -1229,9 +1786,9 @@ mod tests {
         // the folder whatever the first could remove.
         let dir = scratch("retry-warming");
         left_by(&dir, "0.9.1");
-        assert_eq!(prepare_dir_with(&dir, "0.9.2", stuck).2, 1);
+        assert_eq!(prepare_dir_with(&dir, "0.9.2", false, stuck).2, 1);
         std::fs::write(dir.join(LIST_FILE), "list by 0.9.2").unwrap();
-        let second = prepare_dir(&dir, "0.9.2");
+        let second = prepare_dir(&dir, "0.9.2", false);
         assert_eq!(second, (Found::Warming, 2, 0), "the stuck compositions and the run's list");
         assert!(!dir.join(COMPOSED_FILE).exists());
         std::fs::remove_dir_all(&dir).unwrap();

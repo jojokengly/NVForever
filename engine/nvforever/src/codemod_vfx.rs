@@ -11,7 +11,7 @@ use bevy::camera::visibility::RenderLayers;
 use bevy::light::NotShadowCaster;
 use bevy::pbr::decal::{ForwardDecal, ForwardDecalMaterial, ForwardDecalMaterialExt};
 use bevy::prelude::*;
-use nvf_play::codemod_p2a::fnv_codemod;
+use nvf_codemods::codemod_p2a::fnv_codemod;
 use fnv_codemod::modifiers::{BlendMode, LayerName, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase2a::{
@@ -20,7 +20,7 @@ use fnv_codemod::phase2a::{
 };
 use fnv_codemod::ScopeEvent;
 use nvf_assets::actor::LiveSkeleton;
-use nvf_play::codemod_p2a::{Phase2aBridge, MAX_MOD_ASSET_BYTES};
+use nvf_codemods::codemod_p2a::{Phase2aBridge, MAX_MOD_ASSET_BYTES};
 use std::collections::{BTreeMap, HashMap};
 
 use crate::limbs::ActorRig;
@@ -660,6 +660,7 @@ fn spawn_one_particle(
                 .with_rotation(cam_rot)
                 .with_scale(Vec3::splat(spec.size_start.max(0.05))),
             NotShadowCaster,
+            crate::place_layers::InCurrentPlace,
         ))
         .id();
     state.particles.push(LiveParticle {
@@ -699,6 +700,7 @@ fn spawn_light_entity(commands: &mut Commands, spec: &LightSpec, casts_shadows: 
                 },
                 Transform::from_translation(pos),
                 vis,
+                crate::place_layers::InCurrentPlace,
             ))
             .id(),
         LightKind::Spot => {
@@ -719,6 +721,7 @@ fn spawn_light_entity(commands: &mut Commands, spec: &LightSpec, casts_shadows: 
                     },
                     Transform::from_translation(pos).looking_to(dir, Vec3::Y),
                     vis,
+                    crate::place_layers::InCurrentPlace,
                 ))
                 .id()
         }
@@ -823,6 +826,7 @@ pub fn drive_vfx(
                                     MeshMaterial3d(mat),
                                     Transform::IDENTITY,
                                     NotShadowCaster,
+                                    crate::place_layers::InCurrentPlace,
                                 ))
                                 .id();
                             state.frame_beams.push(e);
@@ -860,6 +864,7 @@ pub fn drive_vfx(
                                     MeshMaterial3d(mat),
                                     Transform::IDENTITY,
                                     NotShadowCaster,
+                                    crate::place_layers::InCurrentPlace,
                                 ))
                                 .id();
                             state.ropes.insert(key, RopeEntry { spec, entity, mesh });
@@ -1074,6 +1079,7 @@ pub fn drive_vfx(
                             extension: ForwardDecalMaterialExt {
                                 depth_fade_factor: 4.0,
                                 front_fade_factor: Some(crate::decals::WORLD_FRONT_FADE),
+                                facing_limit: true,
                                 before_transmission: false,
                             },
                         });
@@ -1172,7 +1178,13 @@ pub fn drive_vfx(
                                 ..default()
                             });
                             commands
-                                .spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(mat), tf, vis))
+                                .spawn((
+                                    Mesh3d(meshes.add(mesh)),
+                                    MeshMaterial3d(mat),
+                                    tf,
+                                    vis,
+                                    crate::place_layers::InCurrentPlace,
+                                ))
                                 .id()
                         } else {
                             let lower = spec.asset.to_ascii_lowercase();
@@ -1585,7 +1597,7 @@ pub fn update_ropes_post_propagate(
 mod tests {
     use super::*;
     use fnv_codemod::phase2a::Phase2aHost;
-    use nvf_play::codemod_p2a::fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+    use nvf_codemods::codemod_p2a::fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
 
     fn owner(id: &str, gen: u64) -> OwnerScope {
         OwnerScope::new(

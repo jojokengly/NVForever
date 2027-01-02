@@ -399,11 +399,8 @@ pub struct Visibility {
     pub hidden: Vec<(usize, usize)>,
 }
 
-pub(crate) fn package_rows(launch: Option<&crate::codemods::Launch>) -> usize {
-    let Some(launch) = launch else { return 0 };
-    launch.packages().map(|(id, _)| {
-        1 + if launch.enabled(id) { launch.schema(id).map_or(0, |s| s.keys.len()) } else { 0 }
-    }).sum()
+pub(crate) fn package_rows(launch: Option<&crate::codemod_hooks::CodemodLaunchHooks>) -> usize {
+    launch.map_or(0, |l| l.0.package_rows())
 }
 
 impl Visibility {
@@ -706,25 +703,47 @@ fn titles_rows(entries: &[ViewEntry], k: usize) -> bool {
 
 /// The first line of a window of `shown` from `first` keeping line `s` in view, and the row
 /// after it too when `s` titles it (so `s` is not the window's dropped last line).
-fn keep(entries: &[ViewEntry], first: usize, s: usize, shown: usize) -> usize {
-    let n = entries.len();
-    let first = crate::menu::model::keep_in_view(first, s, n, shown);
+/// The window starts no later than `last`.
+fn keep(entries: &[ViewEntry], first: usize, s: usize, shown: usize, last: usize) -> usize {
+    let in_view = |first: usize, k: usize| first.max((k + 1).saturating_sub(shown)).min(k).min(last);
+    let first = in_view(first, s);
     if shown > 1 && titles_rows(entries, s) {
-        crate::menu::model::keep_in_view(first, s + 1, n, shown)
+        in_view(first, s + 1)
     } else {
         first
     }
+}
+
+/// The last first line a window of `shown` (at least 1) in columns of `per` lines may start
+/// on (#7674, #8312): the window moves a column at a time, so in columns (`per` less than
+/// `shown`) the list's last column start that still shows its last line, which can leave the
+/// last column part empty; in one list, the last full window. Every step that places the
+/// window takes this one limit: a step clamping to the last full window while another rounds
+/// it on to the next column's start moved the window back and forth every frame (#8312).
+pub fn last_first(len: usize, shown: usize, per: usize) -> usize {
+    let shown = shown.max(1);
+    let last = len.saturating_sub(shown);
+    if per >= shown {
+        return last;
+    }
+    let per = per.max(1);
+    last.div_ceil(per) * per
 }
 
 /// The first line shown of `entries` from `first`, `shown` (at least 1) at once, moved as
 /// little as keeps the chosen line `selected` in view, and its heading too when it is the
 /// category's first row and the window has room for both.
 pub fn follow(entries: &[ViewEntry], first: usize, selected: Option<usize>, shown: usize) -> usize {
+    follow_in(entries, first, selected, shown, shown)
+}
+
+/// [`follow`] for a window in columns of `per` lines: it may start as late as [`last_first`].
+pub fn follow_in(entries: &[ViewEntry], first: usize, selected: Option<usize>, shown: usize, per: usize) -> usize {
     let shown = shown.max(1);
     let n = entries.len();
-    let last = n.saturating_sub(shown);
+    let last = last_first(n, shown, per);
     let Some(s) = selected.filter(|s| *s < n) else { return first.min(last) };
-    let mut first = keep(entries, first, s, shown);
+    let mut first = keep(entries, first, s, shown, last);
     // A row's title, not a heading's (the closed heading over it is another category).
     if shown > 1 && s > 0 && entries[s - 1].titles() && matches!(entries[s], ViewEntry::Row(_)) {
         first = first.min(s - 1);
@@ -738,15 +757,21 @@ pub fn follow(entries: &[ViewEntry], first: usize, selected: Option<usize>, show
 /// moved stays where they put it and is not pulled back to the heading over the chosen
 /// row [design: #1953].
 pub fn window_first(entries: &[ViewEntry], first: usize, selected: Option<RowId>, followed: Option<RowId>, shown: usize) -> usize {
+    window_first_in(entries, first, selected, followed, shown, shown)
+}
+
+/// [`window_first`] for a window in columns of `per` lines: it may start as late as
+/// [`last_first`].
+pub fn window_first_in(entries: &[ViewEntry], first: usize, selected: Option<RowId>, followed: Option<RowId>, shown: usize, per: usize) -> usize {
     let shown = shown.max(1);
     let at = selected.and_then(|id| slot_of(entries, id));
     if selected != followed {
-        return follow(entries, first, at, shown);
+        return follow_in(entries, first, at, shown, per);
     }
     let n = entries.len();
-    let last = n.saturating_sub(shown);
+    let last = last_first(n, shown, per);
     match at.filter(|s| *s < n) {
-        Some(s) => keep(entries, first, s, shown).min(last),
+        Some(s) => keep(entries, first, s, shown, last),
         None => first.min(last),
     }
 }
@@ -1142,7 +1167,7 @@ mod tests {
         ("difficulty", "Gameplay"),
         ("hardcore", "Gameplay"),
         ("menu-pause", "Gameplay"),
-        ("field-of-view", "Display"),
+        ("weapon-lower", "Gameplay"),
         ("autosave-travel", "Saving"),
         ("autosave-wait", "Saving"),
         ("hud-colour", "Interface"),
@@ -1179,14 +1204,14 @@ mod tests {
         let l = resolve_layout(&list);
         let vis = Visibility::default();
         let g = project(&l, &list, SettingsScope::Tab("Gameplay"), &vis, &NONE, &open());
-        assert_eq!(names(&list, &g), ["[Game]", "difficulty", "hardcore", "", "[Camera]", "field-of-view", "", "[Dialogue]", "menu-pause", "", "[Saving]", "autosave-travel", "autosave-wait"]);
+        assert_eq!(names(&list, &g), ["[Game]", "difficulty", "hardcore", "", "[Camera]", "weapon-lower", "", "[Dialogue]", "menu-pause", "", "[Saving]", "autosave-travel", "autosave-wait"]);
         // A closed category: its heading alone, no empty line after it.
         let mut f = open();
-        assert!(f.put(&heading(&list, &l, "field-of-view"), false));
-        assert!(!f.put(&heading(&list, &l, "field-of-view"), false), "already closed");
+        assert!(f.put(&heading(&list, &l, "weapon-lower"), false));
+        assert!(!f.put(&heading(&list, &l, "weapon-lower"), false), "already closed");
         let g = project(&l, &list, SettingsScope::Tab("Gameplay"), &vis, &NONE, &f);
         assert_eq!(names(&list, &g)[..6], ["[Game]", "difficulty", "hardcore", "", "[Camera]", "[Dialogue]"]);
-        assert_eq!(category_count(&l, &list, &heading(&list, &l, "field-of-view"), &vis), 1);
+        assert_eq!(category_count(&l, &list, &heading(&list, &l, "weapon-lower"), &vis), 1);
         // The colour's sliders only for Custom, the HUD's alone.
         let d = |colours| names(&list, &project(&l, &list, SettingsScope::Tab("Display"), &Visibility { colours, ..Visibility::default() }, &NONE, &open()));
         assert_eq!(d([false, false]), ["[Colours]", "hud-colour"]);
@@ -1240,16 +1265,16 @@ mod tests {
         let l = resolve_layout(&list);
         let g = project(&l, &list, SettingsScope::Tab("Gameplay"), &Visibility::default(), &NONE, &open());
         let k = |n| key(&list, n);
-        let camera = RowId::Heading(heading(&list, &l, "field-of-view"));
+        let camera = RowId::Heading(heading(&list, &l, "weapon-lower"));
         assert_eq!(step_selectable(&g, Some(k("hardcore")), 1), Some(camera), "over the empty line onto the heading");
-        assert_eq!(step_selectable(&g, Some(camera), 1), Some(k("field-of-view")));
+        assert_eq!(step_selectable(&g, Some(camera), 1), Some(k("weapon-lower")));
         assert_eq!(step_selectable(&g, Some(camera), -1), Some(k("hardcore")));
         assert_eq!(step_selectable(&g, Some(k("autosave-wait")), 1), Some(RowId::Heading(heading(&list, &l, "difficulty"))), "round the end");
         assert_eq!(step_selectable(&g, None, 1), Some(RowId::Heading(heading(&list, &l, "difficulty"))));
         assert_eq!(step_selectable(&[], None, 1), None, "an empty tab");
         // Nothing chosen: the first row, not its heading.
         assert_eq!(first_row(&g), Some(k("difficulty")));
-        let closed = [ViewEntry::Heading(heading(&list, &l, "difficulty")), ViewEntry::Heading(heading(&list, &l, "field-of-view"))];
+        let closed = [ViewEntry::Heading(heading(&list, &l, "difficulty")), ViewEntry::Heading(heading(&list, &l, "weapon-lower"))];
         assert_eq!(first_row(&closed), Some(RowId::Heading(heading(&list, &l, "difficulty"))), "only closed categories: the first heading");
     }
 
@@ -1260,14 +1285,14 @@ mod tests {
         let g = project(&l, &list, SettingsScope::Tab("Gameplay"), &Visibility::default(), &NONE, &open());
         let k = |n| key(&list, n);
         let to = |e: &[ViewEntry], from: RowId, step| step_heading(e, Some(from), step).map(|(id, p)| (id.name(&list), p.and_then(|p| p.heading)));
-        assert_eq!(to(&g, k("difficulty"), 1), Some(("field-of-view".into(), Some("Camera"))));
-        assert_eq!(to(&g, k("field-of-view"), 1), Some(("menu-pause".into(), Some("Dialogue"))));
-        assert_eq!(to(&g, k("menu-pause"), -1), Some(("field-of-view".into(), Some("Camera"))));
+        assert_eq!(to(&g, k("difficulty"), 1), Some(("weapon-lower".into(), Some("Camera"))));
+        assert_eq!(to(&g, k("weapon-lower"), 1), Some(("menu-pause".into(), Some("Dialogue"))));
+        assert_eq!(to(&g, k("menu-pause"), -1), Some(("weapon-lower".into(), Some("Camera"))));
         assert_eq!(to(&g, k("autosave-wait"), 1), Some(("difficulty".into(), Some("Game"))), "round the end");
-        assert_eq!(to(&g, RowId::Heading(heading(&list, &l, "field-of-view")), 1), Some(("menu-pause".into(), Some("Dialogue"))), "from a heading too");
+        assert_eq!(to(&g, RowId::Heading(heading(&list, &l, "weapon-lower")), 1), Some(("menu-pause".into(), Some("Dialogue"))), "from a heading too");
         // A closed category: its heading.
         let mut f = open();
-        f.put(&heading(&list, &l, "field-of-view"), false);
+        f.put(&heading(&list, &l, "weapon-lower"), false);
         let closed = project(&l, &list, SettingsScope::Tab("Gameplay"), &Visibility::default(), &NONE, &f);
         assert_eq!(to(&closed, k("difficulty"), 1), Some(("[Gameplay > Camera]".into(), Some("Camera"))));
         // A tab without headings is one section: its first row; an empty one, nothing.

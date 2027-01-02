@@ -1,0 +1,10 @@
+con_SCOF "melee.log"
+PrintToConsole "MELEE start"
+SetEventHandler "OnHit" (CompileScript "meleeHit.gek") "second"::player
+SetGameMainLoopCallback (CompileScript "meleeTick.gek") 1 1 1
+SetOnKeyDownEventHandler (CompileScript "meleeKey.gek") 1 22
+SetOnKeyDownEventHandler (CompileScript "meleeKey.gek") 1 23
+SetOnKeyDownEventHandler (CompileScript "meleeKey.gek") 1 24
+SetOnKeyDownEventHandler (CompileScript "meleeKey.gek") 1 36
+SetOnKeyDownEventHandler (CompileScript "meleeKey.gek") 1 37
+SetOnKeyDownEventHandler (CompileScript "meleeKey.gek") 1 38

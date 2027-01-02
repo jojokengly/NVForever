@@ -28,6 +28,16 @@
 //!   abilities'; docs/spec-notes/crippled-limbs.md §2].
 
 use crate::game::Game;
+
+/// The keys of the session's cached actor-effect lists (`OtherState::jip8.actor_effects`,
+/// `OtherState::generic` code 6), by the source each resolves to: a plugin form's key
+/// under itself and its template chain's end; clone keys apart, resolved on each use
+/// ([`Game::note_splo_key`]). Not saved, as the lists are not.
+#[derive(Debug, Default)]
+pub struct SploKeys {
+    pub(crate) by_source: std::collections::HashMap<FormId, Vec<FormId>>,
+    pub(crate) clones: Vec<FormId>,
+}
 use fnv_sim::form::{FormId, FormMap};
 use std::collections::BTreeSet;
 
@@ -104,6 +114,16 @@ pub const ENCHANTMENT_WEAPON: u32 = 2;
 /// ENCH ENIT type "Apparel" [documented: schema `combat.json`; observed: all 186 ARMO EITM of
 /// FalloutNV.esm name one of this type, all 59 WEAP EITM one of type 2 Weapon].
 pub const ENCHANTMENT_APPAREL: u32 = 3;
+
+/// One actor value a worn item's enchantment holds changed ([`Game::apparel_bonuses`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ApparelBonus {
+    pub code: u16,
+    /// Signed: negative for a Detrimental effect.
+    pub amount: f64,
+    /// The effect has conditions: it holds only while they pass for the wearer.
+    pub conditional: bool,
+}
 /// Seconds between checks of an ability's or a worn enchantment's conditions
 /// [hypothesis: no source gives the interval].
 pub const CONDITION_INTERVAL: f64 = 1.0;
@@ -206,38 +226,53 @@ impl Game<'_> {
     /// Persist `spell` (`SPEL`) into `FormChanges::base_spells[src]` (deduplicated) and
     /// keep any cached session SPLO lists (`other.jip8.actor_effects`, `other.generic[(6, ..)]`)
     /// resolving to `src` synchronized in the same session.
+    ///
+    /// The cached lists that resolve to `src` are found through their index
+    /// (`OtherState::splo_keys`, [`Game::note_splo_key`]), not by resolving every cached
+    /// key's template chain on each call: with 13,431 cached keys that walk cost 2.3 ms a
+    /// call, 1.6-2.2 s over the first 45 s of play in a 250-plugin load order whose quest
+    /// script gives an ability to every actor in range [observed: Tracy and the script
+    /// profiler, AddSpell 950 calls].
     pub(crate) fn record_base_spell(&mut self, src: FormId, spell: FormId) {
         let list = self.forms.base_spells.entry(src).or_default();
         if !list.contains(&spell) {
             list.push(spell);
         }
-        let matching_jip8: Vec<FormId> = self
-            .other
-            .jip8
-            .actor_effects
-            .keys()
-            .copied()
-            .filter(|&k| k == src || self.data.base_template_source(self.unclone(k), |d| d.template_spells) == src)
-            .collect();
-        for k in matching_jip8 {
+        let index = &self.other.splo_keys;
+        let mut keys: Vec<FormId> = index.by_source.get(&src).cloned().unwrap_or_default();
+        keys.extend(index.clones.iter().copied().filter(|&k| k == src || self.data.base_template_source(self.unclone(k), |d| d.template_spells) == src));
+        for k in keys {
             if let Some(cached) = self.other.jip8.actor_effects.get_mut(&k) {
                 if !cached.contains(&spell) {
                     cached.push(spell);
                 }
             }
-        }
-        let matching_generic: Vec<FormId> = self
-            .other
-            .generic
-            .keys()
-            .filter_map(|&(code, k)| (code == 6).then_some(k))
-            .filter(|&k| k == src || self.data.base_template_source(self.unclone(k), |d| d.template_spells) == src)
-            .collect();
-        for k in matching_generic {
             if let Some(cached) = self.other.generic.get_mut(&(6, k)) {
                 if !cached.contains(&spell) {
                     cached.push(spell);
                 }
+            }
+        }
+    }
+
+    /// Index a key just inserted into `other.jip8.actor_effects` or `other.generic` code 6,
+    /// for [`Game::record_base_spell`]: under itself and under the source of its "Actor
+    /// Effect List" (its template chain's end), which no plugin form changes in a session.
+    /// A clone's original can change (a clone deleted and its ID given to a new one), so a
+    /// clone key is kept apart and resolved again on each call, as every key was before.
+    pub fn note_splo_key(&mut self, k: FormId) {
+        if self.clones.contains_key(&k) {
+            let clones = &mut self.other.splo_keys.clones;
+            if !clones.contains(&k) {
+                clones.push(k);
+            }
+            return;
+        }
+        let source = self.data.base_template_source(k, |d| d.template_spells);
+        for s in [k, source] {
+            let keys = self.other.splo_keys.by_source.entry(s).or_default();
+            if !keys.contains(&k) {
+                keys.push(k);
             }
         }
     }
@@ -263,7 +298,7 @@ impl Game<'_> {
     /// Effective base actor-effect list (`SPLO`) for `base` (following `template_spells`),
     /// merging authored record `SPLO` entries with saved `AddSpell` base additions
     /// (`FormChanges::base_spells`) without duplicates.
-    pub(crate) fn base_spell_list(&self, base: FormId) -> Vec<FormId> {
+    pub fn base_spell_list(&self, base: FormId) -> Vec<FormId> {
         let src = self.data.base_template_source(base, |d| d.template_spells);
         let mut out = self.data.actors.get(&src).map(|d| d.spells.clone()).unwrap_or_default();
         for s in self.added_base_spells(Some(base), Some(src)) {
@@ -518,7 +553,12 @@ impl Game<'_> {
         let mut missing: Vec<FormId> = Vec::new();
         for &s in &x.spells {
             if self.spell_type(s) == Some(SPELL_ABILITY) && !x.dispelled.contains(&s) {
-                let have = have.get_or_insert_with(|| effects.iter().filter(|e| e.target == r && e.permanent && e.worn.is_none()).map(|e| e.source).collect());
+                let have = have.get_or_insert_with(|| {
+                    // One allocation for an actor with no more effects than spells.
+                    let mut have = Vec::with_capacity(x.spells.len());
+                    have.extend(effects.iter().filter(|e| e.target == r && e.permanent && e.worn.is_none()).map(|e| e.source));
+                    have
+                });
                 if !have.contains(&s) {
                     missing.push(s);
                 }
@@ -535,6 +575,11 @@ impl Game<'_> {
         if let Some(cache) = self.placed_effect_actors.as_mut() {
             cache.dispelled_actors.insert(r);
         }
+    }
+
+    /// Whether `ench`, or the enchantment it is a `TempCloneForm` copy of, is of type `kind`.
+    pub(crate) fn enchants(&self, ench: FormId, kind: u32) -> bool {
+        self.data.enchantment_types.get(&self.unclone(ench)) == Some(&kind)
     }
 
     /// Session `SetObjectEffect` override for `form` (or its already-uncloned `orig`),
@@ -559,6 +604,12 @@ impl Game<'_> {
     /// `Some(Some(ench))` when overridden to an enchantment FormID.
     pub fn object_effect_override(&self, form: FormId) -> Option<Option<FormId>> {
         self.object_effect_override_with_orig(form, self.unclone(form))
+    }
+
+    /// The object effect a hit with weapon `form`, or its blast, applies: a live
+    /// `SetObjectEffect`'s, else `record`, the one the engine read for it (#9747).
+    pub fn object_effect_or(&self, form: FormId, record: Option<FormId>) -> Option<FormId> {
+        self.object_effect_override(form).unwrap_or(record)
     }
 
     /// Effective object effect (`EITM`) of a form (`ARMO`, `WEAP`, `EXPL`, …), preferring
@@ -589,7 +640,7 @@ impl Game<'_> {
     /// Snapshot `source`'s effective object effect (`EITM`) onto its `TempCloneForm`
     /// `clone` so pre-clone overrides carry over while post-clone edits on `source` stay
     /// isolated from `clone` (including clone-of-clone chains) [design].
-    pub(crate) fn snapshot_object_effect(&mut self, source: FormId, clone: FormId) {
+    pub fn snapshot_object_effect(&mut self, source: FormId, clone: FormId) {
         let orig = self.unclone(source);
         if !matches!(self.data.sig(orig).as_ref(), Some(b"ARMO" | b"WEAP" | b"EXPL")) {
             return;
@@ -602,14 +653,14 @@ impl Game<'_> {
     /// `TempCloneForm` clones) [documented: GECK wiki SetObjectEffect]. Refuses unsupported
     /// base types or mismatched enchantment kinds without mutating state. For `ARMO`, clears
     /// stale worn-dispel state on change and resyncs loaded actors' worn enchantments.
-    pub(crate) fn set_object_effect(&mut self, form: FormId, effect: Option<FormId>) -> bool {
+    pub fn set_object_effect(&mut self, form: FormId, effect: Option<FormId>) -> bool {
         let orig = self.unclone(form);
         let want = match self.data.sig(orig).as_ref() {
             Some(b"ARMO") => ENCHANTMENT_APPAREL,
             Some(b"WEAP" | b"EXPL") => ENCHANTMENT_WEAPON,
             _ => return false,
         };
-        if !effect.is_none_or(|e| self.data.enchantment_types.get(&e) == Some(&want)) {
+        if !effect.is_none_or(|e| self.enchants(e, want)) {
             return false;
         }
         let previous = self.object_effect(form);
@@ -645,13 +696,37 @@ impl Game<'_> {
                 Some(override_effect) => override_effect,
                 None => self.data.armor_enchantments.get(&orig).copied(),
             };
-            if let Some(ench) = ench.filter(|e| self.data.enchantment_types.get(e) == Some(&ENCHANTMENT_APPAREL) && self.data.effect_items.contains_key(e)) {
+            if let Some(ench) = ench.filter(|e| self.enchants(*e, ENCHANTMENT_APPAREL) && self.data.effect_items.contains_key(&self.unclone(*e))) {
                 out.push((item, ench));
             }
         }
         out.sort();
         out.dedup();
         out
+    }
+
+    /// The actor values that wearing `item` holds changed, from its Apparel enchantment as
+    /// [`Game::sync_worn`] applies it: one entry for each effect that is a modifier while
+    /// it lasts ([`crate::aid::ChangeKind::Modifier`]). An effect that restores or damages
+    /// (once, or by the second) or runs a script is no constant change and is left out.
+    pub fn apparel_bonuses(&self, item: FormId) -> Vec<ApparelBonus> {
+        let Some(ench) = self.object_effect(item).filter(|e| self.enchants(*e, ENCHANTMENT_APPAREL)) else {
+            return Vec::new();
+        };
+        self.applied_effects(ench)
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !self.effect_removed(ench, *index))
+            .filter_map(|(index, e)| {
+                let change = crate::aid::value_change(&self.magic_effect_def(e.effect)?, e, 1.0, true)?;
+                let key = crate::ext_state::nvse_one111::ListKey::Two(ench, index as i32);
+                (change.kind == crate::aid::ChangeKind::Modifier).then(|| ApparelBonus {
+                    code: change.code,
+                    amount: change.amount,
+                    conditional: !self.condition_list(key, &e.conditions).is_empty(),
+                })
+            })
+            .collect()
     }
 
     /// The worn enchantments' effects follow what the actor has equipped: an item's
@@ -798,7 +873,7 @@ impl Game<'_> {
                             Some(override_effect) => override_effect,
                             None => self.data.armor_enchantments.get(&orig).copied(),
                         };
-                        if let Some(ench) = ench.filter(|e| self.data.enchantment_types.get(e) == Some(&ENCHANTMENT_APPAREL) && self.data.effect_items.contains_key(e)) {
+                        if let Some(ench) = ench.filter(|e| self.enchants(*e, ENCHANTMENT_APPAREL) && self.data.effect_items.contains_key(&self.unclone(*e))) {
                             wanted_count += 1;
                             if !have_worn.contains(&(item, ench)) {
                                 mismatch = true;
@@ -902,13 +977,18 @@ impl Game<'_> {
         let ids: Vec<(u32, FormId, FormId, usize, Option<FormId>, bool)> = self
             .effects
             .iter()
-            .filter(|e| data.effect_items.get(&e.source).and_then(|l| l.get(e.index)).is_some_and(|i| !i.conditions.is_empty()))
+            .filter(|e| {
+                data.effect_items.get(&self.unclone(e.source)).and_then(|l| l.get(e.index)).is_some_and(|i| !i.conditions.is_empty())
+                    || (!self.one111.lists.is_empty() && self.one111.lists.contains_key(&crate::ext_state::nvse_one111::ListKey::Two(e.source, e.index as i32)))
+            })
             .map(|e| (e.id, e.target, e.source, e.index, e.caster, e.inactive))
             .collect();
         for (id, target, source, index, caster, inactive) in ids {
-            let Some(item) = data.effect_items.get(&source).and_then(|l| l.get(index)) else { continue };
+            let Some(item) = data.effect_items.get(&self.unclone(source)).and_then(|l| l.get(index)) else { continue };
             let label = format!("{} effect {index}", data.name(source));
-            let pass = self.conditions_pass(&item.conditions, Some(target), caster, &label);
+            // A list a script changed (One111's SetConditionFormTwo…, `crate::nvse_one111`).
+            let conds = self.condition_list(crate::ext_state::nvse_one111::ListKey::Two(source, index as i32), &item.conditions);
+            let pass = self.conditions_pass(&conds, Some(target), caster, &label);
             if pass && inactive {
                 self.activate_effect(id);
             } else if !pass && !inactive {

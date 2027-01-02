@@ -1,0 +1,61 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "rm_update_crosshair_prompt",
+  "description": "Compare the reticle target before and after two prompt refreshes. Record both return values.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JohnnyGuitar": "5.28"
+  },
+  "batches": [
+    {
+      "id": "rm_update_crosshair_prompt_batch",
+      "title": "Compare the reticle target before and after two prompt refreshes. Record both return values.",
+      "extender": "JohnnyGuitar 5.28",
+      "required_plugins": [
+        "johnnyguitar.dll"
+      ],
+      "probes": [
+        {
+          "id": "rm_update_crosshair_prompt",
+          "bucket": "A",
+          "extender": "JohnnyGuitar 5.28",
+          "required_plugins": [
+            "johnnyguitar.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/update-crosshair-prompt.md",
+          "spec_line": 12,
+          "functions_tested": [
+            "UpdateCrosshairPrompt"
+          ],
+          "claim": "Compare the reticle target before and after two prompt refreshes. Record both return values.",
+          "expected": "Record console results and check for script errors.",
+          "script_lines": [
+            "ref rBefore = GetCrosshairRef",
+            "int iFirst = UpdateCrosshairPrompt",
+            "int iSecond = UpdateCrosshairPrompt",
+            "ref rAfter = GetCrosshairRef",
+            "PrintToConsole \"PROBE|rm_update_crosshair_prompt|first=%.0f|second=%.0f|before=%i|after=%i\" iFirst iSecond rBefore rAfter"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -438,3 +438,157 @@ fn finishing_the_old_approach_replans_when_the_speaker_changes_floors() {
         assert!(matches!(pilot.phase, Phase::SayInfoWait { .. }));
     });
 }
+
+/// The speaker's own scrap of floor, no navmesh link to the player's: a sealed booth, as
+/// the Gun Runners' Vendortron stands in (#5177).
+fn booth_mesh() -> NavMeshRecord {
+    NavMeshRecord {
+        form_id: 0x809,
+        vertices: vec![
+            [-200.0, -200.0, 0.0], [200.0, -200.0, 0.0], [200.0, 200.0, 0.0], [-200.0, 200.0, 0.0],
+            [300.0, -20.0, 0.0], [340.0, -20.0, 0.0], [320.0, 20.0, 0.0],
+        ],
+        triangles: [([0, 1, 2], [-1, -1, 1]), ([0, 2, 3], [0, -1, -1]), ([4, 5, 6], [-1; 3])]
+            .into_iter().map(|(v, edges)| Triangle { v, edges, flags: 0, cover: 0 }).collect(),
+        ..Default::default()
+    }
+}
+
+/// Steps until the walk to a point round the speaker begins, and that point.
+fn across_walk(pilot: &mut Pilot, hands: &mut Hands<'_, '_>) -> Place {
+    for _ in 0..4 {
+        assert_eq!(step(pilot, hands), None);
+        if let Phase::Walk(w) = &pilot.phase {
+            if w.target.is_none() {
+                return w.goal;
+            }
+        }
+    }
+    panic!("no point round the speaker was tried");
+}
+
+#[test]
+fn a_speaker_in_a_sealed_booth_is_talked_to_from_a_point_round_it() {
+    with_speaker_on_mesh(false, Some(booth_mesh()), |pilot, hands, _| {
+        let booth = Place { space: SPACE, pos: AT };
+        assert!(!say_info_route(hands, booth));
+        let beside = across_walk(pilot, hands);
+        assert!(say_info_moved(beside, booth, NEAR_TARGET), "outside the plain reach, so only the fallback counts it as beside");
+        assert!(pilot.findings.is_empty(), "the refused walk is no finding: {:?}", pilot.findings);
+
+        hands.put(beside);
+        assert_eq!(step(pilot, hands), None);
+        assert!(matches!(pilot.phase, Phase::SayInfoWait { speaker: NPC, across: true, why: None, .. }));
+        pilot.now = STILL_SECS - 0.01;
+        assert_eq!(step(pilot, hands), None);
+        assert_eq!(activation_count(hands), 0);
+        pilot.now = STILL_SECS;
+        assert_eq!(step(pilot, hands), None);
+        assert_eq!(activation_count(hands), 1);
+        hands.game(|g| g.end_dialogue());
+        speak(hands);
+        assert_eq!(step(pilot, hands), Some(None));
+        assert!(pilot.findings.is_empty());
+    });
+}
+
+#[test]
+fn a_speaker_that_begins_to_talk_ends_the_walk_round_it() {
+    with_speaker_on_mesh(false, Some(booth_mesh()), |pilot, hands, _| {
+        across_walk(pilot, hands);
+        let serial = hands.game(|g| {
+            g.start_dialogue(NPC, Some(GREETING)).unwrap();
+            g.dialogue_serial
+        });
+        pilot.now = 1.0;
+        assert_eq!(step(pilot, hands), None);
+        assert!(matches!(pilot.phase, Phase::SayInfoWait { speaker: NPC, .. }));
+        assert_eq!(hands.game(|g| g.dialogue.as_ref().map(|_| g.dialogue_serial)), Some(serial), "the talk is not left");
+    });
+}
+
+#[test]
+fn a_speaker_that_comes_out_of_its_booth_is_walked_up_to() {
+    with_speaker_on_mesh(false, Some(booth_mesh()), |pilot, hands, _| {
+        let beside = across_walk(pilot, hands);
+        hands.put(beside);
+        assert_eq!(step(pilot, hands), None);
+        assert!(matches!(pilot.phase, Phase::SayInfoWait { across: true, .. }));
+
+        hands.game(|g| g.world.get(NPC).unwrap().pos = [-150.0, 0.0, 0.0]);
+        pilot.now = 1.0;
+        assert_eq!(step(pilot, hands), None);
+        let Phase::Walk(walk) = &pilot.phase else { panic!("not walked up to") };
+        assert_eq!(walk.target, Some(NPC));
+        assert_eq!(pilot.across, None);
+    });
+}
+
+#[test]
+fn the_words_on_a_death_name_the_place_and_the_killer() {
+    with_speaker(false, |_, hands, _| {
+        hands.game(|g| {
+            g.world.get(FormId::PLAYER_REF).unwrap().pos = [10.0, 20.0, 0.0];
+            let words = death_words(g, &[]);
+            assert!(words.contains("(10, 20, 0) in 0x00000803"), "{words}");
+            assert!(words.contains("no killer named"), "{words}");
+            assert!(words.ends_with("counting the player in: none"), "{words}");
+            g.extra.entry(FormId::PLAYER_REF).or_default().killer = Some(NPC);
+            assert!(death_words(g, &[]).contains("killer 0x00000802"));
+        });
+    });
+}
+
+/// A fight with the speaker in its booth, which no walk reaches, a box of cover at `cover`
+/// (its centre and half extents) hiding it from where the player starts. Steps the fight, the player put at every spot
+/// it sets out for; the step's result when it ends, else the fight once shot from afar.
+fn fight_past_cover(cover: ([f32; 3], [f32; 3]), pilot: &mut Pilot, hands: &mut Hands<'_, '_>) -> Option<Option<String>> {
+    let volume = fnv_phys::HitVolume { feet: AT, radius: 16.0, height: 120.0, dead: false };
+    hands.phys.world.set_actor_volume(NPC.0, volume);
+    assert!(hands.phys.world.add_static_box(0x80F, cover.0, cover.1));
+    let kill = Action::Kill { target: Some("TalkRef".into()), actor: None, killer: None };
+    let mut last = String::new();
+    for frame in 1..300 {
+        pilot.now = f64::from(frame) * 0.25;
+        if let Some(over) = fight(pilot, hands, "TalkRef", &kill) {
+            return Some(over);
+        }
+        let Phase::Fight(f, _) = &pilot.phase else { panic!("no fight") };
+        if f.afar {
+            return None;
+        }
+        if let Some(to) = f.spots.as_ref().and_then(|s| s.walk.as_ref()).map(|(w, _)| w.goal).filter(|to| to.pos[0] <= 200.0) {
+            // Not past the player's own floor: such a spot is given up in time.
+            hands.put(to);
+        }
+        last = format!("spot {:?} at {:.1} s", f.spots.as_ref().map(|s| (s.tried, s.walk.as_ref().map(|(w, began)| (w.goal, *began)))), pilot.now);
+    }
+    panic!("the fight neither found a line nor ended: {last}");
+}
+
+/// The kinds of finding but the one on the fixture's lack of a pistol to give.
+fn walk_findings(pilot: &Pilot) -> Vec<String> {
+    pilot.findings.iter().filter_map(|f| f["kind"].as_str()).filter(|k| *k != "fight").map(str::to_string).collect()
+}
+
+#[test]
+fn a_foe_out_of_reach_behind_cover_is_shot_from_a_spot_that_sees_it() {
+    with_speaker_on_mesh(false, Some(booth_mesh()), |pilot, hands, _| {
+        assert_eq!(fight_past_cover(([250.0, 0.0, 0.0], [5.0, 40.0, 400.0]), pilot, hands), None);
+        let Phase::Fight(f, _) = &pilot.phase else { panic!("no fight") };
+        let tried = f.spots.as_ref().unwrap().tried;
+        assert!((2..FIRING_SPOTS).contains(&tried), "straight back does not clear the wall, a turn to the side does: {tried}");
+        assert_eq!(hands.game(|g| g.is_dead(NPC)), Some(false), "the shots are the player's own");
+        assert_eq!(walk_findings(pilot), Vec::<String>::new());
+    });
+}
+
+#[test]
+fn a_foe_no_spot_sees_is_killed_the_headless_way_with_a_finding() {
+    with_speaker_on_mesh(false, Some(booth_mesh()), |pilot, hands, _| {
+        // Closed in on every side.
+        assert_eq!(fight_past_cover((AT, [40.0, 40.0, 400.0]), pilot, hands), Some(None));
+        assert_eq!(hands.game(|g| g.is_dead(NPC)), Some(true));
+        assert_eq!(walk_findings(pilot), ["target_unreachable"]);
+    });
+}

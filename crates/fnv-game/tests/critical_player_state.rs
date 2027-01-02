@@ -1,5 +1,6 @@
 //! Owned source/compiler controls for critical damage, player motion and Hardcore
 //! eligibility (ext-last-core.md). No native encoding or original-game claim.
+use fnv_extender::traits::*;
 use crate::common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::{Game, GameConfig, GameData, game::{GameSnapshot, RunCtx}, functions::senses::Motion};
@@ -28,7 +29,7 @@ fn fixture() -> Fixture {
     Fixture { data, forms, refs }
 }
 fn game(f: &Fixture) -> Game<'_> {
-    Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() })
+    fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() })
 }
 fn query(g: &mut Game, body: &str) -> XVal {
     g.run_query(&format!("ref empty\nBegin Function {{}}\n{body}\nEnd"), RunCtx::default()).unwrap()
@@ -39,7 +40,7 @@ fn source(g: &mut Game, expression: &str) -> XVal {
 fn restored<'a>(f: &'a Fixture, g: &Game<'_>) -> Game<'a> {
     let snap: GameSnapshot = serde_json::from_str(&serde_json::to_string(&g.snapshot()).unwrap()).unwrap();
     let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    Game::restore(&f.data, world, g.cfg, &snap).unwrap()
+    fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap()
 }
 
 #[test]
@@ -121,7 +122,7 @@ fn canonical_critical_damage_preserves_readback_and_reaches_the_combat_view() {
     // Same-run baseline and mutated reloads via take_session/put_session carry loaded
     // base-form overrides and exclude transient TempCloneForm clones.
     let session = g.take_session();
-    let mut same_run_base = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &baseline_snap.sim).unwrap(), g.cfg, &baseline_snap).unwrap();
+    let mut same_run_base = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &baseline_snap.sim).unwrap(), g.cfg, &baseline_snap).unwrap();
     same_run_base.put_session(session);
     assert_eq!(source(&mut same_run_base, "GetWeaponCritDamage OwnedCriticalWeapon"), XVal::Num(37.0));
     assert_eq!(same_run_base.weapon_critical_damage_override(WEAPON), Some(37));
@@ -134,16 +135,76 @@ fn canonical_critical_damage_preserves_readback_and_reaches_the_combat_view() {
 }
 
 #[test]
+fn button_masks_and_control_enablement_follow_script_input() {
+    let f = fixture();
+    let mut g = game(&f);
+    query(&mut g, "HoldButton 4096");
+    assert_eq!(source(&mut g, "IsButtonPressed 4096"), XVal::Num(1.0));
+    assert_eq!(source(&mut g, "IsButtonPressed 8192"), XVal::Num(0.0));
+    query(&mut g, "ReleaseButton 4096");
+    assert_eq!(source(&mut g, "IsButtonPressed 4096"), XVal::Num(0.0));
+    query(&mut g, "DisableControl 5");
+    assert_eq!(source(&mut g, "IsControlDisabled 5"), XVal::Num(1.0));
+    query(&mut g, "EnableControl 5");
+    assert_eq!(source(&mut g, "IsControlDisabled 5"), XVal::Num(0.0));
+}
+
+/// Mods that slow the look for a while set a multiple of fMouseSensitivity and divide it
+/// again: the look's scale follows, also with no INI, and the files read again undo it.
+#[test]
+fn a_scripts_mouse_sensitivity_scales_the_look() {
+    for ini in [Some("[Controls]\nfMouseSensitivity=0.0040\n"), None] {
+        let mut f = fixture();
+        f.data.ini_texts.extend(ini.map(String::from));
+        let mut g = game(&f);
+        assert_eq!(g.ini.mouse_scale(), 1.0);
+        let times = |g: &mut _, by: &str| source(g, &format!("SetNumericINISetting \"fMouseSensitivity:Controls\" ({by} * GetNumericINISetting \"fMouseSensitivity:Controls\")"));
+        assert_eq!(times(&mut g, "0.5"), XVal::Num(1.0), "{ini:?}");
+        assert!((g.ini.mouse_scale() - 0.5).abs() < 1e-4, "{ini:?}");
+        times(&mut g, "0.5");
+        assert!((g.ini.mouse_scale() - 0.25).abs() < 1e-4, "{ini:?}");
+        times(&mut g, "4");
+        assert!((g.ini.mouse_scale() - 1.0).abs() < 1e-4, "{ini:?}");
+        source(&mut g, "SetNumericINISetting \"fMouseSensitivity:Controls\" 0");
+        assert_eq!(g.ini.mouse_scale(), 0.0);
+        source(&mut g, "SetNumericINISetting \"fMouseSensitivity:Controls\" 0.003");
+        assert!(g.ini.mouse_scale() > 0.0, "back from nothing");
+        g.ini.reload();
+        assert_eq!(g.ini.mouse_scale(), 1.0);
+    }
+}
+
+#[test]
+fn numeric_ini_settings_update_existing_keys_only() {
+    let mut f = fixture();
+    f.data.ini_texts.push("[Owned]\nfValue=1.5\n".into());
+    let mut g = game(&f);
+    assert_eq!(source(&mut g, r#"GetNumericIniSetting "fValue:Owned""#), XVal::Num(1.5));
+    assert_eq!(source(&mut g, r#"SetNumericINISetting "fValue:Owned" 2.5"#), XVal::Num(1.0));
+    assert_eq!(source(&mut g, r#"GetNumericIniSetting "fvalue:owned""#), XVal::Num(2.5));
+    assert_eq!(source(&mut g, r#"SetNumericINISetting "fAbsent:Owned" 3"#), XVal::Num(0.0));
+    assert_eq!(source(&mut g, r#"GetNumericIniSetting "fAbsent:Owned""#), XVal::Num(-1.0));
+}
+
+#[test]
 fn player_swimming_source_tracks_player_motion_across_call_contexts() {
     let f = fixture();
     let mut g = game(&f);
     for (player, other) in [(false, true), (true, false), (false, false), (true, true)] {
-        g.set_motion(FormId::PLAYER_REF, Motion { swimming: player, ..Default::default() });
+        let immersion = if player { 0.75 } else { 0.0 };
+        g.set_motion(FormId::PLAYER_REF, Motion { swimming: player, immersion, ..Default::default() });
         g.set_motion(OTHER, Motion { swimming: other, ..Default::default() });
         assert_eq!(source(&mut g, "IsPlayerSwimming"), XVal::Num(f64::from(u8::from(player))));
         assert_eq!(source(&mut g, "OwnedOtherWeapon.IsPlayerSwimming"), XVal::Num(f64::from(u8::from(player))));
+        assert_eq!(source(&mut g, "PlayerREF.GetWaterImmersionPerc"), XVal::Num(f64::from(immersion)));
+        assert_eq!(source(&mut g, "PlayerREF.IsInWater"), XVal::Num(f64::from(u8::from(player))));
         assert_eq!(source(&mut g, "PlayerREF.IsSwimming"), XVal::Num(0.0));
     }
+    // Wading: in water, not swimming.
+    g.set_motion(FormId::PLAYER_REF, Motion { immersion: 0.25, ..Default::default() });
+    assert_eq!(source(&mut g, "PlayerREF.IsInWater"), XVal::Num(1.0));
+    assert_eq!(source(&mut g, "PlayerREF.GetWaterImmersionPerc"), XVal::Num(0.25));
+    assert_eq!(source(&mut g, "IsPlayerSwimming"), XVal::Num(0.0));
     g.set_motion(FormId::PLAYER_REF, Motion { swimming: false, ..Default::default() });
     assert_eq!(query(&mut g, "if IsPlayerSwimming\nSetFunctionValue 9\nelse\nSetFunctionValue 4\nendif"), XVal::Num(4.0));
     g.set_motion(FormId::PLAYER_REF, Motion { swimming: true, ..Default::default() });
@@ -153,15 +214,91 @@ fn player_swimming_source_tracks_player_motion_across_call_contexts() {
 
 #[test]
 fn hardcore_tracking_reads_off_outside_hardcore() {
-    // [observed: gaps7 hctracking 0 in a game that is not Hardcore, #2130]
+    // [observed: gaps7 hctracking 0 outside Hardcore, #2130; 2026-11-25
+    // w6d7p2_25b_hardcore_tracking_toggle & 2026-12-29 w4_toggle_hc_polarity in
+    // Hardcore: 0 initially, 1 after ToggleHardcoreTracking 0, 0 after 1]
     let f = fixture();
     let mut g = game(&f);
     g.set_hardcore(false);
     assert_eq!(source(&mut g, "GetHardcoreTracking"), XVal::Num(0.0));
     g.set_hardcore(true);
-    assert_eq!(source(&mut g, "GetHardcoreTracking"), XVal::Num(1.0));
-    query(&mut g, "ToggleHardcoreTracking 0");
     assert_eq!(source(&mut g, "GetHardcoreTracking"), XVal::Num(0.0));
+    query(&mut g, "ToggleHardcoreTracking 0");
+    assert_eq!(source(&mut g, "GetHardcoreTracking"), XVal::Num(1.0));
+    g.set_hardcore(false);
+    assert_eq!(source(&mut g, "GetHardcoreTracking"), XVal::Num(0.0));
+    g.set_hardcore(true);
+    query(&mut g, "ToggleHardcoreTracking 1");
+    assert_eq!(source(&mut g, "GetHardcoreTracking"), XVal::Num(0.0));
+}
+
+#[test]
+fn toggle_hardcore_tracking_pauses_and_resumes_needs_accumulation() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.set_hardcore(true);
+    g.cfg.frame_seconds = 60.0;
+
+    let read_needs = |g: &mut Game| {
+        [
+            source(g, "PlayerREF.GetAV Dehydration"),
+            source(g, "PlayerREF.GetAV Hunger"),
+            source(g, "PlayerREF.GetAV SleepDeprevation"),
+        ]
+        .map(|v| match v {
+            XVal::Num(n) => n,
+            other => panic!("expected numeric AV, got {other:?}"),
+        })
+    };
+
+    // Baseline: Hardcore needs accumulate over both real-time ticks and passed hours.
+    g.tick();
+    let _ = g.pass_hours(1.0, false);
+    let after_active = read_needs(&mut g);
+    assert!(after_active.iter().all(|&v| v > 0.0), "active Hardcore tracking should accumulate all three needs: {after_active:?}");
+
+    // Pausing tracking stops both tick and wait accumulation without clearing values,
+    // while sleeping still recovers accumulated sleep deprivation.
+    query(&mut g, "ToggleHardcoreTracking 0");
+    assert_eq!(source(&mut g, "GetHardcoreTracking"), XVal::Num(1.0));
+    g.tick();
+    g.tick();
+    let paused_wait = g.pass_hours(2.0, false);
+    assert!(
+        paused_wait.needs.iter().all(|(_, from, to)| from == to),
+        "paused Hardcore tracking must not accumulate needs during wait: {:?}",
+        paused_wait.needs
+    );
+    assert_eq!(read_needs(&mut g), after_active, "paused Hardcore tracking must not accumulate or clear needs");
+
+    // Sleeping while tracking is paused still reduces sleep deprivation without raising H2O/FOD.
+    let _ = g.pass_hours(1.0, true);
+    let after_sleep = read_needs(&mut g);
+    assert_eq!(after_sleep[0], after_active[0], "paused sleep must not accumulate dehydration");
+    assert_eq!(after_sleep[1], after_active[1], "paused sleep must not accumulate hunger");
+    assert!(after_sleep[2] < after_active[2], "sleeping must still reduce sleep deprivation while tracking is paused: before={}, after={}", after_active[2], after_sleep[2]);
+
+    // Save/load preserves accumulated need values cleanly ([design]: tracking toggle is session-only,
+    // so loading clears the pause flag and resumes accumulation).
+    let mut loaded = restored(&f, &g);
+    assert_eq!(read_needs(&mut loaded), after_sleep);
+    assert_eq!(source(&mut loaded, "GetHardcoreTracking"), XVal::Num(0.0));
+    let _ = loaded.pass_hours(1.0, false);
+    let after_load_wait = read_needs(&mut loaded);
+    assert!(
+        after_load_wait.iter().zip(after_sleep.iter()).all(|(a, b)| a > b),
+        "loading a save must resume Hardcore needs accumulation: before={after_sleep:?}, after={after_load_wait:?}"
+    );
+
+    // Re-enabling resumes accumulation on the live session.
+    query(&mut g, "ToggleHardcoreTracking 1");
+    assert_eq!(source(&mut g, "GetHardcoreTracking"), XVal::Num(0.0));
+    let _ = g.pass_hours(1.0, false);
+    let after_resume = read_needs(&mut g);
+    assert!(
+        after_resume.iter().zip(after_sleep.iter()).all(|(a, b)| a > b),
+        "re-enabling Hardcore tracking should resume accumulation: before={after_sleep:?}, after={after_resume:?}"
+    );
 }
 
 #[test]
@@ -170,12 +307,12 @@ fn disabling_hardcore_eligibility_persists_without_changing_mode_or_needs_toggle
     let mut g = game(&f);
     g.set_hardcore(true);
     assert_eq!(source(&mut g, "IsAlwaysHardcore"), XVal::Num(1.0));
-    assert_eq!(source(&mut g, "GetHardcoreTracking"), XVal::Num(1.0));
+    assert_eq!(source(&mut g, "GetHardcoreTracking"), XVal::Num(0.0));
     for command in ["DisableHardcoreTracking", "babby", "DisableHardcoreTracking"] {
         query(&mut g, command);
         assert_eq!(source(&mut g, "IsAlwaysHardcore"), XVal::Num(0.0));
         assert_eq!(source(&mut g, "IsHardcore"), XVal::Num(1.0));
-        assert_eq!(source(&mut g, "GetHardcoreTracking"), XVal::Num(1.0));
+        assert_eq!(source(&mut g, "GetHardcoreTracking"), XVal::Num(0.0));
     }
     let mut control = game(&f);
     control.set_hardcore(true);

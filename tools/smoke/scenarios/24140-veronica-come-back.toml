@@ -1,0 +1,12 @@
+[[scenario]]
+name = "veronica-come-back"
+kind = "tool"
+source = "issue #10550 (player report R-F4P7WJGU, in our game: Veronica could not be hired): after VDialogueVeronicaVeronicaTopic008 the original offers Topic009 (0x0014679D) beside Goodbye in later talks [observed: p168na-p168nd]. It has a name and no line of its own and shares 0x001467B2, the line of Topic006 (INFC, dialogue.md §1.2)"
+note = "Choosing Topic009 says 0x001467B2 and offers the same answers as after Topic006 [observed: capture p212_veronica_asked_later_10550, 2026-12-29]. The hire path after it is the one from Topic006 in companion-veronica.actions.json"
+areas = ["dialogue"]
+paths = ["crates/fnv-game/walkthrough/veronica-come-back.actions.json", "crates/fnv-game/src/dialogue.rs", "crates/fnv-game/src/data.rs"]
+commands = [["script", "run", "{data}", "FalloutNV.esm", "--schema", "schemas/fnv", "--actions", "crates/fnv-game/walkthrough/veronica-come-back.actions.json"]]
+expect = [
+  { json = "observations.?label=topic 009 in a later talk.info", equals = "0x001467B2", label = "a later talk offers Topic009, and choosing it says the line it shares" },
+  { json = "observations.?label=veronica hired after asking again.var.bVeronicaHired", equals = 1.0, label = "Veronica is hired after asking again" },
+]

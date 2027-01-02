@@ -1,0 +1,5 @@
+int iFrame
+Begin Function {}
+let iFrame := Player.AuxVarGetFlt "*meleeFrame"
+Player.AuxVarSetFlt "*meleeFrame" (iFrame + 1)
+End

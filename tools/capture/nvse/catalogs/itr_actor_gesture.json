@@ -1,0 +1,64 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "itr_actor_gesture",
+  "description": "Clean-room live FNV 1.4.0.525 + ITR NVSE 2.3.0 black-box probe for Gesture.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "ITR NVSE": "2.3.0 (20300)"
+  },
+  "batches": [
+    {
+      "id": "itr_actor_gesture",
+      "title": "ITR Gesture",
+      "extender": "ITR NVSE 2.3.0",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "itr-nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "itr_gesture",
+          "bucket": "A",
+          "extender": "ITR NVSE 2.3.0",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "itr-nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-itr.md",
+          "spec_line": 408,
+          "functions_tested": [
+            "Gesture"
+          ],
+          "claim": "Gesture accepts nod, shake, and tilt (case-insensitive) on an actor and returns 0 for unknown gesture names.",
+          "expected": "nod=1 shake=1 tilt=1 bad=0",
+          "script_lines": [
+            "int rNod = Player.Gesture \"Nod\" 15.0 1.0 0.4",
+            "int rShake = Player.Gesture \"shake\" 10.0 1.0",
+            "int rTilt = Player.Gesture \"TILT\" 10.0 1.0",
+            "int rBad = Player.Gesture \"wave\" 10.0 1.0",
+            "PrintToConsole \"PROBE|itr_gesture|nod=%g shake=%g tilt=%g bad=%g\" rNod rShake rTilt rBad"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -59,10 +59,11 @@ come from MO2; its code does not. Only this page changes.
     save use it; a plugin that does not load, or one past the 255th, shows a dash.
   - Conflicts: which mod wins each file.
   - Overwrite: every file below the launcher home's `overwrite` folder, with its size and a
-    **Make a mod from it** button that moves them into a new mod at the bottom of the list, the
-    highest priority, where its files win. The game does not load this folder, so until then its files
-    win over no mod [design: only Make a mod reads `<home>/overwrite`; the engine writes into
-    the mods folder itself, `engine/nvf-play/src/script.rs`].
+    **Make a mod from it** button that moves them (leaving `GameRoot` in `overwrite`, since
+    mods under `<home>/mods/<name>` do not read `GameRoot`) into a new mod at the bottom of
+    the list, the highest priority, where its files win [design: maintainer decision on #7235,
+    2026-12-29: the engine layers `<home>/overwrite` above all enabled mods and routes runtime
+    mod-generated writes there, keeping `<home>/mods/` readable below it for legacy files].
   - Downloads: the archives kept in the launcher home's `downloads` folder, with their size
     and the mod each one made. A copy of an archive (or of a single file installed by itself,
     such as a plugin) is put there after its install succeeds; one of another size under the
@@ -222,6 +223,29 @@ lets the ignored benchmark measure an existing home read-only.
   gone (not a missing mod's) and reads the launcher's profiles again. If the open profile's
   folder is gone, no profile is open afterwards and the lists stay on the page [design].
 
+## Refresh by itself
+
+When the launcher window gets focus back while the Mods page is open, the page does what
+**Refresh** does, without the button [design]:
+
+- The scan of the mods folder runs on a thread of its own and the list on screen stays until
+  it is ready (`app/scan.rs`). Reading the profiles is quick and happens when the scan is
+  taken [design].
+- It waits while the game, the benchmark or an install runs, a row is being dragged, or a
+  rename, removal, separator, profile deletion or Apply question is open, or the home folder
+  is being copied; it runs after. Selected mods stay selected [design].
+- Coming back to the Mods page from another page does the same, so a refresh deferred while
+  the page was shut is not lost [design].
+- A scan that found what the page already shows changes nothing and says nothing. Otherwise
+  one line says what changed (for example "Mods refreshed: 2 new, 1 missing."). An error
+  message already on the page is left alone [design].
+- If the rows changed while it ran (a rename, an install), its result is dropped and it
+  scans again [design].
+- A scan whose thread sends nothing, and one that cannot read the mods folder, are tried
+  again after a pause a few times, then wait for the next focus [design].
+- There is no setting for it. The list files (`modlist.txt`, `plugins.txt`) are not watched
+  for outside edits [design].
+
 ## A profile is a name and two lists
 
 The player types a name. **Add profile**, and **Save** while a profile is open,
@@ -238,7 +262,7 @@ writes these six text files (`write_profile_lists` and `write_profile_side`):
 | `loadorder.txt` | Every plugin on the page, first loaded first. |
 | `locks.txt` | The locked mod folders, one name per line. Mod Organizer 2's list has no lock mark, so locks are kept beside it. |
 | `note.txt` | The note on the profile. |
-| `archives.txt` | Archive names stored with the profile, one per line. The mod list does not show them. |
+| `archives.txt` | Archive names stored with the profile, one per line. On non-`--mo2` starts with `--profile <name>`, the engine reads this file in order with precedence `NVF_ARCHIVE_ORDER` > non-empty `archives.txt` > `NVForever.ini` `SArchiveList` > shipped default (`[design]`, maintainer decision on #7235, 2026-12-29; launcher-side order preservation and passing `--profile` follow after `#10610`). |
 
 Saving the same name again replaces those six files and leaves any other file
 in the folder. Nothing is copied. The mods folder is not the place a profile is
@@ -268,13 +292,15 @@ writes the profile's six text files and **Load** reads them. None of them link o
 files into the game `Data` folder. The game still reads a plugin, an archive, or a loose file that was installed in `Data`. The facts of what the game process then reads are in
 [launcher-mod-visibility.md](../spec-notes/launcher-mod-visibility.md).
 
-## Output folder, not built yet
+## Output folder (`overwrite`)
 
-Files the game or a tool creates while running, other than the saves the
-launcher already keeps, should land in one folder under the home, `overwrite`.
-It is the last layer: the same relative path in `overwrite` wins over a mod
-folder. It is not a profile, and it is not a copy of `Data`. It is not created
-by the named-profile save.
+[design] Files mods write at run time (other than saves) land in `<home>/overwrite`,
+created lazily on first write (maintainer decision on #7235, 2026-12-29). The engine
+layers `<home>/overwrite` above all enabled mods (below temporary test-aid overlays,
+and skipped under `--mo2`, `stock_benchmark`, and MO2 `usvfs` starts without
+`--mod-layer`), keeping `<home>/mods/` readable directly below it so legacy player
+files under `<home>/mods/Config/` and `<home>/mods/GameRoot/` stay visible. It is not
+a profile, not a copy of `Data`, and is not created by a named-profile save.
 
 ## What stays read-only
 

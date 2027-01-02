@@ -39,10 +39,13 @@ impl DrawnFloors {
     /// Shapes with no property at all on themselves or a parent, in a model that holds
     /// a shader property, are editor geometry too (the furniture-marker figures and
     /// capsules of `furniture\loungechair_tops.nif`, `nvf_assets`' `Props::is_helper`,
-    /// docs/spec-notes/nif.md §6 "Shapes with no property at all").
-    pub fn from_nif(file: &NifFile, dec: &Decoded) -> Option<DrawnFloors> {
+    /// docs/spec-notes/nif.md §6 "Shapes with no property at all"). A lit shape the game does
+    /// not draw by its stored alpha of 0 is no floor either (#8838, the same section's "Lit
+    /// shapes stored with alpha 0"). `path`: the model's own.
+    pub fn from_nif(file: &NifFile, dec: &Decoded, path: &str) -> Option<DrawnFloors> {
         let objects = scene_objects(file, dec);
         let by_block: std::collections::HashMap<usize, usize> = objects.iter().enumerate().map(|(i, o)| (o.block, i)).collect();
+        let object_of: std::collections::HashMap<usize, &fnv_nif::scene::SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
         let hidden = |block: usize| dec.blocks.get(block).and_then(|b| b.as_ref().ok()).and_then(|s| s.int("flags")).is_some_and(|f| f & 1 != 0);
         let has_properties = |block: usize| dec.blocks.get(block).and_then(|b| b.as_ref().ok()).and_then(|s| s.refs("properties")).is_some_and(|p| !p.is_empty());
         let shaded = (0..file.blocks.len()).any(|i| dec.is_a(i, "BSShaderProperty"));
@@ -66,7 +69,7 @@ impl DrawnFloors {
                     chain.push(objects[i].transform);
                 }
             }
-            if !shown || (bare && shaded) {
+            if !shown || (bare && shaded) || nvf_assets::nif_spawn::shape_stored_unseen(file, dec, o, &object_of, path) {
                 continue;
             }
             let Some(data) = shape.block_ref("data").and_then(|r| dec.get(r)) else { continue };
@@ -214,6 +217,11 @@ mod tests {
     /// `shader`, and a property-less square at 50 under a `Capsule01` node (the lounge
     /// chair's set-up, issue #2469).
     fn chair(shader: bool) -> Vec<u8> {
+        chair_with(shader, None)
+    }
+
+    /// [`chair`], its floor square with a NiMaterialProperty of this alpha.
+    fn chair_with(shader: bool, alpha: Option<f32>) -> Vec<u8> {
         fn words(out: &mut Vec<u8>, v: &[u32]) {
             out.extend(v.iter().flat_map(|v| v.to_le_bytes()));
         }
@@ -274,8 +282,8 @@ mod tests {
         words(&mut shader_block, &[0]);
         floats(&mut shader_block, &[4.0, 1.0]);
         let (seat_props, block2): (&[u32], (&str, Vec<u8>)) =
-            if shader { (&[2], ("BSShaderPPLightingProperty", shader_block)) } else { (&[], ("NiNode", node(u32::MAX, &[]))) };
-        let blocks = [
+            if shader { (if alpha.is_some() { &[2, 7] } else { &[2] }, ("BSShaderPPLightingProperty", shader_block)) } else { (&[], ("NiNode", node(u32::MAX, &[]))) };
+        let mut blocks = vec![
             ("BSFadeNode", node(0, &[1, 3])),
             ("NiTriStrips", strips(1, seat_props, 5)),
             block2,
@@ -284,6 +292,12 @@ mod tests {
             ("NiTriStripsData", square(5.0)),
             ("NiTriStripsData", square(50.0)),
         ];
+        if let Some(alpha) = alpha {
+            let mut material = vec![];
+            words(&mut material, &[u32::MAX, 0, u32::MAX]);
+            floats(&mut material, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, alpha, 1.0]);
+            blocks.push(("NiMaterialProperty", material));
+        }
         let strings = ["Shape01", "Shape01:0", "Capsule01", "Capsule01:0"];
         let string = |out: &mut Vec<u8>, s: &str| {
             words(out, &[s.len() as u32]);
@@ -322,11 +336,23 @@ mod tests {
         out
     }
 
-    fn floors_of(bytes: &[u8]) -> DrawnFloors {
+    fn read_floors(bytes: &[u8]) -> Option<DrawnFloors> {
         let schema = fnv_nif::Schema::load_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif")).unwrap();
         let file = NifFile::parse(bytes, Some(&schema)).unwrap();
         let dec = Decoded::new(&file, bytes, &schema);
-        DrawnFloors::from_nif(&file, &dec).expect("floors")
+        DrawnFloors::from_nif(&file, &dec, "meshes\\a.nif")
+    }
+
+    fn floors_of(bytes: &[u8]) -> DrawnFloors {
+        read_floors(bytes).expect("floors")
+    }
+
+    /// #8838: a lit shape stored with alpha 0 and no alpha property is not drawn, so a body is
+    /// not stood on it.
+    #[test]
+    fn a_shape_stored_unseen_is_no_floor() {
+        assert!(read_floors(&chair_with(true, Some(0.0))).is_none());
+        assert_eq!(floors_of(&chair_with(true, Some(1.0))).triangles(), 2);
     }
 
     #[test]

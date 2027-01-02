@@ -1,0 +1,18 @@
+[[scenario]]
+name = "ttw-simms-goes-to-burke"
+source = "issue #9336, review of #11307: Sheriff Simms goes to confront Mister Burke (MS11SimmsBattleTravel 0x0A07D415), whose package names Burke himself and holds while GetDistance to him is over its own radius, as Harkness's to Zimmer does (docs/spec-notes/packages.md, Travel)"
+note = "Needs Tale of Two Wastelands' Data folder in NVF_TTW_DATA. The player is in Megaton's saloon. Burke is put there and walks to his seat; Simms is put there while Burke still walks, and the quest variable that sets the sheriff on him is set from the console in place of the talk that does it. His Travel package has no Must Reach Location, so the next one can take 20 s (packages.md, #11069). The end of their confrontation, and who survives it, is not waited for"
+areas = ["ai", "quests", "ttw"]
+paths = ["crates/fnv-ai/src/carry.rs", "crates/fnv-ai/src/goal.rs", "crates/fnv-game/src/ai.rs"]
+requires = ["NVF_TTW_DATA"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_AIDS_FROM_SCRIPTS = "1", NVF_PLAY_TEST_CONSOLE = "4:startquest MS11;4.3:MisterBurkeRef.moveto player;4.6:close;7:LucasSimmsRef.moveto player;7.3:set MS11.battle to 1;7.6:close;8:LucasSimmsRef.evp;8.2:close" }
+args = ["--data", "{env:NVF_TTW_DATA}", "--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--cell", "MegatonMoriartysSaloon", "--play", "--hour", "12", "--no-voice", "--npc-packages", "all,LucasSimmsRef,MisterBurkeRef"]
+run_seconds = 60
+timeout = 1200
+order = [[
+  { re = 'LucasSimmsRef: package MS11SimmsBattleTravel', label = "Simms is sent to Burke" },
+  { re = 'LucasSimmsRef: arrived after', label = "and is there once within reach of where Burke is now" },
+  { re = 'LucasSimmsRef: package MS11SimmsBattle$', label = "he takes what comes next, at his usual turn" },
+  { re = 'LucasSimmsRef: says line 0x0A03DA13 to MisterBurkeRef', label = "he confronts him" },
+  { re = 'MisterBurkeRef says 0x0A03DA14', label = "Burke answers" },
+]]

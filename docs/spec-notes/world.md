@@ -134,6 +134,38 @@ Issue #2345. Code: `fnv_world::WorldIndex::take_parent_data`, `WorldIndex::lod_w
   glows. Drawn there, they hid the ruins behind flat blocks: owner's screenshot,
   2026-10-11]. The renderer takes the camera's position for the player's
   (`engine/nvforever/src/imposters.rs`).
+- **What is drawn from afar: a reference that is listed, persistent and enabled, while the
+  player is inside the region's area; its own Imposter flag does not decide it** (#11287)
+  [observed: the original, 2027-01-01, each condition taken away alone].
+  - LonesomeRoad.esm's two nuclear clouds, 0x0100CEDF and 0x0100CEE0, each told
+    `PlayGroup Forward 1`, were drawn 68,000 and 151,000 units from the player at
+    (−73042, −48064) in WastelandNV, over the distant land, covered by near hills and not
+    faded out by the fog; before the call nothing showed. They store no `XSRF`, are
+    persistent (0x400), and are all that the region `vMapCanSupportPCHere` (0x0015F432), in
+    which the player stood, lists [observed: the records]. The editor draws a listed
+    reference only with the flag [documented: GECK wiki "Reference"].
+  - *Outside the area*: the first cloud was not drawn from 68,165 units, and was from 68,230
+    inside it.
+  - *Not persistent*: the five sheets of the Divide's sandstorm that
+    `NVDLC04DivideRadioTowers` lists, 0x0100CF42 to 0x0100CF46, three of them (42, 43, 46)
+    with the flag, were not drawn from 31,600 to 42,000 units inside the region, where
+    `IsFormValid` gave 0 for them; the two without the flag were drawn from 10,700 units.
+  - *On no list*: a persistent radio dish of Black Mountain, 0x0016D552, was not drawn from
+    30,000 and 60,000 units.
+  - *Flagged and not persistent, close by*: 0x00171400 from 3,200 units, 0x001730C2 from
+    6,000 and the sheet 0x0100CF43 from 10,700, each with its cell and its 3D loaded, were
+    not seen: Disable and Enable changed nothing in the picture, nor for the first two from
+    afar [observed, 2027-01-02].
+  - Not known: whether the player's or the camera's place counts.
+  - Census of the base game and the add-ons [observed: every `RDID` against the flags and
+    `XSRF` of what it names]: 317 listed references are flagged and persistent, 2 persistent
+    without the flag (the clouds), 5 flagged and not persistent (the three sheets, 0x00171400
+    and 0x001730C2), 3 neither (the other two sheets and 0x0010E8F6).
+  - Ours: a flagged reference is never drawn by its cell, and one that is not persistent not
+    by the list either, so it is never drawn. A persistent one without
+    the flag is an ordinary reference of its cell as well: the list draws it only while its
+    cell is not loaded and no option draws it there, and leaves one that is visible when
+    distant to the distant land's blocks [design].
 - **Engine-defined base objects** [observed]: 102 WastelandNV references name a base
   FormID below 0x800 that no master defines (e.g. 0x17 on references carrying portal /
   occlusion box data in XPRM/XOCP). These are built into the engine [hypothesis] and are
@@ -461,6 +493,18 @@ apart and the last row/column coincides with the neighbour's first.
   surface again from the LAND records with the run's recipe; cells loaded or shown while
   on get one, cells unloaded or hidden lose theirs; off, nothing is built, kept, uploaded
   or drawn (12,416 edges a cell at 2 × 2, 49,408 at 4 × 4, 3,136 stored).
+
+### Ground below a mesh's open back edge is drawn as it is (#5682, 2026-12-15)
+
+Where the stored LAND drops below the back edge of a placed mesh with no back face, the
+original draws the gap; it does not raise or fill the ground. Behind the retaining wall at
+WastelandNV (-26 900, 50 460)-(-26 960, 50 680), cell (-7, 12): the straight piece
+0x000EC9DD ends 128 units behind its face at z 4 320..4 327, the ground there is 30-80
+units lower, and no `SWSingleRubble` square covers the stretch [observed: `fnvtool world
+refs`/`world land`, `fnvtool nif decode`]. The original shows a dark V-shaped hollow under
+the cap's back edge there, seen from (-26 664, 50 621, 4 345), heading 255°, 30° down
+[observed: capture job `o45m_wall_gap_5682`, noon, clear]. NVForever draws the same slit,
+so nothing is changed.
 
 ## 4. Reference rotation convention
 
@@ -938,7 +982,8 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
     weather uses layer 3 (`LowerLayer`). The original shows scattered clouds over Freeside
     at noon; ours showed none, in the 3 November build as well. `CloudDome` is 0 to 6 %
     farther from the centre than `atmosphere.nif`'s dome, and the renderer's sort bias on
-    the blended sky parts also acts as a depth bias of about 14 % of the distance, so the
+    the blended sky parts then also acted as a depth bias of about 14 % of the distance
+    (taken out since, #8371: it now orders the draws only), so the
     shape failed the depth test against the dome at its own size, at 0.97 and at 0.9 of
     it; at 0.75 it is drawn. The same texture on layer 3 (`NVWastelandHazy`) always showed
     [observed: own renders; the bias mechanism is a hypothesis that fits these figures].
@@ -980,8 +1025,29 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
     noon and x 0.54 at 16:00 would match). Its 07:00 sky is (213, 199, 147) against (246,
     235, 170). Colours past the display range lose their excess before the grade here
     (the base game `WastelandClear` sky's blue is 104-123 against 138-149): the
-    original's grade evidently works on values over 1. The original's noon sky near the
+    original's grade evidently works on values over 1. Two trials of 2026-11-17 did not
+    settle it (#2915): with the sky let through to the grade unclipped no frame changed, as
+    nothing in ours was over 1, and the level applied to the display value fits dawn and
+    night but not noon. It needs one place by the hour (observer check
+    2915-sky-level-by-hour). The original's noon sky near the
     sun is brighter than the model (glare, not measured).
+    The original at Goodsprings by the hour (2026-12-25, `NVWastelandClear`, display colours of
+    the least cloudy patch, by degrees up and heading; thin cloud may be in some, mostly at 10)
+    [observed]:
+
+    | Hour | 10 N | 10 S | 45 N | 80 N |
+    |---|---|---|---|---|
+    | 05 | 30, 32, 46 | 33, 35, 49 | 13, 16, 23 | 19, 22, 30 |
+    | 07 | 166, 153, 182 | 147, 135, 159 | 75, 70, 99 | 34, 31, 51 |
+    | 09 | 177, 170, 166 | 198, 189, 179 | 95, 97, 112 | 65, 65, 75 |
+    | 12 | 180, 173, 172 | 187, 178, 172 | 107, 107, 122 | 89, 89, 105 |
+    | 16 | 150, 144, 142 | 198, 189, 179 | 111, 109, 118 | 61, 61, 74 |
+    | 19 | 124, 101, 111 | 176, 145, 156 | 88, 73, 91 | 57, 46, 57 |
+    | 23 | 30, 32, 46 | 33, 35, 49 | 16, 19, 27 | 20, 24, 32 |
+
+    After 10 s of looking at the ground or near the sun the sky is at its level within about
+    half a second and moves by 3 levels at most over the next 9 s [observed]: no exposure that
+    slowly follows the picture sets it.
 - **Sky colours** (its fitted horizon curve, twilight factor and daytime dimming are superseded by the 2026-11-16 item above) [observed 2026-10-09: the four reference frames (tools/capture README
   section 7) and 30 diagnostic screenshots of the original game at Goodsprings
   (07:00-20:30, NVWastelandClear, private), compared region by region with nvforever
@@ -1378,7 +1444,7 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
 - **IMAD cinematic track order** [documented: xEdit wbDefinitionsFNV.pas IMAD names
   `\x11IAD`..`\x14IAD` saturation, contrast, contrast avg lum, brightness; IMGS DNAM
   stores saturation, contrast avg lum, contrast, brightness]. The data fits the IMGS order
-  better, 0x12 = contrast avg lum and 0x13 = contrast [hypothesis], and the renderers
+  better, 0x12 = contrast avg lum and 0x13 = contrast [observed: image-modifiers.md §11.4], and the renderers
   read it so. Evidence [observed, `crates/fnv-world/examples/weather_dump.rs --imad` over
   the ten masters, 299 IMAD and 92 IMGS records]: IMGS contrast lies between 0.8 and 1.9,
   avg lum between -0.06 and 5.0 (0 in 14 records). 59 adapters set 0x13 outright
@@ -1539,7 +1605,8 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
   the camera's distance fog becomes the water's under fog (near / far, -2500 / 5500 for
   NVCleanWater) in its deep colour lit by the sun and ambient light; looking up, the sky
   shows only within Snell's window (refractive index 1.33) and the surface reflects the
-  water body outside it. The under fog "amount" is unused. Unknown: the roles of ANAM
+  water body outside it (until 2026-12-25; now "The clouds through the surface", below). The
+  under fog "amount" is unused. Unknown: the roles of ANAM
   opacity, sun power and the four unnamed leading DNAM floats.
 - **Planar-reflection camera visibility** [design]: for nearby water at the selected
   plane in the main camera's view, count fragments that pass the opaque-depth check.
@@ -1604,6 +1671,10 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
   original at noon shows no reflection either, not of the sky nor of the pipe above it,
   only a dim grey-olive body (about sRGB 70,69,54) [observed: capture `gs_source`,
   2026-11-06], which fits the rule. Since the change both are drawn without reflection.
+  A placeable water that a script enables is drawn the same way (#9483) [design: nothing in
+  its record tells the two apart]. Until then it was its model's untextured shape: the
+  water of the X-17 Meteorological Station (REFR 0x0301581E), which the station's script
+  enables [observed: the player's log on #9483].
   Still different, and not this rule's: the body colour. The fountain is darker in ours
   (about 17,40,21, the deep colour lit, against the original's 61,77,39, about the
   shallow colour lit) and the trough bluer (about 70,82,83, NVCleanWaterGS's shallow
@@ -1626,8 +1697,17 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
   towards the original (its bed shows further out, as in the original's frame
   `lake_mead`, cell 13,9 looking east). The trough is still bluer and lighter than the
   original's dim grey-olive body (with a pale haze along its inside walls); what makes
-  it dimmer is open (the body's lighting, or ANAM opacity 84, are candidates
-  [hypothesis]).
+  it dimmer is open (the body's lighting is a candidate [hypothesis]).
+  What the original's trough frames show [observed 2026-12-25: captures `gs_source`,
+  `o35_trough`, `o35_trough2`, noon, display colours of small patches]: the middle is dark
+  olive, (61, 62, 46), (56, 58, 45) and from steeper above (64, 64, 49), with the floor
+  faintly visible in it; along the walls lies a paler, greyer band, (77, 75, 70) to (99, 93,
+  77); the dry rim is (156, 139, 90) and the wall inside above the water (56, 54, 45). So the
+  water darkens the floor and does not add the type's blue shallow colour to it as ours does.
+  ANAM read as an opacity is out: the opaque fountain stores the lower value of the two.
+  Trials: the opacity equal to the fog's amount made the trough bluer; a filter over the
+  floor with no lit body fits the trough and breaks the fountain [observed: own renders].
+  Next: observer check 1787-trough-water-against-its-floor.
 - **Ripples** [hypothesis, the renderer's model]: DNAM's "rain" and "displacement"
   groups (starting size, force, velocity, falloff, dampner; NVCleanWater: rain 0.05 /
   0.1 / 0.6 / 0.985 / 2.0, displacement 0.01 / 0.4 / 0.6 / 0.985 / 10.0) are read as two
@@ -1840,10 +1920,40 @@ Code: `engine/nvforever/src/underwater.rs` (`fog_bytes`, `DEEP_AT`).
 - **Before**: the deep colour times the light on a sunlit surface, which in the Pitt's
   dim weather came out nearly black ((15, 20, 10) against the original's (46, 53, 33)):
   #2916's "The Pitt's bridge is black". The sweep's camera there was under the river.
-- **Left**: (a) looking up from just below the surface the original shows the sky and
-  clouds faintly, near the water's colour ((67, 70, 47) at the top of the Pitt frame);
-  ours shows the sky brightly ((128, 133, 116)): the sky is not fogged by the camera's
-  fog. (b) Settled below ("Night key beyond sunrise and sunset"). (c) Whether 1,000 is
+- **The sky from under water** (2026-12-25, `sky.wesl` `under_water`): looking up from just
+  below the surface the original shows the sky and clouds faintly, near the water's colour
+  ((67, 70, 47) at the top of the Pitt frame) [observed]; ours showed the sky brightly
+  ((128, 133, 116)), because the sky's parts took no fog at all. They now take the camera's
+  under-water fog at their own distance, as any surface does; that is past the fog's far
+  plane, so the sky is the fog's colour, and the additive parts (the stars) faded out (since #10061 only the dome takes it, next)
+  [hypothesis: it fits the level and 45° up frames at Lake Mead being one colour, above].
+  Nothing changes above water. Not compared in a frame yet.
+- **The clouds through the surface** (2026-12-25, `water.wesl` `seen_from_below`,
+  `sky.rs` `sky_behind_the_surface`). The original at Lake Mead, `NVWastelandClear`,
+  12:00 [observed: captures `p56d_under_lake_mead_2916`]:
+  - With the eye at the surface, the strip where the surface is not drawn over the sky shows
+    the clouds at their full brightness ((255, 255, 193) at the brightest) over a clear sky
+    that is the water's colour alone, (75, 85, 40): the under-water fog takes the sky's dome
+    and not the clouds.
+  - Below, looking 85° up, the darkest and the brightest 0.5 % of the frame: 20 units down
+    (66, 74, 34) and (93, 98, 52); 60 down (67, 76, 35) and (93, 98, 52); 180 down (64, 73,
+    33) and (79, 86, 43); 400 down (58, 66, 29) and (63, 71, 32). Clear sky is darker than the
+    water beside the surface (75, 84, 39 at 20 down). The sun is not seen, and no edge of
+    a window (Snell's) either: clouds show from near level to straight up.
+  - Rule [hypothesis]: with f the under-water fog's share over the way to the surface, the
+    surface is the type's deep colour over the sky by f, and the fog lies over that by f again,
+    so (1 − f)² of the clouds comes through. The type's own under fog and deep colour give
+    (66, 74, 33) and (94, 101, 58) at 20 down, (64, 73, 33) and (90, 97, 55) at 60, (61, 70,
+    31) and (79, 86, 46) at 180, (57, 64, 28) and (63, 70, 33) at 400: nothing is fitted.
+    The way is the length of the view ray, not the depth: near level the clouds fade sooner.
+  - As built so, in place of a lit surface with a window; the clouds, stars and moon are
+    drawn before the water only while the camera is under it.
+  - 60 units down, 85° up, middle / darkest / brightest [observed]: at 23:00 (35, 46, 41) /
+    (23, 26, 29) / (39, 49, 44), the clouds hardly there and a thin crescent to be made out,
+    probably the moon's, so the moon and the stars take the clouds' share [hypothesis]; at
+    noon in `NVBlackMountainWeather` (88, 94, 50) / (68, 77, 36) / (90, 96, 51), the clouds
+    clear.
+- **Left**: (a) settled above. (b) Settled below ("Night key beyond sunrise and sunset"). (c) Whether 1,000 is
   the water's under fog near or a constant: both waters measured store −1,000.
 
 ### Night key beyond sunrise and sunset (#2916, 2026-11-27)
@@ -2212,6 +2322,13 @@ Textures2.bsa`, `Fallout - Misc.bsa`, DLC archives]:
   u32 4, u32 32, u32 128, i16 −64, i16 −64, i16 63, i16 63, u32 4 [observed], read as
   smallest and largest level, grid size in cells, south-west and north-east cells, and
   object LOD level [hypothesis: matches the files present].
+  The object blocks need not stand on that grid: Tale of Two Wastelands ships blocks for
+  `WashMonTop` at x 11, 15, 19, 23, 27, 31 and y −25 … 3, while the settings file
+  (Fallout 3's) names (4, −25) [observed: the archives' file names and the settings file,
+  #9322]. Ours: when no level-4 block file stands on the settings file's grid, the blocks
+  are looked for on the grid most of the files are on; the terrain keeps the settings
+  file's grid. What the original does with such a set is not known [hypothesis: it draws
+  them; observer check 9322-blocks-off-the-lod-grid].
 - **Coarser levels** [observed: level4.x12.y8, level8.x8.y8, level16.x0.y0,
   level32.x0.y0 and level32.x−32.y−32 decoded]: every level is laid out like level 4 —
   the root translated to the chunk's south-west corner (level32.x−32.y−32 → −131,072,
@@ -2431,7 +2548,73 @@ Textures2.bsa`, `Fallout - Misc.bsa`, DLC archives]:
   colour times its fade (the GECK tutorials: emittance takes the light's colour and
   brightness, level-design.md section 2) and scales by its sunlight colour at the current
   hour (that colour times fade for a LIGH): the surface colour of unlit shapes with bit 29, the emitted light of lit ones,
-  and the colour of LIGH references [hypothesis]. Shapes on references without XEMI are
+  and the colour of LIGH references [hypothesis]. A lit shape with bit 29 and a glow
+  map whose own emissive colour is black takes the source's colour in its place, at its own multiplier
+  and through its glow map [hypothesis: scaled, black stays black, and lit windows and neon
+  on the Strip that store it stayed dark at night; whether the original replaces every
+  emissive colour, and so also a coloured one, is not checked]. One without a glow map would
+  light up whole; it stays dark until the original is compared [design]. In the base game and
+  its DLC that keeps out two window models, `nv_genstorewindow.nif` (133 references) and
+  `nvwestsideliquorstoreintwindow.nif` (20), against 25 models with a glow map (482
+  references) [observed, `black_emittance_survey`: black, lit, bit 29, multiplier above 0, no
+  emissive controller, on references with XEMI]. A driven lit shape with a
+  glow map adds diffuse × glow map × colour × multiplier × image-space emissive scale to the
+  lit surface, all in display values, and clips [hypothesis, from screenshots of the
+  unmodded original at night, 2026-12-28; Gomorrah's courtyard has a weather of its own,
+  NVUrbanClear, whose night leaves the emissive scale at 1.5, where the Strip's sets 4]. It is
+  not the whole rule. How the pictures were taken and measured, and the count above, are in
+  [tools/capture/driven_glow](../../tools/capture/driven_glow/README.md). Mean colour on the
+  same pixels, from the same place at the same hour, unmodded [observed]:
+
+  | On the lamps | original | this rule |
+  |---|---|---|
+  | Vault 21 gift shop's neon (`nv_giftshoplights.nif`, black × 2), 21:00 | (255, 175, 223) | (248, 155, 208) |
+  | The Tops' panes (white × 0.7), 21:00 | (246, 235, 209) | (192, 171, 138) |
+  | Gomorrah's courtyard panes (`gamorrahwindows.nif`, black × 2), 21:00 | (232, 201, 154) | (173, 169, 156) |
+  | A Hoover Dam ceiling lamp (black × 1) | (242, 183, 86) | (186, 136, 65) |
+
+  Gomorrah's panes and the ceiling lamp are too dark; why is not known. The Tops' panes sit a
+  few pixels off between the two games, which lowers their mean here; in the middle of a pane
+  both show white.
+
+  What such a shape hands to the light glow is held just under the bright pass's threshold
+  (6.75 against 7, `GLOW_MAP_MAX` in nif_material.wesl), as cut-out signs stay under it
+  [design]. White on the screen is about 18 at the tonemapper's input, so before the hold a
+  pane that only reached white threw the halo of a tube far over it. Around the gift shop's
+  neon, main without the rule, before the hold, with it, and the original: 1-3 pixels out
+  (51, 37, 43), (214, 101, 136), (161, 83, 111) and (103, 68, 72); 4-8 pixels out
+  (56, 43, 48), (121, 59, 73), (79, 49, 58) and (83, 51, 56) [observed: pixels of a
+  1080-line picture]. The first ring is still too bright; why is not known. The bars between the Tops' upper panes show again.
+
+  The display sum and the hold also reach driven shapes with a glow map and a colour of their
+  own: 34 models, 952 references in the base game and its DLC [observed, `black_emittance_survey`],
+  mostly vault lamps and Old World Blues crystals. Of these only the Tops' panes were compared
+  with the original [hypothesis for the rest].
+
+  A controller that only holds a stored black emissive colour black counts as none (#3035,
+  2026-12-30) [hypothesis]. Germantown's office ceiling lamp (`offrmlight02b.nif`, reference
+  0x9E702 of Fallout3.esm, source `OfficeLightKeyCool` 0x0003C2DB) has bit 29, a glow map and
+  a black emissive colour on its shape `:0`, with a `NiMaterialColorController` whose four
+  keys are all 0 [observed: `fnvtool nif decode`]. In the original its tubes glow pale and
+  steady, the same 1 to 20 s after arriving [observed: capture
+  `p217_ttw_three_surfaces_3035_3037_9510`, Tale of Two Wastelands]. The tubes' brightest
+  pixels from the same place: (255, 255, 255) there, (230, 255, 248) here, (98, 111, 101)
+  before the rule. The original has no cover between the lamp's ribs either, so none is
+  missing here [observed: the same capture]. One whose keys leave
+  black, such as the 2.3 s flicker of the lamp's shape `:2`, plays its keys and takes no
+  source; whether `:2` flickers in the original was not seen, and the pictures may have
+  missed it. The rule reaches this one model: 112 references that name a light in the
+  Fallout 3 files, none in the base game and its DLC [observed, `black_emittance_survey`].
+
+  Other lit shapes, and a driven one without a
+  glow map, keep the linear rule (nif.md §6 "Emissive light"). The driven material is
+  also given to the shapes of animated models, except those whose material a clip drives
+  (nvforever `emittance.rs` `rig_materials`): models with a controller manager also have shapes with
+  bit 29, among them the Silver Rush's windows and the cave fungus [observed]. So Gomorrah's roof
+  lights (`gomorrahlights.nif`, reference 0x0013BA74, naming InvertedDaylightRegion) are lit at
+  night only: all its unlit shapes set bit 29, while the light shape of its sibling
+  `gomorrahlightsalwayson.nif` clears it, and in screenshots of the original they are dark at
+  noon and lit at night [observed, 2026-12-28]. Shapes on references without XEMI are
   unchanged. Before this the beam drew at full strength day and night and the rays were
   white. References that scripts enable at run time (`nvf_play::script_draw`) take the
   same driven material (2026-10-23): the Strip's 32 street lamp beams
@@ -2497,6 +2680,16 @@ Textures2.bsa`, `Fallout - Misc.bsa`, DLC archives]:
   the colour, or ignoring LIGH targets all score within 0.03 SSIM of each other; ignoring
   them gives a lower mean colour error (0.008-0.028 against 0.033-0.049), but the near
   walls of the entry frame are warm in game, as with scaling [observed].
+- **An emissive colour animated below zero gives no light, and takes none away** (#11077). The
+  large panel of the Sunset Sarsaparilla machine (`ssvendingmachine.nif`, `ScreenLarge:0`)
+  flickers by a colour track that goes below zero in its dark half [observed: `fnvtool nif
+  decode`]. In the original the panel only gets dimmer then, and its picture stays whole
+  [observed: machine 0x000CD7DE in NCRPrisonAdministration, 70 screenshots over the flicker from
+  one place, 2026-12-31]. Subtracted, it left black patches where the glow map is bright.
+  `Look::take` in `material_anim.rs` holds the colour at 0 or above; that the original
+  does the same, and not something that looks alike, is a [hypothesis]. In the dark half the
+  original's panel is still a little darker than NVForever's, against its lit half: about 0.7
+  of the lit red against 0.8; why is not known.
 - **Interior XCLW is not water** (issues #1546, #1078, 2026-11-06). The Tops' 13th floor
   (`2ETopsBennysFloor`, 0x0010E429) and presidential suite (`2ETopsPresidentialSuite`,
   0x0010E19B) set CELL DATA "Has water" with XCLW 14,095.9, while every reference in them
@@ -2732,7 +2925,7 @@ claimed by authored CPU fixtures.
 
 [design: engine render scheduling] The water fog override is composed after the current
 camera transform propagates, before auxiliary world cameras copy that fog (the reflection
-camera in `reflection.rs`, the 3D scope lens fog sync in `scope_view.rs`, and JIP extra
+camera in `reflection.rs` and JIP extra
 cameras in `extra_camera.rs`). Active `RemapWaterType` remaps (`WaterRemaps`) apply to
 underwater fog in both classic and enhanced water modes, matching `water::water_material`.
 The weather/interior composition is shared with the ordinary sky updater. Leaving water

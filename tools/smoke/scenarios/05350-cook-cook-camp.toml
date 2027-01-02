@@ -1,9 +1,10 @@
 [[scenario]]
 name = "cook-cook-camp"
 source = "CLAUDE.md (PR #226): after changes to Detection lines or voices by distance (fnv_game::awareness barks, nvf-play voice; alert.md §4, voice.md §9): Cook-Cook's camp"
+note = "three of the camp's Fiends are put beside the fourth (0x000F9CE8, about 2,635 units from the player) at 0.5 s, so that whoever says the \"to combat\" line is beyond 2,000 units: where they stand, 0x000F9CE7 is about 1,160 units away and said it itself whenever Cook-Cook was measured first, about every other run (#10573)"
 areas = ["alert", "voice"]
 paths = ["crates/fnv-game/src/awareness.rs", "engine/nvf-play/src/voice.rs", "engine/nvforever/src/detection.rs", "engine/nvforever/src/npc_combat.rs", "crates/fnv-ai/src/alert.rs"]
-env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1" }
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "0.5:moveto:0x000F9CE6:0x000F9CE8:150:0:0,0.5:moveto:0x000F9CE7:0x000F9CE8:0:-150:0,0.5:moveto:0x000F9CE9:0x000F9CE8:0:150:0" }
 args = ["--cell", "Goodsprings", "--pos=-43200,73000,7000", "--play", "--hour", "12", "--no-voice"]
 run_seconds = 45
 expect = [

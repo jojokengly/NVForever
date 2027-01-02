@@ -106,6 +106,20 @@ fn entry(point: u8, function: u8, value: f32, conds: Vec<(u8, Subrecord)>) -> En
     Entry { rank: 0, point, function, value, conds }
 }
 
+fn perk_two_val(fid: u32, edid: &str, point: u8, function: u8, raw: [u8; 8]) -> Vec<u8> {
+    let s = vec![
+        sub(b"EDID", z(edid)),
+        sub(b"FULL", z(edid)),
+        sub(b"DATA", vec![0, 1, 1, 1, 0]),
+        sub(b"PRKE", vec![2, 0, 0]),
+        sub(b"DATA", vec![point, function, 1]),
+        sub(b"EPFT", vec![2]),
+        sub(b"EPFD", raw.to_vec()),
+        sub(b"PRKF", vec![]),
+    ];
+    record(b"PERK", 0, fid, &s)
+}
+
 fn plugin_bytes() -> Vec<u8> {
     let perks = [
         // Cowboy: weapon damage × 1.25 with a weapon of a list (tab 1).
@@ -153,6 +167,8 @@ fn plugin_bytes() -> Vec<u8> {
         perk(SPLASH, "SplashDamage", 1, vec![entry(perks::ADJUST_EXPLOSION_RADIUS, perks::MULTIPLY_VALUE, 1.25, vec![])]),
         perk(HEAVE, "HeaveHo", 1, vec![entry(perks::MODIFY_THROWING_VELOCITY, perks::MULTIPLY_VALUE, 1.5, vec![])]),
         perk(TRAVEL, "TravelLight", 1, vec![entry(perks::MODIFY_RUN_SPEED, perks::MULTIPLY_VALUE, 1.1, vec![])]),
+        perk_two_val(0x7B0, "SynAvMultPerk", perks::MODIFY_RUN_SPEED, perks::ADD_ACTOR_VALUE_MULT, [5u32.to_le_bytes(), 0.5f32.to_le_bytes()].concat().try_into().unwrap()),
+        perk_two_val(0x7B1, "SynRangePerk", perks::MODIFY_RUN_SPEED, perks::ADD_RANGE_TO_VALUE, [2.0f32.to_le_bytes(), 10.0f32.to_le_bytes()].concat().try_into().unwrap()),
     ]
     .concat();
     let npcs = [
@@ -210,7 +226,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.new_game();
     g.player_entered(Some(FormId(CELL)));
     g
@@ -506,6 +522,87 @@ fn set_nth_perk_entry_value1_changes_the_entry_points_value() {
     run(&mut g, "SetNthPerkEntryValue1 TravelLight 0 1.5");
     assert!((speed(&mut g) - 1.5).abs() < 1e-6, "{}", speed(&mut g));
     assert_eq!(run(&mut g, "SetFunctionValue (GetNthPerkEntryValue1 TravelLight 0)"), fnv_script::vm::XVal::Num(1.5));
+}
+
+#[test]
+fn nth_perk_entry_value2_reads_and_mutates_two_value_entries_live() {
+    let f = fixture();
+    let av_perk = FormId(0x7B0);
+    let range_perk = FormId(0x7B1);
+
+    let mut g = game(&f);
+    g.player.perks.insert(av_perk, 1);
+    let run = |g: &mut Game, body: &str| g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), Default::default()).unwrap();
+    let num = |g: &mut Game, expr: &str| match run(g, &format!("SetFunctionValue ({expr})")) {
+        fnv_script::vm::XVal::Num(x) => x,
+        v => panic!("{expr}: {v:?}"),
+    };
+
+    // Single-value entries, OOB indices, and non-PERK forms return -1.0 for Get and 0.0 for Set without mutating
+    // [observed: sa_01_nth_perk_entry_value2_controls].
+    assert_eq!(num(&mut g, "GetNthPerkEntryValue2 TravelLight 0"), -1.0);
+    assert_eq!(num(&mut g, "SetNthPerkEntryValue2 TravelLight 0 9.0"), 0.0);
+    assert!((num(&mut g, "GetNthPerkEntryValue1 TravelLight 0") - 1.1).abs() < 1e-6);
+    assert_eq!(num(&mut g, "GetNthPerkEntryValue2 TravelLight 0"), -1.0);
+    assert_eq!(num(&mut g, "GetNthPerkEntryValue2 SynAvMultPerk 99"), -1.0);
+    assert_eq!(num(&mut g, "SetNthPerkEntryValue2 SynAvMultPerk 99 1.0"), 0.0);
+    assert_eq!(num(&mut g, "GetNthPerkEntryValue2 Player 0"), -1.0);
+    assert_eq!(num(&mut g, "SetNthPerkEntryValue2 Player 0 1.0"), 0.0);
+
+    // Two-value ADD_ACTOR_VALUE_MULT reads 0.5 and applies Strength(5) * 0.5 = +2.5 to base 1.0 -> 3.5.
+    let strength = num(&mut g, "Player.GetAV Strength");
+    assert!((num(&mut g, "GetNthPerkEntryValue2 SynAvMultPerk 0") - 0.5).abs() < 1e-6);
+    assert!((g.entry_point(P, perks::MODIFY_RUN_SPEED, 1.0).0 - (1.0 + strength * 0.5)).abs() < 1e-5);
+    assert!((num(&mut g, "Player.GetPerkModifier 42 1.0") - (1.0 + strength * 0.5)).abs() < 1e-5);
+
+    // Mutate multiplier to 2.0 via SetNthPerkEntryValue2 -> live entry_point and GetPerkModifier update,
+    // while preserving the actor value selector in raw[0..4].
+    assert_eq!(num(&mut g, "SetNthPerkEntryValue2 SynAvMultPerk 0 2.0"), 0.0);
+    assert!((num(&mut g, "GetNthPerkEntryValue2 SynAvMultPerk 0") - 2.0).abs() < 1e-6);
+    assert!((g.entry_point(P, perks::MODIFY_RUN_SPEED, 1.0).0 - (1.0 + strength * 2.0)).abs() < 1e-5);
+    assert!((num(&mut g, "Player.GetPerkModifier 42 1.0") - (1.0 + strength * 2.0)).abs() < 1e-5);
+
+    // Two-value ADD_RANGE_TO_VALUE: reads hi=10.0, mutating hi to 2.0 collapses range to [2.0, 2.0].
+    g.player.perks.clear();
+    g.player.perks.insert(range_perk, 1);
+    assert!((num(&mut g, "GetNthPerkEntryValue2 SynRangePerk 0") - 10.0).abs() < 1e-6);
+    assert_eq!(num(&mut g, "SetNthPerkEntryValue2 SynRangePerk 0 2.0"), 0.0);
+    assert!((num(&mut g, "GetNthPerkEntryValue2 SynRangePerk 0") - 2.0).abs() < 1e-6);
+    assert!((g.entry_point(P, perks::MODIFY_RUN_SPEED, 1.0).0 - 3.0).abs() < 1e-5);
+    assert!((num(&mut g, "Player.GetPerkModifier 42 1.0") - 3.0).abs() < 1e-5);
+}
+
+/// Value 1 of a two-value entry is what the entry point reads (#10565): the lower bound of a
+/// range, the actor value of an actor value function. A single value stays as it was.
+#[test]
+fn nth_perk_entry_value1_is_the_first_of_a_two_value_entry() {
+    let f = fixture();
+    let mut g = game(&f);
+    let num = |g: &mut Game, expr: &str| match g.run_query(&format!("Begin Function {{ }}\nSetFunctionValue ({expr})\nEnd\n"), Default::default()).unwrap() {
+        fnv_script::vm::XVal::Num(x) => x,
+        v => panic!("{expr}: {v:?}"),
+    };
+    let speed = |g: &mut Game| g.entry_point(P, perks::MODIFY_RUN_SPEED, 1.0).0;
+
+    // The range 2 to 10 becomes 7 to 7, so nothing is left to the roll.
+    g.player.perks.insert(FormId(0x7B1), 1);
+    assert_eq!(num(&mut g, "GetNthPerkEntryValue1 SynRangePerk 0"), 2.0);
+    assert_eq!(num(&mut g, "SetNthPerkEntryValue1 SynRangePerk 0 7.0"), 0.0);
+    assert_eq!(num(&mut g, "GetNthPerkEntryValue2 SynRangePerk 0"), 10.0, "the other one stays");
+    assert_eq!(num(&mut g, "SetNthPerkEntryValue2 SynRangePerk 0 7.0"), 0.0);
+    assert_eq!(num(&mut g, "GetNthPerkEntryValue1 SynRangePerk 0"), 7.0);
+    assert!((speed(&mut g) - 8.0).abs() < 1e-5, "{}", speed(&mut g));
+    assert!((num(&mut g, "Player.GetPerkModifier 42 1.0") - 8.0).abs() < 1e-5);
+
+    // Actor value 5 (Strength) for 16 (Health), at a factor of 0.5.
+    g.player.perks.clear();
+    g.player.perks.insert(FormId(0x7B0), 1);
+    assert_eq!(num(&mut g, "GetNthPerkEntryValue1 SynAvMultPerk 0"), 5.0);
+    assert_eq!(num(&mut g, "SetNthPerkEntryValue1 SynAvMultPerk 0 16"), 0.0);
+    assert_eq!((num(&mut g, "GetNthPerkEntryValue1 SynAvMultPerk 0"), num(&mut g, "GetNthPerkEntryValue2 SynAvMultPerk 0")), (16.0, 0.5));
+    let health = num(&mut g, "Player.GetAV Health");
+    assert_ne!(health, num(&mut g, "Player.GetAV Strength"));
+    assert!((speed(&mut g) - (1.0 + health * 0.5)).abs() < 1e-4, "{}", speed(&mut g));
 }
 
 #[test]

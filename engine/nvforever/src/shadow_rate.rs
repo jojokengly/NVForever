@@ -4,14 +4,19 @@
 //! casts no sun shadows from the world at all, docs/spec-notes/world.md §6]
 //!
 //! Performance:
-//! - **The sun's shadow maps are drawn every other frame**, the farthest cascade's every
-//!   fourth ([`PERFORMANCE_SCHEDULE`], [`hold_cascades`]). On the frames between, the
-//!   lights keep the cascades of the frame that drew them, so the maps and the matrices
-//!   they are read with still belong together, and the renderer is told to leave the maps
-//!   alone (`bevy::pbr::HoldDirectionalShadowMaps`, a patched bevy_pbr:
-//!   engine/vendor/README.md). The shadow of a moving thing then moves at half the frame
-//!   rate (a quarter in the farthest cascade), and on a fast turn the edge of the view can
-//!   lie outside a held cascade for one frame (up to three in the farthest; unshadowed).
+//! - **The sun's farther shadow maps are drawn less often**: the nearest cascade's every
+//!   frame, the second's every other frame, the farthest's every fourth
+//!   ([`PERFORMANCE_SCHEDULE`], [`hold_cascades`]). On the frames between, the lights keep
+//!   the held cascades of the frame that drew them, so the maps and the matrices they are
+//!   read with still belong together, and the renderer is told to leave those maps alone
+//!   (`bevy::pbr::HoldDirectionalShadowMaps`, a patched bevy_pbr: engine/vendor/README.md).
+//!   The shadow of a moving thing in the second cascade then moves at half the frame rate
+//!   (a quarter in the farthest), and on a fast turn the edge of the view can lie outside a
+//!   held cascade for one frame (up to three in the farthest; unshadowed). Until #9191 the
+//!   nearest cascade was held every other frame too: a character moving near the camera
+//!   (the player in third person) was then shaded on every second frame by a map drawn
+//!   where its body was a frame before, and its clothes flickered [design: the nearest
+//!   cascade is never held, in both modes].
 //! - **The sun's shadows are split over 3 cascades** (`sky::CascadeLayout::Performance`;
 //!   2 until #2843) instead of Quality's 4 ([`set_performance`]): one
 //!   shadow view less, and shadows near the camera coarser (the cascades end at 1,500 and
@@ -32,6 +37,15 @@
 //! three frames. Test aid `NVF_PLAY_TEST_SHADOW_STAGGER=0` draws
 //! every cascade every frame.
 //!
+//! **A large actor's cascades are not held** (#10714), in either mode: while a living actor
+//! [`LARGE_ACTOR`] tall or more is in view, each cascade its body reaches into is drawn every
+//! frame ([`large_actor_cascades`]), and goes back to the schedule after. Such a body shades
+//! itself from the farther cascades (it is taller than the nearest is deep on Quality), and
+//! its limbs move several times as far in a frame as a person's, so a held map, drawn where
+//! the body was one to three frames before, flickered on it as the nearest one did on the
+//! player's clothes (#9191). Test aid `NVF_PLAY_TEST_SHADOW_LARGE_ACTORS=0` leaves those
+//! cascades on the schedule, for measuring against.
+//!
 //! A held cascade is kept as the sun's cascades stand after they are snapped to a grid
 //! anchored near the camera and stretched toward the sun (shadow_anchor.rs
 //! `cascade_edits`, which schedules [`hold_cascades`] after those two), so it is given back
@@ -51,6 +65,7 @@
 
 use crate::fly::FlyCam;
 use crate::sky::{CascadeLayout, SkyState};
+use bevy::camera::primitives::{Frustum, Sphere};
 use bevy::camera::visibility::RenderLayers;
 use bevy::ecs::entity::EntityHashMap;
 use bevy::light::{CascadeShadowConfig, Cascades, DirectionalLight, DirectionalLightShadowMap, NotShadowCaster};
@@ -191,7 +206,7 @@ pub fn set_performance(world: &mut World, on: bool) {
     world.resource_mut::<SkyState>().shadow_layout = layout;
     let cascades = layout.count();
     let how = if on {
-        "performance (maps drawn every other frame, the farthest every fourth, trees cast near the camera only, no arms shade light)"
+        "performance (the nearest cascade drawn every frame, the second every other frame, the farthest every fourth, trees cast near the camera only, no arms shade light)"
     } else if staggered() {
         "cascades on a staggered schedule (the nearest every frame, the farther ones less often)"
     } else {
@@ -249,12 +264,19 @@ fn far_trees_cast_no_shadow(
 
 /// How often each cascade's map is drawn, nearest cascade first: `(n, phase)` draws it on
 /// the frames where (frame + phase) is a multiple of n; a cascade past the list is drawn
-/// every frame. With the switch on, the first two cascades every other frame, together,
-/// and the third every fourth frame, on a frame the other two are not drawn (#2843): never
-/// more than two drawn in a frame, 1.25 of 3 on average against 1 of the 2 of before. The
-/// third holds the farthest and coarsest shadows, where a moving thing's shadow moving at a
+/// every frame. With the switch on, the nearest cascade every frame, the second every
+/// other frame, and the third every fourth frame, on a frame the second is not drawn:
+/// never more than two drawn in a frame, 1.75 of 3 on average (Quality: 2 of 4). The third
+/// holds the farthest and coarsest shadows, where a moving thing's shadow moving at a
 /// quarter of the frame rate shows least.
-pub const PERFORMANCE_SCHEDULE: [(u32, u32); 3] = [(2, 0), (2, 0), (4, 1)];
+///
+/// The nearest cascade is never held (#9191) [design]: it holds the characters near the
+/// camera, the player's own body in third person among them, and they shade themselves
+/// from it. A held map keeps a moving body where it was the frame before, so on every held
+/// frame the body's own shadow fell a step behind it and clothes flickered at half the
+/// frame rate. (From #2843 until #9191 the first two were drawn every other frame,
+/// together, 1.25 of 3 on average; before #2843 both of 2, 1 of 2.)
+pub const PERFORMANCE_SCHEDULE: [(u32, u32); 3] = [(1, 0), (2, 0), (4, 1)];
 /// With the switch off: the nearest cascade every frame, the second every other frame,
 /// the third and the fourth every fourth frame, all on different frames, so exactly two
 /// are drawn in each frame (2 of 4 on average; 1.75 of 3 with the 3 cascades of before
@@ -272,6 +294,74 @@ pub fn held_mask(schedule: &[(u32, u32)], frame: u64, cascades: usize) -> u32 {
         let (n, phase) = schedule.get(i).copied().unwrap_or((1, 0));
         if n > 1 && !(frame + u64::from(phase)).is_multiple_of(u64::from(n)) { mask | 1 << i } else { mask }
     })
+}
+
+/// How tall (game units, as drawn) a living actor is whose shadow cascades are drawn every
+/// frame [design: twice a person's 128; Liberty Prime's body is about 730 tall].
+pub const LARGE_ACTOR: f32 = 256.0;
+
+/// The cascades (a bit each, nearest first) that shade view depths `near` to `far`, of
+/// cascades with the far bounds `bounds`: each begins `overlap` of the way back from the
+/// one before's far bound, where the two are blended.
+pub fn cascades_between(bounds: &[f32], overlap: f32, near: f32, far: f32) -> u32 {
+    let mut from = 0.0;
+    bounds.iter().take(32).enumerate().fold(0, |mask, (i, &to)| {
+        let reached = far >= from && near <= to;
+        from = to * (1.0 - overlap);
+        if reached { mask | 1 << i } else { mask }
+    })
+}
+
+/// The sun's cascades a large actor in view reaches into this frame, a bit each
+/// ([`large_actor_cascades`]): [`hold_cascades`] draws them whatever the schedule says.
+#[derive(Resource, Default, Debug, PartialEq, Eq)]
+pub(crate) struct LargeActorCascades(pub u32);
+
+/// Whether a large actor's cascades leave the schedule (module notes; read once).
+fn large_actors_drawn() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_PLAY_TEST_SHADOW_LARGE_ACTORS").map_or(true, |v| v != "0"))
+}
+
+/// The sphere (Bevy space) round a large living actor's body: its hit volume's height and
+/// width about its middle. `None` for a smaller or a dead one, whose body moves little.
+fn large_body(v: &fnv_phys::HitVolume) -> Option<(Vec3, f32)> {
+    let tall = v.height >= LARGE_ACTOR && !v.dead;
+    tall.then(|| (Vec3::new(v.feet[0], v.feet[2] + 0.5 * v.height, -v.feet[1]), (0.5 * v.height).hypot(v.radius)))
+}
+
+/// Fill [`LargeActorCascades`] for the main camera. Runs before [`hold_cascades`]
+/// (shadow_anchor.rs `cascade_edits`).
+pub(crate) fn large_actor_cascades(
+    phys: Option<Res<nvf_play::phys::PhysState>>,
+    cams: Query<(&Camera, &GlobalTransform, &Frustum), With<FlyCam>>,
+    suns: Query<(&DirectionalLight, &CascadeShadowConfig), With<crate::sky::Sun>>,
+    out: Option<ResMut<LargeActorCascades>>,
+    mut said: Local<bool>,
+) {
+    let Some(mut out) = out else { return };
+    let mut mask = 0;
+    if let (Some(phys), true) = (phys, large_actors_drawn()) {
+        for body in phys.world.actor_volumes().filter_map(|id| phys.world.actor_volume(id)) {
+            let Some((centre, radius)) = large_body(&body) else { continue };
+            for (_, eye, frustum) in cams.iter().filter(|(c, _, _)| c.is_active) {
+                if !frustum.intersects_sphere(&Sphere { center: centre.into(), radius }, true) {
+                    continue;
+                }
+                let depth = (centre - eye.translation()).dot(*eye.forward());
+                for (_, config) in suns.iter().filter(|(l, _)| l.shadow_maps_enabled) {
+                    mask |= cascades_between(&config.bounds, config.overlap_proportion, depth - radius, depth + radius);
+                }
+            }
+            if mask != 0 && !*said {
+                info!("sun shadows: a large actor ({:.0} tall) is in view, the cascades it reaches into are drawn every frame (0b{mask:b})", body.height);
+                *said = true;
+            }
+        }
+    }
+    if out.0 != mask {
+        out.0 = mask;
+    }
 }
 
 /// A light's cascades kept from the frame that drew them, with what its
@@ -438,6 +528,7 @@ pub(crate) fn hold_cascades(
         ),
         With<Camera3d>,
     >,
+    large: Option<Res<LargeActorCascades>>,
     mut kept: Local<EntityHashMap<Kept>>,
     mut frame: Local<u64>,
     mut said: Local<Option<bool>>,
@@ -523,7 +614,7 @@ pub(crate) fn hold_cascades(
     let count = lights.iter().flat_map(|(_, c, _)| c.cascades.values().map(Vec::len)).max().unwrap_or(0);
     // A new map size makes new maps: nothing to keep.
     let same_maps = !map.is_some_and(|m| m.is_changed());
-    let mut mask = held_mask(schedule, *frame, count);
+    let mut mask = held_mask(schedule, *frame, count) & !large.map_or(0, |l| l.0);
     if mask != 0 && !(same_maps && same_layout(&kept, &lights)) {
         mask = 0;
     }
@@ -610,7 +701,8 @@ pub(crate) fn hold_cascades(
         *said = None;
     } else if mask != 0 && *said != Some(on.0) {
         if on.0 {
-            info!("sun shadows: a frame kept the shadow maps of the frame before ({} light(s))", kept.len());
+            // As many bits as cascades (`0b110` of 3).
+            info!("sun shadows: a frame kept its farther cascades' maps (performance schedule, held cascades {mask:#0width$b}, {} light(s))", kept.len(), width = count + 2);
         } else {
             // As many bits as cascades (`0b0110` of 4).
             info!("sun shadows: a frame kept its farther cascades' maps (staggered schedule, held cascades {mask:#0width$b}, {} light(s))", kept.len(), width = count + 2);
@@ -636,6 +728,7 @@ impl Plugin for ShadowRatePlugin {
             .init_resource::<HoldDirectionalShadowMaps>()
             .init_resource::<bevy::pbr::NvfReuseDirectionalShadowMaps>()
             .init_resource::<MirrorShadowShare>()
+            .init_resource::<LargeActorCascades>()
             .init_resource::<SharedShadowTargets>()
             .init_resource::<bevy::light::NvfSkipDirLightShadowView>()
             .add_plugins((
@@ -700,14 +793,14 @@ mod tests {
             schedule.run(world);
             world.resource::<HoldDirectionalShadowMaps>().0
         };
-        // Performance with 2 cascades: frames 1 and 2 draw, 3 holds both.
-        assert_eq!((run(&mut world), run(&mut world), run(&mut world)), (0, 0, 0b11));
+        // Performance with 2 cascades: frames 1 and 2 draw, 3 holds the second.
+        assert_eq!((run(&mut world), run(&mut world), run(&mut world)), (0, 0, 0b10));
         // Frame 4 draws, frame 5 would hold: under new bounds it draws.
         assert_eq!(run(&mut world), 0);
         world.entity_mut(light).insert(config([1500.0, 2400.0, 4800.0, 8000.0], 0.4));
         assert_eq!(run(&mut world), 0, "new bounds, same count: every cascade drawn");
         // Then held as usual under the new config.
-        assert_eq!((run(&mut world), run(&mut world)), (0, 0b11));
+        assert_eq!((run(&mut world), run(&mut world)), (0, 0b10));
     }
 
     /// The switch gives back the cascade layout it replaced (#2182 review: it reset a
@@ -744,15 +837,19 @@ mod tests {
 
     #[test]
     fn the_schedules_hold_the_cascades_they_should() {
-        // Performance: the first two cascades every other frame, together, the third every
-        // fourth frame, on a frame the first two are held.
+        // Performance: the nearest cascade every frame, the second every other frame, the
+        // third every fourth frame, on a frame the second is held.
         let performance: Vec<u32> = (0..4).map(|f| held_mask(&PERFORMANCE_SCHEDULE, f, 3)).collect();
-        assert_eq!(performance, [0b100, 0b111, 0b100, 0b011]);
-        // Over four frames each cascade is drawn at least once.
+        assert_eq!(performance, [0b100, 0b110, 0b100, 0b010]);
+        // Over four frames each cascade is drawn at least once, never more than two in a
+        // frame (at least one of 3 held), 7 of 12 in all.
         assert_eq!(performance.iter().fold(0b111, |all, m| all & m), 0);
-        // With 2 cascades (still a valid input): both every other frame, together.
+        assert!(performance.iter().all(|m| m.count_ones() >= 1));
+        assert_eq!(performance.iter().map(|m| 3 - m.count_ones()).sum::<u32>(), 7);
+        // With 2 cascades (still a valid input): the nearest every frame, the second every
+        // other frame.
         let two: Vec<u32> = (0..4).map(|f| held_mask(&PERFORMANCE_SCHEDULE, f, 2)).collect();
-        assert_eq!(two, [0, 0b11, 0, 0b11]);
+        assert_eq!(two, [0, 0b10, 0, 0b10]);
         // Staggered: the nearest every frame, the second every other, the third and the
         // fourth every fourth on different frames: exactly two drawn in each frame.
         let staggered: Vec<u32> = (0..4).map(|f| held_mask(&STAGGERED_SCHEDULE, f, 4)).collect();
@@ -763,8 +860,62 @@ mod tests {
         let three: Vec<u32> = (0..4).map(|f| held_mask(&STAGGERED_SCHEDULE, f, 3)).collect();
         assert_eq!(three, [0b110, 0b100, 0b010, 0b100]);
         // More cascades than the schedule: those are drawn every frame.
-        assert_eq!(held_mask(&PERFORMANCE_SCHEDULE, 1, 4), 0b0111);
+        assert_eq!(held_mask(&PERFORMANCE_SCHEDULE, 1, 4), 0b0110);
         assert_eq!(held_mask(&[], 1, 3), 0);
+        // #9191: neither schedule ever holds the nearest cascade, whatever the count.
+        for frame in 0..64 {
+            for count in 1..=4 {
+                assert_eq!(held_mask(&PERFORMANCE_SCHEDULE, frame, count) & 1, 0, "performance, frame {frame}, {count} cascades");
+                assert_eq!(held_mask(&STAGGERED_SCHEDULE, frame, count) & 1, 0, "staggered, frame {frame}, {count} cascades");
+            }
+        }
+    }
+
+    #[test]
+    fn a_depth_range_reaches_the_cascades_that_shade_it() {
+        let bounds = [700.0, 2000.0, 5000.0, 8000.0];
+        assert_eq!(cascades_between(&bounds, 0.2, 100.0, 500.0), 0b0001);
+        // Past 80 % of the first cascade the second is blended in.
+        assert_eq!(cascades_between(&bounds, 0.2, 100.0, 600.0), 0b0011);
+        assert_eq!(cascades_between(&bounds, 0.2, 600.0, 1700.0), 0b0111);
+        assert_eq!(cascades_between(&bounds, 0.2, 2500.0, 3300.0), 0b0100);
+        // Round the camera; behind it; past the shadows.
+        assert_eq!(cascades_between(&bounds, 0.2, -400.0, 400.0), 0b0001);
+        assert_eq!(cascades_between(&bounds, 0.2, -900.0, -100.0), 0);
+        assert_eq!(cascades_between(&bounds, 0.2, 9000.0, 9800.0), 0);
+        assert_eq!(cascades_between(&[], 0.2, 0.0, 100.0), 0);
+    }
+
+    #[test]
+    fn only_a_large_living_body_counts() {
+        let body = |height, dead| fnv_phys::HitVolume { feet: [10.0, 20.0, 30.0], radius: 0.0, height, dead };
+        assert_eq!(large_body(&body(128.0, false)), None);
+        assert_eq!(large_body(&body(700.0, true)), None);
+        assert_eq!(large_body(&body(700.0, false)), Some((Vec3::new(10.0, 380.0, -20.0), 350.0)));
+    }
+
+    /// #10714: a cascade a large actor reaches into is drawn on the frames its schedule
+    /// holds it; the others keep to the schedule, and so does it once the actor is gone.
+    #[test]
+    fn a_large_actors_cascades_are_drawn_every_frame() {
+        for (performance, count) in [(false, 4), (true, 3)] {
+            let mut world = World::new();
+            world.insert_resource(PerformanceShadows(performance));
+            world.insert_resource(HoldDirectionalShadowMaps(0));
+            world.insert_resource(LargeActorCascades(0b010));
+            let view = world.spawn((Camera3d::default(), Camera::default())).id();
+            world.spawn((DirectionalLight { shadow_maps_enabled: true, ..default() }, cascades(view, count)));
+            let system = world.register_system(hold_cascades);
+            let run = |world: &mut World| (0..8).map(|_| {
+                world.run_system(system).unwrap();
+                world.resource::<HoldDirectionalShadowMaps>().0
+            }).collect::<Vec<u32>>();
+            let held = run(&mut world);
+            assert!(held.iter().all(|m| m & 0b010 == 0), "{held:?}");
+            assert!(held.iter().any(|m| m & 0b100 != 0), "the third stays on its schedule: {held:?}");
+            world.resource_mut::<LargeActorCascades>().0 = 0;
+            assert!(run(&mut world).iter().any(|m| m & 0b010 != 0));
+        }
     }
 
     /// A light casting no shadows is neither kept nor given back, and the first frame it
@@ -791,10 +942,11 @@ mod tests {
             let texels: Vec<f32> = world.get::<Cascades>(sun).unwrap().cascades[&view].iter().map(|c| c.texel_size).collect();
             (world.resource::<HoldDirectionalShadowMaps>().0, texels)
         };
-        // Performance: frame 1 draws (nothing kept yet), 2 draws, 3 holds both.
+        // Performance: frame 1 draws (nothing kept yet), 2 draws, 3 holds the second
+        // (the nearest is drawn every frame).
         assert_eq!(run(&mut world, 1, true), (0, vec![1.0, 1.0]));
         assert_eq!(run(&mut world, 2, true), (0, vec![2.0, 2.0]));
-        assert_eq!(run(&mut world, 3, true), (0b11, vec![2.0, 2.0]));
+        assert_eq!(run(&mut world, 3, true), (0b10, vec![3.0, 2.0]));
         // Shadows off: its cascades left alone, nothing held, on held frames too.
         for k in 4..=6 {
             assert_eq!(run(&mut world, k, false), (0, vec![k as f32; 2]), "frame {k}");
@@ -802,7 +954,7 @@ mod tests {
         // Casting again on a frame that would hold: drawn, then held as usual.
         assert_eq!(run(&mut world, 7, true), (0, vec![7.0, 7.0]));
         assert_eq!(run(&mut world, 8, true), (0, vec![8.0, 8.0]));
-        assert_eq!(run(&mut world, 9, true), (0b11, vec![8.0, 8.0]));
+        assert_eq!(run(&mut world, 9, true), (0b10, vec![9.0, 8.0]));
     }
 
     #[test]
@@ -831,7 +983,7 @@ mod tests {
         // Disjoint layers, a 2D/UI camera, and an empty cascade list do not disable holding.
         assert_eq!(run(&mut world, 1), (0, vec![1.0; 2]));
         assert_eq!(run(&mut world, 2), (0, vec![2.0; 2]));
-        assert_eq!(run(&mut world, 3), (0b11, vec![2.0; 2]));
+        assert_eq!(run(&mut world, 3), (0b10, vec![3.0, 2.0]));
         // A second shadowed 3D view: no old matrices restored, even on held frames.
         world.entity_mut(second).insert(RenderLayers::default());
         for k in 4..=6 {
@@ -841,7 +993,7 @@ mod tests {
         world.get_mut::<Camera>(second).unwrap().is_active = false;
         assert_eq!(run(&mut world, 7), (0, vec![7.0; 2]), "return on held frame must draw fresh");
         assert_eq!(run(&mut world, 8), (0, vec![8.0; 2]));
-        assert_eq!(run(&mut world, 9), (0b11, vec![8.0; 2]));
+        assert_eq!(run(&mut world, 9), (0b10, vec![9.0, 8.0]));
     }
 
     #[test]
@@ -865,7 +1017,7 @@ mod tests {
         assert_eq!(world.resource::<HoldDirectionalShadowMaps>().0, 0, "fresh draw before resuming single-view holds");
         schedule.run(&mut world);
         schedule.run(&mut world);
-        assert_eq!(world.resource::<HoldDirectionalShadowMaps>().0, 0b11);
+        assert_eq!(world.resource::<HoldDirectionalShadowMaps>().0, 0b10);
     }
 
     /// The mirror takes the main camera's final caster lists while it shares its maps.
@@ -921,7 +1073,7 @@ mod tests {
             assert!(world.resource::<bevy::light::NvfSkipDirLightShadowView>().skips(extra), "extra skips redundant CPU culling");
             assert!(world.resource::<SharedShadowTargets>().contains_target(extra), "extra is registered for caster sharing");
         }
-        assert_eq!(world.resource::<HoldDirectionalShadowMaps>().0, 0b11);
+        assert_eq!(world.resource::<HoldDirectionalShadowMaps>().0, 0b10);
         world.spawn((DirectionalLight { shadow_maps_enabled: true, ..default() }, RenderLayers::layer(2), cascades(main, 1)));
         schedule.run(&mut world);
         assert_eq!(world.resource::<HoldDirectionalShadowMaps>().0, 0);
@@ -955,7 +1107,7 @@ mod tests {
         };
         assert_eq!(run(&mut world, 1), (0, vec![1.0; 2]));
         assert_eq!(run(&mut world, 2), (0, vec![2.0; 2]));
-        assert_eq!(run(&mut world, 3), (0b11, vec![2.0; 2]), "held with the mirror on");
+        assert_eq!(run(&mut world, 3), (0b10, vec![3.0, 2.0]), "held with the mirror on");
         assert_eq!(run(&mut world, 4), (0, vec![4.0; 2]));
         // A shadowed light the main camera sees and the mirror does not: the layers differ
         // between the views, so nothing is held.

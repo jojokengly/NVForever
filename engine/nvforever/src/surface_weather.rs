@@ -5,7 +5,7 @@ use crate::surface_sim::{SurfaceCell, SurfaceControls, SurfaceInput, SurfaceSim,
 use bevy::prelude::*;
 use bevy::render::globals::{SurfaceField, SurfaceWeather};
 use fnv_phys::{Filter, Owner};
-use nvf_play::codemods::{SurfaceWeatherBridge, SurfaceWeatherLayer, SurfaceWeatherSample};
+use nvf_codemods::codemods::{SurfaceWeatherBridge, SurfaceWeatherLayer, SurfaceWeatherSample};
 use nvf_play::phys::PhysState;
 use nvf_play::{Location, PlayWorld};
 
@@ -406,7 +406,7 @@ fn publish(
 }
 
 fn precipitation(sky: Option<&crate::sky::SkyState>) -> [f32; 3] {
-    use nvf_play::codemod_p2a::fnv_codemod::phase2a::PrecipitationKind as Kind;
+    use nvf_codemods::codemod_p2a::fnv_codemod::phase2a::PrecipitationKind as Kind;
     let Some(s) = sky else { return [0.; 3] };
     let Some(p) = s.codemod_override.as_deref().and_then(|o| o.precipitation) else {
         return [f32::from(s.raining()), 0., 0.];

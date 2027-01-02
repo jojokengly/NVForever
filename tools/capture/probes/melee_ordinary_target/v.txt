@@ -1,0 +1,2 @@
+SetOnKeyDownEventHandler (CompileScript "extra.gek") 1 48
+SetOnKeyDownEventHandler (CompileScript "extra.gek") 1 49

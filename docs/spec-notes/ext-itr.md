@@ -2,7 +2,7 @@
 
 ITR's (itr-nvse's) script functions as NVForever builds them: the pure ones in the
 script VM (`crates/fnv-script/src/vm/itr.rs`), the ones on the game in
-`crates/fnv-game/src/nvse_itr1.rs` (batch 1) and `nvse_itr2.rs` (batch 2). Sources: the
+`crates/fnv-extender/src/nvse_itr1.rs` (batch 1) and `nvse_itr2.rs` (batch 2). Sources: the
 GECK wiki export [documented: the page named], then the probe set `itr`
 (`tools/capture/jip_probes.py`, run in the original with itr-nvse.dll installed, from the
 owner's save; lab `L5.ext.itr`, §13) [observed]: where a probe confirmed a page the row
@@ -105,10 +105,10 @@ itr-nvse.dll and plugin implementation source code were not consulted.
 |---|---|
 | Set/GetAimZoomFirstPersonOnly | the switch; SetAimZoom… returns the new setting [documented; observed]; the INI's start value is not read (no ITR INI in NVForever), so off [decision] |
 | SetCameraAngle `enable x y z` | the override in degrees, 0 releases it [documented]; returns 0 (the page's type is None) [hypothesis]; an angle that is not a finite number changes nothing [decision] |
-| SetDialogueCameraEnabled, …Mode `0-3`, …FixedAngle `0-11`, …Angle `-1/0-11`, …AngleEnabled `angle on`, …Dolly `speed max [once]`, …Shake `amplitude` | the settings (`DialogueCamera`): out-of-range values return 0 [observed: mode 9, fixed angle 12, angle 15], FixedAngle returns the angle, Angle the angle chosen (-1 picks one of the allowed angles at random), Shake -1 the default 3 [documented]; AngleEnabled returns 1 done / 0 out of range [hypothesis]; Dolly and Shake refuse a value that is not a finite number, 0 [decision] |
+| SetDialogueCameraEnabled, …Mode `0-3`, …FixedAngle `0-11`, …Angle `-1/0-11`, …AngleEnabled `angle on`, …Dolly `speed max [once]`, …Shake `amplitude` | the settings (`DialogueCamera`): out-of-range values return 0 [observed: mode 9, fixed angle 12, angle 15], FixedAngle returns the angle, Angle the angle chosen (-1 picks one of the allowed angles at random), Shake -1 documents default amplitude 3 [documented] while the live probe below returned 1 for all shake calls (`2.5`, `-1.0`, `0.0`); AngleEnabled returns 1 done / 0 out of range [hypothesis]; Dolly and Shake refuse a value that is not a finite number, 0 [decision]. `nvf-play` `dialogue_orbit::itr_dialogue_camera` consumes all six settings (12 generic framing presets, mode 0 cycle / 1 fixed / 2 random / 3 manual with explicit-angle persistence in fixed mode, dolly progress with run-once, and handheld shake) while a conversation is active [design]. Live probe (`tools/capture/nvse/catalogs/itr_dialogue_camera.json`, 2026-12-28 in `GSDocMitchellHouse`, FNV 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30, ITR NVSE 2.3.0): `PROBE|itr_dlg_cam_settings|en1=1 m1=1 mBad=0 fx3=3 fxBad=0 a5=5 aBad=0`, `PROBE|itr_dlg_cam_dolly_shake|dolly=1 shk=1 def=1 off=1 en0=1` [observed] |
 | DisableKeyEx `key [mask]`, EnableKeyEx `key [mask]` | DisableKey/EnableKey with mask groups: a key stays disabled while a group holds it; EnableKeyEx without a mask releases it outright [observed: itr probes, key 87 held by groups 1 and 2 stays disabled when 1 lets go, comes free when 2 does; the page says only that the mask "releases keys that were disabled under the matching group mask"]; each fires ITR:OnKeyDisabled / ITR:OnKeyEnabled with the key and mask [documented: the events; hypothesis: their parameters, no page]; any code 1-65535 is taken [observed: 300 returns 1]; vanilla EnableKey frees the key and drops its groups too [hypothesis: the groups sit on DisableKey's one switch] |
 | AddRaceEye `race eyes`, RemoveRaceEye, ClearRaceEyes `race` | the race's eye list (GetRaceEyes and the race menu read it, the generic list 1): only playable eyes join [documented: AddRaceEye]; 1 when the list changed [observed: EyeRaider added then removed, 1 and 1] |
-| SetEyeMesh `eyes left [right]`, ClearEyeMesh `eyes` | the meshes by eyes form, right = left when not given [documented]; both return 1 for an eyes form, ClearEyeMesh also when nothing was set [observed]; for the engine's head model on its next Update3D: follow-up |
+| SetEyeMesh `eyes left [right]`, ClearEyeMesh `eyes` | the meshes by eyes form, right = left when not given; applied to an actor on its next `Update3D` [documented: SetEyeMesh]; both return 1 for an eyes form, ClearEyeMesh also when nothing was set [observed]; `nvforever` `appearance::sync_eye_meshes` syncs `itr.eye_meshes` into `ActorWorld::eye_meshes` without forcing an automatic redraw, and `fnv_actor::resolve` substitutes `head:left_eye` and `head:right_eye` mesh paths while preserving the `EYES` texture when `Update3D` (or initial spawn) rebuilds the actor [design]. Live probe (`tools/capture/nvse/catalogs/itr_eye_mesh.json`, 2026-12-28 in `GSDocMitchellHouse`, FNV 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30, ITR NVSE 2.3.0): `PROBE|itr_eye_mesh|set1=1 set2=1 badSet=0 clr1=1 clr2=1 badClr=0` [observed] |
 
 ### ITR input events
 
@@ -249,9 +249,9 @@ itr-nvse.dll and plugin implementation source code were not consulted.
 
 | Function | NVForever |
 |---|---|
-| IsRadioPlaying, GetPlayingRadioTrack, GetPlayingRadioTrackFileName, GetPlayingRadioText | what plays: a station's line from its start to its end (`Game::radio_line_begins`/`_ends`), or what the engine reports (`Game::set_radio_playing`); the track is the line's info (or a song's sound), the text the info's first response, "" for a song [documented]. The engine does not report songs and file names yet: follow-up |
-| ChangeRadioTrack | a skip for the engine; 0 with nothing playing [documented] |
-| PlayRadioFile `path`, QueueRadioTrack `path`, ClearRadioQueue, GetRadioQueueSize, SetRadioQueueLoop `on` | the injected queue: relative .wav/.ogg paths [documented] and .mp3 [observed: QueueRadioTrack "nvf\a.mp3" returns 1, against the page], an absolute path refused [observed], 8 tracks; PlayRadioFile puts its file first (the last dropped when full) and needs the Pip-Boy radio on a station; ClearRadioQueue returns how many it took off [documented; observed: 2]. Playing the queue is the engine's: follow-up |
+| IsRadioPlaying, GetPlayingRadioTrack, GetPlayingRadioTrackFileName, GetPlayingRadioText | what plays: a station's line from its start to its end (`Game::radio_line_begins`/`_ends`), or what the engine reports (`Game::set_radio_playing` from `nvf-play` radio's active Pip-Boy/table/world receiver, including songs, injected tracks, and file names) [design]; the track is the line's info (or a song's sound), the text the info's first response, "" for a song [documented] |
+| ChangeRadioTrack | bumps `radio_skips` (0 with nothing playing) [documented]; `nvf-play` radio (`step_itr_radio`) drains `radio_skips` to end the active injected track or skip the Pip-Boy station's current non-conversation line (so a queued track starts next rather than being discarded), skipping missing or undecodable VFS tracks cleanly [design]. Live probe (`tools/capture/nvse/catalogs/itr_radio.json`, 2026-12-28, fresh start in `GSDocMitchellHouse`, FNV 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30, ITR NVSE 2.3.0): `PROBE|itr_radio_skip_loop|skip0=0 loop1=1 loop0=1 q1=1 sz=1 clr=1` [observed] |
+| PlayRadioFile `path`, QueueRadioTrack `path`, ClearRadioQueue, GetRadioQueueSize, SetRadioQueueLoop `on` | the injected queue: relative .wav/.ogg paths [documented] and .mp3 [observed: QueueRadioTrack "nvf\a.mp3" returns 1, against the page], an absolute path refused [observed], 8 tracks; PlayRadioFile puts its file first (the last dropped when full) and needs the Pip-Boy radio on a station; ClearRadioQueue returns how many it took off [documented; observed: 2]. `nvf-play` radio (`step_itr_radio`) plays `radio_play_now` immediately and pops `radio_queue` at track boundaries (including natural end of an injected track, while leaving script-started conversations undisturbed) under `sound\`, re-enqueueing finished tracks when `radio_loop` is set, holding area music via `pipboy_line_gain`, clearing injected state on save load, and reporting playback via `set_radio_playing` and `report_itr_radio_track`; on a co-op guest (`follows_host`) injected playback is cleared and guest-side queue/skip calls are dropped so the Pip-Boy follows the host's station [design] |
 
 ### Kill camera events
 
@@ -302,7 +302,7 @@ itr-nvse.dll and plugin implementation source code were not consulted.
 | WatchTileValue `tile trait`, UnwatchTileValue `id` | a positive id (the same for a trait already watched; 0 when 48 are watched) [documented]; a trait that is not there is watched too while its menu is [observed: HUDMainMenu `_nvfnone` returns an id, against the page's 0], 0 without the menu [hypothesis]; UnwatchTileValue 1, then 0 [observed]; each frame a changed value fires ITR:OnTileValueChange (numbers) or ITR:OnTileStrValueChange (text); a watch whose trait is gone (its menu closed) is dropped [documented]; the events' parameters (id, path, value) [hypothesis: no page] |
 | SetUIAlphaMap `tile texture`, SetUITexOffset `tile x y` | kept by tile (its id: an unloaded or replaced tile drops them) for the tile renderer; the offsets wrapped into 0-1, image and radial tiles only [documented]; the mask's path relative to `Data\Textures\`, sampled at the base texture's coordinates, clamped, not moved by the offset, its alpha the mask [documented: SetUIAlphaMap]; 1 on success, 0 when the tile is not found or the texture fails to load [documented], a texture not in the data (loose or archived) being the failure the script side sees [hypothesis] (none while the host gives no archive answer [decision]); 0 for an offset that is not a finite number or an empty texture [decision]. Drawn by the engine's tile renderer since #1833 (menu-xml.md §9, `tiles/texmod.rs`) |
 | GetItemModFlags, SetItemModFlags `[flags]` | on an inventory reference: the weapon's mod bits 1, 2, 4; the setter defaults to 1, 0 takes them off [documented]; as GetWeaponRefModFlags; the setter returns 1 when the item was changed, else 0 [hypothesis] |
-| SetWeaponEmissiveColor `r g b mult`, ClearWeaponEmissiveColor | kept for the engine's first-person weapon materials (follow-up); 0 with no weapon in the player's hand [documented: "no first-person weapon node"; hypothesis: the weapon in hand stands for the node], or for a value that is not a finite number [decision]; Clear returns 0 when nothing was set [documented; observed] |
+| SetWeaponEmissiveColor `r g b mult`, ClearWeaponEmissiveColor | `nvforever` `player_body::apply_itr_weapon_emissive` (running after `actor_materials::pose_player`) does nothing until a colour is set, saves each first-person weapon part's built `NifMaterial` emissive before the first write, re-applies the override if a clip overwrites it, drops the colour on weapon swap, and restores the saved emissive on Clear [design]. NVForever currently gates `SetWeaponEmissiveColor` on `equipped_weapon(PLAYER_REF)` (`0` unarmed) [hypothesis: equipped weapon stands for the documented first-person weapon node], or `0` for non-finite values [decision], and returns `0` from Clear when nothing was set [documented; observed: `clr2=0`]. Note: in the live probe below (`2026-12-28` in `GSDocMitchellHouse`, FNV 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30, ITR NVSE 2.3.0), `unarmed=1 clr0=1` was recorded before equipping the pistol (initial player equipment / first-person weapon node state was not checked prior to calling, so the unarmed/empty-clear return condition remains an open discrepancy vs the equipped-weapon proxy `[hypothesis]`). Live probe (`tools/capture/nvse/catalogs/itr_weapon_emissive.json`): `PROBE|itr_weap_emissive_pre|unarmed=1 clr0=1`, `PROBE|itr_weap_emissive|set1=1 clr1=1 clr2=0` [observed] |
 
 ### Pre-pickup
 
@@ -364,25 +364,49 @@ Nexus pages could not be reached from the session that built this.
   challenge, a critical hit, a note, a co-op line), the same set ShowOff's
   `SetShowOffOnCornerMessageEventHandler` hears (ext-showoff.md). A line the corner
   leaves out (the same as the last, or more than 64 waiting) is not sent.
-  MessageExAlt's is not sent, as for ShowOff [hypothesis].
-- [hypothesis] The arguments: the text; the type 0; the icon path as the message gives it
-  (`""` for none, not ShowOff's `"<void>"`); the sound path `""` (NVForever's corner
-  messages carry none); the seconds it shows; the meta value 0. No page on hand gives
-  what the type and the meta value mean (observer check
-  9041-itr-corner-message-arguments).
-- [hypothesis] Dispatched on the frame after the message is queued, as ShowOff's, with no
-  calling reference; a load drops the messages not yet sent (ITR's state is the session's).
+- [observed: o48a_itr_corner_and_version_9040_9041, 2026-12-20, ITR NVSE 2.3.0 with
+  xNVSE 6.4.9; observer check 9041-itr-corner-message-arguments, #9310] A counting
+  handler's count rose by one in the same frame as each of `MessageEx "probe"`,
+  `MessageExAlt 5 "alt probe"`, `MessageEx "dup probe"` run twice in a row (two calls,
+  two counts) and `player.AddItem f 7`: the event is sent **in the frame the message is
+  queued, before the call returns**, for MessageExAlt too, for a duplicate and for
+  AddItem's notice. It rose at `SetStage VMS22 90` too, but that was the challenge line
+  completing the quest also shows, not the quest's notice (next point).
+- [observed: o49e_quest_or_challenge_9041, observer batch o49, #9531, 2026-12-21/22,
+  xNVSE 6.4.9, ShowOff 184, ITR 20203] **Quest notices are not sent**: with "Quest added"
+  and "Quest FAILED" on screen (`SetObjectiveDisplayed`, `FailQuest`) neither ITR's nor
+  ShowOff's handler ran. At `SetStage VMS22 90` the text the handler got was 36
+  characters, the length of the challenge line "Questin' Mark", which completing a quest
+  also shows. ShowOff's handler runs in the same frame too and gets MessageExAlt's
+  messages as well: both counts moved together for every message.
+- [observed: o49e] The arguments (text length / type / icon path / sound / seconds /
+  meta): `MessageEx` 5 / 0 / none / none / 2 / 0; `MessageExAlt 5` 9 / 0 / none / none /
+  5 / 0; `player.AddItem f 7` 21 / 0 / 54 characters (the gift box icon) / a 15-character
+  sound / 2 / 0. "None" is `""` for ITR and `"<void>"` for ShowOff.
+- NVForever: every corner message runs ShowOff's and ITR's handlers inside the call
+  that queues it, each duplicate too (`Game::notify_corner_message`: MessageEx,
+  MessageExAlt, ShowMessage of a message without buttons, the engine's own lines). The
+  lines `nvf-play` makes (AddItem's "added" notice, a challenge, a critical hit, a note)
+  run them in the frame they are queued, after the script tick that caused them
+  (`crate::corner_messages::note_notices`), not inside the AddItem call [design: those
+  lines are made from the frame's events]. Quest notices (NVForever's quest display) are
+  not sent. The text has its codes replaced, the key codes too (`&sUActnVats;`,
+  ext-format.md §6) [design, #11134]. The other arguments are as observed: type 0, meta 0,
+  an icon or sound that is none `""` (ShowOff's `"<void>"`). One difference: NVForever's corner lines carry no sound,
+  so an item notice passes `""` where the original passes a sound [design: which sound is
+  not known].
+- [hypothesis] No calling reference.
 
 ## 7. The dialogue menu, speech, gestures (batch 2)
 
 | Function | NVForever |
 |---|---|
 | SetDialogueTopicHidden `topicOrInfo flag`, SetDialogueTopicOrder `topicOrInfo order`, ClearDialogueTopicOverrides | rules on the next list built (`Game::build_choices` → `Game::itr_menu`): hidden topics and lines dropped; ordered entries first by their order, the rest after, ties as they were; at most 32 of each; Clear returns how many it removed [documented; observed: 4, then 0]. Any form is taken, not only topics and lines [observed: a reference returns 1 and is counted] A rule on an info wins over one on its topic [hypothesis] |
-| AddDialogueTopicEntry `prompt id`, SetDialogueTopicEntryAlpha `index alpha` | each list build drops the last list's entries and alphas and fires ITR:OnDialogueMenuBuild (the speaker [hypothesis: no event page]), where scripts add them: ids 0-16777215, 16 entries, only while the menu is open or being built [documented; observed: 0 with the menu closed]. The engine's menu shows them as rows after the list's own choices, in the order added (`Game::itr_topic_entries`), and calls `Game::itr_topic_selected(id)` when one is chosen: ITR:OnDialogueTopicSelected with the speaker and id [documented]; the list stays as it was, the row selected, until a handler acts [hypothesis: where the rows stand and what follows the choice; observer check 9197-itr-script-dialogue-entries, #9197] |
+| AddDialogueTopicEntry `prompt id`, SetDialogueTopicEntryAlpha `index alpha` | each list build drops the last list's entries and alphas and fires ITR:OnDialogueMenuBuild (the speaker [hypothesis: no event page]), where scripts add them: ids 0-16777215, 16 entries, only while the menu is open or being built [documented; observed: 0 with the menu closed]. `SetDialogueTopicEntryAlpha` validates `index` against the shared visible-row count (`Game::itr_dialogue_row_count`: native choices followed by script-added entries, tracking `building_native_choices` during `ITR:OnDialogueMenuBuild`) [design]. The engine's menu shows script entries as rows after the list's own choices, in the order added (`Game::itr_topic_entries`), reads `entry_alpha` into `ChoiceRow::alpha` where an explicit alpha wins over darkened/already-said dimming in both the hand-built menu (`dialogue_menu::choice_row_color`) and the XML tile menu (`tiles/dialog_menu.rs`, `_line_alpha`), while touch dialogue menus are not yet covered [design], and calls `Game::itr_topic_selected(id)` when one is chosen: ITR:OnDialogueTopicSelected with the speaker and id [documented]; the list stays as it was, the row selected, until a handler acts [hypothesis: where the rows stand and what follows the choice; observer check 9197-itr-script-dialogue-entries, #9197]. Live probe (`tools/capture/nvse/catalogs/itr_dialogue_topic_alpha.json`, 2026-12-28 in `GSDocMitchellHouse`, FNV 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30, ITR NVSE 2.3.0): `PROBE|itr_dlg_topic_alpha|closed=0 neg=0` [observed] |
 | GetDisplayedDialogueInfos | the lines of the entries shown; no array (0) with the menu closed [documented; observed] |
 | ForceSay `topic [target]` | the topic's first line (`GameData::topics`' order), whatever its conditions, said as Say or SayTo; 0 for an actor not present [documented] |
 | IsSaying `topicOrInfo` | the line the actor says (Say, SayTo, or its line in the conversation with the player) is of the topic or is the line [documented] |
-| Gesture `type amplitude duration [speed]` | nod, shake or tilt in any case, speed 0.4 when 0 or left out, one per actor, 32 actors [documented; observed: "wave" 0, "Nod" 1]; kept for the engine's head bone (`Itr2State::gestures`): follow-up |
+| Gesture `type amplitude duration [speed]` | nod, shake or tilt in any case, speed 0.4 when 0 or left out, one per actor, 32 actors [documented; observed: "wave" 0, "Nod" 1]; `nvforever` `head_look::apply_itr_gestures` animates living NPCs' and the player's third-person `Bip01 Head` bone with a smoothed sinusoidal nod/shake/tilt offset, prunes expired gestures, and restores the base rotation on expiry [design]. Live probe (`tools/capture/nvse/catalogs/itr_actor_gesture.json`, 2026-12-28 in `GSDocMitchellHouse`, FNV 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30, ITR NVSE 2.3.0): `PROBE|itr_gesture|nod=1 shake=1 tilt=1 bad=0` [observed] |
 
 ### GetCurrentDialogue (#5696)
 
@@ -431,7 +455,7 @@ Neither `itr-nvse.dll` nor any C++ source code was consulted for this change.
 | FakeImpact `weapon [material]` | kept for the engine's impact effects (follow-up); 1 for a weapon [hypothesis: the return] |
 | ForceCombatTarget `[target]` | the actor starts combat with the target (`Game::start_combat`) and GetCombatTarget names it while the target lives (`Game::combat_target_of`); no target clears it [documented]. Kept for the session (a load clears it) [documented] |
 | GetTargetDetectedLocation, …InitialLocation, …LastFullyVisibleLocation, …LastSeenLocation `target` | [x, y, z] of where the actor's awareness last measured the target; 0 with no data [documented: the arrays and the 0]. NVForever keeps one place per target, so the four read the same [hypothesis] |
-| ForceReload | kept for the engine's reload (follow-up); 0 with no weapon in hand [hypothesis] |
+| ForceReload | queued in `itr2.reloads` for an actor with a weapon in hand [documented: ForceReload] (acceptance returns `0` unarmed, `1` armed [observed]; physical ammo/animation completion unverified live); `nvf-play` combat (`fire`) drains it to start the player's own reload cycle (whole magazine or round-by-round, even on a full magazine or in god mode, kept across weapon draw and shot recovery and dropped on weapon change), while NPC requests are left unapplied [design]. Live probe (`tools/capture/nvse/catalogs/itr_force_reload.json`, 2026-12-28, fresh start in `GSDocMitchellHouse`, FNV 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30, ITR NVSE 2.3.0): `PROBE|itr_force_reload_pre|unarmed=0`, `PROBE|itr_force_reload|armed=1` [observed] |
 | RefillAmmo `count` | that many rounds of the weapon's ammo (NAM0) added; the player's magazine topped up to the clip, not past the count; refused for the dead, no weapon, or a weapon with a regeneration rate [documented] |
 | UseAidItem `item` | `Game::consume`: one removed, its effects applied; 0 without it or for a non-ALCH [documented; observed: 0 for a weapon] |
 | ResurrectActorEx `[flags]`, ResurrectAll | ResurrectActor in place (not the animated stand-up [hypothesis]); bit 0 rolls the base's inventory again (`World::reset_inventory`) [documented]; ResurrectAll every dead actor in the loaded cells around the player (its "high process") and returns how many [documented] |
@@ -532,9 +556,12 @@ No plugin DLL or C++ source code was consulted.
   Pick the containing triangle with the nearest surface
   within 64 game units vertically and use its zero-based record index.
   With no matching triangle, return a null navmesh and triangle -1.
-- [design] NVForever does not keep an ITR-compatible cover procedure state.
-  Report no cover and no procedure with state -1. A missing or non-actor
-  caller returns state -1 and an empty StringMap.
+- [design] `fnv_game::itr_cover::actor_cover_state` stays lazy and returns `-1`
+  (with `GetActorCoverInfo` reporting `hasCover = 0`, `hasProcedure = 0`,
+  `state = -1`) until a live combat-cover probe establishes positive state
+  numbers and when `hasCover` differs from `hasProcedure`; combat AI removes
+  tactical posts when an actor stops fighting, flees, or dies.
+- [observed] Live probe (`tools/capture/nvse/catalogs/itr_actor_cover_state.json`, 2026-12-29, fresh start in `GSDocMitchellHouse`, FNV 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30, ITR NVSE 2.3.0): `PROBE|itr_actor_cover_state|cover=-1`
 
 ## 9. Paths, navmeshes, ground, doors, references (batch 2)
 
@@ -670,7 +697,7 @@ Neither `itr-nvse.dll` nor any C++ source code was consulted for this change.
 | SetRaceAlt `race` | that NPC reference alone takes the race (`Game::actor_race` reads it first), its look rebuilt; not saved [documented]. NVForever keeps the race per reference instead of cloning the base [design: the same result for every reader] |
 | ShowBarterMenuBlacklist, ShowBarterMenuWhitelist `list [flag]` | the barter menu with the merchant, the list's items barred from (or alone allowed for) sale in `Itr2State::barter_filter` for the engine's menu (follow-up); the flag as ShowBarterMenu's discount [hypothesis] |
 | StartNewGame | `Itr2State::start_new_game` for the engine (follow-up) [documented] |
-| CenterOnCellAlt `cell` (COCA) | CenterOnCell; 0 when the cell is not found [hypothesis]; the main menu's new session is the engine's |
+| CenterOnCellAlt `cell` (COCA) | resolves cell by EditorID/FormID and emits `ConsoleRequest::CenterOnCell` into `nvf-play` `console` cell travel (`console_cell_move` is set only by the engine when travel succeeds, not by the script handler) [design]; returns 1 for an unknown cell name without queuing travel [observed: `bad1=1 bad2=1`] and 0 for an empty or missing cell argument [design]; starting a new session when called from the main menu [documented: CenterOnCellAlt] is [not built]. Live probe (`tools/capture/nvse/catalogs/itr_coca.json`, 2026-12-28, fresh start in `GSDocMitchellHouse`, FNV 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30, ITR NVSE 2.3.0): `PROBE|itr_coca_pre|bad1=1 bad2=1 ok1=1` [observed]; live arrival is untested. |
 | ToggleAllPrimitives (TAP) | the switch for the engine's markers (follow-up); returns 0 as the console toggles [hypothesis] |
 
 ### Pre-travel confirmation

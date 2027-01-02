@@ -1,0 +1,18 @@
+[[scenario]]
+name = "third-person-motion-script-node"
+source = "engine/nvforever/src/player_body.rs `script_moves_body` (docs/design/player-body.md §1.4a): a node a script put above the third-person spine and leaves at 0 0 0 moves nothing, so the body motion goes on and the head still follows the camera; a node the script moves stands the motion down. A mod that tilts the body puts its node once and leaves it level in between, which switched the motion off for the whole session"
+note = "third person at 3 s, the node put at 4 s and held at 0 0 0 from 4.5 s; Toggle POV held with the camera circled 40 degrees right at 6 s, let go at 8 s; the node moved 10 units at 9 s. Shot: third_motion_script_node.png at 7.5 s, the head turned right"
+areas = ["player-body", "scripts"]
+paths = ["engine/nvforever/src/player_body.rs", "engine/nvforever/src/third_motion.rs", "engine/nvforever/src/nif_mirror.rs"]
+env = { RUST_LOG = "info,nvforever::player_body=debug", NVF_PLAY_TEST_CONTROL = "3:view,6:orbit=40:0,8:release", NVF_PLAY_TEST_CONSOLE = "4:InsertNode Player 1 \"Bip01 Spine|^NvfSmokeSpine\";4.5:Player.SetNifTrans \"NvfSmokeSpine\" 0 0 0 1;5:PrintC \"node put %g\", (ModelHasBlock Player \"NvfSmokeSpine\");5.2:close;9:Player.SetNifTrans \"NvfSmokeSpine\" 0 10 0 1;9.2:close", NVF_PLAY_TEST_SHOTS = "7.5:third_motion_script_node.png" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--third-person-motion"]
+run_seconds = 11
+expect = [
+  { text = "third-person motion: on", label = "the main switch is on from the command line" },
+  { re = 'script: print "node put 1"', label = "the script's node is in the model" },
+  { re = 'third-person motion: .*, head turn (?P<n>[\d.]+) deg', range = [35, 45], label = "with the node held at 0 0 0 the camera 40 degrees right still turns the head" },
+  { text = "third-person motion: standing down, a script drives the body's own control nodes", count = 1, label = "the motion stands down once, when the script moves the node" },
+]
+forbid = [
+  { re = 'panicked', label = "nothing panics" },
+]

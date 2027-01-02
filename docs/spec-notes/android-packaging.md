@@ -21,7 +21,7 @@ Clean-room scope: this note describes NVForever's own Android port design, not t
   not for telemetry or uploads. `REQUEST_INSTALL_PACKAGES` and the non-exported
   read-only `ApkUpdateProvider` are declared solely for user-confirmed in-app
   ARM64 APK updates downloaded over HTTPS from this repository's GitHub Releases.
-- [documented] Local native crash/event logs (`engine/nvforever/src/crash.rs`,
+- [documented] Local native crash/event logs (`engine/nvf-platform/src/crash.rs`,
   `events_log.rs`) and the local [render observer](../design/android-render-admission.md)
   are separate from player reports. Android startup disables player reports.
 

@@ -1,0 +1,13 @@
+[[scenario]]
+name = "hardcore-follow-read"
+source = "the second half of hardcore-follow-write: the next start's game, which never set Hardcore, is not turned to it by the INI; the game turning it on is followed again, so the switch was off"
+areas = ["hardcore", "settings"]
+paths = ["engine/nvf-play/src/hardcore.rs", "engine/nvf-play/src/settings.rs"]
+env = { NVFOREVER_HOME = "hardcore-follow-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "8:hardcore:1" }
+args = ["--cell", "GSGeneralStore", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 12
+expect = [
+  { re = 'settings: \d+ of \d+ switch\(es\) read from ', label = "the INI is read at the start" },
+  "hardcore: the game turned Hardcore mode on; the setting follows",
+]
+forbid = [{ text = "hardcore: Hardcore mode on", label = "a game that never set it starts in Hardcore" }]

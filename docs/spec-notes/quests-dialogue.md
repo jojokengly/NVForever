@@ -132,6 +132,14 @@ recorded in §5.
     to Freeside, the Strip's only load door into another worldspace in the master
     [observed: `fnvtool sim doors`, TheStripWorldNew -> FreesideWorld only]. The console's
     ShowQuestTargets names the same door outdoors.
+  - **A lock on the only way (#10601).** Each door of the way is avoided for itself: the
+    way through the fewest locked doors, of those the one through the fewest doors
+    [hypothesis: the Objectives Tab's "if possible", read door by door]. Before, one lock
+    that no way goes around made every lock count for nothing. The objective's path from
+    the Strip to Colonel Moore then went in at another door of Hoover Dam than the World
+    Map marked [observed: the test on the master, crates/fnv-game/tests/quest_marker_data.rs;
+    hypothesis: the lock is that of the Strip's gate, whose partner's lock counts for both
+    sides since #2538].
 - An objective is **displayed or not** and **completed or not**, set by
   SetObjectiveDisplayed / SetObjectiveCompleted (value 1 or 0) and read by the matching Get
   functions. CompleteAllObjectives completes every displayed objective [documented:

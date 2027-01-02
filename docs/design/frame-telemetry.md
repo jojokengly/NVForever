@@ -14,7 +14,7 @@ They do not change display sync, frame caps or graphics settings. The fixed limi
 frame records and 67,108,864 bytes (64 MiB), including the header, trailer and line separators.
 
 [documented] Home selection and logs follow `NVFOREVER_HOME` or platform defaults (`crates/fnv-install/src/lib.rs:162-184,209-210`).
-The run-log directory handler guards and creates that directory (`engine/nvforever/src/crash.rs:54-62`).
+The run-log directory handler guards and creates that directory (`engine/nvf-platform/src/crash.rs:54-62`).
 The write guard refuses the game install and original user folder (`crates/fnv-install/src/lib.rs:352-371`).
 
 [hypothesis] Reuse that directory handling and `fnv_install::guard_write`, guarding the final file against

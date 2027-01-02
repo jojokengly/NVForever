@@ -1,6 +1,6 @@
-//! The Caravan table in 3D (`nvf_play::caravan`, docs/spec-notes/caravan.md §8): the
+//! The Caravan table in 3D (`nvf_minigames::caravan`, docs/spec-notes/caravan.md §8): the
 //! planks and the cards as lit, shadowed 3D cards, drawn by a camera of their own into a
-//! picture the game screen shows behind its text ([`nvf_play::caravan::CaravanView`]), as
+//! picture the game screen shows behind its text ([`nvf_minigames::caravan::CaravanView`]), as
 //! the poker table is (`poker_view.rs`).
 //!
 //! - The original has 3D models for this screen (`meshes\terminals\nv_caravan\`: the
@@ -8,7 +8,7 @@
 //!   with no animation sequences in them [observed: the files' nodes]; where it puts them
 //!   at run time is not known, and the player's places lie off the table model. NVForever
 //!   lays the table out itself: every card where the flat screen draws it
-//!   (`nvf_play::caravan::screen::table_cards`), so the names, values, outlines and
+//!   (`nvf_minigames::caravan::screen::table_cards`), so the names, values, outlines and
 //!   buttons the screen draws over the picture fall on the cards [design].
 //! - The camera looks straight down (orthographic), the frame's units being the table's:
 //!   x right, y up the screen (the frame's y turned over), z up off the planks [design].
@@ -50,8 +50,8 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, T
 use bevy::window::PrimaryWindow;
 use nvf_assets::model::ModelCtx;
 use nvf_assets::{nif_material, NifMaterial};
-use nvf_play::caravan::screen::{card_texture, money_zones, table_cards, text_zones, view_width, TableCard, FRAME_W};
-use nvf_play::caravan::{CaravanScreen, CaravanView, Session, Stage};
+use nvf_minigames::caravan::screen::{card_texture, money_zones, table_cards, text_zones, view_width, TableCard, FRAME_W};
+use nvf_minigames::caravan::{CaravanScreen, CaravanView, Session, Stage};
 use crate::caravan_pot::PotSim;
 use nvf_play::pause::AidTime;
 use std::collections::HashMap;

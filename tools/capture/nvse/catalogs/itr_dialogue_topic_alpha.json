@@ -1,0 +1,62 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "itr_dialogue_topic_alpha",
+  "description": "Clean-room live FNV 1.4.0.525 + ITR NVSE 2.3.0 black-box probe for SetDialogueTopicEntryAlpha.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "ITR NVSE": "2.3.0 (20300)"
+  },
+  "batches": [
+    {
+      "id": "itr_dialogue_topic_alpha",
+      "title": "ITR SetDialogueTopicEntryAlpha",
+      "extender": "ITR NVSE 2.3.0",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "itr-nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "itr_dlg_topic_alpha",
+          "bucket": "A",
+          "extender": "ITR NVSE 2.3.0",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "itr-nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-itr.md",
+          "spec_line": 404,
+          "functions_tested": [
+            "SetDialogueTopicEntryAlpha"
+          ],
+          "claim": "SetDialogueTopicEntryAlpha returns 0 when the dialogue menu is closed (for both non-negative and negative indices).",
+          "expected": "closed=0 neg=0",
+          "script_lines": [
+            "int rClosed = SetDialogueTopicEntryAlpha 0 128",
+            "int rNeg = SetDialogueTopicEntryAlpha -1 128",
+            "PrintToConsole \"PROBE|itr_dlg_topic_alpha|closed=%g neg=%g\" rClosed rNeg"
+          ]
+        }
+      ]
+    }
+  ]
+}

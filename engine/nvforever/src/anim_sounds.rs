@@ -57,20 +57,20 @@
 use crate::actor_jumps::{ActorAir, AirChange};
 use crate::doors::DoorRig;
 use crate::limbs::ActorRig;
+use crate::clip_edits::KeyEdits;
 use crate::player_body::PlayerBody;
 use crate::world::bevy_to_game;
 use bevy::prelude::*;
 use fnv_actor::anim_sounds::{
-    Gait, Side, armour_foley, armour_step, clip_gait, footstep_candidates, footstep_family, foley_for, land_texture_material, normalize_sound_path, parse, parse_script_line, passed, worn_foley, ArmourStep, FoleySound, KeySound,
+    Gait, Side, armour_foley, armour_step, clip_gait, footstep_candidates, footstep_family, foley_for, normalize_sound_path, parse, parse_script_line, passed, worn_foley, ArmourStep, FoleySound, KeySound,
 };
 use fnv_combat::rng::SplitMix;
 use fnv_phys::{layers, Filter, Key, Owner};
 use fnv_sim::FormId;
-use fnv_world::grass::Coverage;
-use fnv_world::land::{load_land, LandParts};
 use nvf_assets::anim_blend::Mode;
 use nvf_assets::anim_play::{BlendPlayer, Clip};
 use nvf_play::doors::DoorSound;
+use nvf_play::land_material::LandMaterials;
 use nvf_play::phys::PhysState;
 use nvf_play::player::{Player, BodySet};
 use nvf_play::combat::{is_dead, is_out_cold, ActorHit};
@@ -195,9 +195,8 @@ pub struct AnimSounds {
     script_last: HashMap<Playing, f32>,
     /// Bounded set of failed `ScriptLine:` commands already logged this session.
     script_failed: HashSet<String>,
-    /// Landscape: per exterior cell, its texture coverage; per LTEX its material.
-    land: HashMap<(u32, i32, i32), Option<Arc<Coverage>>>,
-    ltex: HashMap<u32, Option<u32>>,
+    /// What the landscape is made of.
+    land: LandMaterials,
     unknown: HashSet<String>,
     rng: SplitMix,
     counts: Counts,
@@ -228,8 +227,7 @@ impl Default for AnimSounds {
             told: Vec::new(),
             script_last: HashMap::new(),
             script_failed: HashSet::new(),
-            land: HashMap::new(),
-            ltex: HashMap::new(),
+            land: LandMaterials::default(),
             unknown: HashSet::new(),
             rng: SplitMix(0x0a11_5ed5),
             counts: Counts::default(),
@@ -288,11 +286,11 @@ struct Heard<'a> {
     key: KeySound<'a>,
 }
 
-/// The keys `clip` passed going to clip time `now` in role `playing`; `fresh` when the
+/// The text keys (`keys`: the file's, or a script's, `clip_edits::KeyEdits`) `clip` passed going to clip time `now` in role `playing`; `fresh` when the
 /// clip may have just started. A clip played `once` that went back has been started
 /// again (a round-by-round reload restarts its clip at `Hit` for the next round): heard
 /// from its start, not round its end.
-fn keys_of<'a>(last: &HashMap<Playing, f32>, seen: &mut Vec<(Playing, f32)>, playing: Playing, clip: &'a Clip, now: f32, once: bool) -> Vec<&'a str> {
+fn keys_of<'a>(last: &HashMap<Playing, f32>, seen: &mut Vec<(Playing, f32)>, playing: Playing, (clip, keys): (&Clip, &'a [(f32, String)]), now: f32, once: bool) -> Vec<&'a str> {
     seen.push((playing, now));
     let from = match last.get(&playing) {
         Some(&t) if once && now < t => None,
@@ -303,7 +301,7 @@ fn keys_of<'a>(last: &HashMap<Playing, f32>, seen: &mut Vec<(Playing, f32)>, pla
     if from == Some(now) {
         return Vec::new();
     }
-    passed(&clip.text_keys, clip.start, from, now).collect()
+    passed(keys, clip.start, from, now).collect()
 }
 
 /// What is underfoot at `feet` (game space): the footstep family, stairs, and a name for
@@ -331,22 +329,7 @@ fn ground(s: &mut AnimSounds, phys: &mut PhysState, d: &PlayWorld, world: u32, f
 /// The Havok material of the landscape texture showing most at `p` in exterior cell
 /// (`x`, `y`); `None` for the default texture.
 pub(crate) fn terrain_material(s: &mut AnimSounds, d: &PlayWorld, world: u32, x: i32, y: i32, p: [f32; 3]) -> Option<u32> {
-    let cover = s
-        .land
-        .entry((world, x, y))
-        .or_insert_with(|| {
-            let cell = d.index.worldspaces.get(&world)?.grid.get(&(x, y))?;
-            let land = d.index.cells.get(cell)?.land?;
-            let parts = LandParts { heights: false, normals: false, colors: false, layers: true };
-            load_land(d.lo, d.schema, land, parts).map(|l| Arc::new(Coverage::new(&l)))
-        })
-        .clone()?;
-    let size = fnv_world::CELL_SIZE;
-    let (lx, ly) = (p[0] - x as f32 * size, p[1] - y as f32 * size);
-    let (best, share) = cover.textures().into_iter().map(|t| (t, cover.at(t, lx, ly))).fold((None, 0.0f32), |b, (t, a)| if a > b.1 { (Some(t), a) } else { b });
-    // The default texture shows where the named ones leave more than any one of them.
-    let best = best.filter(|_| share >= 1.0 - share)?;
-    *s.ltex.entry(best).or_insert_with(|| land_texture_material(d.lo, d.schema, best))
+    s.land.at(d, world, (x, y), p)
 }
 
 /// What a worn list sounds like: its armour's rustles, and the footfall its armour adds
@@ -489,11 +472,12 @@ fn player_keys(
     d: Res<PlayWorld>,
     location: Res<Location>,
     (mut out, mut path_sounds): (MessageWriter<PlaySound>, MessageWriter<PlaySoundPath>),
-    mut footsteps: MessageWriter<PlayerFootstep>,
+    (mut footsteps, edits): (MessageWriter<PlayerFootstep>, Option<Res<KeyEdits>>),
     mut seen: Local<Vec<(Playing, f32)>>,
-    mut p2b_hooks: Option<ResMut<nvf_play::codemod_p2b::Phase2bEventQueue>>,
+    mut p2b_hooks: Option<ResMut<nvf_codemods::codemod_p2b::Phase2bEventQueue>>,
 ) {
     let (Some(sfx), Some(body), Some(player)) = (sfx, body, player) else { return };
+    let edits = edits.map(|e| e.clone()).unwrap_or_default();
     let s = &mut *s;
     build(s, &sfx);
     s.now = time.elapsed_secs();
@@ -515,7 +499,7 @@ fn player_keys(
     let mut heard: Vec<(&Clip, KeySound)> = Vec::new();
     for l in a.layers.iter().filter(|l| player_layer_heard(l)) {
         let playing = (who, Arc::as_ptr(&l.clip) as usize, l.tag);
-        for k in keys_of(&s.last, &mut seen, playing, &l.clip, l.sample_time(a.phase), l.mode == Mode::Once).into_iter().filter_map(parse) {
+        for k in keys_of(&s.last, &mut seen, playing, (&l.clip, edits.keys(FormId::PLAYER_REF.0, &l.clip)), l.sample_time(a.phase), l.mode == Mode::Once).into_iter().filter_map(parse) {
             heard.push((&l.clip, k));
         }
     }
@@ -532,10 +516,10 @@ fn player_keys(
             if !stepped.insert(side) {
                 continue;
             }
-            if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(nvf_play::codemod_p2b::Phase2bHook::Footstep)) {
+            if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(nvf_codemods::codemod_p2b::Phase2bHook::Footstep)) {
                 let gait = clip_gait(&clip.text_keys, &clip.name);
                 let surface_material = phys.as_deref().and_then(|p| p.player.as_ref()).and_then(|c| c.ground_info().surface_material);
-                q.push(nvf_play::codemod_p2b::Phase2bEvent::Footstep {
+                q.push(nvf_codemods::codemod_p2b::Phase2bEvent::Footstep {
                     actor: FormId::PLAYER_REF,
                     feet: player.feet,
                     left: side == Side::Left,
@@ -558,7 +542,7 @@ fn script_keys_of<'a>(
     last: &HashMap<Playing, f32>,
     seen: &mut Vec<(Playing, f32)>,
     playing: Playing,
-    clip: &'a Clip,
+    (clip, keys): (&Clip, &'a [(f32, String)]),
     now: f32,
     once: bool,
 ) -> Vec<&'a str> {
@@ -572,7 +556,7 @@ fn script_keys_of<'a>(
     if from == Some(now) {
         return Vec::new();
     }
-    passed(&clip.text_keys, clip.start, from, now).collect()
+    passed(keys, clip.start, from, now).collect()
 }
 
 /// Track both rigs' clocks so changing POV cannot replay previously passed keys.
@@ -581,6 +565,7 @@ fn player_script_lines(
     first: Option<&nvf_assets::anim_blend::Animator>,
     third: Option<&nvf_assets::anim_blend::Animator>,
     first_shown: bool,
+    edits: &KeyEdits,
     last: &HashMap<Playing, f32>,
     seen: &mut Vec<(Playing, f32)>,
     queued: &mut Vec<(FormId, String)>,
@@ -591,13 +576,14 @@ fn player_script_lines(
             if l.weight <= 0.0 || (l.ease <= 0.0 && l.is_leaving()) {
                 continue;
             }
-            if !l.clip.text_keys.iter().any(|(_, k)| parse_script_line(k).is_some()) {
+            let keys = edits.keys(FormId::PLAYER_REF.0, &l.clip);
+            if !keys.iter().any(|(_, k)| parse_script_line(k).is_some()) {
                 continue;
             }
             let playing = (Who::Player(first_person), Arc::as_ptr(&l.clip) as usize, l.tag);
             let now = l.sample_time(a.phase);
             if first_person == first_shown {
-                let keys = script_keys_of(last, seen, playing, &l.clip, now, l.mode == Mode::Once);
+                let keys = script_keys_of(last, seen, playing, (&l.clip, keys), now, l.mode == Mode::Once);
                 queued.extend(keys.into_iter().filter_map(parse_script_line).map(|cmd| (FormId::PLAYER_REF, cmd.to_owned())));
             } else {
                 seen.push((playing, now));
@@ -623,15 +609,17 @@ fn run_script_lines(
     actors: Query<(Entity, &BlendPlayer, &ActorRig)>,
     mut script: Option<ResMut<ScriptState>>,
     mut sim: Option<ResMut<SimState>>,
+    edits: Option<Res<KeyEdits>>,
     mut seen: Local<Vec<(Playing, f32)>>,
 ) {
+    let edits = edits.map(|e| e.clone()).unwrap_or_default();
     let Some(rt) = script.as_deref_mut().and_then(|st| st.rt.as_mut()) else { return };
     let s = &mut *s;
     seen.clear();
     let mut queued: Vec<(FormId, String)> = Vec::new();
     if let Some(body) = body.as_deref() {
         let (first, third, first_shown) = body.script_animators();
-        player_script_lines(first, third, first_shown, &s.script_last, &mut seen, &mut queued);
+        player_script_lines(first, third, first_shown, &edits, &s.script_last, &mut seen, &mut queued);
     }
     for (e, bp, rig) in &actors {
         let who = Who::Actor(e);
@@ -641,13 +629,14 @@ fn run_script_lines(
                 continue;
             }
             let clip = &l.clip.clip;
-            if !clip.text_keys.iter().any(|(_, k)| parse_script_line(k).is_some()) {
+            let keys = edits.keys(rig.reference, clip);
+            if !keys.iter().any(|(_, k)| parse_script_line(k).is_some()) {
                 continue;
             }
             let now = clip.start + l.phase.clamp(0.0, 1.0) * clip.length();
             let playing = (who, Arc::as_ptr(clip) as usize, slot_idx as u32);
             let once = clip.cycle_type == 2;
-            for k in script_keys_of(&s.script_last, &mut seen, playing, clip, now, once) {
+            for k in script_keys_of(&s.script_last, &mut seen, playing, (clip, keys), now, once) {
                 if let Some(cmd) = parse_script_line(k) {
                     queued.push((FormId(rig.reference), cmd.to_string()));
                 }
@@ -688,7 +677,7 @@ fn tell_game(mut s: ResMut<AnimSounds>, script: Option<ResMut<nvf_play::script::
     publish_sounds(&mut s, &mut rt.game.gaps.sounds, rt.game.frame);
 }
 
-fn publish_sounds(s: &mut AnimSounds, sounds: &mut fnv_game::nvse_sound::SoundState, frame: u64) {
+fn publish_sounds(s: &mut AnimSounds, sounds: &mut fnv_extender::nvse_sound::SoundState, frame: u64) {
     for (sound, source, anim_key) in s.told.drain(..).filter(|(_, src, _)| src.0 != 0) {
         if anim_key {
             sounds.engine_played_anim_key(sound, source, frame, TOLD_SECONDS);
@@ -727,13 +716,14 @@ fn actor_keys(
     actor_world: Option<Res<crate::actors::ActorWorld>>,
     actors: Query<ActorKeysItem>,
     staged: crate::world::StagedHold,
-    script: Option<Res<ScriptState>>,
+    (script, edits): (Option<Res<ScriptState>>, Option<Res<KeyEdits>>),
     (mut out, mut by_actors, mut path_sounds): (MessageWriter<PlaySound>, MessageWriter<ActorSound>, MessageWriter<PlaySoundPath>),
     (mut loops, mut moved): (MessageWriter<SoundSource>, Local<HashMap<Entity, Vec3>>),
     mut seen: Local<Vec<(Playing, f32)>>,
-    mut p2b_hooks: Option<ResMut<nvf_play::codemod_p2b::Phase2bEventQueue>>,
+    mut p2b_hooks: Option<ResMut<nvf_codemods::codemod_p2b::Phase2bEventQueue>>,
 ) {
     let (Some(sfx), Some(player)) = (sfx, player) else { return };
+    let edits = edits.map(|e| e.clone()).unwrap_or_default();
     let s = &mut *s;
     build(s, &sfx);
     s.now = time.elapsed_secs();
@@ -745,7 +735,7 @@ fn actor_keys(
     moved.clear();
     let wants_footstep_hook = p2b_hooks
         .as_deref()
-        .is_some_and(|q| q.wants(nvf_play::codemod_p2b::Phase2bHook::Footstep));
+        .is_some_and(|q| q.wants(nvf_codemods::codemod_p2b::Phase2bHook::Footstep));
     for (e, bp, gt, rig, lo) in &actors {
         if crate::world::in_staged_place(&staged, e) {
             continue;
@@ -761,7 +751,7 @@ fn actor_keys(
             let mut stepped = HashSet::new();
             for (clip, phase) in actor_sound_sources(bp, lo) {
                 let now = clip.start + phase.clamp(0.0, 1.0) * clip.length();
-                for k in keys_of(&s.last, &mut seen, (who, Arc::as_ptr(clip) as usize, 0), clip, now, false) {
+                for k in keys_of(&s.last, &mut seen, (who, Arc::as_ptr(clip) as usize, 0), (clip, edits.keys(rig.map_or(0, |r| r.reference), clip)), now, false) {
                     if let Some(KeySound::Foot(side)) = parse(k) {
                         if stepped.insert(side) {
                             if let (Some(r), Some(q)) = (rig, p2b_hooks.as_deref_mut()) {
@@ -770,7 +760,7 @@ fn actor_keys(
                                     .as_deref()
                                     .and_then(|p| p.npcs.get(&r.reference))
                                     .and_then(|n| n.ch.ground_info().surface_material);
-                                q.push(nvf_play::codemod_p2b::Phase2bEvent::Footstep {
+                                q.push(nvf_codemods::codemod_p2b::Phase2bEvent::Footstep {
                                     actor: FormId(r.reference),
                                     feet: feet.to_array(),
                                     left: side == Side::Left,
@@ -814,7 +804,7 @@ fn actor_keys(
         let mut heard: Vec<(&Clip, KeySound)> = Vec::new();
         for (clip, phase) in actor_sound_sources(bp, lo) {
             let now = clip.start + phase.clamp(0.0, 1.0) * clip.length();
-            for k in keys_of(&s.last, &mut seen, (who, Arc::as_ptr(clip) as usize, 0), clip, now, false) {
+            for k in keys_of(&s.last, &mut seen, (who, Arc::as_ptr(clip) as usize, 0), (clip, edits.keys(rig.map_or(0, |r| r.reference), clip)), now, false) {
                 // A creature with sounds hears its `Enum:` keys as its sound types.
                 if let (Some(list), Some(kind)) = (&creature, creature_key_type(k)) {
                     creature_heard(s, &mut by_actors, who, kind, list, feet.to_array());
@@ -849,13 +839,13 @@ fn actor_keys(
                 if !stepped.insert(side) {
                     continue;
                 }
-                if let (Some(r), Some(q)) = (reference, p2b_hooks.as_deref_mut().filter(|q| q.wants(nvf_play::codemod_p2b::Phase2bHook::Footstep))) {
+                if let (Some(r), Some(q)) = (reference, p2b_hooks.as_deref_mut().filter(|q| q.wants(nvf_codemods::codemod_p2b::Phase2bHook::Footstep))) {
                     let gait = clip_gait(&clip.text_keys, &clip.name);
                     let surface_material = phys
                         .as_deref()
                         .and_then(|p| p.npcs.get(&r))
                         .and_then(|n| n.ch.ground_info().surface_material);
-                    q.push(nvf_play::codemod_p2b::Phase2bEvent::Footstep {
+                    q.push(nvf_codemods::codemod_p2b::Phase2bEvent::Footstep {
                         actor: FormId(r),
                         feet: feet.to_array(),
                         left: side == Side::Left,
@@ -1002,7 +992,7 @@ fn actor_jumps(
     location: Res<Location>,
     actor_world: Option<Res<crate::actors::ActorWorld>>,
     rigs: Query<&ActorRig>,
-    (mut out, mut by_actors): (MessageWriter<PlaySound>, MessageWriter<ActorSound>),
+    (mut out, mut by_actors, swimmers): (MessageWriter<PlaySound>, MessageWriter<ActorSound>, Option<Res<crate::swimming::Swimmers>>),
 ) {
     let (Some(sfx), Some(player), Some(p)) = (sfx, player, phys.as_deref_mut()) else {
         air.clear();
@@ -1020,8 +1010,9 @@ fn actor_jumps(
         if out_of_range(Vec3::from_array(m.feet), listener, second.as_deref()) {
             continue;
         }
-        // Coming up out of water or falling into it is no jump on the ground.
-        if p.npcs.get(&m.reference).is_some_and(|n| n.ch.swimming) {
+        // Coming up out of water or falling into it is no jump on the ground. A copy of
+        // another game's actor has no character here: that game's word.
+        if swimmers.as_deref().is_some_and(|s| s.0.contains(&m.reference)) || p.npcs.get(&m.reference).is_some_and(|n| n.ch.swimming) {
             continue;
         }
         let Ok(rig) = rigs.get(m.actor) else { continue };
@@ -1192,6 +1183,7 @@ mod tests {
             materials: Vec::new(),
             free: Vec::new(),
             free_visibility: Vec::new(),
+            head_track: None,
             lights: Vec::new(),
         }
     }
@@ -1229,7 +1221,7 @@ mod tests {
         let clip = clip(&[(0.4, "Sound: TestKey"), (0.4, "Sound: MissingKey")]);
         let sample = move |In(now): In<f32>, mut s: ResMut<AnimSounds>, d: Res<PlayWorld>, mut out: MessageWriter<PlaySound>, mut path_out: MessageWriter<PlaySoundPath>| {
             let mut seen = Vec::new();
-            let keys = keys_of(&s.last, &mut seen, playing, &clip, now, true);
+            let keys = keys_of(&s.last, &mut seen, playing, (&clip, &clip.text_keys), now, true);
             s.last.extend(seen);
             for key in keys.into_iter().filter_map(parse) {
                 sound_heard(&mut s, &mut out, None, &mut path_out, &mut None, &d, 1, Heard { who, clip: &clip, key }, None, [0.0; 3], Vec::new(), &(Vec::new(), None), false, source);
@@ -1269,7 +1261,7 @@ mod tests {
         app.world_mut().run_system_once(keys(true)).unwrap();
         assert_eq!(played_by(&mut app), (vec![], (1..=4).map(|i| (FormId(i), None)).collect()), "the player's own");
 
-        let mut sounds = fnv_game::nvse_sound::SoundState::default();
+        let mut sounds = fnv_extender::nvse_sound::SoundState::default();
         publish_sounds(&mut app.world_mut().resource_mut::<AnimSounds>(), &mut sounds, 10);
         let published: Vec<_> = sounds.played.iter().map(|p| (p.sound, p.source, p.anim_key)).collect();
         assert_eq!(published, [FormId(7), FormId::PLAYER_REF].into_iter().flat_map(|source| {
@@ -1369,7 +1361,7 @@ mod tests {
                 assert!(!Arc::ptr_eq(source, &layer.clip.clip), "pose-only view is never an event source");
                 let playing = (Who::Actor(actor), Arc::as_ptr(source) as usize, 0);
                 let now = source.start + phase.clamp(0.0, 1.0) * source.length();
-                heard.extend(keys_of(&last, &mut seen, playing, source, now, false));
+                heard.extend(keys_of(&last, &mut seen, playing, (source, &source.text_keys), now, false));
             }
             assert_eq!(heard, expected);
             assert_eq!(seen.iter().filter(|((_, c, _), _)| *c == Arc::as_ptr(&real_idle) as usize).count(), 1);
@@ -1399,21 +1391,21 @@ mod tests {
         fn parsed(v: Vec<&str>) -> Vec<KeySound<'_>> {
             v.into_iter().filter_map(parse).collect()
         }
-        assert_eq!(parsed(keys_of(&last, &mut seen, p, &c, 0.05, false)), vec![KeySound::Sound("A")]);
+        assert_eq!(parsed(keys_of(&last, &mut seen, p, (&c, &c.text_keys), 0.05, false)), vec![KeySound::Sound("A")]);
         // First seen part-way: nothing until the next frame.
-        assert!(keys_of(&last, &mut seen, p, &c, 0.5, false).is_empty());
+        assert!(keys_of(&last, &mut seen, p, (&c, &c.text_keys), 0.5, false).is_empty());
         let last: HashMap<Playing, f32> = [(p, 0.3)].into();
-        assert_eq!(parsed(keys_of(&last, &mut seen, p, &c, 0.5, false)), vec![KeySound::Foot(Side::Left)]);
+        assert_eq!(parsed(keys_of(&last, &mut seen, p, (&c, &c.text_keys), 0.5, false)), vec![KeySound::Foot(Side::Left)]);
         // Round the end of a loop.
         let last: HashMap<Playing, f32> = [(p, 0.8)].into();
-        assert_eq!(parsed(keys_of(&last, &mut seen, p, &c, 0.1, false)), vec![KeySound::Sound("A"), KeySound::Foot(Side::Right)]);
+        assert_eq!(parsed(keys_of(&last, &mut seen, p, (&c, &c.text_keys), 0.1, false)), vec![KeySound::Sound("A"), KeySound::Foot(Side::Right)]);
         // Held at the end: nothing again.
         let last: HashMap<Playing, f32> = [(p, 1.0)].into();
-        assert!(keys_of(&last, &mut seen, p, &c, 1.0, false).is_empty());
+        assert!(keys_of(&last, &mut seen, p, (&c, &c.text_keys), 1.0, false).is_empty());
         // A clip played once, started again part-way (the next round of a reload): heard
         // from its start, not round its end.
         let last: HashMap<Playing, f32> = [(p, 0.6)].into();
-        assert_eq!(parsed(keys_of(&last, &mut seen, p, &c, 0.05, true)), vec![KeySound::Sound("A")]);
+        assert_eq!(parsed(keys_of(&last, &mut seen, p, (&c, &c.text_keys), 0.05, true)), vec![KeySound::Sound("A")]);
     }
 
     #[test]
@@ -1431,7 +1423,7 @@ mod tests {
         let mut seen = Vec::new();
         let step = |last: &mut HashMap<Playing, f32>, seen: &mut Vec<(Playing, f32)>, t: f32| -> Vec<String> {
             seen.clear();
-            let out: Vec<String> = script_keys_of(last, seen, p, &c, t, true)
+            let out: Vec<String> = script_keys_of(last, seen, p, (&c, &c.text_keys), t, true)
                 .into_iter()
                 .filter_map(parse_script_line)
                 .map(str::to_string)
@@ -1462,7 +1454,7 @@ mod tests {
         let refs = fnv_sim::RefTable::build(&order, &schema);
         let data = fnv_game::GameData::build(&order, &schema, fnv_script::FunctionTable::load(&functions).unwrap(), &catalogue, &refs);
         let world = fnv_sim::World::new(&forms, &refs, Default::default());
-        let mut game = fnv_game::Game::new(&data, world, Default::default());
+        let mut game = fnv_extender::new_game(&data, world, Default::default());
         let mut failed = HashSet::new();
 
         let clip = Arc::new(clip(&[(0.04, r#"ScriptLine: PrintC "special ScriptLine fired""#)]));
@@ -1475,14 +1467,14 @@ mod tests {
         let (first, third) = (animator(), animator());
         let mut seen = Vec::new();
         let mut queued = Vec::new();
-        player_script_lines(Some(&first), Some(&third), true, &HashMap::new(), &mut seen, &mut queued);
+        player_script_lines(Some(&first), Some(&third), true, &KeyEdits::default(), &HashMap::new(), &mut seen, &mut queued);
         execute_script_lines(&mut game, queued, &mut failed);
         assert!(failed.is_empty());
         assert_eq!(game.console_out, ["special ScriptLine fired"]);
 
         let last = seen.drain(..).collect();
         let mut queued = Vec::new();
-        player_script_lines(Some(&first), Some(&third), false, &last, &mut seen, &mut queued);
+        player_script_lines(Some(&first), Some(&third), false, &KeyEdits::default(), &last, &mut seen, &mut queued);
         execute_script_lines(&mut game, queued, &mut failed);
         assert!(failed.is_empty());
         assert_eq!(game.console_out, ["special ScriptLine fired"], "a POV change must not replay the command");

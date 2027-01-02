@@ -65,6 +65,9 @@ pub struct UiExtra {
     /// The engine's text measure for GetStringUIDimensions; `None` headless (the function
     /// then writes zero dimensions [design: deterministic unavailable-font policy]).
     pub measure: Option<Measure>,
+    /// `screen()` as the menus drawn from their files and the HUD take it, kept by the engine
+    /// (`crate::ui_loading::raise_menu_screen`, #9909); `None` headless.
+    pub menu_screen: Option<crate::ui_loading::MenuScreen>,
 }
 
 pub(crate) fn text(args: &[XVal], k: usize) -> String {
@@ -803,8 +806,8 @@ mod tests {
 
     #[test]
     fn item_names_lose_quantity_and_mod_marks() {
-        assert_eq!(bare_item_name("9mm Pistol (2)"), "9mm Pistol");
-        assert_eq!(bare_item_name("9mm Pistol+"), "9mm Pistol");
+        assert_eq!(bare_item_name("7mm Pistol (2)"), "7mm Pistol");
+        assert_eq!(bare_item_name("7mm Pistol+"), "7mm Pistol");
         assert_eq!(bare_item_name("Pipe (Long)"), "Pipe (Long)");
     }
 

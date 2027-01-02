@@ -1,0 +1,78 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "itr_dialogue_camera",
+  "description": "Clean-room live FNV 1.4.0.525 + ITR NVSE 2.3.0 black-box probe for SetDialogueCameraEnabled, Mode, Angle, FixedAngle, Dolly, and Shake.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "ITR NVSE": "2.3.0 (20300)"
+  },
+  "batches": [
+    {
+      "id": "itr_dialogue_camera",
+      "title": "ITR Dialogue Camera (6 setters)",
+      "extender": "ITR NVSE 2.3.0",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "itr-nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "itr_dlg_cam_settings",
+          "bucket": "A",
+          "extender": "ITR NVSE 2.3.0",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "itr-nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-itr.md",
+          "spec_line": 108,
+          "functions_tested": [
+            "SetDialogueCameraEnabled",
+            "SetDialogueCameraMode",
+            "SetDialogueCameraFixedAngle",
+            "SetDialogueCameraAngle",
+            "SetDialogueCameraDolly",
+            "SetDialogueCameraShake"
+          ],
+          "claim": "Dialogue camera setters accept valid ranges, reject out-of-range modes/angles with 0, and return 1 for dolly/shake/disable calls (shake default amplitude 3 on -1 is documented rather than returned).",
+          "expected": "PROBE|itr_dlg_cam_settings|en1=1 m1=1 mBad=0 fx3=3 fxBad=0 a5=5 aBad=0; PROBE|itr_dlg_cam_dolly_shake|dolly=1 shk=1 def=1 off=1 en0=1",
+          "script_lines": [
+            "int rEn1 = SetDialogueCameraEnabled 1",
+            "int rM1 = SetDialogueCameraMode 1",
+            "int rMBad = SetDialogueCameraMode 9",
+            "int rFx3 = SetDialogueCameraFixedAngle 3",
+            "int rFxBad = SetDialogueCameraFixedAngle 12",
+            "int rA5 = SetDialogueCameraAngle 5",
+            "int rABad = SetDialogueCameraAngle 15",
+            "PrintToConsole \"PROBE|itr_dlg_cam_settings|en1=%g m1=%g mBad=%g fx3=%g fxBad=%g a5=%g aBad=%g\" rEn1 rM1 rMBad rFx3 rFxBad rA5 rABad",
+            "int rDolly = SetDialogueCameraDolly 20.0 30.0 1",
+            "float fShk = SetDialogueCameraShake 2.5",
+            "float fShkDef = SetDialogueCameraShake -1.0",
+            "float fShkOff = SetDialogueCameraShake 0.0",
+            "int rEn0 = SetDialogueCameraEnabled 0",
+            "PrintToConsole \"PROBE|itr_dlg_cam_dolly_shake|dolly=%g shk=%g def=%g off=%g en0=%g\" rDolly fShk fShkDef fShkOff rEn0"
+          ]
+        }
+      ]
+    }
+  ]
+}

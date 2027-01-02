@@ -22,7 +22,7 @@
 //! up is +z (rapier's gravity is set along -z).
 
 use crate::caravan_view::{Money, Piece, MM};
-use nvf_play::caravan::screen::FRAME_W;
+use nvf_minigames::caravan::screen::FRAME_W;
 use bevy::prelude::{Quat, Vec2, Vec3};
 use rapier3d::math::{Pose, Rotation, Vector};
 use rapier3d::prelude::*;
@@ -142,6 +142,10 @@ const ROUND_STILL_W: f32 = 3.0;
 /// brushes a landed note above the table keeps drifting down (the pot test: one slid off
 /// another and fell free onto an edge).
 const NOTE_LANDED_LOW: f32 = 0.004;
+/// Higher than that, a note on a landed piece has landed once it has sunk no more for this
+/// long (s): on a stack of six or more notes it lies above [`NOTE_LANDED_LOW`] for good and
+/// was steered as a falling leaf until [`SETTLE_MOST`] (the pot of 10440, #10870) [design].
+const NOTE_STACKED_AFTER: f32 = 0.25;
 /// How much a note bends by the air on it (table units at most) [design].
 const NOTE_BEND: f32 = 9.0;
 /// A cap or coin never comes to rest on its rim [design: forced onto the
@@ -298,7 +302,8 @@ pub struct PotPiece {
     /// ([`NOTE_PIN_AFTER`]).
     touched_at: f32,
     pinned: bool,
-    /// How long a landed cap or coin has lain still ([`ROUND_PIN_STILL`]).
+    /// How long a landed cap or coin has lain still ([`ROUND_PIN_STILL`]), and a note not
+    /// landed yet has lain on a landed piece ([`NOTE_STACKED_AFTER`]).
     still_for: f32,
     /// Whether a cap or coin has been tipped down once before pinning ([`RETIP_FROM`]).
     retipped: bool,
@@ -482,13 +487,17 @@ impl PotSim {
         let landed: Vec<ColliderHandle> = std::iter::once(self.planks).chain(self.pieces.iter().filter(|p| p.touched).filter_map(|p| p.collider)).collect();
         for p in &mut self.pieces {
             let Some(c) = p.collider.filter(|_| !p.touched) else { continue };
+            let on_landed = self.w.narrow_phase.contact_pairs_with(c).any(|pair| {
+                let other = if pair.collider1 == c { pair.collider2 } else { pair.collider1 };
+                pair.has_any_active_contact() && landed.contains(&other)
+            });
             let near = !p.piece.kind.note()
-                || p.body.and_then(|h| self.w.bodies.get(h)).is_some_and(|b| lowest_point(p.piece.kind, bv(b.translation()), q(b.rotation())).z < NOTE_LANDED_LOW);
-            p.touched = near
-                && self.w.narrow_phase.contact_pairs_with(c).any(|pair| {
-                    let other = if pair.collider1 == c { pair.collider2 } else { pair.collider1 };
-                    pair.has_any_active_contact() && landed.contains(&other)
+                || p.body.and_then(|h| self.w.bodies.get(h)).is_some_and(|b| {
+                    let stays = on_landed && b.linvel().z.abs() < NOTE_PIN_V;
+                    p.still_for = if stays { p.still_for + STEP } else { 0.0 };
+                    lowest_point(p.piece.kind, bv(b.translation()), q(b.rotation())).z < NOTE_LANDED_LOW || p.still_for >= NOTE_STACKED_AFTER
                 });
+            p.touched = near && on_landed;
             if p.touched {
                 p.touched_at = self.clock;
                 if let Some(b) = p.body.and_then(|h| self.w.bodies.get_mut(h)) {
@@ -802,7 +811,7 @@ impl PotSim {
 mod tests {
     use super::*;
     use crate::caravan_view::money;
-    use nvf_play::caravan::screen::{money_zones, text_zones};
+    use nvf_minigames::caravan::screen::{money_zones, text_zones};
 
     /// The most a piece at rest leans (rad, 40 degrees): one leaning on a heap may lie past
     /// [`FLAT_TIP`] (from where it is turned, while it can be), one on its rim stands near 90.
@@ -828,7 +837,17 @@ mod tests {
 
     #[test]
     fn the_pot_falls_bounces_and_comes_to_rest_in_heaps() {
-        let mut s = run(2000);
+        comes_to_rest_in_heaps(2000);
+    }
+
+    /// Notes stacked higher than [`NOTE_LANDED_LOW`] land too.
+    #[test]
+    fn a_pot_with_a_high_stack_of_notes_comes_to_rest_by_itself() {
+        comes_to_rest_in_heaps(10440);
+    }
+
+    fn comes_to_rest_in_heaps(pot: u32) {
+        let mut s = run(pot);
         let restless: Vec<String> = s
             .pieces
             .iter()
@@ -859,7 +878,7 @@ mod tests {
         // On the table, none through the planks, none sunk into another.
         for (kind, sh) in &shown {
             assert!(sh.at.z > 0.0, "{kind:?} under the planks: {sh:?}");
-            assert!(sh.at.x > -50.0 && sh.at.x < nvf_play::caravan::screen::FRAME_W + 50.0 && sh.at.y < 50.0 && sh.at.y > -1010.0, "{kind:?} off the table: {sh:?}");
+            assert!(sh.at.x > -50.0 && sh.at.x < nvf_minigames::caravan::screen::FRAME_W + 50.0 && sh.at.y < 50.0 && sh.at.y > -1010.0, "{kind:?} off the table: {sh:?}");
         }
         assert!(s.deepest() < 0.0015, "pieces sink into each other: {} m", s.deepest());
         // No cap, coin or note rests on its rim or edge: each lies on a face, crown up or

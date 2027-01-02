@@ -169,12 +169,14 @@ visual term, and the detector's skill minus the target's skill times a factor
   removes the running factor. `act` = the weapon's action sound times fSneakActionMult
   (2); firing is 100 loud, 50 normal, 10 silent (iSoundLevelLoud/Normal/Silent).
 - **Visual**: `V = a · seen · L · M · B · I`, where `seen` is 0 if the detector cannot see
-  the target and 1 otherwise; `M = 1 + 0.01·moving + 0.2·running`
-  (fSneakLightMoveMult, fSneakLightRunMult); `L = (fDetectionSneakLightMod (0) + light ·
+  the target and 1 otherwise; `M = 1 + 0.01·moving + 0.2·run mode`
+  (fSneakLightMoveMult, fSneakLightRunMult; the run mode, standing still too [observed:
+  #9907, det_13]); `L = (fDetectionSneakLightMod (0) + light ·
   n) · fSneakLightMult (1.4)`, with `n` = fDetectionNightEyeBonus (3, the product capped at
   100) when the detector has a non-zero NightEye value and 1 otherwise; `B` (blindness) is
-  always 1 in New Vegas; `I` = fSneakStealthboyMult (0) when the target's Invisibility or
-  Chameleon is at least 1, else 1.
+  always 1 in New Vegas; `I` = 0 when the target's Invisibility or
+  Chameleon is at least 1, else 1; the page's fSneakStealthboyMult there changes nothing
+  [observed: #9907, det_10].
 - **Detector skill** comes from Perception, not Sneak: `P = 10 + 80 · PER / 10`
   (fSneakPerceptionSkillMin 10, Max 90), then `Kd = a · P · (1 + 0.2·inCombat −
   0.2·asleep − 0.4·inCombatWithSomeoneElse)` (fSneakAlertMod, fSneakSleepBonus,
@@ -182,8 +184,7 @@ visual term, and the detector's skill minus the target's skill times a factor
   captures run15b_t1 and run15b_t2, 2026-11-15, §2.1a]. The page's formula instead
   writes the last term `IsCombatTarget * fSneakCombatMod`, and IsCombatTarget is 1
   for the detector's own combat targets [documented: GECK wiki IsCombatTarget].
-  The Fallout Wiki's Sneak (New Vegas) page also gives 0.8 against its own targets,
-  1.2 otherwise [documented: owner's saved copy, 2026-10-24]. The captures settle
+  The captures settle
   this disagreement in favour of the GECK setting description: 1.2 against its own
   targets, 0.8 against anyone else while in Combat [observed: §2.1a]. Lost remains
   1.2 [design: docs/design/detection.md §9; not State::Combat].
@@ -224,7 +225,7 @@ were fewer because line of sight came and went. This settles the direction in
 favour of the setting's description: fSneakCombatMod applies to a detector in
 Combat against actors outside its combat target list, giving 0.8 at defaults;
 its own targets retain 1 + fSneakAlertMod = 1.2. The wiki formula's IsCombatTarget
-reading and the Fallout Wiki's 0.8 / 1.2 table are reversed (§2.1).
+reading is reversed (§2.1).
 
 [observed: captures run15b_t1 and run15b_t2, 2026-11-15] `SetRestrained 1` on a
 combatant ended combat (IsInCombat 0 from the next sample), as `tcai` did.
@@ -250,6 +251,46 @@ ranges.
 detectors at 690 units read fighter 64 / watcher 56; the fighter closing to 610 read
 69 (PASS). With both detection.rs files reverted to upstream main, fighter 84-88 /
 watcher 91 in all five pairs (FAIL).
+
+### 2.1b What each term of §2.1 rests on (#9907)
+
+The formula came from one page, which is marked incomplete. The capture jobs det_01 to det_13
+(`tools/capture/jobs/make_detection_jobs.py`) varied its inputs in the running original, three
+runs each [observed: 2026-12-24 and 25, base game with its add-ons, save nvfairport]. "Fits"
+means: `tools/capture/detection_fit.py` works the value out from §2.1 for the distance, light,
+movement and skills recorded with each reading, and the medians are within 1 of the
+original's `GetDetectionValue`.
+
+| Term | In the original |
+|---|---|
+| Distance falloff | fits outdoors from 50 to 5,200 units (det_01) and indoors at 150 to 400 (det_03). An NPC target at 5,200 units read −50, not −35: no cause known |
+| Base −35 | the value beyond the reach (det_01; #7031) |
+| Field of view | seen to 95° off the detector's heading, the same on both sides (det_02). fDetectionViewCone is its full width: at 90 a target 60° off went out of view, and came back into it with the setting (det_10) |
+| Sneak, both levels, start bonus | fits from Sneak 0 up; Sneak counts to 100 at most (det_04) |
+| Perception, armour class | fits (det_04) |
+| Light, Night Eye, Pip-Boy light | fits at five outdoor light levels and in a dark cave (det_05) |
+| Running light bonus | goes by the run mode, standing still too (det_13) |
+| Movement sound, armour weight | walking fits; running is up to about 4 off, the value perhaps lagging behind the changing distance [hypothesis] (det_06, det_10) |
+| Through a wall (0.1) | fits, running and walking (det_03) |
+| Action sound | fits: a shot added what §2.1 gives for the level Normal (9mm Pistol 0x000E3778) and Loud (Hunting Shotgun 0x0008ED0B) at 539, 1,513 and 3,007 units. The detector only had its back turned, so the wall's 0.1 did not apply (det_07, det_07b; at 3,007 units two trials that already read −19 are left out) |
+| A script's noise, its owner unseen | not the formula: −19 whatever its level and distance (det_07; docs/design/detection.md §9) |
+| Cloak | no visual term, whatever fSneakStealthboyMult says (det_08, det_10) |
+| fSneakAlertMod | fits (det_09, det_10; §2.1a) |
+| fSneakCombatMod | §2.1a, and most trials of det_09; the few that do not fit read 2 to 8 too high, no cause known. The setting changed alone gave one usable reading, which fits (det_10) |
+| An NPC as the target | the same formula (det_01, det_05, det_08, det_09). While it sneaks: det_04, det_05 and det_09; in det_01 and det_08 the NPC soon stopped taking the sneak order |
+| The settings, each changed alone (det_10) | fSneakBaseValue, fSneakSkillMult, fSneakMaxDistance, fSneakExteriorDistanceMult, fSneakDistanceAttenuationExponent, fSneakLightMult, fDetectionSneakLightMod, fSneakPerceptionSkillMin and Max, iSneakStartBonus, iSneakStartBonusLevelPenatly, fSneakBootWeightBase, fSneakRunningMult, fSneakSoundsMult, fSneakLightMoveMult, fSneakLightRunMult and fSneakAlertMod move the value as §2.1 says. fDetectionNightEyeBonus, iSneakLevelBonus and fSneakBootWeightMult could not show there (no Night Eye, equal levels, no armour); their terms fit in det_05, det_04 and det_06 |
+| Asleep; the perk entry point for running | not measured |
+| fSneakSeenMin, fSneakNoticedMin | changed in det_10, but the target's value stayed above both, so nothing follows |
+
+`GetDetectionValue` drops the fraction, towards 0: so worked out, all 1,620 readings of a
+target standing still in det_02, det_03, det_04 and det_08 are exact, and rounded only 603 of
+them [observed: #9907]; NVForever does the same. `GetDetectionLevel` read 0 also where `GetDetected`
+read 1.
+
+The first reading after a change (sneaking, light, sight) can still be the old value.
+
+**The value does not decide the reaction alone**: §2.3, "A cloaked hostile". What is left to
+measure: observer check 9907-detection-terms-left.
 
 ### 2.2 Detection events
 
@@ -303,6 +344,98 @@ watcher 91 in all five pairs (FAIL).
     events on the alert list.
   - Lost → Combat: any target detected again. Lost → Normal: every target below −20 and
     the alert timer run out.
+- **An NPC fights another NPC from the alert threshold, not from detection** [observed: #9213,
+  156 trials between NPCs of the base game, 2026-12-28, Searchlight Airport's runway, the
+  player far off; A an Aggressive NPC, C its real enemy, half the trials with C cloaked
+  (Chameleon 75)]:
+
+  | A's value for C | Does A fight? |
+  |---|---|
+  | -13 (700 units, C uncloaked and in front: 89) | 20 of 20, within 0.9 s (`p162e`) |
+  | -18 (1,200 units, looking away) | 16 of 16, within 1.0 s (`p162k`) |
+  | -21, -25, -29 (1,600, 2,200 and 2,900 units, looking away) | 0 of 18 (`p162i`) |
+  | rising, C coming nearer from 1,600 and 2,200 units | 24 of 24, within 0.7 s of passing -20, 20 of them before C's first shot (`p162l`) |
+
+  - So the limit lies between -21 and -19; that it is fSneakNoticedMin (-20) is a [hypothesis],
+    and so is what happens at exactly -20.
+  - The cloak does not matter for the fight. It keeps C from being detected (above 0) until C
+    fires; at the first shot it was detected within 0.1 s in 20 of 20 (`p162f`).
+  - This differs from the page's "Alert → Combat: any hostile detected" above.
+  - **NVForever** (`Game::fights_on_notice`): an NPC or creature that would attack another fights
+    it as soon as it notices it (above fSneakNoticedMin, so not at exactly -20) with nothing
+    solid between them. GetDetected keeps the measured band. As before [design]: behind a wall,
+    for the player's teammates, and with a player as the target, none of them measured (observer
+    check 9213-noticed-player-and-walls); and for a package with No Combat Alert, which fights
+    "only on full detection" [documented: §1.2]. Creatures were not tried either; they follow
+    the NPCs [hypothesis].
+- **An enemy that only notices the player goes for them** [observed: #10426, comment of
+  2026-12-29 on the recordings `p116a` and `p116b` of 2026-12-27: a Powder Ganger facing the
+  sneaking player from 1,900 units outdoors or 900 indoors, slowed to 5 %, 21 trials of 25 s with
+  the value held between -20 and -1 nearly all the time and GetDetected 0]:
+  - in all 21 the player was its combat target from about the first noticed sample, its weapon was
+    out within 2 s, and it moved towards the player the whole time; none gave up;
+  - its pace, scaled up from the 5 %, is about 90 to 115 units a second, a walk [hypothesis: that
+    speed scales evenly];
+  - it calls nobody (combat-groups.md §1, #8021), and it is over some 10 s after the player drops
+    out of notice (#5581, `alert_quick_drop_10`, npc-behaviour-compare.md §17.2).
+  - In 12 walks past four Vipers [observed: #10426, `p200a`, `p201a`, `p201b`, `p203b`, `p206b`,
+    comment of 2026-12-29] two of them left their patrol for the player at 2,840 to 3,860 units in
+    all 24 cases, in 22 before the comrade nearest the player fought, so no call started them.
+    They walked at about 100 units a second for 2 to 4 s, then ran at about 300. Whether the
+    player was detected by then was not recorded; that detection is what makes them run is a
+    [hypothesis].
+  - **NVForever** (`Game::goes_for_noticed`, `fnv_ai::alert`): in Alert, one that notices a player
+    now has them as its combat target, weapon out, and walks at where they were last measured, for
+    as long as it notices them. Detected, it runs and fights as before; hidden, they are searched
+    for and it lets go as before. It holds its fire until it detects them [observed: #10426,
+    `p210c` and `p210d`, below], and its blows too [hypothesis: not measured, observer check
+    9213-noticed-player-and-walls]; the rule is one line of `Game::fights_on_notice`. With no way to them it searches as before. A wall between makes
+    no difference, and one in Lost goes on searching [design: neither was measured].
+  - Until then this note called it an alert and no fight, and NVForever searched midway.
+- **A neutral only noticed is left alone** [observed: #10426, 10 walks, 2026-12-29: four Very
+  Aggressive gang members on their patrol never left it for the grazing animals up the ridge; the
+  player was the first target of each, and in 4 walks one or more turned on an animal 12 s or more
+  into the chase, 1,400 to 2,500 units from it]. **NVForever** (`Game::neutral_only_noticed`): an
+  actor that attacks another only because it is Very Aggressive and the two are neutral takes it up
+  once it detects it, not from the alert threshold, and does not search for it either
+  [hypothesis: that detection is the mark; the values for the animals were not read]. A grudge, a
+  script's order or a fight already begun makes it as any enemy. From #9213 until then such a
+  neutral was fought from the alert threshold, which those trials, with real enemies, do not show.
+- **A cloaked hostile** (Invisibility or Chameleon at least 1, so no visual term) that does
+  not sneak is fought by an actor that would attack it, detected or not [observed: #9907,
+  det_11, 48 of 48 at 300 and 1,000 units, the player and an NPC, 19 of them never read as
+  detected; p68a, p68c, p68d, p68f, p68h_0 and _2 to _5, p68i_0 to _6, all `_10085`,
+  2026-12-27: from 500 units in 30 of 30 trials within 1 s, whichever cloak (Stealth Boy,
+  Chameleon 75 or 100, Invisibility 100), before the player read as detected; from 1,500, the
+  value between -20 and 0, in 8 of 24, none of the five with Chameleon 100].
+  - Put on in a fight, no cloak ended it within 25 s (0 of 41) or 28 s (0 of 12, det_12),
+    though the player was then undetected most of the time [observed].
+  - Sneaking as well mostly keeps a fight from beginning (7 of 48) and ended 11 of 12 after
+    about 19 to 25 s [observed: det_11, det_12].
+  - The item and `SetAV Chameleon 75` read and act the same [observed].
+  - A ganger that is not the player's enemy never fought, cloaked or not [observed: the same
+    captures].
+  - **NVForever** (owner decision 2026-12-27, #10085; `cloaked_in_the_open`) [design]: in
+    plain view, not sneaking and noticed (above fSneakNoticedMin) is enough to begin the fight
+    and to hold it; GetDetected still reads the measured band. Out of view it is looked for, as
+    anyone is. It holds for every target. **A gun is not fired at a player taken up so until
+    they have been detected once** (`Awareness::only_notices`), and from then on while they are
+    undetected too [observed: #10426, `p210c` (two runs) and `p210d`, 2026-12-29 and 2026-12-30,
+    an NPC with a pistol and a cloaked player: 5 of 5 fights without a shot in 5 to 8 s with the
+    weapon out, three of them coming up to about 800 to 950 units; the first shot 0.7 to 1.1 s
+    after the detection; after a short detection 26 and 50 shots]. Until #10426 it fired at once.
+    Being hurt by them (one with only a grudge too), a script's order, or a comrade's call that
+    brings it into the fight lets it fire as well; one that already fights is not freed by a
+    comrade that detects them, and waits for its own detection [design: none of it measured]. A blow does not wait, nor a gun with an NPC as the target [design: neither was
+    measured; with a knife they drew and came, and gave up at about 760 to 910 units]. A shot landing beside an actor counts under a cloak
+    too [hypothesis: observer check 10122-how-near-a-shot-lands].
+  - Earlier captures, one Powder Ganger in daylight, 2026-12-24, showed no fight with a
+    standing or running player under a Stealth Boy, nor after a shot past the hostile, and one
+    under way over 1 to 2 s after the cloak went on [observed: `p52e_stealthboy_9149`,
+    `p53d_stealthboy_walk_9149`; the tables are in docs/design/detection.md §9]. They did not
+    record how the ganger stood to the player, which may be the difference [hypothesis].
+    NVForever followed them until #10085 (#9149, #9881).
+  - Not known: a walk (observer check 9149-stealth-boy-walk-and-distance).
 - **Target list**: a target that drops below −20 starts a timer; when it runs out and the
   target is still undetected and not being searched for, it leaves the list [documented].
 - Alert and Lost actors search (Combat Search page, not in the export) if their package

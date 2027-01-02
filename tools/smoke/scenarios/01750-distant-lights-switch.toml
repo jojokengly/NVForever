@@ -2,7 +2,7 @@
 name = "distant-lights-switch"
 source = "[design, #3013] docs/design/graphics-enhanced.md §3.22 Distant lights at night, Switching (engine/nvforever/src/distant_lights.rs): the settings page's Distant lights row switched on while the game runs at Goodsprings 22:00 turns the glows on and their pipeline compiles; switched off again later it drops them, without a rendering, validation or pipeline error; the exit summary is logged as it was on"
 areas = ["renderer", "graphics", "settings"]
-paths = ["engine/nvforever/src/distant_lights.rs", "engine/nvforever/src/distant_lights.wesl", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/settings.rs"]
+paths = ["engine/nvforever/src/distant_lights.rs", "engine/nvforever/src/distant_lights.wesl", "engine/nvforever/src/graphics.rs", "engine/nvf-platform/src/settings.rs", "engine/nvforever/src/platform_rows.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PIPELINE_LOG = "1", NVF_PLAY_TEST_PAUSE = "10:12,22:24", NVF_PLAY_TEST_SETTINGS = "11:distant-lights,23:distant-lights" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "22"]
 run_seconds = 28
