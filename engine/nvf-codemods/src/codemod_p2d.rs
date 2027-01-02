@@ -215,6 +215,8 @@ struct PendingRefRestore {
     was_suspended: bool,
 }
 
+type PendingRefPoseWrite = (u64, u32, [f32; 3], [f32; 4], bool);
+
 #[derive(Default)]
 struct Phase2dState {
     world_generation: u64,
@@ -230,7 +232,7 @@ struct Phase2dState {
     pending_trunk_open: Vec<(OwnerScope, HandleToken)>,
     pending_despawn_phys: Vec<u32>,
     pending_restore_refs: Vec<PendingRefRestore>,
-    pending_ref_pose_writes: Vec<(u64, u32, [f32; 3], [f32; 4], bool)>,
+    pending_ref_pose_writes: Vec<PendingRefPoseWrite>,
     pending_despawn_joints: Vec<u64>,
     pending_joint_broken_events: Vec<EventV02>,
     pending_cleanup_trunks: Vec<(u32, Option<u32>, Option<u64>)>,
@@ -1309,7 +1311,7 @@ pub(crate) fn pre_physics_vehicles(
         phys.world.remove_vehicle(pid);
     }
     let current_gen = st.world_generation;
-    let restores: Vec<PendingRefRestore> = st.pending_restore_refs.drain(..).collect();
+    let restores = std::mem::take(&mut st.pending_restore_refs);
     for r in restores {
         phys.world.remove_vehicle(r.phys_id);
         if r.world_generation != current_gen {
@@ -1883,7 +1885,7 @@ pub(crate) fn post_physics_vehicles(
     let mut npc_seat_updates: Vec<(u32, SeatPose)> = Vec::new();
     let npc_dismount_updates: Vec<(u32, SeatPose)>;
     let have_phys = phys.is_some();
-    let mut ref_pose_writes: Vec<(u64, u32, [f32; 3], [f32; 4], bool)> = Vec::new();
+    let mut ref_pose_writes: Vec<PendingRefPoseWrite> = Vec::new();
     let current_gen;
 
     {
@@ -2026,7 +2028,7 @@ pub(crate) fn post_physics_vehicles(
         trunks_to_open.extend(pending_trunks);
         trunks_to_cleanup = std::mem::take(&mut st.pending_cleanup_trunks);
         npc_dismount_updates = std::mem::take(&mut st.pending_npc_dismount_poses);
-        ref_pose_writes.extend(st.pending_ref_pose_writes.drain(..));
+        ref_pose_writes.append(&mut st.pending_ref_pose_writes);
     }
 
     // 4. Apply authoritative bound-ref poses, NPC seat/dismount positions, trunk open/cleanup in SimState.
