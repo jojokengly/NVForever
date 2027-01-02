@@ -1,0 +1,25 @@
+[[scenario]]
+name = "power-attack-standing-person"
+source = "#11367 (docs/spec-notes/actors.md §8.13): a standing power attack steps 24 units out and back, stops at a person in the way, and hits them. Before, the switchblade's played its weapon's override clip, which carried the player 185 units and more, past somebody 62 away"
+note = "The Searchlight runway, cleared; a settler made there, restrained, 5,000 health, facing the player, put 62 units ahead at 7 s and 150 ahead at 12 s. The switchblade (000289C3) reaches both, as in the original (3 of 3 each) [observed, 2027-01-01]. Use held 1.5 s at 8 s and 13 s. The original's player ended 4 to 11 units behind where they began at 62, and at 0 further away. Written without a game run"
+areas = ["combat", "melee", "physics"]
+paths = ["engine/nvf-play/src/player.rs", "engine/nvf-play/src/blocking.rs", "engine/nvf-play/src/combat.rs", "engine/nvforever/src/player_body.rs", "crates/fnv-combat/src/melee.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "1:killall;1.3:close", NVF_PLAY_TEST_EQUIP = "000289C3", NVF_PLAY_TEST_SCRIPT = "3:call:player:PlaceAtMe:GSSettlerCM:1,3.1:moveto:0xFF000000:player:0:400:0,3.2:set_av:0xFF000000:Health:5000,3.3:call:0xFF000000:SetRestrained:1,7:moveto:0xFF000000:player:0:62:0,7.1:call:0xFF000000:SetAngle:z:180,12:moveto:0xFF000000:player:0:150:0,12.1:call:0xFF000000:SetAngle:z:180", NVF_PLAY_TEST_CONTROL = "5:weapon,7.5:aimflat,8:fire,9.5:fire,12.5:aimflat,13:fire,14.5:fire" }
+args = ["--cell", "Goodsprings", "--pos=39511,-116487,6180", "--heading", "0", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 17
+order = [[
+  { re = 'combat: WeapSwitchBlade swing attackpower', label = "62 units away: the plain standing power attack" },
+  { re = 'combat: WeapSwitchBlade power attack hits 0xFF000000 ', label = "62 away: it hits" },
+  { re = 'player: lunge done: 1?\d units', label = "62 away: the step is over, near where it began" },
+  { re = 'combat: WeapSwitchBlade swing attackpower', label = "150 units away: the same attack" },
+  { re = 'combat: WeapSwitchBlade power attack hits 0xFF000000 ', label = "150 away: it hits" },
+  { re = 'player: lunge done: \d units', label = "150 away: out and back to where it began" },
+]]
+expect = [
+  { re = "player: the standing power attack's small step", count = 2, label = "each attack steps" },
+  { re = 'player: lunge stopped by somebody in the way', count = 1, label = "the settler 62 away stops the step" },
+]
+forbid = [
+  { re = "player: the body's attack clip carries the player", label = "a standing power attack plays a lunge" },
+  { re = 'combat: swing misses', label = "a blow misses" },
+]

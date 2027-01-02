@@ -1,0 +1,19 @@
+[[scenario]]
+name = "native-mcm-pages-load"
+source = "issue #10522 (docs/spec-notes/mcm.md 7.3): the second half: reloading the save native-mcm-pages made keeps both the legacy MCM toggle value and the MCM Extender JSON toggle value"
+note = "needs no mod in Data: the legacy plugin text, JSON menu and fallback INI live in tools/smoke/fixtures/native-mcm-home (its README.md)"
+areas = ["ui", "menus", "scripts", "save"]
+paths = ["crates/fnv-game/src/mcm_driver.rs", "crates/fnv-game/src/mcm_json.rs", "crates/fnv-game/src/mcm_shim.rs", "crates/fnv-ui/src/mcm_virtual.rs", "engine/nvf-play/src/pause/mods_native.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/tiles/draw.rs", "engine/nvf-play/src/tiles/input.rs", "engine/nvf-play/src/tiles/mod.rs", "tools/smoke/fixtures/native-mcm-home/**"]
+env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/native-mcm-home", NVF_PLAY_NATIVE_MCM = "1", NVF_PLAY_TEST_MOD_LOG = "1", NVF_PLAY_TEST_WAIT_READY = "1", NVF_PLAY_TEST_PAUSE = "2:12", NVF_PLAY_TEST_PAUSE_MENU = "3:mods,8:shot,10:back", NVF_PLAY_TEST_KEYS = "6:down" }
+args = ["--play", "--load", "native-mcm-value", "--no-voice", "--no-messages", "--plugins", "FalloutNV.esm", "NVFNativeMcmMod.esp"]
+run_seconds = 24
+plain_data = true
+expect = [
+  { re = 'load: restored .*native-mcm-value\.nvfsave', label = "the save is loaded" },
+  { re = 'pause menu: the column draws Continue, Save, Load, .*Mods, Quit', label = "the pause column is drawn, the Mods entry in it" },
+  { text = "native mcm: discovered 1 Data/MCM/*.json mod(s)", label = "the JSON mod is discovered after reload" },
+  { text = "native mcm: opened (2 total mods: 1 legacy, 1 json, 0 codemods)", count = 1, label = "Native MCM reopens with both mods" },
+  { text = 'native mcm: mod "Native Smoke JSON" [JSON] options: 1 "JSON toggle"=1, 2 "JSON scale"=50', label = "JSON toggle stayed on after reload" },
+  { text = 'native mcm: mod "Native Smoke Legacy" [Legacy] options: 1 "Legacy toggle"=1', label = "legacy toggle stayed on after reload" },
+  { text = "pause menu: mods page closed", label = "Native MCM closes cleanly" },
+]

@@ -1,7 +1,7 @@
 //! Code Mods 0.4 root motion through the player's step (`codemod_p4a::RootMotionOverride`).
 
 use super::{step, Lunge, MoveIntent, MoveSpeeds, NoClip, Player, Status};
-use crate::codemod_p4a::RootMotionOverride;
+use crate::codemod_hooks::RootMotionOverride;
 use crate::phys::PhysState;
 use bevy::prelude::*;
 use std::time::Duration;

@@ -67,6 +67,17 @@ fn pack(id: u32, edid: &str, ty: u8, specific: u16, loc: Loc, target: Option<Loc
     record(b"PACK", id, &subs)
 }
 
+/// A Guard without a location: general flags, and the linked reference guarded at `distance`.
+fn unplaced_guard(id: u32, edid: &str, flags: u32, distance: i32) -> Vec<u8> {
+    let subs = [
+        sub(b"EDID", z(edid)),
+        sub(b"PKDT", [&flags.to_le_bytes()[..], &[GUARD, 0, 0, 0], &[0; 4]].concat()),
+        sub(b"PSDT", [&[0xFF, 0xFF, 0, 0xFF][..], &0u32.to_le_bytes()].concat()),
+        sub(b"PTDT", [LINKED_TARGET.to_le_bytes(), [0; 4], distance.to_le_bytes()].concat()),
+    ];
+    record(b"PACK", id, &subs)
+}
+
 fn npc(fid: u32, edid: &str, packages: &[u32]) -> Vec<u8> {
     let mut subs = vec![sub(b"EDID", z(edid))];
     subs.extend(packages.iter().map(|p| sub(b"PKID", p.to_le_bytes().to_vec())));
@@ -78,6 +89,19 @@ fn placed(sig: &[u8; 4], fid: u32, edid: &str, base: u32, pos: [f32; 3]) -> Vec<
     record(sig, fid, &subs)
 }
 
+/// [`placed`], linked to `linked` (XLKR).
+fn placed_linked(fid: u32, edid: &str, base: u32, pos: [f32; 3], linked: u32) -> Vec<u8> {
+    let subs = [
+        sub(b"EDID", z(edid)),
+        sub(b"NAME", base.to_le_bytes().to_vec()),
+        sub(b"XLKR", linked.to_le_bytes().to_vec()),
+        sub(b"DATA", [pos[0].to_le_bytes(), pos[1].to_le_bytes(), pos[2].to_le_bytes(), [0; 4], [0; 4], [0; 4]].concat()),
+    ];
+    record(b"ACHR", fid, &subs)
+}
+
+/// A target's type: the actor's linked reference [documented: xEdit PACK PTDT].
+const LINKED_TARGET: i32 = 3;
 // Package types [documented: xEdit PACK type enum].
 const TRAVEL: u8 = 6;
 const SANDBOX: u8 = 12;
@@ -113,6 +137,9 @@ const P_GUARD_EDITOR: u32 = 0x82E;
 const P_SANDBOX: u32 = 0x82F;
 const P_SANDBOX_HERE: u32 = 0x830;
 
+const P_GATE: u32 = 0x831;
+const P_GATE_LOOSE: u32 = 0x832;
+const P_GATE_DISTANCE: u32 = 0x833;
 const N_GUARD: u32 = 0x840;
 const N_ZERO: u32 = 0x841;
 const N_REMAIN: u32 = 0x842;
@@ -132,6 +159,9 @@ const N_SPAWNED: u32 = 0x84E;
 const N_SANDBOXER: u32 = 0x84F;
 const N_SANDBOX_HERE: u32 = 0x850;
 
+const N_GATE: u32 = 0x851;
+const N_GATE_LOOSE: u32 = 0x852;
+const N_GATE_DISTANCE: u32 = 0x853;
 const YARD: u32 = 0x860;
 const WALLED: u32 = 0x861;
 const TINY: u32 = 0x862;
@@ -163,6 +193,10 @@ const R_TINY_16: u32 = 0x88E;
 const R_SANDBOXER: u32 = 0x88F;
 const R_SANDBOX_HERE: u32 = 0x890;
 /// The yard's door to the shed (in its far corner) and the shed's back to the yard.
+const R_GATE: u32 = 0x891;
+const R_GATE_LOOSE: u32 = 0x892;
+const R_GATE_DISTANCE: u32 = 0x893;
+const R_GATE_UNLINKED: u32 = 0x894;
 const DOOR_YARD: u32 = 0x8D0;
 const DOOR_SHED: u32 = 0x8D1;
 
@@ -213,6 +247,9 @@ fn plugin_bytes() -> Vec<u8> {
         pack(P_GUARD_EDITOR, "GuardWhereItWasMade", GUARD, 0, (NEAR_EDITOR, 0, RADIUS as i32), None),
         // Sandboxes round the post and round where the actor stands (#5543).
         pack(P_SANDBOX, "SandboxAtThePost", SANDBOX, ONLY_WANDERING, (NEAR_REF, MARK_POST, SANDBOX_RADIUS as i32), None),
+        unplaced_guard(P_GATE, "StayAtTheGate", fnv_game::package::flags::MUST_REACH_LOCATION, 0),
+        unplaced_guard(P_GATE_LOOSE, "StayAnywhere", 0, 0),
+        unplaced_guard(P_GATE_DISTANCE, "StayNearTheGate", 0, 128),
         pack(P_SANDBOX_HERE, "SandboxWhereItStands", SANDBOX, ONLY_WANDERING, (NEAR_CURRENT, 0, SANDBOX_RADIUS as i32), None),
     ]
     .concat();
@@ -234,6 +271,9 @@ fn plugin_bytes() -> Vec<u8> {
         npc(N_TINY_16, "JustGuard", &[P_GUARD_16]),
         npc(N_SPAWNED, "SpawnedGuard", &[P_GUARD_EDITOR]),
         npc(N_SANDBOXER, "Sandboxer", &[P_SANDBOX]),
+        npc(N_GATE, "GateKeeper", &[P_GATE]),
+        npc(N_GATE_LOOSE, "LooseKeeper", &[P_GATE_LOOSE]),
+        npc(N_GATE_DISTANCE, "DistantKeeper", &[P_GATE_DISTANCE]),
         npc(N_SANDBOX_HERE, "HereSandboxer", &[P_SANDBOX_HERE]),
     ]
     .concat();
@@ -267,6 +307,10 @@ fn plugin_bytes() -> Vec<u8> {
         placed(b"ACHR", R_TINY_16, "JustGuardRef", N_TINY_16, POST),
         placed(b"ACHR", R_SANDBOXER, "SandboxerRef", N_SANDBOXER, [1020.0, 1000.0, 0.0]),
         placed(b"ACHR", R_SANDBOX_HERE, "HereSandboxerRef", N_SANDBOX_HERE, [500.0, 1500.0, 0.0]),
+        placed_linked(R_GATE, "GateKeeperRef", N_GATE, [1760.0, 220.0, 0.0], MARK_FAR),
+        placed_linked(R_GATE_LOOSE, "LooseKeeperRef", N_GATE_LOOSE, [1760.0, 220.0, 0.0], MARK_FAR),
+        placed_linked(R_GATE_DISTANCE, "DistantKeeperRef", N_GATE_DISTANCE, [1760.0, 220.0, 0.0], MARK_FAR),
+        placed(b"ACHR", R_GATE_UNLINKED, "UnlinkedKeeperRef", N_GATE_DISTANCE, [1760.0, 220.0, 0.0]),
         // The door the graph's door link names, placed so the game knows it.
         placed(b"REFR", DOOR_YARD, "YardDoor", STAT, [1950.0, 1950.0, 0.0]),
     ]
@@ -379,7 +423,7 @@ struct Sim<'a> {
 
 fn sim<'a>(f: &'a Fixture, actors: &[u32]) -> Sim<'a> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let game = Game::new(&f.data, world, GameConfig { strict: true, frame_seconds: 0.5, package_interval: Some(10.0), ..GameConfig::default() });
+    let game = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, frame_seconds: 0.5, package_interval: Some(10.0), ..GameConfig::default() });
     let mut ai = Ai::new(AiConfig { walk_speed: 100.0, run_speed: 400.0, ..AiConfig::default() });
     for a in actors {
         ai.add(&game, FormId(*a)).unwrap();
@@ -536,6 +580,10 @@ fn a_guard_without_a_radius_and_the_other_stays_stand_still() {
         assert!(dist(s.feet(actor), here) < 1.0, "{actor:X} moved from {here:?} to {:?}", s.feet(actor));
         if actor != R_TRAVELLER {
             assert_eq!(s.procedure(actor), GUARD_PROCEDURE);
+        } else {
+            // At the radius's edge, not at the point (half a second's walk is 50 units)
+            // [observed: #11288, a Strip Securitron stopped 127 units from a radius of 128].
+            assert!(dist(here, POST) > RADIUS - 51.0, "{actor:X} at {here:?}");
         }
     }
 }
@@ -816,7 +864,7 @@ fn a_created_actor_keeps_where_it_was_made_across_a_save_and_load() {
     let load = |body: &Json| -> Game<'_> {
         let snapshot: GameSnapshot = serde_json::from_value(body.clone()).unwrap();
         let world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
-        Game::restore(&f.data, world, s.game.cfg, &snapshot).unwrap()
+        fnv_extender::restore(&f.data, world, s.game.cfg, &snapshot).unwrap()
     };
     let game = load(&saved);
     assert_eq!(editor_place_of(&game, made), Some(made_place), "where it was made, after the load");
@@ -893,4 +941,64 @@ fn a_sandboxer_pushed_out_of_its_radius_goes_back() {
     let again = s.ai.agents[&actor].sandbox.as_ref().expect("sandboxing again").area();
     assert_eq!(again.0.space, centre.space);
     assert!(dist(again.0.pos, centre.pos) < 1.0 && again.1 == radius, "{again:?} against {centre:?}, {radius}");
+}
+
+/// A Guard that must reach its location and has none (the Strip's gatekeeper, #11288): its post
+/// is its linked reference [observed: `PackageDef::posted_at_linked_ref`]. Moved off by a
+/// script it walks back, and so does one that a save holds far from it with its package
+/// "reached". So does one that need not reach it, or guards it at a distance (DefaultGuardNPC);
+/// one without a linked reference stays where it was put (not measured).
+#[test]
+fn a_gatekeeper_without_a_location_goes_back_to_its_linked_reference() {
+    use fnv_game::game::GameSnapshot;
+    let f = fixture();
+    let away = [300.0, 1700.0, 0.0];
+    let put = |s: &mut Sim, actor: u32| {
+        s.game.world.get(FormId(actor)).unwrap().pos = away;
+        s.ai.relocate(&mut s.game, FormId(actor));
+    };
+    let mut s = sim(&f, &[R_GATE]);
+    s.run(20.0);
+    assert!(dist(s.feet(R_GATE), FAR) <= 33.0, "at its post: {:?}", s.feet(R_GATE));
+    put(&mut s, R_GATE);
+    s.run(1.0);
+    assert!(dist(s.feet(R_GATE), away) < 200.0, "it walks, it is not put there: {:?}", s.feet(R_GATE));
+    s.run(60.0);
+    assert!(dist(s.feet(R_GATE), FAR) <= 33.0, "back at its post: {:?}", s.feet(R_GATE));
+
+    // The end of a fight that led it off (put there: nothing here carries out the fight's
+    // moves): the package is current again at once and it goes back.
+    s.game.start_combat(FormId(R_GATE), FormId(R_FOE));
+    s.run(2.0);
+    assert!(s.game.awareness.state(FormId(R_GATE)).in_combat());
+    s.ai.agents.get_mut(&FormId(R_GATE)).unwrap().walker.feet = away;
+    s.game.world.get(FormId(R_GATE)).unwrap().pos = away;
+    s.run(1.0);
+    assert!(dist(s.feet(R_GATE), FAR) > 300.0, "no way back while it fights: {:?}", s.feet(R_GATE));
+    s.game.stop_combat(FormId(R_GATE));
+    s.run(0.5);
+    assert_eq!(s.game.current_package(FormId(R_GATE)), Some(FormId(P_GATE)));
+    s.run(30.0);
+    assert!(dist(s.feet(R_GATE), FAR) <= 33.0, "back after the fight: {:?}", s.feet(R_GATE));
+
+    // A save that holds it far off, its package reached: what the player's report had.
+    let gate = FormId(R_GATE);
+    s.game.world.get(gate).unwrap().pos = away;
+    s.game.extra.get_mut(&gate).unwrap().package_reached = true;
+    let saved: GameSnapshot = serde_json::from_value(serde_json::to_value(s.game.checked_snapshot().unwrap()).unwrap()).unwrap();
+    let world = World::restore(&f.forms, &f.refs, &saved.sim).unwrap();
+    let game = fnv_extender::restore(&f.data, world, s.game.cfg, &saved).unwrap();
+    assert!(game.extra[&gate].package_reached && game.extra[&gate].current_package == Some(FormId(P_GATE)), "the save's state");
+    let mut back = Sim { game, ai: Ai::new(AiConfig { walk_speed: 100.0, run_speed: 400.0, ..AiConfig::default() }), nav: nav() };
+    back.ai.add(&back.game, gate).unwrap();
+    back.run(60.0);
+    assert!(dist(back.feet(R_GATE), FAR) <= 33.0, "the loaded one goes back: {:?}", back.feet(R_GATE));
+
+    for (actor, post) in [(R_GATE_LOOSE, FAR), (R_GATE_DISTANCE, FAR), (R_GATE_UNLINKED, away)] {
+        let mut s = sim(&f, &[actor]);
+        s.run(20.0);
+        put(&mut s, actor);
+        s.run(60.0);
+        assert!(dist(s.feet(actor), post) <= 33.0, "{actor:X} at {:?}", s.feet(actor));
+    }
 }

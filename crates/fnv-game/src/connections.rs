@@ -96,7 +96,7 @@ pub fn opcode_status(table: &FunctionTable, opcode: u16) -> (Status, Option<&'st
 }
 
 /// The status of a call by `name` (any case), as [`opcode_status`] gives one by number:
-/// the extender registry ([`crate::nvse::extender_registry`]) first, as `Game::ext_call`
+/// the extender registry ([`crate::ext_state::nvse::extender_registry`]) first, as `Game::ext_call`
 /// dispatches by name, then the game's and the console's registries by catalogue name or
 /// alias ([`crate::functions::lookup_alias`]). A catalogue name neither answers is
 /// `Unhandled`; a name the catalogue does not know is `Unknown`. The reason names what
@@ -104,8 +104,8 @@ pub fn opcode_status(table: &FunctionTable, opcode: u16) -> (Status, Option<&'st
 pub fn name_status(table: &FunctionTable, name: &str) -> (Status, Option<String>) {
     use crate::functions::{lookup, lookup_alias, lookup_console, Kind};
     let lower = name.to_ascii_lowercase();
-    if let Some(&(_, owner)) = crate::nvse::extender_registry().iter().find(|(n, _)| *n == lower) {
-        return if owner == crate::nvse::OWNER_SCRIPT {
+    if let Some(&(_, owner)) = crate::ext_state::nvse::extender_registry().iter().find(|(n, _)| *n == lower) {
+        return if owner == crate::ext_state::nvse::OWNER_SCRIPT {
             (Status::Vm, None)
         } else {
             (Status::Registered, Some(format!("extender: {owner}")))

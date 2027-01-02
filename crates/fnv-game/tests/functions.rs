@@ -45,6 +45,9 @@ const IMAD_WHITE: u32 = 0x881;
 const IMGS: u32 = 0x882;
 const WRLD: u32 = 0x900;
 const EXT_CELL: u32 = 0x910;
+/// A second worldspace and its cell (#10423).
+const WRLD_2: u32 = 0x901;
+const EXT_CELL_2: u32 = 0x911;
 const CELL: u32 = 0x200;
 const ACTI_REF: u32 = 0x300;
 const SECOND_ACTI_REF: u32 = 0x302;
@@ -186,6 +189,9 @@ fn plugin_bytes() -> Vec<u8> {
     let wrld = record(b"WRLD", 0, WRLD, &[sub(b"EDID", z("TestWorld"))]);
     let ext = record(b"CELL", 0, EXT_CELL, &[sub(b"EDID", z("TestExterior")), sub(b"XCLC", [0i32.to_le_bytes(), 0i32.to_le_bytes()].concat())]);
     let world_children = group(WRLD.to_le_bytes(), 1, &group(0i32.to_le_bytes(), 4, &group(0i32.to_le_bytes(), 5, &ext)));
+    let wrld_2 = record(b"WRLD", 0, WRLD_2, &[sub(b"EDID", z("TestWorldAcross"))]);
+    let ext_2 = record(b"CELL", 0, EXT_CELL_2, &[sub(b"EDID", z("TestExteriorAcross")), sub(b"XCLC", [0i32.to_le_bytes(), 0i32.to_le_bytes()].concat())]);
+    let world_2_children = group(WRLD_2.to_le_bytes(), 1, &group(0i32.to_le_bytes(), 4, &group(0i32.to_le_bytes(), 5, &ext_2)));
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
     let refs = [
         placed(b"REFR", ACTI_REF, ACTI, [0.0; 3]),
@@ -223,7 +229,7 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"IMGS", &imgs),
         top(b"TACT", &tact),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children].concat()))),
-        top(b"WRLD", &[wrld, world_children].concat()),
+        top(b"WRLD", &[wrld, world_children, wrld_2, world_2_children].concat()),
     ]
     .concat()
 }
@@ -249,7 +255,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     g
 }
@@ -553,8 +559,8 @@ fn skip_anim_clears_active_and_pending_animations() {
     call(&mut g, 0x1013, Some(PLAYER), &[ArgValue::Enum(2), n(1.0)]);
     g.set_idle_playing(adult, Some(FormId(0x9999)));
     g.set_idle_playing(player, Some(FormId(0x9998)));
-    g.idle_requests.push(IdleRequest { actor: adult, idle: FormId(0x9999), source: IdleSource::Script, pov: None });
-    g.idle_requests.push(IdleRequest { actor: player, idle: FormId(0x9998), source: IdleSource::Script, pov: None });
+    g.idle_requests.push(IdleRequest { actor: adult, idle: FormId(0x9999), source: IdleSource::Script, pov: None, package: None });
+    g.idle_requests.push(IdleRequest { actor: player, idle: FormId(0x9998), source: IdleSource::Script, pov: None, package: None });
     g.idle_picks.push(adult);
     g.idle_picks.push(player);
 
@@ -925,7 +931,7 @@ fn get_starting_angle_on_dynamic_place_at_me_returns_creation_heading() {
     assert_eq!(call(&mut g, 0x100B, Some(PLAYER), &[ArgValue::Axis('Z')]), 0.0);
     // Dynamic starting angle survives snapshot save/restore.
     let snap = g.snapshot();
-    let mut restored = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), GameConfig::default(), &snap).unwrap();
+    let mut restored = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), GameConfig::default(), &snap).unwrap();
     let z2 = call(&mut restored, 0x100B, Some(dyn_ref), &[ArgValue::Axis('Z')]);
     assert!((z2 - 270.0).abs() < 1e-3, "starting angle survives save/restore, got {z2}");
     // Older saves without `made_rot` still deserialize cleanly and default to 0.0.
@@ -933,7 +939,7 @@ fn get_starting_angle_on_dynamic_place_at_me_returns_creation_heading() {
     let entry = legacy["refs"].as_object_mut().unwrap().get_mut(&format!("{}", FormId(dyn_ref))).unwrap();
     assert!(entry.as_object_mut().unwrap().remove("made_rot").is_some());
     let legacy_sim: fnv_sim::world::Snapshot = serde_json::from_value(legacy).unwrap();
-    let mut legacy_game = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &legacy_sim).unwrap(), GameConfig::default(), &snap).unwrap();
+    let mut legacy_game = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &legacy_sim).unwrap(), GameConfig::default(), &snap).unwrap();
     assert_eq!(call(&mut legacy_game, 0x100B, Some(dyn_ref), &[ArgValue::Axis('Z')]), 0.0);
 }
 
@@ -981,8 +987,8 @@ fn crimes_against_a_factions_people_add_infamy() {
     use fnv_game::functions::{crime_infamy, reputations_of};
     let f = fixture();
     let mut g = game(&f);
-    assert_eq!(reputations_of(&g, FormId(F1)), vec![FormId(REP)]);
-    assert_eq!(reputations_of(&g, FormId(CHILD_REF)), vec![FormId(REP)]);
+    assert_eq!(reputations_of(&g, FormId(F1)), vec![(FormId(REP), 1)]);
+    assert_eq!(reputations_of(&g, FormId(CHILD_REF)), vec![(FormId(REP), 1)]);
     assert!(reputations_of(&g, FormId(ADULT_REF)).is_empty());
     assert!(crime_infamy(&mut g, Kind::Theft, FormId(F1), false).is_empty());
     assert_eq!(crime_infamy(&mut g, Kind::Theft, FormId(F1), true), vec![(FormId(REP), 0.0, 2.0)]);
@@ -1038,6 +1044,38 @@ fn ownership_destruction_regions_challenges_and_calendar() {
     g.player_entered(Some(FormId(CELL)));
     g.player_entered(Some(FormId(EXT_CELL)));
     assert!(!g.player.fast_travel.travel_disabled);
+    // #10423 [observed: base game, capture p154_fast_travel_ban_10423]: a walk across
+    // exterior cells and the console's cow into another worldspace leave the ban; a
+    // script's MoveTo of the player lifts it, wherever it goes; coc from an interior to
+    // outdoors leaves it. The raft back from the Fort moves the player by a script.
+    call(&mut g, 0x1111, None, &[n(0.0), n(1.0), n(0.0)]);
+    g.player_entered(Some(FormId(EXT_CELL)));
+    assert!(g.player.fast_travel.travel_disabled, "walked within the worldspace: still banned");
+    g.other.console_cell_move = true;
+    g.player_entered(Some(FormId(EXT_CELL_2)));
+    assert!(g.player.fast_travel.travel_disabled, "cow to another worldspace: still banned");
+    call(&mut g, 0x109E, Some(PLAYER), &[r(SECOND_ACTI_REF)]);
+    assert!(!g.player.fast_travel.travel_disabled, "MoveTo: allowed again");
+    // MoveTo into the interior and coc back outdoors: the ban set inside stays.
+    call(&mut g, 0x1111, None, &[n(0.0), n(1.0), n(0.0)]);
+    g.other.console_cell_move = true;
+    g.player_entered(Some(FormId(EXT_CELL)));
+    assert!(g.player.fast_travel.travel_disabled, "coc from an interior: still banned");
+    assert!(!g.other.console_cell_move, "the mark is spent on that cell");
+    // With the keep flag a cell change leaves it, but MoveTo lifts it all the same
+    // [observed: base game, capture p154b_fast_travel_ban_moveto_10423].
+    call(&mut g, 0x1111, None, &[n(0.0), n(1.0), n(1.0)]);
+    g.player_entered(Some(FormId(CELL)));
+    g.player_entered(Some(FormId(EXT_CELL)));
+    assert!(g.player.fast_travel.travel_disabled, "kept: out of an interior, still banned");
+    call(&mut g, 0x109E, Some(PLAYER), &[r(ACTI_REF)]);
+    assert!(!g.player.fast_travel.travel_disabled, "kept: MoveTo lifts it all the same");
+    call(&mut g, 0x1111, None, &[n(1.0), n(1.0), n(0.0)]);
+    // Through a door, from the interior outdoors: allowed again (untested in the original).
+    call(&mut g, 0x1111, None, &[n(0.0), n(1.0), n(0.0)]);
+    g.player_entered(Some(FormId(CELL)));
+    g.player_entered(Some(FormId(EXT_CELL_2)));
+    assert!(!g.player.fast_travel.travel_disabled, "out of an interior: allowed again");
     // 18 October 2281 (month 9 counted from 0) is a Friday on the game's calendar, five
     // days after Sunday 13 October (observed: 25 October 2281 read 5, a Friday).
     assert_eq!(call(&mut g, 0x10AA, None, &[]), 5.0);
@@ -1143,7 +1181,7 @@ fn destruction_roundtrip<'a>(f: &'a Fixture, g: &Game<'_>) -> Game<'a> {
     let saved = serde_json::to_string(&g.snapshot()).unwrap();
     let back = serde_json::from_str::<fnv_game::game::GameSnapshot>(&saved).unwrap();
     let world = World::restore(&f.forms, &f.refs, &back.sim).unwrap();
-    Game::restore(&f.data, world, g.cfg, &back).unwrap()
+    fnv_extender::restore(&f.data, world, g.cfg, &back).unwrap()
 }
 
 #[test]
@@ -1194,12 +1232,8 @@ fn cap_damage_continues_after_each_saved_threshold_including_old_rounding() {
             }
             let damage = g.extra[&acti].damage;
             g = destruction_roundtrip(&f, &g);
-            // The save's JSON may read a float back one unit in the last place off
-            // (serde_json without its float_roundtrip feature), as a real save does: the
-            // stage must hold through that, so compare loosely and go on from what loaded.
-            let loaded = g.extra[&acti].damage;
-            assert!((loaded.unwrap() - damage.unwrap()).abs() <= 1e-12, "{loaded:?} vs {damage:?}");
-            let damage = loaded;
+            // Exactly: the save's JSON reads every float back as it was written (#9815).
+            assert_eq!(g.extra[&acti].damage, damage);
             assert_eq!(call(&mut g, 0x11D7, Some(ACTI_REF), &[]), stage as f64 + 1.0);
             if stage == 2 {
                 assert!(g.extra[&acti].destroyed);
@@ -1392,6 +1426,15 @@ fn a_guest_follows_the_hosts_destroyed_activator() {
 /// ends by itself after its duration, the other stays until removed; menus hold their
 /// time; a snapshot keeps them.
 #[test]
+fn image_modifier_trait_writes_reach_the_renderer_override_table() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.run_source("SetImageSpaceModTrait WhiteTest 45 3.5", Default::default()).unwrap();
+    assert_eq!(g.traits.image_modifier_override(FormId(IMAD_WHITE), 45), Some(3.5));
+    assert_eq!(g.traits.image_modifier_override(FormId(IMAD_FADE), 45), None);
+}
+
+#[test]
 fn image_space_modifiers_play_end_and_are_removed() {
     const APPLY: u16 = 0x1191;
     const REMOVE: u16 = 0x1192;
@@ -1504,7 +1547,7 @@ fn films_splatter_and_cell_image_space() {
     );
     call(&mut g, CLEAR, None, &[]);
     assert!(g.ui.splatter.triggers.is_empty());
-    assert_eq!(g.ui.splatter.clears, 1);
+    assert_eq!((g.ui.splatter.clears, g.ui.splatter.blood_clears), (1, 0), "the hurt blood stays");
 
     // SetCellImageSpace: kept in the form changes, so in the save.
     call(&mut g, SET_CELL_IMGS, None, &[r(CELL), r(IMGS)]);
@@ -1627,11 +1670,11 @@ fn audited_stubs_answer_from_the_engine_state_and_leave_requests() {
 
     // Movement and sneaking as the engine told them; nothing told is standing still.
     assert_eq!(call(&mut g, 0x111E, None, &[]), 0.0);
-    g.set_motion(FormId::PLAYER_REF, Motion { moving: true, running: false, sneaking: true, turning: 0, run_mode: false, swimming: false, in_air: false });
+    g.set_motion(FormId::PLAYER_REF, Motion { moving: true, running: false, sneaking: true, turning: 0, run_mode: false, swimming: false, in_air: false, immersion: 0.0 });
     assert_eq!(call(&mut g, 0x111E, None, &[]), 1.0);
     assert_eq!(call(&mut g, 0x1019, None, &[]), 1.0);
     assert_eq!(call(&mut g, 0x111F, None, &[]), 0.0);
-    g.set_motion(adult, Motion { moving: true, running: true, sneaking: false, turning: 0, run_mode: true, swimming: false, in_air: false });
+    g.set_motion(adult, Motion { moving: true, running: true, sneaking: false, turning: 0, run_mode: true, swimming: false, in_air: false, immersion: 0.0 });
     assert_eq!(call(&mut g, 0x111F, Some(ADULT_REF), &[]), 1.0);
     g.forget_motion(adult);
     assert_eq!(call(&mut g, 0x1019, Some(ADULT_REF), &[]), 0.0);
@@ -1847,10 +1890,10 @@ fn set_actor_alpha_is_kept_below_one() {
 fn securitron_expression_swaps_the_screen() {
     let f = fixture();
     let mut g = game(&f);
-    call(&mut g, 0x1248, None, &[r(ADULT_REF), s("Victor"), s("Alert")]);
+    call(&mut g, 0x1248, None, &[r(ADULT_REF), s("Marlo"), s("Alert")]);
     assert_eq!(
         g.texture_swaps.by_ref[&FormId(ADULT_REF)],
-        vec![("screen01:0".to_string(), r"textures\creatures\securitron\victor_alert.dds".to_string())]
+        vec![("screen01:0".to_string(), r"textures\creatures\securitron\marlo_alert.dds".to_string())]
     );
 }
 
@@ -1862,7 +1905,7 @@ fn reset_3d_state_forgets_the_animation() {
     let mut g = game(&f);
     let on = FormId(ADULT_REF);
     g.anims.driven = true;
-    g.ask_anim(fnv_game::anims::AnimRequest { on, group: 1, name: Some("Forward".into()), start: fnv_game::anims::Start::Normal });
+    g.ask_anim(fnv_game::anims::AnimRequest { passes: None, on, group: 1, name: Some("Forward".into()), start: fnv_game::anims::Start::Normal });
     assert_eq!(g.anims.playing(on), Some(1));
     assert_eq!(g.anims.asked(on), Some((1, "Forward")));
     call(&mut g, 0x1146, Some(ADULT_REF), &[]);
@@ -1882,7 +1925,7 @@ fn a_group_the_model_lacks_gives_back_the_one_it_replaced() {
     let f = fixture();
     let mut g = game(&f);
     let on = FormId(ADULT_REF);
-    let ask = |g: &mut Game, group: u16, name: &str| g.ask_anim(fnv_game::anims::AnimRequest { on, group, name: Some(name.into()), start: fnv_game::anims::Start::Normal });
+    let ask = |g: &mut Game, group: u16, name: &str| g.ask_anim(fnv_game::anims::AnimRequest { passes: None, on, group, name: Some(name.into()), start: fnv_game::anims::Start::Normal });
     ask(&mut g, 1, "Forward");
     ask(&mut g, 0xFF00, "Open");
     assert_eq!(g.anims.asked(on), Some((0xFF00, "Open")));
@@ -2414,7 +2457,7 @@ fn ignored_parameters_are_honoured() {
     assert_eq!(held.fading_out, [acti].into());
     assert!(held.sim.refs.get(&acti).is_none_or(|r| r.enabled()), "still enabled in the save itself");
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&held).unwrap()).unwrap();
-    let mut h = Game::restore(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default(), &back).unwrap();
+    let mut h = fnv_extender::restore(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default(), &back).unwrap();
     assert_eq!(call(&mut h, 0x1023, Some(ACTI_REF), &[]), 1.0, "disabled after the load");
     call(&mut g, 0x1021, Some(ACTI_REF), &[n(0.0)]);
 
@@ -2609,7 +2652,7 @@ fn move_to_marker_with_fade_waits_for_the_fade() {
     let json = serde_json::to_string(&snap).unwrap();
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&json).unwrap();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let h = Game::restore(&f.data, world, GameConfig::default(), &back).unwrap();
+    let h = fnv_extender::restore(&f.data, world, GameConfig::default(), &back).unwrap();
     assert_eq!(h.world.peek(on).unwrap().pos, [100.0, 0.0, 0.0]);
 }
 
@@ -2618,15 +2661,15 @@ fn move_to_marker_with_fade_waits_for_the_fade() {
 fn securitron_expression_survives_a_load() {
     let f = fixture();
     let mut g = game(&f);
-    call(&mut g, 0x1248, None, &[r(ADULT_REF), s("Victor"), s("Alert")]);
+    call(&mut g, 0x1248, None, &[r(ADULT_REF), s("Marlo"), s("Alert")]);
     let snap = g.snapshot();
     let json = serde_json::to_string(&snap).unwrap();
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&json).unwrap();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let h = Game::restore(&f.data, world, GameConfig::default(), &back).unwrap();
+    let h = fnv_extender::restore(&f.data, world, GameConfig::default(), &back).unwrap();
     assert_eq!(
         h.texture_swaps.by_ref[&FormId(ADULT_REF)],
-        vec![("screen01:0".to_string(), r"textures\creatures\securitron\victor_alert.dds".to_string())]
+        vec![("screen01:0".to_string(), r"textures\creatures\securitron\marlo_alert.dds".to_string())]
     );
     assert!(h.texture_swaps.generation > 0, "the engine sees the restored swap");
     // An old save without the field still loads.
@@ -2655,7 +2698,7 @@ fn a_load_clears_every_actors_furniture_use() {
     let json = serde_json::to_string(&snap).unwrap();
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&json).unwrap();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut h = Game::restore(&f.data, world, GameConfig::default(), &back).unwrap();
+    let mut h = fnv_extender::restore(&f.data, world, GameConfig::default(), &back).unwrap();
     assert_eq!(h.furniture_use(npc), None, "the NPC stands after the load");
     assert_eq!(h.furniture_use(FormId::PLAYER_REF), None, "and the player too");
     assert_eq!(call(&mut h, 0x109F, Some(ADULT_REF), &[]), 0.0, "GetSitting after the load");
@@ -2911,7 +2954,7 @@ fn fallout_3_functions_cells_screen_and_faces() {
 }
 
 /// A grenade placed in a child's pocket does not go live: it stays an ordinary item
-/// [documented: Fallout Wiki, Fallout 3 Pickpocket; hypothesis for New Vegas]
+/// [hypothesis: observer check 98]
 /// (docs/spec-notes/pickpocket.md §5).
 #[test]
 fn a_planted_explosive_stays_an_item_on_a_child() {
@@ -2921,6 +2964,21 @@ fn a_planted_explosive_stays_an_item_on_a_child() {
     assert_eq!(g.plant_explosive(FormId(CHILD_REF), FormId(0x4330), frag), Err(fnv_game::pickpocket::NotLive::Child));
     assert!(g.pickpocket.planted.is_empty());
     assert_eq!(g.plant_explosive(FormId(ADULT_REF), FormId(0x4330), frag), Ok(()));
+}
+
+#[test]
+fn list_add_form_inserts_appends_and_can_reject_duplicates() {
+    use fnv_script::vm::XVal;
+    let f = fixture();
+    let mut g = game(&f);
+    let mut query = |expr: &str| g.run_query(&format!("Begin Function {{}}\nSetFunctionValue ({expr})\nEnd\n"), Default::default()).unwrap();
+    assert_eq!(query("ListAddForm GunList Junk"), XVal::Num(1.0));
+    assert_eq!(query("ListAddForm GunList TestHolotape 0"), XVal::Num(0.0));
+    assert_eq!(query("ListAddForm GunList Junk -2 1"), XVal::Num(-1.0));
+    assert_eq!(query("ListGetCount GunList"), XVal::Num(3.0));
+    assert_eq!(query("ListGetNthForm GunList 0"), XVal::Ref(NOTE));
+    assert_eq!(query("ListGetNthForm GunList 2"), XVal::Ref(MISC));
+    assert_eq!(query("ListGetNthForm GunList 3"), XVal::Ref(0));
 }
 
 #[test]
@@ -3075,7 +3133,7 @@ fn is_actor_detected_restore_is_cold_until_actual_remeasurement() {
     assert_actor_detected_query(&mut g, ADULT_REF, 1.0);
     let snapshot = g.checked_snapshot().unwrap();
     let world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
-    let mut restored = Game::restore(&f.data, world, GameConfig { strict: true, ..GameConfig::default() }, &snapshot).unwrap();
+    let mut restored = fnv_extender::restore(&f.data, world, GameConfig { strict: true, ..GameConfig::default() }, &snapshot).unwrap();
     assert!(restored.detection.pairs.is_empty());
     assert_actor_detected_query(&mut restored, ADULT_REF, 0.0);
     actor_detected_seen(&mut restored, CHILD_REF, ADULT_REF);
@@ -3185,4 +3243,59 @@ fn aim_anim_groups_and_braced_call_args_execute_through_game() {
         fnv_game::game::RunCtx::default(),
     );
     assert_eq!(res, Ok(fnv_script::vm::XVal::Num(121.0)));
+}
+
+/// #9265: with Perks per Level above 1, Tag! (AddTagSkills 1) and Intense Training
+/// (AddSPECIALPoints 1) taken at one level-up each get their page of the character menu,
+/// one after the other in the order their stages ran, and each takes effect; no request
+/// is left over once both have closed.
+#[test]
+fn two_perks_at_one_level_up_open_their_pages_in_turn() {
+    use fnv_game::chargen::{SpecialSheet, TagSheet};
+    use fnv_game::functions::ui::{CharMenuRequest, SpecialMenu};
+    use fnv_game::game::menus;
+    let f = fixture();
+    let mut g = game(&f);
+    g.player.tag_skills.extend([41u16, 43, 44]);
+    let attributes = (0..7).map(|i| (fnv_game::chargen::special_code(i), 5.0));
+    g.extra.entry(FormId::PLAYER_REF).or_default().actor_values.extend(attributes);
+    g.open_menu(menus::LEVEL_UP);
+    // The level-up menu's Done: the perks' stages run in the perks' order (Tag!'s form
+    // ID is the lower), each opening the character menu in the level-up menu's place.
+    call(&mut g, 0x121B, None, &[n(1.0)]);
+    call(&mut g, 0x1219, None, &[n(1.0)]);
+    assert_eq!(g.menu, Some(menus::TAG_SKILLS));
+    assert_eq!((g.ui.extra_tags, g.ui.special), (Some(1), None), "Tag!'s page first, alone");
+    assert_eq!(Vec::from(g.ui.char_menu_queue.clone()), vec![CharMenuRequest::Special(SpecialMenu::Add(1))]);
+    let reopens = g.ui.char_menu_reopens;
+
+    // Tag!'s page: one skill more to tag.
+    let mut t = TagSheet::for_menu(&mut g);
+    assert_eq!((t.count, t.remaining()), (4, 1));
+    let skill = *t.skills.iter().find(|s| !t.tagged.contains(s)).unwrap();
+    assert!(t.toggle(skill));
+    t.apply(&mut g);
+    assert!(g.player.tag_skills.contains(&skill), "Tag! took effect");
+    assert_eq!(g.close_menu(), Some(menus::TAG_SKILLS));
+
+    // Intense Training's attributes page opens in its place, as a new opening.
+    assert_eq!(g.menu, Some(menus::TAG_SKILLS));
+    assert_eq!(g.ui.char_menu_reopens, reopens + 1);
+    assert_eq!((g.ui.extra_tags, g.ui.special), (None, Some(SpecialMenu::Add(1))));
+    assert!(g.ui.char_menu_queue.is_empty());
+    let before = SpecialSheet::of_player(&mut g).values;
+    let mut s = SpecialSheet::for_menu(&mut g);
+    assert_eq!(s.remaining(), 1);
+    let i = (0..7).find(|&i| s.raise(i)).unwrap();
+    s.apply(&mut g);
+    assert_eq!(SpecialSheet::of_player(&mut g).values[i], before[i] + 1, "Intense Training took effect");
+    assert_eq!(g.close_menu(), Some(menus::TAG_SKILLS));
+
+    // Both done: nothing opens again and nothing is left for a later opening.
+    assert_eq!(g.menu, None);
+    assert!(!g.ui.char_menu_waiting() && g.ui.char_menu_queue.is_empty() && g.ui.set_tags.is_none());
+    // A single request opens the menu at once, as before.
+    call(&mut g, 0x121B, None, &[n(1.0)]);
+    assert_eq!((g.menu, g.ui.extra_tags), (Some(menus::TAG_SKILLS), Some(1)));
+    assert!(g.ui.char_menu_queue.is_empty());
 }

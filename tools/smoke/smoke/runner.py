@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .expect import Outcome, check_forbid, check_one, check_order, clean, reason_on
 from .front import Front
-from . import player
+from . import dataview, esp, player
 from .plan import Launch, fmt
 from .scenarios import GAME, Scenario
 from .stacks import dump as dump_stacks
@@ -35,6 +35,9 @@ FROM_SCRIPTS = "NVF_PLAY_AIDS_FROM_SCRIPTS"
 # logged and is measured as heard (engine/nvf-play/src/audio_out.rs). `run --audible`
 # (Env.audible) leaves it out; a scenario can set it to "0" to be heard.
 MUTE = "NVF_PLAY_TEST_MUTE"
+# Every game launch rolls V.A.T.S. and dismemberment from fixed seeds, so a run repeats
+# (engine/nvf-play/src/roll_seed.rs, #10923); a player's game starts them from the clock.
+FIXED_ROLLS = "NVF_PLAY_FIXED_ROLLS"
 OWNER = "smoke-owner.txt"
 
 
@@ -132,7 +135,7 @@ def write_owner(lock: Path, text: str) -> None:
 
 def child_pids(pid: int, born: tuple[int, int] | None, exe: str) -> list[int]:
     """The processes `pid` started that are still running (a load's new run, which goes on
-    after the run that started it ends: engine/nvforever/src/handoff.rs). Windows keeps a
+    after the run that started it ends: engine/nvf-platform/src/handoff.rs). Windows keeps a
     process's parent id after the parent ends and reuses ids, so only a process running
     `exe` (its file name) created while `pid` ran (`born`: its times from
     [`process_times`], read while it was still open) counts. None elsewhere."""
@@ -214,7 +217,7 @@ def group_alive(pgid: int) -> bool:
 
 def wait_for_group(pgid: int, deadline: float) -> str:
     """POSIX: wait for the rest of a launch's process group (a load's new run is started
-    into it: engine/nvforever/src/handoff.rs sets no group of its own) until `deadline`;
+    into it: engine/nvf-platform/src/handoff.rs sets no group of its own) until `deadline`;
     past it, end the group. An error text when it had to be ended."""
     while group_alive(pgid) and time.monotonic() < deadline:
         time.sleep(0.2)
@@ -568,12 +571,13 @@ def aid_free_environ(extra: dict[str, str]) -> dict[str, str]:
 
 def game_env(launch: Launch, audible: bool = False) -> dict[str, str]:
     """The test aids a game launch runs with: its own, FROM_SCRIPTS on for `--play`, and
-    MUTE on unless the run is `audible`."""
+    MUTE on unless the run is `audible`, and the rolls fixed unless a scenario says "0"."""
     env = dict(launch.env)
     if "--play" in launch.args:
         env.setdefault(FROM_SCRIPTS, "1")
     if not audible:
         env.setdefault(MUTE, "1")
+    env.setdefault(FIXED_ROLLS, "1")
     return env
 
 
@@ -641,7 +645,8 @@ def fresh_home(home: str, env: Env) -> str:
     to the game stays as the scenario wrote it. Any other home (an absolute path, such as one
     named by `{env:…}`) is used as it is, and so is an empty one here; `run_launch` gives a
     launch without a home (or with an empty one) a home of its own instead
-    (`player.launch_home`, #7903)."""
+    (`player.launch_home`, #7903). A plugin the fixture keeps as text (`<name>.esp.toml`) is
+    built in the copy (`esp.build_in`, #7901)."""
     src = Path(home)
     if home and not src.is_absolute() and ".." not in src.parts:
         with _HOMES_LOCK:
@@ -667,6 +672,7 @@ def fresh_home(home: str, env: Env) -> str:
             dst = env.out / "homes" / rel
             shutil.rmtree(dst, ignore_errors=True)
             shutil.copytree(src, dst)
+            esp.build_in(dst)
             env.homes[str(rel)] = dst
     return str(dst)
 
@@ -745,9 +751,18 @@ def run_launch(launch: Launch, env: Env, locks: Locks | None) -> tuple[int | Non
         else:
             aids[player.HOME_ENV] = fresh_home(aids[player.HOME_ENV], env)
         with serving(launch_serve(launch)) as served:
-            # `{repo}` in an argument: the repository (a fixture's path).
-            args = [a.replace("{repo}", str(env.repo)) for a in launch.args]
-            cmd = [str(env.exe), "--data", str(env.data), *args]
+            # `{repo}` in an argument: the repository (a fixture's path); `{env:NAME}`: the
+            # variable's value (a scenario's own data folder, `--data {env:NVF_TTW_DATA}`).
+            args = []
+            for a in launch.args:
+                expanded = expand_game_value(a)
+                if expanded is None:
+                    return None, f"argument: needs {a}", 0.0
+                args.append(expanded.replace("{repo}", str(env.repo)))
+            # The run's data folder, unless the scenario names its own: every game run
+            # still passes one, which keeps player reports off.
+            own_data = any(a == "--data" or a.startswith("--data=") for a in args)
+            cmd = [str(env.exe), *([] if own_data else ["--data", str(env.data)]), *args]
             if not ends_by_itself(args):
                 cmd.extend(["--run-seconds", fmt(launch.run_seconds)])
             # Environment values stay scalar: filenames, XML and script source are not
@@ -849,26 +864,7 @@ def missing_data_files(s: Scenario, data: str | Path | None) -> list[str]:
     (nothing is launched then)."""
     if not s.data_files or not data:
         return []
-    listed: dict[Path, dict[str, str]] = {}
-
-    def names(folder: Path) -> dict[str, str]:
-        if folder not in listed:
-            try:
-                listed[folder] = {n.lower(): n for n in os.listdir(folder)}
-            except OSError:
-                listed[folder] = {}
-        return listed[folder]
-
-    def held(f: str) -> bool:
-        folder = Path(data)
-        for part in [p for p in f.replace("\\", "/").split("/") if p]:
-            match = names(folder).get(part.lower())
-            if match is None:
-                return False
-            folder = folder / match
-        return True
-
-    return [f for f in s.data_files if not held(f)]
+    return [f for f in s.data_files if dataview.find(data, f) is None]
 
 
 def platform_name() -> str:

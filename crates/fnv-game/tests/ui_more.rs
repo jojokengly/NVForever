@@ -65,7 +65,7 @@ fn files() -> MemSource {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     let src = files();
     g.ui_tree.load_menu(&src, "menus\\test.xml").unwrap();
     g.ui_tree.load_menu(&src, "menus\\hud.xml").unwrap();
@@ -549,7 +549,7 @@ fn inspection_flushes_only_for_the_resolved_hud_tile() {
     let texts = Texts {
         radiation_word: String::new(), radiation_value: String::new(),
         xp_label: String::new(), xp_level_up: String::new(),
-        needs: Default::default(), sneak: None, sneak_warning: false, prompt_key: None, prompt_verb: None,
+        needs: Default::default(), sneak: None, sneak_warning: false, prompt_key: None, prompt_verb: None, target_crime: false,
         frame: Default::default(),
     };
     ui_hud::defer(&mut g, Shown { root: true, ..Default::default() }, texts, None);
@@ -572,7 +572,7 @@ fn inspection_flushes_only_for_the_resolved_hud_tile() {
         let texts = Texts {
             radiation_word: String::new(), radiation_value: String::new(),
             xp_label: String::new(), xp_level_up: String::new(),
-            needs: Default::default(), sneak: None, sneak_warning: false, prompt_key: None, prompt_verb: None,
+            needs: Default::default(), sneak: None, sneak_warning: false, prompt_key: None, prompt_verb: None, target_crime: false,
             frame: Default::default(),
         };
         ui_hud::defer(&mut g, Shown { root: true, ..Default::default() }, texts, None);
@@ -1193,9 +1193,9 @@ fn compiled_projection_source_command_reaches_typed_state_without_writing_ui_tra
 #[test]
 fn projection_source_route_ignores_missing_reference_and_real_tree_reset_clears_requests() {
     let f=fixture();let mut g=game(&f);let args=[s("TestMenu/Box"),s("screen"),x(0.),x(0.),x(80.),x(40.)];
-    assert_eq!(fnv_game::nvse::call(&mut g,&Default::default(),"projectuitile",None,&args).unwrap(),Ok(x(0.)));
+    assert_eq!(fnv_extender::nvse::call(&mut g,&Default::default(),"projectuitile",None,&args).unwrap(),Ok(x(0.)));
     assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(),0);
-    assert_eq!(fnv_game::nvse::call(&mut g,&Default::default(),"projectuitile",Some(FormId(REFERENCE)),&args).unwrap(),Ok(x(0.)));
+    assert_eq!(fnv_extender::nvse::call(&mut g,&Default::default(),"projectuitile",Some(FormId(REFERENCE)),&args).unwrap(),Ok(x(0.)));
     assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(),1);
     fnv_game::ui_more::tree_rebuilt(&mut g);assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(),0);
 }
@@ -1289,10 +1289,144 @@ fn corrected_projection_catalogue_metadata_drives_the_real_source_vm() {
         assert_eq!((viewport.x, viewport.y, viewport.width, viewport.height), (-7., 11., 80, 40));
     }
     let old_stub_shape = [x(1.), x(2.), x(3.), x(4.), x(5.), x(6.)];
-    assert!(fnv_game::nvse::call(&mut g, &context, "projectuitile", Some(FormId(REFERENCE)), &old_stub_shape).unwrap().is_err());
+    assert!(fnv_extender::nvse::call(&mut g, &context, "projectuitile", Some(FormId(REFERENCE)), &old_stub_shape).unwrap().is_err());
     assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(), 1);
     let withdrawn = g.run_query("float returned\nBegin Function { }\nlet returned := ProjectUITile \"missing\" \"screen\" 0 0 1 1\nSetFunctionValue returned\nEnd\n", context).unwrap();
     assert_eq!(withdrawn, x(0.));
+    assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(), 0);
+    assert_eq!(g.ui_tree.trait_write_counts(), before);
+}
+
+#[test]
+fn precompiled_scda_0x2925_project_ui_tile_registers_withdraws_and_ignores_null_ref() {
+    const SCRIPT_EXPLICIT: u32 = 0x810;
+    const SCRIPT_WITHDRAW: u32 = 0x811;
+    const SCRIPT_NULL_REF: u32 = 0x812;
+
+    let push_str = |buf: &mut Vec<u8>, text: &str| {
+        buf.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        buf.extend_from_slice(text.as_bytes());
+    };
+    let push_flt = |buf: &mut Vec<u8>, v: f64| {
+        buf.push(b'z');
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let stmt = |opcode: u16, body: &[u8]| {
+        let mut out = opcode.to_le_bytes().to_vec();
+        out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    };
+    let call_2925 = |ref_slot: Option<u16>, src: &str, block: &str, rect: [f64; 4]| {
+        let mut body = 6u16.to_le_bytes().to_vec();
+        push_str(&mut body, src);
+        push_str(&mut body, block);
+        for v in rect {
+            push_flt(&mut body, v);
+        }
+        let mut out = Vec::new();
+        if let Some(slot) = ref_slot {
+            out.extend_from_slice(&0x001Cu16.to_le_bytes());
+            out.extend_from_slice(&slot.to_le_bytes());
+        }
+        out.extend_from_slice(&stmt(0x2925, &body));
+        out
+    };
+    let wrap_udf = |statements: &[u8]| {
+        let end = stmt(0x0011, &[]);
+        let block_len = (statements.len() + end.len()) as u32;
+        let mut begin_body = 0x000Du16.to_le_bytes().to_vec();
+        begin_body.extend_from_slice(&block_len.to_le_bytes());
+        begin_body.extend_from_slice(&[1, 0, 0]);
+        let mut scda = stmt(0x001D, &[]);
+        scda.extend_from_slice(&stmt(0x0010, &begin_body));
+        scda.extend_from_slice(statements);
+        scda.extend_from_slice(&end);
+        scda
+    };
+    let scpt_record = |fid: u32, edid: &str, scda: &[u8], scro: &[u32], local_ref_var: bool| {
+        let ref_count = scro.len() + usize::from(local_ref_var);
+        let var_count = usize::from(local_ref_var);
+        let mut schr = vec![0u8; 4];
+        schr.extend((ref_count as u32).to_le_bytes());
+        schr.extend((scda.len() as u32).to_le_bytes());
+        schr.extend((var_count as u32).to_le_bytes());
+        schr.extend(0u16.to_le_bytes());
+        schr.extend(1u16.to_le_bytes());
+        // Deliberately omit SCTX so GameData decodes strictly from precompiled SCDA bytes.
+        let mut subs = vec![sub(b"EDID", z(edid)), sub(b"SCHR", schr), sub(b"SCDA", scda.to_vec())];
+        if local_ref_var {
+            let mut slsd = 1u32.to_le_bytes().to_vec();
+            slsd.extend([0u8; 20]);
+            subs.push(sub(b"SLSD", slsd));
+            subs.push(sub(b"SCVR", z("rNull")));
+            subs.push(sub(b"SCRV", 1u32.to_le_bytes().to_vec()));
+        }
+        for &form in scro {
+            subs.push(sub(b"SCRO", form.to_le_bytes().to_vec()));
+        }
+        record(b"SCPT", 0, fid, &subs)
+    };
+
+    let scda_explicit = wrap_udf(&call_2925(Some(1), "TestMenu/Box", "SCREEN", [-7.0, 11.0, 80.0, 40.0]));
+    let scda_withdraw = wrap_udf(&call_2925(None, "TestMenu/Box", "screen", [0.0, 0.0, 1.0, 1.0]));
+    let scda_null_ref = wrap_udf(&call_2925(Some(1), "TestMenu/Box", "other", [0.0, 0.0, 64.0, 64.0]));
+
+    let base = top(b"ACTI", &record(b"ACTI", 0, BASE, &[]));
+    let reference = record(b"REFR", 0, REFERENCE, &[sub(b"NAME", u32s(&[BASE])), sub(b"DATA", vec![0; 24])]);
+    let cell = top(
+        b"CELL",
+        &[record(b"CELL", 0, CELL, &[sub(b"DATA", vec![1, 0])]), group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &reference))].concat(),
+    );
+    let npcs = top(b"NPC_", &record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))]));
+    let scripts = top(
+        b"SCPT",
+        &[
+            scpt_record(SCRIPT_EXPLICIT, "SynthScdaProjectExplicit", &scda_explicit, &[REFERENCE], false),
+            scpt_record(SCRIPT_WITHDRAW, "SynthScdaProjectWithdraw", &scda_withdraw, &[], false),
+            scpt_record(SCRIPT_NULL_REF, "SynthScdaProjectNullRef", &scda_null_ref, &[], true),
+        ]
+        .concat(),
+    );
+    let plugins = vec![Plugin::parse(&[tes4(), base, npcs, cell, scripts].concat(), "Empty.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let table = FunctionTable::load(&p).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    let f = Fixture { data, forms, refs };
+
+    for fid in [SCRIPT_EXPLICIT, SCRIPT_WITHDRAW, SCRIPT_NULL_REF] {
+        let uid = *f.data.scripts.get(&FormId(fid)).expect("decoded precompiled script");
+        let compiled = f.data.unit(uid);
+        assert_eq!(compiled.raw, 0, "0x{fid:X} decoded cleanly");
+    }
+
+    let mut g = game(&f);
+    let before = g.ui_tree.trait_write_counts();
+    let ctx = fnv_game::game::RunCtx { self_ref: Some(FormId(REFERENCE)), ..Default::default() };
+
+    // 1. Precompiled explicit-receiver 0x2925 registers the exact typed projection request.
+    assert_eq!(g.run_function(&XVal::Ref(SCRIPT_EXPLICIT), None, vec![], None, Default::default()).unwrap(), x(0.0));
+    {
+        let reqs: Vec<_> = g.ui_extra.projections.source_requests(&g.ui_tree).collect();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].0.reference, FormId(REFERENCE));
+        assert_eq!(reqs[0].0.block, "screen");
+        assert_eq!(reqs[0].1.source, g.ui_tree.find_tile("TestMenu/Box").unwrap());
+        let vp = reqs[0].1.viewport;
+        assert_eq!((vp.x, vp.y, vp.width, vp.height), (-7.0, 11.0, 80, 40));
+    }
+
+    // 2. Precompiled null-ref 0x2925 returns neutral zero without aborting or mutating active requests.
+    assert_eq!(g.run_function(&XVal::Ref(SCRIPT_NULL_REF), None, vec![], None, ctx).unwrap(), x(0.0));
+    assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(), 1);
+
+    // 3. Precompiled implicit-receiver 0x2925 with 1x1 viewport withdraws the request cleanly.
+    assert_eq!(g.run_function(&XVal::Ref(SCRIPT_WITHDRAW), None, vec![], None, ctx).unwrap(), x(0.0));
     assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(), 0);
     assert_eq!(g.ui_tree.trait_write_counts(), before);
 }

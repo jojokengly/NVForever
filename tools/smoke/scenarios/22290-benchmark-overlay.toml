@@ -3,7 +3,7 @@ name = "benchmark-overlay"
 source = "[design, #5086] docs/design/benchmark-mode.md (Overlay): every scene process draws the performance overlay's frame rate row and frame-time graph from its first frame, whatever --fps and the settings say, and leaves it out of the screenshot"
 note = "The fixture home's made-up NVForever.ini turns the overlay, its frame rate and graph rows off and its CPU row on; with stored settings the run reads the INI and must still draw the benchmark's two rows, start no usage sampler, and hide the overlay only after measuring, for the screenshot. Its reports and screenshots pile up under the fixture's benchmarks/ (ignored)"
 areas = ["benchmark", "rendering"]
-paths = ["engine/nvforever/src/benchmark/**", "engine/nvforever/src/perf_overlay/**", "engine/nvforever/src/settings.rs", "tools/smoke/fixtures/benchmark-overlay-home/**"]
+paths = ["engine/nvforever/src/benchmark/**", "engine/nvforever/src/perf_overlay/**", "engine/nvf-platform/src/settings.rs", "engine/nvforever/src/platform_rows.rs", "tools/smoke/fixtures/benchmark-overlay-home/**"]
 env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/benchmark-overlay-home" }
 args = ["--benchmark", "saloon-interior", "--benchmark-settings", "stored", "--benchmark-screenshots", "--size", "960x540"]
 run_seconds = 30

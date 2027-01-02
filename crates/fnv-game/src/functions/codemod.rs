@@ -6,6 +6,7 @@ use fnv_script::{
     table::{FunctionTable, ParamEnc, CONSOLE_OPCODE_BASE},
     vm::{ArgValue, Value, XVal},
 };
+use fnv_sim::FormId;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -181,8 +182,17 @@ impl Registry {
     }
 }
 
+/// How a runtime's error starts for a name none of its code mods has.
+pub const UNKNOWN_FUNCTION: &str = "unknown code-mod function ";
+
 /// An attached runtime services explicit name-only calls from the script VM.
 pub trait Runtime: Send + Sync {
+    /// Whether a code mod has a function of this name now; `true` when the runtime cannot
+    /// tell, so that nothing is reported on a guess.
+    fn knows(&self, _game: &Game<'_>, _name: &str) -> bool {
+        true
+    }
+
     fn gameplay_stage(&self, _game: &mut Game<'_>, _dt: Option<f32>) {}
 
     fn hook(&self, _game: &mut Game<'_>, _hook: crate::code_mod::Hook, value: f64) -> f64 {
@@ -207,6 +217,12 @@ impl Game<'_> {
         self.code_mod_runtime = runtime;
     }
 
+    /// Code mods are installed: one switched on during this game may answer a name that
+    /// nothing answers now, so a handler registered by such a name is kept (#9501).
+    pub fn expect_code_mods(&mut self) {
+        self.code_mods_may_attach = true;
+    }
+
     /// Dispatch extender gameplay operations through the audited in-memory
     /// handlers. The unrestricted legacy dispatcher also has disk and
     /// script-loading commands, so it is outside this API.
@@ -221,18 +237,90 @@ impl Game<'_> {
         if let Err(error) = validate_extender_numbers(&self.data.table, &name, args) {
             return Some(Err(error));
         }
+        let flag = |value: bool| Some(Ok(XVal::Num(f64::from(u8::from(value)))));
+        match name.as_str() {
+            "getdebugmodestate"
+            | "isaiming"
+            | "getisactivationpromptshown"
+            | "iscontrolpressed"
+            | "getcontrol"
+            | "getkeyname" => {
+                if subject.is_some_and(|id| id != FormId::PLAYER_REF) {
+                    return Some(Err(format!("{name} answers for the player only")));
+                }
+                return match (name.as_str(), args) {
+                    ("getdebugmodestate", [XVal::Num(mode)]) if *mode == 0.0 => {
+                        flag(self.toggles.god_mode)
+                    }
+                    ("isaiming", []) => flag(self.jip2.told.aiming),
+                    ("getisactivationpromptshown", []) => {
+                        let shown = self
+                            .senses
+                            .any_prompt_shown
+                            .or(self.senses.activation_prompt_shown)
+                            .unwrap_or(self.senses.crosshair_ref.is_some());
+                        flag(shown && !self.in_menu())
+                    }
+                    ("iscontrolpressed", [XVal::Num(n)])
+                        if n.fract() == 0.0
+                            && (0.0..crate::script_input::CONTROLS as f64).contains(n) =>
+                    {
+                        flag(!self.in_menu() && self.input.control_played(*n as usize))
+                    }
+                    ("getcontrol", [_] | [_, _]) | ("getkeyname", [_])
+                        if args.iter().all(|a| {
+                            matches!(a, XVal::Num(n) if n.fract() == 0.0 && (0.0..=511.0).contains(n))
+                        }) =>
+                    {
+                        crate::script_input::call(&mut self.input, &name, args).map(Ok)
+                    }
+                    _ => Some(Err(format!("invalid arguments for {name}"))),
+                };
+            }
+            "getisragdolled" | "istoldtowait" | "getcoopleader" | "stopidle" => {
+                let Some(actor) = subject.filter(|&id| super::misc::is_actor_ref(self, id)) else {
+                    return Some(Err(format!("{name} needs an actor")));
+                };
+                if !args.is_empty() {
+                    return Some(Err(format!("{name} takes no arguments")));
+                }
+                if name == "getisragdolled" {
+                    return flag(self.knockout(actor).is_some() || self.is_dead(actor));
+                }
+                if name == "stopidle" {
+                    if self.world.deleted_base(actor).is_some()
+                        || self.world.peek(actor).is_some_and(|r| r.deleted())
+                    {
+                        return Some(Err("StopIdle needs a live reference".into()));
+                    }
+                    self.clear_pending_idle_requests(actor);
+                    // The animation driver resolves these picks after consuming stops.
+                    self.idle_picks.retain(|&a| a != actor);
+                    self.activate_idles.retain(|&a| a != actor);
+                    self.gaps.idle_stops.push(actor);
+                    return Some(Ok(XVal::from_value(Value::ZERO)));
+                }
+                if self.coop_guest {
+                    return Some(Err(format!("{name} requires the host's game")));
+                }
+                if name == "istoldtowait" {
+                    return flag(self.waiting_now(actor));
+                }
+                let leader = self.follow_target(actor);
+                return Some(Ok(XVal::Num(if leader == FormId::PLAYER_REF {
+                    0.0
+                } else {
+                    f64::from(leader.0)
+                })));
+            }
+            _ => {}
+        }
         // [design] Admit only the Pip-Boy toggle from this family. Its existing
         // handler updates the menu and queues the engine request together.
-        if name == "togglepipboy" {
-            if !matches!(args, [] | [XVal::Num(_)]) {
-                return Some(Err("TogglePipBoy expects one optional numeric tab".into()));
-            }
-            return crate::nvse_jg7::call(self, &crate::game::RunCtx::default(), &name, subject, args);
+        if name == "togglepipboy" && !matches!(args, [] | [XVal::Num(_)]) {
+            return Some(Err("TogglePipBoy expects one optional numeric tab".into()));
         }
-        crate::nvse_actor_queries::call(self, &name, subject, args)
-            .or_else(|| crate::nvse_faction_modifiers::call(self, &name, args))
-            .or_else(|| crate::nvse_refs::call(self, &name, subject, args))
-            .or_else(|| crate::nvse_leveled::call(self, &name, args))
+        (crate::ext_calls::EXTENDER.gameplay_call)(self, &name, subject, args)
     }
 
     pub fn invoke_named<E>(
@@ -257,12 +345,15 @@ impl Game<'_> {
             Kind::Impl(f) => {
                 let mut ctx = ctx.clone();
                 ctx.opcode = static_opcode(&self.data.table, name).unwrap_or(0);
-                if ctx.opcode == 0x1025
-                    && args.get(1).is_some_and(|arg| match arg {
-                        XVal::Num(n) => !(1.0..=1024.0).contains(n),
-                        _ => true,
-                    })
-                {
+                let placement_count = match ctx.opcode {
+                    0x1025 => args.get(1), // PlaceAtMe
+                    0x11BD => args.get(2), // PlaceAtMeHealthPercent
+                    _ => None,
+                };
+                if placement_count.is_some_and(|arg| match arg {
+                    XVal::Num(n) => !(1.0..=1024.0).contains(n),
+                    _ => true,
+                }) {
                     return Err("placement count must be between 1 and 1024"
                         .to_string()
                         .into());
@@ -485,7 +576,7 @@ fn script_arg(
         }
         (ParamEnc::Axis, XVal::Str(axis))
             if axis.len() == 1
-                && matches!(axis.as_bytes()[0].to_ascii_uppercase(), b'X' | b'Y' | b'Z') =>
+                && matches!(axis.as_bytes()[0].to_ascii_uppercase(), b'X'..=b'Z') =>
         {
             Ok(ArgValue::Axis(char::from(
                 axis.as_bytes()[0].to_ascii_uppercase(),

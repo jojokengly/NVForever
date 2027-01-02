@@ -1,0 +1,109 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "w4_stopidle_specific_form_20261229",
+  "description": "Wave 4 console probe testing StopIdle optional argument compilation and whether passing an unrelated IDLE or non-IDLE form stops an active idle in original FNV 1.4.0.525 + JIP LN 57.30.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "JohnnyGuitarNVSE": "528",
+    "ShowOffNVSE": "1.84 (184)"
+  },
+  "batches": [
+    {
+      "id": "w4_stopidle_specific_form",
+      "title": "Wave 4: StopIdle optional argument compilation and selective-stop check",
+      "extender": "JIP LN NVSE",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "w4_stopidle_specific_form",
+          "bucket": "anim_idles",
+          "extender": "JIP LN NVSE",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": null,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/idles.md",
+          "spec_line": 1183,
+          "functions_tested": [
+            "StopIdle",
+            "PlayIdleEx",
+            "IsIdlePlaying",
+            "IsIdlePlayingEx"
+          ],
+          "claim": "Test whether StopIdle compiles with 0, 1, or 2 arguments and whether StopIdle with an unrelated IDLE or non-IDLE form stops an active idle or leaves it playing.",
+          "expected": "Record compilation results (cBare, cArg, cTwo) and IsIdlePlaying/IsIdlePlayingEx after StopIdle with unrelated IDLE, non-IDLE, and bare call.",
+          "script_lines": [
+            "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+            "ref rIdleA = GetFormFromMod \"FalloutNV.esm\" \"171DBB\"",
+            "ref rIdleB = GetFormFromMod \"FalloutNV.esm\" \"3AF0\"",
+            "ref rNonIdle = GetFormFromMod \"FalloutNV.esm\" \"15169\"",
+            "ref rFnBare = CompileScript \"nvseprobe_s_w4_stopidle_h_bare.gek\"",
+            "ref rFnArg = CompileScript \"nvseprobe_s_w4_stopidle_h_arg.gek\"",
+            "ref rFnTwo = CompileScript \"nvseprobe_s_w4_stopidle_h_two.gek\"",
+            "int cBare = (rFnBare != 0)",
+            "int cArg = (rFnArg != 0)",
+            "int cTwo = (rFnTwo != 0)",
+            "rDoc.PlayIdleEx rIdleA",
+            "int p1 = rDoc.IsIdlePlaying",
+            "int ex1 = rDoc.IsIdlePlayingEx rIdleA",
+            "int pOth = -1",
+            "int exOth = -1",
+            "int pNon = -1",
+            "int exNon = -1",
+            "if rFnArg",
+            "  Call rFnArg rDoc rIdleB",
+            "  let pOth := rDoc.IsIdlePlaying",
+            "  let exOth := rDoc.IsIdlePlayingEx rIdleA",
+            "  rDoc.PlayIdleEx rIdleA",
+            "  Call rFnArg rDoc rNonIdle",
+            "  let pNon := rDoc.IsIdlePlaying",
+            "  let exNon := rDoc.IsIdlePlayingEx rIdleA",
+            "endif",
+            "rDoc.PlayIdleEx rIdleA",
+            "int p2 = rDoc.IsIdlePlaying",
+            "int pBare = -1",
+            "if rFnBare",
+            "  Call rFnBare rDoc",
+            "  let pBare := rDoc.IsIdlePlaying",
+            "endif",
+            "PrintToConsole \"PROBE|w4_stopidle_specific_form|cBare=%g|cArg=%g|cTwo=%g|p1=%g|ex1=%g|pOth=%g|exOth=%g|pNon=%g|exNon=%g|p2=%g|pBare=%g\" cBare cArg cTwo p1 ex1 pOth exOth pNon exNon p2 pBare"
+          ],
+          "helper_scripts": {
+            "nvseprobe_s_w4_stopidle_h_bare.gek": [
+              "begin Function { ref rTarget }",
+              "rTarget.StopIdle"
+            ],
+            "nvseprobe_s_w4_stopidle_h_arg.gek": [
+              "begin Function { ref rTarget, ref rForm }",
+              "rTarget.StopIdle rForm"
+            ],
+            "nvseprobe_s_w4_stopidle_h_two.gek": [
+              "begin Function { ref rTarget, ref rA, ref rB }",
+              "rTarget.StopIdle rA rB"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

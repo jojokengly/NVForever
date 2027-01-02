@@ -2,9 +2,9 @@
 
 Choose the [Script Host](script-host.md) to write Luau/Lua with
 a text editor and the shipped tools. Use the [Rust SDK](rust-sdk.md) to build a
-WebAssembly component with typed access to API `0.1`, `0.2`, `0.3`, `0.3.1`, `0.4`, or `0.5`,
+WebAssembly component with typed access to API `0.1`, `0.2`, `0.3`, `0.3.1`, `0.4`, `0.4.1`, or `0.5`,
 including the visual and character motion tiers. API `0.1` is frozen; APIs `0.2`, `0.3`,
-`0.3.1`, `0.4`, and `0.5` are unstable until a named release freezes them and may change between releases.
+`0.3.1`, `0.4`, `0.4.1`, and `0.5` are unstable until a named release freezes them and may change between releases.
 See [Surface weather](surface-weather.md) for the opt-in Luau extension for
 rain, puddles, snow, dust, moving fronts and local samples.
 See the [API 0.3 authoring guide](api-0.3.md) for
@@ -15,7 +15,7 @@ See the [API 0.4 authoring guide](api-0.4.md) for radio/music, custom VATS, cuts
 See the [API 0.5 authoring guide](api-0.5.md) (plus [surfaces-05](surfaces-05.md) and [optic-detection](optic-detection.md)) for live `scene` inspection/bindings, direct `ScopeLens`/`LensMount` 3D scopes (`1..=120°` FOV, `<= 2048` px RTT), and bounded cooperative `jobs`.
 
 Each code mod has a `codemod.toml` with a unique ID, API version (`"0.1"`,
-`"0.2"`, `"0.3"`, `"0.3.1"`, `"0.4"`, or `"0.5"`), permissions, and function prefix. A package contains either
+`"0.2"`, `"0.3"`, `"0.3.1"`, `"0.4"`, `"0.4.1"`, or `"0.5"`), permissions, and function prefix. A package contains either
 a `.wasm` component or the Luau sources listed in the manifest (with
 `script-permissions` declaring its needed capability tokens for load/check
 admission against `permissions`, plus per-call enforcement at runtime). Install
@@ -23,6 +23,35 @@ it in the NVForever home's `codemods/<id>/` folder, or package it for Mod
 Organizer 2 under `NVForever/CodeMods/<id>/` in the mod's Data tree. New mods
 start disabled. Enable the mod in NVForever and review its permission prompt
 (toggles while in-game apply live without a save reload).
+
+### NPC appearance
+
+With API 0.2 or later and `content.define`, a runtime NPC can use one base
+for its gameplay template and another for its appearance.
+
+```luau
+local scout = assert(content.define_npc({
+    key = "scout", name = "Scout", clone_from = template_id, face_from = donor_id,
+}))
+```
+
+Use a loaded NPC base FormID for `face_from`. The donor supplies the visual
+template, race and sex for new spawns. Existing residents keep their appearance
+until the game is loaded. A save does not keep the donor, so after a load they take
+the one in the mod's first definition of the NPC.
+The definition supplies the new ID, name and factions. A matching NPC clone
+supplies the starting inventory, with the definition's `inventory` on top.
+Without a matching clone the definition supplies the inventory. With `face_from`,
+every supplied count must be between 1 and 2,147,483,647.
+Omit `face_from` for normal clone appearance. An unavailable or non-NPC
+donor falls back to a matching NPC clone. Zero is invalid.
+Rust guests can use `content::define_npc_with_face` with `NpcFaceDef` or keep
+using `define_npc` and the original `NpcDef`.
+
+In co-op the host sends only the NPC's runtime FormID, so a guest sees the donor's
+face only with the same mod turned on and the same `form_id` for this NPC (IDs are
+given out in the order forms are first defined). Without the mod the guest does not
+see the NPC at all, not even with the template's face.
 
 ## API 0.1
 

@@ -282,7 +282,7 @@ mode in conversations #120), `RUST_LOG=info`, each exit 0 with "run finished".
     before and after).
   - Farewell: the aid's activation started Doc's greeting 4 s after stage 115
     (0x001057E8); two follow-up lines without a choice, one choice offered and picked
-    ("Thanks for patching me up, Doc."), its follow-up Goodbye line of four responses,
+    (the player's thanks), its follow-up Goodbye line of four responses,
     5 lines, 62.5 s; the hardcore box opened on the frame the conversation ended and
     VCG01 200 came 0.4 s after it was answered.
   - Trace: 2 `dialogue_started`, 29 `response_said`, 15 `choices_offered`, 15
@@ -293,7 +293,7 @@ mode in conversations #120), `RUST_LOG=info`, each exit 0 with "run finished".
     tests of the runtime, not by a run.
 - **Easy Pete** (`--cell Goodsprings`, no new game, so VCG01 has not run):
   `NVF_PLAY_TEST_TALK="12:EasyPeteRef=VFreeformGoodspringsGSEasyPeteTopic000|victor|leave"`,
-  `NVF_PLAY_TEST_TALK_DELAY=2`. Greeting "Howdy. What can Easy Pete do for you?"; offered:
+  `NVF_PLAY_TEST_TALK_DELAY=2`. His greeting is said; offered:
   the people who attacked me / why Easy Pete / Victor / Goodbye. Chosen by topic: why
   Easy Pete; then offered six (the attackers, prospecting, the NCR, the Bighorners,
   Victor, Goodbye); chosen by a part of the text: Victor; then five; `leave` took
@@ -385,7 +385,7 @@ Seen in the runs of §6, for the rules' owner (nothing was changed in `fnv-game`
 them):
 
 - Every question asked of Easy Pete was gone from the next list, and no choice was ever
-  dimmed. The data explains the first: the answer to "Why are you called Easy Pete?"
+  dimmed. The data explains the first: the answer to the question about his name
   (INFO 0x0010515C) has Say Once and no choices, so the topic has no line left and the
   runtime hides it. Whether the original hides such a topic or shows it dimmed is the
   capture question of dialogue.md §7.5; the dimmed look is so far exercised only by the
@@ -634,7 +634,9 @@ From the owner's GECK wiki export unless tagged otherwise; nothing here was capt
   face other actors [documented: "ToggleLookIK"].
 - Skeletons carry a float named `HeadTrack` that a clip can animate
   [documented: "NIF Block Types", "NIF Animation Controllers"]; the human idle has such
-  a track on `Bip01 Head` [observed: actors.md §7.1 and §7.6]. Not read.
+  a track on `Bip01 Head` [observed: actors.md §7.1 and §7.6]. General head tracking
+  reads it (`head_look.rs`, actors.md §12.2); a conversation's own turn does not, because
+  what the original does with a talking person's head was not measured (#9945).
 - An actor's sitting state is told apart by `GetSitting`: not sitting, loading the
   sitting idle, getting ready to sit, sitting, getting ready to stand up [documented:
   "GetSitting"]. Whether a sitting actor turns only its head in the original is not in
@@ -776,7 +778,8 @@ and turned away by `NVF_PLAY_TEST_LOOK`.
   walk him over for) turns the view to him through a wall.
 - Not read: the package flag "HeadTracking Off", the actor flag "No Rotating to
   Head-track", `StartConversation`'s head-track parameter, `Look` and `StopLook`
-  (stubs), `fAIMaxHeadTrackDistance`, the `HeadTrack` track of clips.
+  (stubs), `fAIMaxHeadTrackDistance`. The `HeadTrack` track of clips is read by general
+  head tracking only, not by a conversation's turn (actors.md §12.2).
 - Creatures, robots and talking activators do not turn (the view turns to them).
 - **Hand-over to general turning and head tracking** (other work in progress, not
   merged and not used here: a component that turns a standing actor on the spot with
@@ -988,7 +991,8 @@ nobody (Say).
   to enable head tracking during conversation. Enter 0 to disable" [documented: GECK
   wiki StartConversation]. What it does when left out is not written.
 - **Say** has no listener (topic, subtitles, an actor, 2D, voice) [documented: GECK wiki
-  Say].
+  Say]. The actor is no listener: an activator speaks as it, and an actor's own Say ignores
+  it (`Game::say_by_script_as`, #10224; docs/spec-notes/dialogue.md §4, with the evidence).
 - The dialogue lines themselves carry no look setting: INFO's Speaker (ANAM) only limits
   who may say the line, SNAM/LNAM are the speaker's and listener's idles
   (docs/spec-notes/dialogue.md §2).

@@ -11,7 +11,7 @@ or another modal owner cancels the contact and restores a valid native state. A
 Pip-Boy worn on the arm is required for direct pose control; screen-only menus keep
 their existing opening behavior. Utility-tray swipes keep their existing recognizer.
 
-[documented: engine/nvforever/src/touch/pipboy_drag.rs]
+[documented: engine/nvf-touch/src/touch/pipboy_drag.rs]
 Opening retains the user's saved upward distance. Closing starts near the bottom
 edge and uses the finite positive distance remaining from that actual contact to
 the bottom safe boundary. A changed window or bottom inset invalidates the owned

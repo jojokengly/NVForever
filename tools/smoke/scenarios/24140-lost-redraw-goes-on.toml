@@ -1,0 +1,19 @@
+[[scenario]]
+name = "lost-redraw-goes-on"
+source = "#10813 (engine/vendor/bevy_winit/src/lost_redraw.rs): on Windows the main loop slept without an end when the message of a requested redraw was lost, and the game drew no frame until a key or the mouse woke it"
+note = "3 redraw requests are lost 6 s after the first frame (NVF_PLAY_TEST_STALL=6:3:redraw): the first is asked for again, the next two frames are drawn without their redraw. Without the fix the game stops drawing until the runner closes it"
+areas = ["crash"]
+paths = ["engine/vendor/bevy_winit/src/lost_redraw.rs", "engine/vendor/bevy_winit/src/state.rs", "engine/nvforever/src/stall_watch.rs"]
+platforms = ["windows"]
+env = { NVF_PLAY_TEST_STALL = "6:3:redraw" }
+args = ["--cell", "Goodsprings"]
+run_seconds = 20
+order = [[
+  "test aid NVF_PLAY_TEST_STALL: the window's next 3 redraw requests are lost",
+  "window: a redraw did not come within 250 ms (1 so far); going on without it",
+  "window: a redraw did not come within 250 ms (2 so far); going on without it",
+  "run log: the game exited normally",
+]]
+forbid = [
+  { text = "stall: the main loop has drawn no frame", label = "no long stall" },
+]

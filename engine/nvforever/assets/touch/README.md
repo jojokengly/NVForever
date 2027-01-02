@@ -19,7 +19,7 @@ unsupported semantics rather than approximating them. Even-odd compound paths pr
 real transparent holes; all output remains a tintable white coverage mask.
 
 SVG source is authoritative. Regenerate the committed Rust geometry by hand when SVGs
-change with `python tools/android/svg_icons.py --out engine/nvforever/src/touch/icons_generated.rs`
+change with `python tools/android/svg_icons.py --out engine/nvf-touch/src/touch/icons_generated.rs`
 (`tools/android/tests/test_svg_icons.py` checks parity; `engine/nvforever/build.rs` does
 not run Python); preview sheets belong in a private review directory. The runtime rasterizes at actual
 physical content-box dimensions after layout, with the selected family in its bounded

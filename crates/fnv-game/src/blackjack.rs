@@ -1,9 +1,9 @@
 //! Blackjack at the casinos' tables (docs/spec-notes/blackjack.md): the casino records
 //! (CSNO), the shoe, the hands, a round's choices, the dealer's play and the paying out;
 //! the player's earnings per casino and the winnings levels the casinos' scripts read. The
-//! engine draws the table and moves the chips (nvf-play `blackjack`).
+//! engine draws the table and moves the chips (nvf-minigames `blackjack`).
 
-use crate::game::Game;
+use crate::casino::Feel;
 use fnv_sim::FormId;
 
 pub use crate::casino::{add_earnings, bans_at_max, opening, winnings_level, CasinoDef, Closed};
@@ -13,15 +13,51 @@ use rand_core::RngCore;
 
 pub mod shared;
 
-/// The help message shown the first time the menu opens (blackjack.md §5) [observed:
-/// FalloutNV.esm MESG `HelpBlackjack`, flags Message Box and Auto Display].
-pub const HELP_MESSAGE: FormId = FormId(0x0017_2094);
 /// The menu's code to scripts (blackjack.md §1) [documented: GECK wiki MenuMode /
 /// `fnv_ui::value::MENU_CLASSES`, `BlackJackMenu = 1081`].
 pub const MENU_CODE: u16 = 1081;
 /// The most cards a hand can hold on the table: the models have seven places
 /// (`Hand1_01`–`07`, `Dealer_01`–`07`) [observed].
 pub const MAX_CARDS: usize = 7;
+
+/// How many cards Luck looks at for each card of the side it favors (casino-luck.md §6):
+/// one for each level between Luck and 5. So from 4 to 6 the cards fall as they come.
+pub fn luck_looks_at(luck: u8) -> usize {
+    usize::from(luck.clamp(1, 10).abs_diff(crate::casino::LUCK_DEFAULT as u8)).max(1)
+}
+
+/// The hand total from which Luck looks for a better card: below it, and for a first card,
+/// the cards fall as they come (casino-luck.md §6).
+pub const LUCK_FROM_TOTAL: u32 = 4;
+
+/// How good a card is for a hand, as Luck sees it (casino-luck.md §6), best last. An ace
+/// counts 11 where it fits, and one already in the hand stays 11 here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Worth {
+    Over,
+    /// Every other total, 16 with an ace counted 11 too.
+    Other,
+    Sixteen,
+    Seventeen,
+    Ten,
+    Eleven,
+    /// 18 to 21.
+    High(u32),
+}
+
+pub fn worth(hand: &[Card], card: Card) -> Worth {
+    let (before, soft) = total(hand);
+    let eleven = card.rank() == 1 && before + 11 <= 21;
+    match before + if eleven { 11 } else { card.points() } {
+        22.. => Worth::Over,
+        t @ 18.. => Worth::High(t),
+        17 => Worth::Seventeen,
+        11 => Worth::Eleven,
+        10 => Worth::Ten,
+        16 if !(soft || eleven) => Worth::Sixteen,
+        _ => Worth::Other,
+    }
+}
 
 /// A card: rank 1 (ace) to 13 (king), suit 0 to 3 (clubs, diamonds, hearts, spades).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -93,11 +129,6 @@ pub fn natural(cards: &[Card]) -> bool {
     cards.len() == 2 && total(cards).0 == 21
 }
 
-/// 0 to 1 from the generator.
-pub fn unit(rng: &mut ChaCha8Rng) -> f32 {
-    (rng.next_u32() >> 8) as f32 / (1u32 << 24) as f32
-}
-
 /// The cards to deal from: the casino's decks, shuffled again once the casino's share of
 /// it is dealt (checked between rounds; blackjack.md §3).
 #[derive(Debug, Clone)]
@@ -167,16 +198,27 @@ impl Shoe {
         self.cards[self.next - 1]
     }
 
-    /// The card just drawn goes back among the cards not yet dealt, at a random place, and
-    /// another of them comes out in its stead (Luck's second draw, casino-luck.md §6): the
-    /// shoe keeps its cards. None when the last card came from the stack or none is left.
-    pub fn draw_again(&mut self, rng: &mut ChaCha8Rng) -> Option<Card> {
-        if self.last_stacked || self.next == 0 || self.next >= self.cards.len() {
+    /// Luck looks at `looks` cards, the one just drawn and others picked at random among it
+    /// and those not yet dealt, and the best of them for `hand` comes out (casino-luck.md
+    /// §6): the shoe keeps its cards. The card, with what it is worth, when it is a better
+    /// one than the one drawn. None too when that one came from the stack.
+    pub fn best_of(&mut self, looks: usize, hand: &[Card], rng: &mut ChaCha8Rng) -> Option<(Card, Worth)> {
+        if self.last_stacked || self.next == 0 {
             return None;
         }
-        let j = self.next + (rng.next_u32() as usize) % (self.cards.len() - self.next);
-        self.cards.swap(self.next - 1, j);
-        Some(self.cards[self.next - 1])
+        let at = self.next - 1;
+        let mut best = (worth(hand, self.cards[at]), at);
+        for _ in 1..looks {
+            let i = at + rng.next_u32() as usize % (self.cards.len() - at);
+            let w = worth(hand, self.cards[i]);
+            if w > best.0 {
+                best = (w, i);
+            }
+        }
+        (best.1 != at).then(|| {
+            self.cards.swap(at, best.1);
+            (self.cards[at], best.0)
+        })
     }
 }
 
@@ -360,17 +402,19 @@ pub struct Table {
     pub hold_dealer: bool,
     /// Every hand is done and the dealer's turn has not come (shared table only).
     pub waiting: bool,
-    /// The player's Luck tilt (`crate::casino::luck_tilt`, casino-luck.md §6): above 0 a
-    /// card that would bust the player's hand may be drawn again, below 0 one that would
-    /// bust the dealer may. 0 (the default, and a shared table's) plays straight.
-    pub luck_tilt: f64,
+    /// The player's Luck level (`crate::casino::luck_level`, casino-luck.md §6): from 7 the
+    /// cards favor the player, up to 3 the dealer. 5 (the default, and a shared table's)
+    /// plays straight, as 4 and 6 do.
+    pub luck: u8,
+    /// The seats Luck helped in a way it speaks of (for [`Table::feel`]).
+    helped: Vec<Seat>,
     rng: ChaCha8Rng,
 }
 
 impl Table {
     pub fn new(rules: Rules, decks: u32, share: f32, mut rng: ChaCha8Rng) -> Table {
         let shoe = Shoe::new(decks, share, &mut rng);
-        Table { rules, shoe, phase: Phase::Betting, hands: Vec::new(), active: 0, dealer: Vec::new(), hole_shown: false, rounds: 0, hold_dealer: false, waiting: false, luck_tilt: 0.0, rng }
+        Table { rules, shoe, phase: Phase::Betting, hands: Vec::new(), active: 0, dealer: Vec::new(), hole_shown: false, rounds: 0, hold_dealer: false, waiting: false, luck: crate::casino::LUCK_DEFAULT as u8, helped: Vec::new(), rng }
     }
 
     /// The bet one step up or down from `bet` (blackjack.md §5: 1 under 10, 5 under 50, 25
@@ -421,6 +465,7 @@ impl Table {
         self.rounds += 1;
         self.hands = vec![Hand { bet, ..Default::default() }];
         self.dealer.clear();
+        self.helped.clear();
         self.active = 0;
         self.hole_shown = false;
         self.waiting = false;
@@ -428,8 +473,10 @@ impl Table {
         for (seat, up) in [(Seat::Hand(0), true), (Seat::Dealer, true), (Seat::Hand(0), true), (Seat::Dealer, false)] {
             self.give(seat, up, &mut ev);
         }
-        // A natural: the hole card is turned at once and the round settles.
-        if self.hands[0].natural() {
+        // A natural on either side: the hole card is turned at once and the round settles, before
+        // the player can take a card or double (blackjack.md §3 [observed]). At a shared table the
+        // host stands for its seats instead (`Shared::deal`), which games of other builds follow.
+        if self.hands[0].natural() || (!self.hold_dealer && natural(&self.dealer)) {
             self.end_hands(&mut ev);
         }
         Ok(ev)
@@ -437,23 +484,8 @@ impl Table {
 
     fn give(&mut self, seat: Seat, up: bool, ev: &mut Vec<Event>) {
         let mut card = self.shoe.draw(&mut self.rng);
-        // Luck (casino-luck.md §6): a card that would bust the player's hand is drawn again
-        // with a high Luck's chance, one that would bust the dealer with a low Luck's.
-        if self.luck_tilt != 0.0 {
-            let busts = |cards: &[Card]| {
-                let mut with = cards.to_vec();
-                with.push(card);
-                total(&with).0 > 21
-            };
-            let (busted, good_for_player) = match seat {
-                Seat::Hand(h) => (busts(&self.hands[h].cards), false),
-                Seat::Dealer => (busts(&self.dealer), true),
-            };
-            if busted && crate::casino::luck_redraws(self.luck_tilt, good_for_player, &mut self.rng) {
-                if let Some(c) = self.shoe.draw_again(&mut self.rng) {
-                    card = c;
-                }
-            }
+        if let Some(c) = self.luck_card(seat) {
+            card = c;
         }
         let index = match seat {
             Seat::Hand(h) => {
@@ -466,6 +498,26 @@ impl Table {
             }
         };
         ev.push(Event::Card { seat, index, card, up });
+    }
+
+    /// The card Luck deals to `seat` in the stead of the one just drawn, if it does
+    /// (casino-luck.md §6): from 7 the player is favored, up to 3 the dealer.
+    fn luck_card(&mut self, seat: Seat) -> Option<Card> {
+        let looks = luck_looks_at(self.luck);
+        let lucky = self.luck > crate::casino::LUCK_DEFAULT as u8;
+        let hand = match seat {
+            Seat::Hand(h) => &self.hands[h].cards,
+            Seat::Dealer => &self.dealer,
+        };
+        let before = total(hand).0;
+        if looks < 2 || lucky != matches!(seat, Seat::Hand(_)) || before < LUCK_FROM_TOTAL {
+            return None;
+        }
+        let (card, worth) = self.shoe.best_of(looks, hand, &mut self.rng)?;
+        if before < 10 && worth >= Worth::Ten {
+            self.helped.push(seat);
+        }
+        Some(card)
     }
 
     /// The choices the active hand has; `chips` the chips carried beyond those staked.
@@ -521,6 +573,8 @@ impl Table {
                 let second = self.hands[0].cards.pop().expect("two cards");
                 let bet = self.hands[0].bet;
                 self.hands[0].from_split = true;
+                // The dealer has both cards by now: only the hands start over (casino-luck.md §6).
+                self.helped.retain(|s| *s == Seat::Dealer);
                 self.hands.push(Hand { cards: vec![second], bet, from_split: true, ..Default::default() });
                 ev.push(Event::Split);
                 self.give(Seat::Hand(0), true, &mut ev);
@@ -617,7 +671,7 @@ impl Table {
                 Outcome::Push
             };
             h.paid = match outcome {
-                Outcome::Blackjack => h.bet + (h.bet as f32 * payout).floor() as u32,
+                Outcome::Blackjack => h.bet + natural_wins(h.bet, payout),
                 Outcome::Win => 2 * h.bet,
                 Outcome::Push => h.bet,
                 Outcome::Surrendered => h.bet.div_ceil(2),
@@ -631,6 +685,22 @@ impl Table {
         ev.push(Event::Settled { outcomes, dealer, net });
     }
 
+    /// What opens the round's line (casino-luck.md §6): Luck made 10, 11 or 18 to 20 of a
+    /// hand of 4 to 9 of the side it favors, and that side won [hypothesis]. Never with a
+    /// natural on either side [observed].
+    pub fn feel(&self) -> Option<Feel> {
+        if self.phase != Phase::Over || natural(&self.dealer) {
+            return None;
+        }
+        let net: i64 = self.hands.iter().map(|h| h.paid as i64 - h.bet as i64).sum();
+        let helped = |seat| self.helped.contains(&seat);
+        match self.luck {
+            7.. if net > 0 && self.hands.iter().enumerate().any(|(i, h)| h.outcome == Some(Outcome::Win) && helped(Seat::Hand(i))) => Some(Feel::Lucky),
+            0..=3 if net < 0 && helped(Seat::Dealer) => Some(Feel::Unlucky),
+            _ => None,
+        }
+    }
+
     /// Cards that come out next (the test aid; a shared table's seats).
     pub fn stack(&mut self, cards: &[Card]) {
         self.shoe.stack(cards);
@@ -642,23 +712,17 @@ impl Table {
     }
 }
 
+/// What a natural wins on top of its bet: half a chip counts as a whole one (blackjack.md §3
+/// [observed: at bets 1, 2, 3, 5 and 25; hypothesis: the same at every bet and payout]).
+fn natural_wins(bet: u32, payout: f32) -> u32 {
+    (bet as f32 * payout).round() as u32
+}
+
 /// Whether the dealer stands on these cards: over 17, or a hard 17 (a soft one too when
 /// the casino stays on soft 17).
 pub fn dealer_stands(cards: &[Card], stay_soft17: bool) -> bool {
     let (t, soft) = total(cards);
     t > 17 || (t == 17 && (!soft || stay_soft17))
-}
-
-/// The help message to show as the menu opens, the first time only (as lockpicking's).
-pub fn first_help(g: &mut Game) -> Option<(String, String)> {
-    // The player's tweak: no first-time help [design: docs/design/tweaks.md].
-    if g.player.blackjack_help_shown || g.tweaks.no_tutorials {
-        return None;
-    }
-    let m = g.data.messages.get(&HELP_MESSAGE)?;
-    let text = m.text.clone()?;
-    g.player.blackjack_help_shown = true;
-    Some((m.title.clone().unwrap_or_default(), text))
 }
 
 /// A request from ShowBlackJackMenuParams (blackjack.md §1); the engine opens the menu.
@@ -727,6 +791,33 @@ mod tests {
         // Both naturals: a push.
         let ev = dealt(&mut t, "Ah Ac Kd Qs", 10);
         assert_eq!(settled(&ev).unwrap().0, vec![(Outcome::Push, 10)]);
+    }
+
+    #[test]
+    fn a_natural_rounds_half_a_chip_up() {
+        // As counted in the original (blackjack.md §3), bet 10 by the same rule.
+        for (bet, wins) in [(1, 2), (2, 3), (3, 5), (5, 8), (10, 15), (25, 38)] {
+            let ev = dealt(&mut table(false), "Ah 9c Kd 7s", bet);
+            assert_eq!(settled(&ev).unwrap().2, wins, "bet {bet}");
+        }
+    }
+
+    #[test]
+    fn a_dealers_natural_ends_the_round_at_the_deal() {
+        // An ace up and a ten-card up; the second hand is a pair of eights, which could be split.
+        for (deal, hole) in [("10h Ac 9d Ks", "Ks"), ("8h Kc 8d As", "As")] {
+            let mut t = table(false);
+            let ev = dealt(&mut t, deal, 10);
+            assert_eq!(settled(&ev).unwrap(), (vec![(Outcome::Lose, 0)], 21, -10), "{deal}");
+            assert!(ev.contains(&Event::Reveal(Card::parse(hole).unwrap())));
+            assert_eq!((t.phase, t.hands[0].cards.len(), t.dealer.len()), (Phase::Over, 2, 2));
+            assert_eq!(t.legal(1000), Legal::default(), "nothing to choose, surrender neither");
+            assert_eq!(t.act(Action::Double, 1000), Err(Refusal::NotNow), "only the bet is lost");
+        }
+        // 21 with a ten-card up in three cards is no natural: the player has chosen by then.
+        let mut t = table(false);
+        assert!(settled(&dealt(&mut t, "10h Kc 9d 6s 5h", 10)).is_none());
+        assert_eq!(settled(&t.act(Action::Stay, 990).unwrap()).unwrap().1, 21);
     }
 
     #[test]
@@ -860,66 +951,201 @@ mod tests {
         }
     }
 
-    /// The player's net over `rounds` rounds of a bet of 1, hitting under 17 and standing
-    /// from 17, at this Luck.
-    fn net_at_luck(luck: f64, rounds: u32, seed: u64) -> i64 {
-        let mut t = Table::new(Rules { min_bet: 1, max_bet: 200, payout: 1.5, stay_soft17: false }, 4, 0.35, ChaCha8Rng::seed_from_u64(seed));
-        t.luck_tilt = crate::casino::luck_tilt_by(luck, crate::casino::TEST_STEP);
-        let mut net = 0;
-        for _ in 0..rounds {
+    /// The shares of hands won and pushed over `n` rounds at The Tops' table, doubling on
+    /// every hand (or standing on the deal), with the shares of the player's and the
+    /// dealer's naturals.
+    fn at_luck(luck: u8, double: bool, n: u32) -> [f64; 4] {
+        let mut t = Table::new(Rules { min_bet: 1, max_bet: 200, payout: 1.5, stay_soft17: true }, 4, 0.35, ChaCha8Rng::seed_from_u64(5));
+        t.luck = luck;
+        let mut c = [0.0; 4];
+        for _ in 0..n {
             let mut ev = t.deal(1, 1000).unwrap();
             while t.phase == Phase::Playing {
-                let a = if t.hands[t.active].total().0 < 17 && t.legal(1000).hit { Action::Hit } else { Action::Stay };
-                ev.extend(t.act(a, 1000).unwrap());
+                ev.extend(t.act(if double { Action::Double } else { Action::Stay }, 1000).unwrap());
             }
-            net += settled(&ev).unwrap().2;
+            let (outcomes, _, _) = settled(&ev).unwrap();
+            let got = [
+                matches!(outcomes[0].0, Outcome::Win | Outcome::Blackjack),
+                outcomes[0].0 == Outcome::Push,
+                outcomes[0].0 == Outcome::Blackjack,
+                natural(&t.dealer[..2]),
+            ];
+            for (c, g) in c.iter_mut().zip(got) {
+                *c += g as u32 as f64 / n as f64;
+            }
         }
-        net
+        c
     }
 
     #[test]
-    fn luck_tilts_the_shoe_slightly() {
-        let rounds = 60_000;
-        let (low, mid, high) = (net_at_luck(1.0, rounds, 5), net_at_luck(5.0, rounds, 5), net_at_luck(10.0, rounds, 5));
-        assert!(low < mid && mid < high, "{low} {mid} {high}");
-        // Slight: Luck 10 moves the player's return by a few chips in a hundred, not more.
-        let per = |n: i64| n as f64 / rounds as f64;
-        assert!(per(high) - per(mid) < 0.06 && per(mid) - per(low) < 0.06, "{low} {mid} {high}");
-        // Neutral Luck deals exactly as a table that never heard of it.
-        let mut a = table(false);
-        a.luck_tilt = crate::casino::luck_tilt_by(5.0, crate::casino::TEST_STEP);
-        let mut b = table(false);
-        for _ in 0..200 {
-            assert_eq!(a.deal(1, 1000).unwrap(), b.deal(1, 1000).unwrap());
-            while a.phase == Phase::Playing {
-                let act = if a.legal(1000).hit { Action::Hit } else { Action::Stay };
-                assert_eq!(a.act(act, 1000).unwrap(), b.act(act, 1000).unwrap());
+    fn luck_gives_the_originals_odds() {
+        // The shares of hands won in the original, doubling on every one and standing on the
+        // deal, all counted hands together (casino-luck.md §2).
+        let doubling = [0.146, 0.165, 0.210, 0.311, 0.325, 0.304, 0.428, 0.500, 0.569, 0.609];
+        let standing = [0.106, 0.125, 0.208, 0.391, 0.388, 0.389, 0.446, 0.464, 0.491, 0.504];
+        for (double, won) in [(true, doubling), (false, standing)] {
+            for (i, want) in won.iter().enumerate() {
+                let got = at_luck(i as u8 + 1, double, 40_000);
+                assert!((got[0] - want).abs() < 0.025, "Luck {}, doubling {double}: {got:?} against {want}", i + 1);
             }
         }
-        // A stacked card (the test aid) is never drawn again.
+        // The naturals.
+        assert!((at_luck(10, false, 40_000)[2] - 0.152).abs() < 0.01);
+        assert!((at_luck(1, false, 40_000)[3] - 0.122).abs() < 0.015);
+    }
+
+    #[test]
+    fn luck_says_so_when_it_helped_the_winning_side() {
+        // A round that is over: the player's cards, the dealer's, and the side Luck helped.
+        let over = |luck: u8, player: &str, dealer: &str, helped: Seat, outcome: Outcome| {
+            let mut t = table(false);
+            t.luck = luck;
+            let paid = if matches!(outcome, Outcome::Win | Outcome::Blackjack) { 20 } else { 0 };
+            t.hands = vec![Hand { cards: cards(player), bet: 10, paid, outcome: Some(outcome), ..Default::default() }];
+            t.dealer = cards(dealer);
+            t.helped = vec![helped];
+            t.phase = Phase::Over;
+            t.feel()
+        };
+        let hand = Seat::Hand(0);
+        assert_eq!(over(8, "10h 9c", "10d 8s", hand, Outcome::Win), Some(Feel::Lucky));
+        assert_eq!(over(8, "10h 9c", "10d 8s", Seat::Dealer, Outcome::Win), None);
+        assert_eq!(over(8, "10h 7c", "10d 8s", hand, Outcome::Lose), None);
+        assert_eq!(over(2, "10h 8c", "10d Ks", Seat::Dealer, Outcome::Lose), Some(Feel::Unlucky));
+        assert_eq!(over(2, "10h 8c", "10d Ks", hand, Outcome::Lose), None);
+        // Never with a natural.
+        assert_eq!(over(2, "10h 8c", "Ad Ks", Seat::Dealer, Outcome::Lose), None);
+        assert_eq!(over(8, "Ah Kc", "10d 8s", hand, Outcome::Blackjack), None);
+        // At Luck 5 no round says anything.
         let mut t = table(false);
-        t.luck_tilt = 1.0;
-        dealt(&mut t, "10h 5c 6d 9s Kc", 1);
-        let ev = t.act(Action::Hit, 1000).unwrap();
-        assert_eq!(t.hands[0].cards.last(), Some(&Card::parse("Kc").unwrap()));
-        assert_eq!(settled(&ev).unwrap().0[0].0, Outcome::Bust);
+        for _ in 0..500 {
+            t.deal(10, 1000).unwrap();
+            while t.phase == Phase::Playing {
+                t.act(Action::Stay, 990).unwrap();
+            }
+            assert_eq!(t.feel(), None);
+        }
     }
 
     #[test]
-    fn the_shoe_draws_again_from_the_cards_not_dealt() {
+    fn a_split_keeps_that_luck_helped_the_dealer() {
+        let split = |luck: u8, dealt_cards: &str, helped: Seat| {
+            let mut t = table(false);
+            t.luck = luck;
+            dealt(&mut t, dealt_cards, 10);
+            t.helped = vec![helped];
+            t.act(Action::Split, 990).unwrap();
+            while t.phase == Phase::Playing {
+                t.act(Action::Stay, 990).unwrap();
+            }
+            t.feel()
+        };
+        // Two eights, split and lost at 18 to the dealer's 19: its hole card was the helped one.
+        assert_eq!(split(2, "8h 9c 8d Ks 10c 10d", Seat::Dealer), Some(Feel::Unlucky));
+        // Won at 18 against 17: the help of the hand before the split says nothing.
+        assert_eq!(split(8, "8h 9c 8d 8s 10c 10d", Seat::Hand(0)), None);
+    }
+
+    #[test]
+    fn luck_from_four_to_six_deals_straight() {
+        for luck in [4, 6] {
+            let (mut a, mut b) = (table(false), table(false));
+            a.luck = luck;
+            for _ in 0..200 {
+                assert_eq!(a.deal(1, 1000).unwrap(), b.deal(1, 1000).unwrap());
+                while a.phase == Phase::Playing {
+                    let act = if a.legal(1000).hit { Action::Hit } else { Action::Stay };
+                    assert_eq!(a.act(act, 1000).unwrap(), b.act(act, 1000).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn luck_leaves_the_stacked_cards() {
+        for _ in 0..50 {
+            let mut t = table(false);
+            t.luck = 10;
+            dealt(&mut t, "10h 5c 6d 9s Kc", 1);
+            let ev = t.act(Action::Hit, 1000).unwrap();
+            assert_eq!(t.hands[0].cards.last(), Some(&Card::parse("Kc").unwrap()));
+            assert_eq!(settled(&ev).unwrap().0[0].0, Outcome::Bust);
+        }
+    }
+
+    #[test]
+    fn luck_ranks_the_cards_as_the_original_does() {
+        // Ranks from the best to the worst for a hand; those in one group are worth the same.
+        let order = |hand: &str| {
+            let hand = cards(hand);
+            let mut by: std::collections::BTreeMap<Worth, Vec<u8>> = Default::default();
+            for rank in 1..=10 {
+                by.entry(worth(&hand, Card::new(rank, 0))).or_default().push(rank);
+            }
+            by.into_values().rev().collect::<Vec<_>>()
+        };
+        assert_eq!(order("10h"), [vec![1], vec![10], vec![9], vec![8], vec![7], vec![6], vec![2, 3, 4, 5]]);
+        assert_eq!(order("4h"), [vec![7], vec![6], vec![1, 2, 3, 4, 5, 8, 9, 10]]);
+        // 17 with an ace counts, 16 with one does not.
+        assert_eq!(order("6h"), [vec![5], vec![4], vec![1], vec![10], vec![2, 3, 6, 7, 8, 9]]);
+        assert_eq!(order("5h"), [vec![6], vec![5], vec![1, 2, 3, 4, 7, 8, 9, 10]]);
+        assert_eq!(order("8h"), [vec![1], vec![10], vec![3], vec![2], vec![9], vec![8], vec![4, 5, 6, 7]]);
+        // An ace in the hand stays 11: a 4 is over 21 for a soft 18.
+        assert_eq!(order("Ah 7d"), [vec![3], vec![2], vec![1], vec![4, 5, 6, 7, 8, 9, 10]]);
+        assert_eq!(order("10h 6d"), [vec![5], vec![4], vec![3], vec![2], vec![1], vec![6, 7, 8, 9, 10]]);
+    }
+
+    #[test]
+    fn luck_takes_the_best_of_the_cards_it_looks_at() {
+        assert_eq!([1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(luck_looks_at), [4, 3, 2, 1, 1, 1, 2, 3, 4, 5]);
         let mut rng = ChaCha8Rng::seed_from_u64(8);
-        let mut s = Shoe::new(1, 1.0, &mut rng);
-        let first = s.draw(&mut rng);
-        let again = s.draw_again(&mut rng).unwrap();
-        assert_eq!(s.dealt(), 1);
+        let hand = cards("10h");
+        let (mut aces, mut better) = (0, 0);
+        for _ in 0..20_000 {
+            let mut s = Shoe::new(4, 1.0, &mut rng);
+            let drawn = s.draw(&mut rng);
+            let got = s.best_of(4, &hand, &mut rng);
+            better += got.is_some() as u32;
+            if let Some((c, w)) = got {
+                assert!(w == worth(&hand, c) && w > worth(&hand, drawn));
+            }
+            aces += (got.map_or(drawn, |g| g.0).rank() == 1) as u32;
+            assert_eq!(s.dealt(), 1);
+        }
+        // 1 - (12/13)^4, and a better one than the first of the four in about half.
+        assert!((aces as f64 / 20_000.0 - 0.274).abs() < 0.015, "{aces}");
+        assert!(better > 9_000 && better < 14_000, "{better}");
         // The shoe still holds every card once.
-        let mut all: Vec<u8> = (0..52).map(|_| s.draw(&mut rng).0).collect();
-        all.pop(); // the 53rd draw reshuffles; drop it
-        let mut seen: Vec<u8> = std::iter::once(again.0).chain(all).collect();
-        seen.sort_unstable();
-        seen.dedup();
-        assert_eq!(seen.len(), 52);
-        assert_ne!(first, again);
+        let mut s = Shoe::new(1, 1.0, &mut rng);
+        for _ in 0..52 {
+            s.draw(&mut rng);
+            s.best_of(5, &hand, &mut rng);
+        }
+        let mut all: Vec<u8> = s.cards.iter().map(|c| c.0).collect();
+        all.sort_unstable();
+        assert_eq!(all, (0..52).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn luck_says_so_as_often_as_the_original() {
+        // The shares of all hands with the line, standing on the deal (casino-luck.md §6).
+        for (luck, want) in [(1, 0.222), (2, 0.172), (3, 0.094), (4, 0.0), (6, 0.0), (7, 0.043), (8, 0.078), (9, 0.078), (10, 0.108)] {
+            let mut t = Table::new(Rules { min_bet: 1, max_bet: 200, payout: 1.5, stay_soft17: true }, 4, 0.35, ChaCha8Rng::seed_from_u64(9));
+            t.luck = luck;
+            let mut said = 0;
+            for _ in 0..40_000 {
+                t.deal(1, 1000).unwrap();
+                while t.phase == Phase::Playing {
+                    t.act(Action::Stay, 1000).unwrap();
+                }
+                if let Some(f) = t.feel() {
+                    assert_eq!(f, if luck > 5 { Feel::Lucky } else { Feel::Unlucky });
+                    said += 1;
+                }
+            }
+            let got = said as f64 / 40_000.0;
+            assert!((got - want).abs() < 0.02, "Luck {luck}: {got} against {want}");
+        }
     }
 
     #[test]

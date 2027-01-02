@@ -238,6 +238,12 @@ talk; `engine/nvf-play/src/script_hud.rs`) are drawn at the bottom centre:
   2026-10-11]; the log's `subtitle:` lines keep "Speaker: text". Acting notes in braces
   are left out ("{Sadly}Okay." shows "Okay."; dialogue-menu.md §4) [owner statement
   2026-10-11].
+- One line said by several speakers at once shows one subtitle, for as long as any of them
+  is near enough for one: the same response of the same INFO with the same words, and with
+  the same name while Subtitle Names is on [design, #10582; what the original shows was not
+  checked]. TTW's Raven Rock has eleven speakers say Colonel Autumn's announcement in one
+  frame [observed: `MQ09CrZAXEyeScript` in Fallout3.esm]. It keeps its place among other
+  lines whichever of its speakers is the near one; each speaker's voice plays as before.
 - Where: the first line's base 633 units under the top of the view, the lines 38 apart,
   centred across [observed: the same screenshot; it shows the G.O.A.T. classroom, so it
   may be Fallout 3's HUD, taken as the same layout — hypothesis]. Where a single line

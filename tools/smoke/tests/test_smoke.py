@@ -21,7 +21,7 @@ sys.path.insert(0, str(HERE))
 from smoke import choose, cli, front, runner  # noqa: E402
 from smoke.expect import Expect, ScenarioError, check_forbid, check_one, check_order  # noqa: E402
 from smoke.plan import merge, plan, shift  # noqa: E402
-from smoke.runner import FROM_SCRIPTS, MUTE, Locks, Queue, aid_free_environ, game_env, judge  # noqa: E402
+from smoke.runner import FIXED_ROLLS, FROM_SCRIPTS, MUTE, Locks, Queue, aid_free_environ, game_env, judge  # noqa: E402
 from smoke.scenarios import Timed, load, load_text  # noqa: E402
 
 LOG = [
@@ -686,7 +686,7 @@ class GameEnvTests(unittest.TestCase):
                           + game("v", env='{ NVF_PLAY_TEST_SHOTS = "3" }')
                           + game("old", args='["--play"]', env=f'{{ {FROM_SCRIPTS} = "0" }}'))
         p, v, old = plan(suite, suite.scenarios)
-        self.assertEqual(game_env(p), {"NVF_PLAY_TEST_CONSOLE": "3:tgm", FROM_SCRIPTS: "1", MUTE: "1"})
+        self.assertEqual(game_env(p), {"NVF_PLAY_TEST_CONSOLE": "3:tgm", FROM_SCRIPTS: "1", MUTE: "1", FIXED_ROLLS: "1"})
         self.assertNotIn(FROM_SCRIPTS, game_env(v))  # no --play: no scripts to wait for
         self.assertEqual(game_env(old)[FROM_SCRIPTS], "0")  # a scenario keeps the old clock
         self.assertNotIn(FROM_SCRIPTS, p.env)  # the plan itself is unchanged
@@ -1174,7 +1174,7 @@ class ServeTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "Windows process ids")
 class ChildProcessTests(unittest.TestCase):
-    """A load's new run outlives the run the runner started (engine/nvforever/src/handoff.rs):
+    """A load's new run outlives the run the runner started (engine/nvf-platform/src/handoff.rs):
     the runner waits for it, and for nothing it did not start."""
 
     @unittest.skipUnless(os.name != "nt", "POSIX process groups")

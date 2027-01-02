@@ -1,0 +1,56 @@
+{
+  "format": "fnv.script.actions/1",
+  "title": "Headless: Veronica turned down at the 188 (VDialogueVeronicaVeronicaTopic008), the talk closed while her answer is said: the way back is not learned (#10550)",
+  "actions": [
+    {
+      "op": "note",
+      "text": "As veronica-come-back.actions.json, but the talk is closed right after the choice of Topic008, while its line is said: the line is cut, its end script does not run, and its Add Topics (Topic009) are not learned, as in the original [observed: captures p213, 2026-12-30, a talk closed by CloseAllMenus, 2 of 2]. The later talk offers Goodbye alone."
+    },
+    {
+      "op": "move_player",
+      "to": "VeronicaREF"
+    },
+    {
+      "op": "talk",
+      "actor": "VeronicaREF",
+      "label": "veronica greeting"
+    },
+    {
+      "op": "choose",
+      "topic": "VDialogueVeronicaVeronicaTopic000",
+      "label": "goodsprings"
+    },
+    {
+      "op": "choose",
+      "topic": "VDialogueVeronicaVeronicaTopic004"
+    },
+    {
+      "op": "choose",
+      "topic": "VDialogueVeronicaVeronicaTopic005"
+    },
+    {
+      "op": "choose",
+      "topic": "VDialogueVeronicaVeronicaTopic008",
+      "label": "topic 008"
+    },
+    {
+      "op": "end_talk"
+    },
+    {
+      "op": "advance_seconds",
+      "seconds": 60
+    },
+    {
+      "op": "talk",
+      "actor": "VeronicaREF",
+      "label": "veronica again"
+    },
+    {
+      "op": "wait_talk",
+      "label": "what a later talk offers"
+    },
+    {
+      "op": "end_talk"
+    }
+  ]
+}

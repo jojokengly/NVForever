@@ -224,7 +224,7 @@ fn the_light_and_the_limits() {
     w.spawn((sun, GlobalTransform::IDENTITY, InheritedVisibility::VISIBLE));
     w.spawn((sun, GlobalTransform::IDENTITY, InheritedVisibility::VISIBLE, bevy::camera::visibility::RenderLayers::layer(5)));
     w.spawn((sun, GlobalTransform::IDENTITY, InheritedVisibility::VISIBLE, crate::player_body::ArmsShade));
-    w.spawn((PointLight::default(), at(7.0), InheritedVisibility::VISIBLE, nvf_play::photo_lights::PhotoLightSource(0)));
+    w.spawn((PointLight::default(), at(7.0), InheritedVisibility::VISIBLE, nvf_play_photo::photo_lights::PhotoLightSource(0)));
     // Lights a script attached: to an actor's node and to the player's go with them, to a placed
     // object of the room it stays.
     let attached = || (PointLight::default(), InheritedVisibility::VISIBLE, ShadowSource(SourceKind::Attached));

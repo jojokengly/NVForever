@@ -214,12 +214,16 @@ pub struct PlayerControl {
     pub crosshair: Option<Crosshair>,
     /// The character creator's camera, while it is open.
     pub portrait: Option<Portrait>,
-    /// A kill camera has the view (`crate::kill_cam`): it counts as a third-person view,
+    /// A kill camera has the view (`nvf_play_photo::kill_cam`): it counts as a third-person view,
     /// so the body is drawn and the first-person arms are not.
     pub cinematic: bool,
     /// A minigame's camera has the view (the slot machine's, nvforever `slots_view.rs`):
     /// counted as a third-person view, as [`Self::cinematic`] is.
     pub scene_cam: bool,
+    /// The player lies knocked down or gets up, seen from outside (nvforever
+    /// `player_knockdown.rs`): counted as a third-person view, as [`Self::cinematic`] is,
+    /// while the held controls ([`ControlLocks::ALL`]) keep [`Self::pov`] in first person.
+    pub knockdown_cam: bool,
     /// A conversation's close-up from third person (`crate::dialogue_zoom`): how far the
     /// camera has travelled from its place behind the player to the first-person eye, 0 to 1.
     /// [`Self::pov`] stays the player's own.
@@ -257,6 +261,7 @@ impl Default for PlayerControl {
             portrait: None,
             cinematic: false,
             scene_cam: false,
+            knockdown_cam: false,
             talk_camera: 0.0,
             talk_orbit: false,
         }
@@ -304,9 +309,10 @@ impl PlayerControl {
 
     /// Whether the camera shows the player from outside: the player's own view, unless a
     /// conversation's close-up has come so close that the body goes
-    /// ([`TALK_CAMERA_CLOSE`]), or a camera that does (the creator's, a kill camera).
+    /// ([`TALK_CAMERA_CLOSE`]), or a camera that does (the creator's, a kill camera, a
+    /// knockdown's).
     pub fn third_person_view(&self) -> bool {
-        self.portrait.is_some() || self.cinematic || self.scene_cam || self.talk_orbit || (self.own_third_person() && self.talk_camera < TALK_CAMERA_CLOSE)
+        self.portrait.is_some() || self.cinematic || self.scene_cam || self.knockdown_cam || self.talk_orbit || (self.own_third_person() && self.talk_camera < TALK_CAMERA_CLOSE)
     }
 
     /// The heading the view looks along for a player facing `heading`: turned by the
@@ -393,32 +399,6 @@ impl Crosshair {
     }
 }
 
-/// The control groups scripts have turned off with `DisablePlayerControls` and not yet
-/// back on with `EnablePlayerControls` (docs/spec-notes/controls.md §5): the script
-/// runtime's seven flags, copied here after each frame's scripts (`script::sync_locks`).
-/// What each stops [documented: GECK wiki DisablePlayerControls, "Flag Definitions"]:
-///
-/// - `movement`: moving (and jumping, Auto Move [hypothesis]), activating world objects,
-///   and the crosshair (`activate.rs`) and health (`combat.rs`) on the HUD.
-/// - `pipboy`: opening the Pip-Boy (`menu.rs`).
-/// - `fighting`: bringing up a weapon; a weapon that is out is put away.
-/// - `pov`: third person; a third-person view goes back to first person.
-/// - `looking`: turning the view (`player::mouse_look`).
-/// - `rollover`: the prompt on world objects (`activate.rs`).
-/// - `sneaking`: sneaking; a sneaking player stands up.
-///
-/// The keys are still read; [`enforce_locks`] strikes what is locked from the frame's
-/// requests, so test aids that press controls are held like the keys.
-#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ControlLocks {
-    pub movement: bool,
-    pub pipboy: bool,
-    pub fighting: bool,
-    pub pov: bool,
-    pub looking: bool,
-    pub rollover: bool,
-    pub sneaking: bool,
-}
 
 /// The player's weapon, view and stance as they were when an activation idle (a drink)
 /// began (#8933): unlike [`ControlLocks::apply`] for fighting, POV and sneaking, which
@@ -520,58 +500,65 @@ impl FrozenState {
 ///   them;
 /// - `frozen`: the weapon, view and stance captured when the drink began, held unchanged by
 ///   [`enforce_locks`] without holstering, switching to first person or standing up.
+/// - `by`: what holds them, the drink or the Cannibal act (#9523), for the refusals.
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IdleHold {
     pub added: Option<ControlLocks>,
     pub frozen: Option<FrozenState>,
+    pub by: HeldBy,
 }
 
-/// Whether the player's drink currently freezes weapon, view and stance (`IdleHold::frozen`).
+/// What an [`IdleHold`] is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HeldBy {
+    /// An activation idle: drinking from placeable water.
+    #[default]
+    Drink,
+    /// Cannibal's Devour (`fnv_game::activate_choices`).
+    Devour,
+}
+
+impl HeldBy {
+    pub fn holder(self) -> crate::seamless::fade::LockHolder {
+        match self {
+            HeldBy::Drink => crate::seamless::fade::LockHolder::Drink,
+            HeldBy::Devour => crate::seamless::fade::LockHolder::Devour,
+        }
+    }
+}
+
+/// Why an [`IdleHold`] turns something down, for the log.
+pub fn idle_hold_why(hold: Option<&IdleHold>) -> &'static str {
+    hold.map_or(HeldBy::Drink, |h| h.by).holder().why()
+}
+
+/// The player's own view while the Cannibal act shows them in third person (#9523,
+/// `nvforever` `idles.rs`): it comes back when the act ends, and a save made meanwhile
+/// keeps it. A load drops it: the save's view stands.
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViewBeforeAct(pub Option<Pov>);
+
+/// Whether the player's drink or Cannibal act currently freezes weapon, view and stance (`IdleHold::frozen`).
 pub fn drink_frozen(hold: Option<&IdleHold>) -> bool {
     hold.is_some_and(|h| h.frozen.is_some())
 }
 
-/// The groups' places in the functions' parameter lists (and in [`LockStats::held`]).
-pub mod group {
-    pub const MOVEMENT: usize = 0;
-    pub const PIPBOY: usize = 1;
-    pub const FIGHTING: usize = 2;
-    pub const POV: usize = 3;
-    pub const LOOKING: usize = 4;
-    pub const ROLLOVER: usize = 5;
-    pub const SNEAKING: usize = 6;
-    pub const NAMES: [&str; 7] = ["movement", "Pip-Boy", "fighting", "POV", "looking", "rollover text", "sneaking"];
-}
 
-impl ControlLocks {
-    /// Every group locked.
-    pub const ALL: ControlLocks = ControlLocks { movement: true, pipboy: true, fighting: true, pov: true, looking: true, rollover: true, sneaking: true };
 
-    /// From the runtime's flags, in the functions' parameter order: movement, Pip-Boy,
-    /// fighting, POV, looking, rollover text, sneaking.
-    pub fn from_flags(f: [bool; 7]) -> ControlLocks {
-        let [movement, pipboy, fighting, pov, looking, rollover, sneaking] = f;
-        ControlLocks { movement, pipboy, fighting, pov, looking, rollover, sneaking }
-    }
+// In `nvf-base` (#9334), under their old names here.
+pub use nvf_base::locks::{group, ControlLocks};
 
-    pub fn flags(&self) -> [bool; 7] {
-        [self.movement, self.pipboy, self.fighting, self.pov, self.looking, self.rollover, self.sneaking]
-    }
-
-    pub fn any(&self) -> bool {
-        *self != ControlLocks::default()
-    }
-
-    /// The locked groups by name, in parameter order.
-    pub fn names(&self) -> Vec<&'static str> {
-        self.flags().into_iter().zip(group::NAMES).filter(|(on, _)| *on).map(|(_, n)| n).collect()
-    }
-
+/// What the locks do to a frame's requests (the locks themselves are `nvf-base`'s).
+pub trait ApplyLocks {
     /// Strike from the frame's requests what is locked; returns the groups (by
     /// [`group`] index) that had something to strike. Nothing comes back by itself when
     /// a group is enabled again: the weapon stays away, the view in first person and the
     /// player standing [hypothesis: not captured].
-    pub fn apply(&self, intent: &mut MoveIntent, control: &mut PlayerControl) -> [bool; 7] {
+    fn apply(&self, intent: &mut MoveIntent, control: &mut PlayerControl) -> [bool; 7];
+}
+
+impl ApplyLocks for ControlLocks {
+    fn apply(&self, intent: &mut MoveIntent, control: &mut PlayerControl) -> [bool; 7] {
         let mut struck = [false; 7];
         if self.movement {
             let before = (*intent, *control);
@@ -671,7 +658,7 @@ pub fn enforce_locks(
         let drink_struck = frozen.apply(&mut i, &mut c, &locks);
         for (k, s) in drink_struck.into_iter().enumerate() {
             if s && !turned_down[k] {
-                info!("controls: {} turned down, {}", frozen_kind::NAMES[k], crate::seamless::fade::LockHolder::Drink.why());
+                info!("controls: {} turned down, {}", frozen_kind::NAMES[k], idle_hold_why(idle_hold.as_deref()));
             }
             turned_down[k] = s;
         }
@@ -685,7 +672,7 @@ pub fn enforce_locks(
 /// Tell the scripts the camera's view (IsPC1stPerson) and whether the player sneaks
 /// (IsSneaking) every frame; movement is told by detection (`nvforever` `detection.rs`).
 /// First JIP's ToggleFirstPerson and TogglePlayerSneaking take effect
-/// (`fnv_game::nvse_gaps`), and the scripted draws and holsters (`fnv_game::nvse_hud`).
+/// (`fnv_extender::nvse_gaps`), and the scripted draws and holsters (`fnv_extender::nvse_hud`).
 pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMut<crate::script::ScriptState>>, mut held_sneak: Option<ResMut<HeldSneakInput>>) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let g = &mut rt.game;
@@ -696,7 +683,7 @@ pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMu
         control.sneak = sneak;
         if let Some(held) = held_sneak.as_deref_mut() { held.record_base(sneak); }
     }
-    // SetWeaponOut and HolsterWeapon on the player (`fnv_game::nvse_hud`); an NPC's draw
+    // SetWeaponOut and HolsterWeapon on the player (`fnv_extender::nvse_hud`); an NPC's draw
     // follows the rule the engine draws by, which SetWeaponOut 1 holds.
     for (who, out) in std::mem::take(&mut g.hud.weapon_asks) {
         if who == fnv_sim::FormId::PLAYER_REF {
@@ -798,6 +785,13 @@ impl ControlSettings {
             sneak_mult: ok(sneak).filter(|v| *v > 0.0).unwrap_or(DEFAULT_SNEAK_MULT),
             shoulder: [ok(x).unwrap_or(DEFAULT_SHOULDER[0]), ok(z).unwrap_or(DEFAULT_SHOULDER[1])],
         }
+    }
+
+    /// How much faster or slower than measured the player sneaks: 1 at the masters' value.
+    /// The measured share ([`crate::player::SNEAK_SPEED_FRACTION`], 0.575) is kept there
+    /// [design: that the speed follows the setting in proportion is hypothesis].
+    pub fn sneak_share(&self) -> f32 {
+        self.sneak_mult / DEFAULT_SNEAK_MULT
     }
 }
 
@@ -924,7 +918,7 @@ pub fn ease_spot(now: [f32; 3], want: [f32; 3], dt: f32) -> [f32; 3] {
 }
 
 pub fn init_settings(mut commands: Commands, sim: Res<SimState>) {
-    let f = |n: &str| sim.forms.setting_f32(n);
+    let f = |n: &str| sim.world.setting_f32(n);
     let s = ControlSettings::from_settings(f("fMoveSneakMult"), f("fOverShoulderPosX"), f("fOverShoulderPosZ"));
     info!("player controls: the game's bindings; sneak speed × {:.2}, third-person shoulder offset {:?}", s.sneak_mult, s.shoulder);
     commands.insert_resource(s);
@@ -1041,10 +1035,7 @@ pub fn read_controls(
     campfire: Option<Res<crate::campfire::SecondAction>>,
     weapon_wheel: Option<Res<crate::weapon_wheel::WeaponWheel>>,
     vats: Option<Res<crate::vats_mode::VatsMode>>,
-    (phase3f, phase3g): (
-        Option<Res<crate::codemod_p3f::Phase3fBridge>>,
-        Option<Res<crate::codemod_p3g::Phase3gBridge>>,
-    ),
+    modals: Option<Res<crate::codemod_hooks::CodemodModalHooks>>,
     aim: AimContext<'_, '_>,
 ) {
     control.holstered_by_input = false;
@@ -1052,8 +1043,7 @@ pub fn read_controls(
         control.sneak = held.base(control.sneak);
     }
     if *state.get() != PlayState::Playing
-        || phase3f.as_deref().is_some_and(|b| b.has_modal_open())
-        || phase3g.as_deref().is_some_and(|b| b.is_devtools_open())
+        || modals.as_deref().is_some_and(|b| b.any_open())
     {
         if (cfg!(target_os = "android") || held_sneak.is_some()) && std::mem::take(&mut *native_sneak_hold) {
             control.sneak = false;
@@ -1298,6 +1288,8 @@ pub fn read_controls(
     let wheel = switches.is_none_or(|s| s.vanity_wheel);
     // The player's tweak: the wheel moves the camera only with Toggle View held [design: docs/design/tweaks.md].
     let wheel = wheel && !(tweaks.as_ref().is_some_and(|t| t.camera_wheel_needs_pov) && !input.pressed(Control::TogglePov));
+    // Nor while the player is knocked down: every control is held.
+    let wheel = wheel && !c.knockdown_cam;
     if wheel && !input.wheel_consumed(scroll.delta.y) && c.third_person_view() && scroll.delta.y != 0.0 && !input.suppressed() && !input.hold.as_deref().is_some_and(|h| h.glance) && !crate::quick_loot::holds_input() && !vats.as_deref().is_some_and(|v| v.holds_view()) {
         c.distance = zoom(c.distance, scroll.delta.y);
     }
@@ -1874,7 +1866,7 @@ pub(crate) fn add_detached_camera(app: &mut App) {
         switch(
             "detached-camera-weapon-out",
             "360 with the weapon out",
-            "Experimental. On: with your weapon out you turn to run whichever way you push too, and face the camera's way to aim or fire. Off: you face where the camera looks.",
+            "Experimental. On: weapon out, you run the way you push and face the camera's way to aim or fire. Off: you face where the camera looks.",
             |w| w.resource::<DetachedCamera>().weapon_out,
             |w, on| w.resource_mut::<DetachedCamera>().weapon_out = on,
         ),
@@ -1912,6 +1904,13 @@ pub(crate) fn add_detached_camera(app: &mut App) {
     );
 }
 
+/// How high above the feet the head counts as at least for the third-person camera while the
+/// player gets up from a knockdown, game units [design]. The camera starts from the head, and
+/// a lying head is about a dozen units up: the spot at its shoulder is then so near the ground
+/// that [`place_camera`]'s wall test takes the ground for a wall and leaves the camera at the
+/// head. High enough to clear uneven ground, low enough to keep the lying body in the picture.
+pub const KNOCKDOWN_HEAD: f32 = 55.0;
+
 /// The camera: at the eye in first person; behind the shoulder in third person (turned by
 /// the orbit while circling), in front of whatever collision lies between the pivot and
 /// that spot. The shoulder and the distance are the aiming spot's with a gun aimed, the
@@ -1932,7 +1931,7 @@ pub fn place_camera(
     mut eased: Local<(Option<[f32; 3]>, Option<CameraSpot>)>,
     switches: Option<Res<crate::script_switches::ScriptSwitches>>,
     vanity: Option<Res<crate::vanity::Vanity>>,
-    cam_layers: Option<Res<crate::codemod_p2b::CameraLayerState>>,
+    cam_layers: Option<Res<crate::codemod_hooks::CameraLayerState>>,
 ) {
     // Say which line the crosshair follows when it changes (smoke tests read it).
     let third = control.crosshair.is_some();
@@ -2247,6 +2246,7 @@ mod tests {
         assert!(!c.weapon_out && !c.aiming && !c.aim_latched, "{c:?}");
     }
     include!("control/toggle_pov_tests.rs");
+    include!("control/steep_hill_tests.rs");
     use std::f32::consts::FRAC_PI_2;
 
     #[test]
@@ -2703,6 +2703,14 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_sneak_setting_scales_the_measured_sneaking_speed() {
+        let of = |v| ControlSettings::from_settings(Some(v), None, None).sneak_share();
+        assert_eq!(of(DEFAULT_SNEAK_MULT), 1.0, "the masters' value keeps the measured speed");
+        assert!((of(DEFAULT_SNEAK_MULT / 2.0) - 0.5).abs() < 1e-6);
+        assert!((of(DEFAULT_SNEAK_MULT * 2.0) - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn settings_fall_back_to_the_masters() {
         let s = ControlSettings::from_settings(None, Some(f32::NAN), Some(-12.0));
         assert_eq!(s, ControlSettings { sneak_mult: DEFAULT_SNEAK_MULT, shoulder: [40.0, -12.0] });
@@ -2804,8 +2812,7 @@ mod tests {
     fn code_mod_modal_and_devtools_drop_aim_and_require_a_new_fire_press() {
         for devtools in [false, true] {
             let mut app = app();
-            app.init_resource::<crate::codemod_p3f::Phase3fBridge>()
-                .init_resource::<crate::codemod_p3g::Phase3gBridge>();
+            app.init_resource::<crate::codemod_hooks::CodemodModalHooks>();
             app.world_mut().resource_mut::<PlayerControl>().weapon_out = true;
             app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
             app.update();
@@ -2817,15 +2824,15 @@ mod tests {
                 c.aim_latched = true;
             }
             if devtools {
-                app.world().resource::<crate::codemod_p3g::Phase3gBridge>().set_devtools_open(true);
+                app.world().resource::<crate::codemod_hooks::CodemodModalHooks>().set_devtools_open(true);
             } else {
-                app.world().resource::<crate::codemod_p3f::Phase3fBridge>().set_modal_open(true);
+                app.world().resource::<crate::codemod_hooks::CodemodModalHooks>().set_modal_open(true);
             }
             app.update();
             let c = control(&app);
             assert!(!c.trigger && !c.aiming && !c.aim_latched, "devtools={devtools}");
-            app.world().resource::<crate::codemod_p3f::Phase3fBridge>().set_modal_open(false);
-            app.world().resource::<crate::codemod_p3g::Phase3gBridge>().set_devtools_open(false);
+            app.world().resource::<crate::codemod_hooks::CodemodModalHooks>().set_modal_open(false);
+            app.world().resource::<crate::codemod_hooks::CodemodModalHooks>().set_devtools_open(false);
             app.update();
             assert!(!control(&app).trigger, "held fire must not resume on close");
             app.world_mut().resource_mut::<ButtonInput<MouseButton>>().reset_all();
@@ -3072,6 +3079,55 @@ mod tests {
         assert_eq!(ControlLocks::ALL.apply(&mut i, &mut c), [true, false, true, true, false, false, true]);
     }
 
+    #[test]
+    fn a_knockdown_keeps_the_outside_view_while_every_control_is_held() {
+        for pov in [Pov::First, Pov::Third] {
+            let (mut i, mut c) = (MoveIntent::default(), PlayerControl { pov, knockdown_cam: true, ..Default::default() });
+            for _ in 0..2 {
+                ControlLocks::ALL.apply(&mut i, &mut c);
+                assert!(c.pov == Pov::First && c.third_person_view());
+            }
+            c.knockdown_cam = false;
+            assert!(!c.third_person_view());
+        }
+    }
+
+    /// How far north of the player the get-up camera is, the head `head` above the feet, on
+    /// ground that rises gently to the player's right (east).
+    fn get_up_camera(head: f32) -> f32 {
+        let rise = 0.13;
+        let mut heights = [0.0; 33 * 33];
+        for (i, h) in heights.iter_mut().enumerate() {
+            *h = (i % 33) as f32 * 128.0 * rise;
+        }
+        let mut phys = PhysState::default();
+        phys.world.add_terrain((0, 0), &heights);
+        phys.world.update_queries();
+        let feet = [2048.0, 2048.0, 2048.0 * rise];
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .insert_resource(phys)
+            .insert_resource(BodyView { pivot: Some([feet[0], feet[1], feet[2] + head + 5.0]) })
+            .insert_resource(PlayerControl { knockdown_cam: true, ..Default::default() })
+            .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet, body_eye: None, body_view: None, placed: None })
+            .add_systems(Update, place_camera);
+        let camera = app.world_mut().spawn((PlayerCamera, Transform::default())).id();
+        app.update();
+        space::to_game(app.world().get::<Transform>(camera).unwrap().translation)[1] - feet[1]
+    }
+
+    #[test]
+    fn the_ground_beside_a_lying_player_is_no_wall_for_the_get_up_camera() {
+        // From the lying head itself the camera stays beside it.
+        let at = get_up_camera(12.0);
+        assert!(at > -60.0, "{at}");
+        // With the least height it is behind the player, and stays there as the head rises.
+        for head in [KNOCKDOWN_HEAD, 80.0, 112.0] {
+            let at = get_up_camera(head);
+            assert!((at + DEFAULT_DISTANCE).abs() < 1.0, "head {head}: {at}");
+        }
+    }
+
     fn locked_app(locks: ControlLocks) -> App {
         let mut app = app();
         app.init_resource::<MoveIntent>()
@@ -3212,8 +3268,8 @@ mod tests {
 
         // `drink_frozen` keys on `frozen`, not `added`.
         assert!(!drink_frozen(None));
-        assert!(!drink_frozen(Some(&IdleHold { added: Some(ControlLocks::ALL), frozen: None })));
-        assert!(drink_frozen(Some(&IdleHold { added: None, frozen: Some(frozen) })));
+        assert!(!drink_frozen(Some(&IdleHold { added: Some(ControlLocks::ALL), frozen: None, ..Default::default() })));
+        assert!(drink_frozen(Some(&IdleHold { added: None, frozen: Some(frozen), ..Default::default() })));
     }
 
     /// #8933: real key input through `read_controls` + `enforce_locks` during a drink cannot
@@ -3228,7 +3284,7 @@ mod tests {
             (c.weapon_out, c.pov, c.sneak) = (true, Pov::Third, true);
         }
         let snap = FrozenState::from_control(&control(&app), None);
-        app.insert_resource(IdleHold { added: Some(drink_locks), frozen: Some(snap) });
+        app.insert_resource(IdleHold { added: Some(drink_locks), frozen: Some(snap), ..Default::default() });
         app.world_mut().resource_mut::<MoveIntent>().sneak = true;
         app.world_mut().resource_mut::<MoveIntent>().forward = 1.0;
         app.world_mut().resource_mut::<crate::furniture::PlayerSeat>().leave = true;

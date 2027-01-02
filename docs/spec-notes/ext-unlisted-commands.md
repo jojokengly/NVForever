@@ -5,7 +5,7 @@ catalogue (`schemas/script/functions.json`) had no row for them and a mod's call
 to nothing ("no entry"). The owner's two mod lists, Blue Moon (MO2 `D:\Modlists\ABM`,
 profile "1 - A Blue Moon 2.0") and High and Dry (`D:\Modlists\HighDry`, profile
 "1 - Normal"), call 33 of them. This note says what each does in the original game, in
-our words, and what NVForever does. Code: `crates/fnv-game/src/nvse_unlisted.rs`; the
+our words, and what NVForever does. Code: `crates/fnv-extender/src/nvse_unlisted.rs`; the
 catalogue rows come from `PAGELESS` in `tools/capture/script_functions.py`.
 
 ## 1. Sources and how they were found
@@ -96,6 +96,15 @@ NVForever fire without ammunition anyway (owner decision 2026-10-17,
 [observed: cmd1.kill.alt, kill.dead 1, kill.killer the player]. How it differs from
 KillActor was not seen. NVForever kills as KillActor does, without its essential-actor
 knock-out [hypothesis].
+
+With the player as the killer [observed: #11308, 2027-01-01, a test plugin of our own; the
+tables are in the issue]:
+- on a living settler it costs karma (-50) and counts as a person killed;
+- on somebody already dead nothing changes, neither karma, nor the count, nor the killer;
+- called from an `OnHit` handler, which runs before the damage, it is the player's kill at
+  once, also when the hit would have killed;
+- called from an effect that handler casts, on people a blast kills outright, it gives no
+  karma loss and no kill.
 
 ### 2.5 MoveAwayFromPlayer, RefreshAnimData
 
@@ -242,7 +251,7 @@ data). Previously, NVForever answered 0 and changed nothing [decision: until the
 plugin can be loaded in the original, see §6]; that placeholder decision is now superseded
 for the HUD bridge by live observation with the mod loaded below.
 
-NVForever implements a clean-room `CCC*` HUD bridge in `crates/fnv-game/src/nvse_jip_ccc.rs`
+NVForever implements a clean-room `CCC*` HUD bridge in `crates/fnv-extender/src/nvse_jip_ccc.rs`
 (JIP LN and JIP CC&C DLLs and C++ source were not consulted):
 
 - `CCCOnLoad`, `CCCSetFloat`, `CCCSetString`, and `CCCSetTrait` map all
@@ -271,8 +280,10 @@ NVForever implements a clean-room `CCC*` HUD bridge in `crates/fnv-game/src/nvse
   when `HUDMainMenu\JIPCCCHUDDisplay` is absent and loads `config\ccc_avatars.ini` once per
   session on the first `CCC*` bridge call, leaving unmodded vanilla sessions untouched
   [design].
+- [design] CCCSayTo uses scripted speech for the caller, listener and topic.
+  See the [speech probe and limits](ccc-companion-helpers.md).
 - `CCCSavedForm` still answers 0, and `CCCSetFollowState`, `CCCSetEquipped`, `CCCSetNCCS`,
-  `CCCSMS`, `CCCSayTo`, `CCCRunResultScripts`, and `CCCLoadNCCS` remain no-ops answering 0
+  `CCCSMS`, `CCCRunResultScripts`, and `CCCLoadNCCS` remain no-ops answering 0
   until probed with the mod loaded in the original game (see §6). For `CCCSetFollowState`,
   `w6d14_jip_ccc_dynamic` observed that calling `CCCSetFollowState 0` or `1` before
   `CCCSetTrait 0 0` leaves `AvatarBox0\_Action` unchanged at `99`, and its own state effect
@@ -280,11 +291,14 @@ NVForever implements a clean-room `CCC*` HUD bridge in `crates/fnv-game/src/nvse
 
 ## 6. Left open
 
+- Verify companion-specific line selection for CCCSayTo. CCCRunResultScripts remains
+  a stub pending a [positive probe of both result blocks](ccc-companion-helpers.md).
+
 - The remaining CCC order/persistence commands with the mod loaded (§5.5): the HUD bridge
   (`CCCOnLoad`, `CCCSetFloat`, `CCCSetString`, `CCCSetTrait`) is now `[observed]`, while
   `CCCSetFollowState` (observed not to change `AvatarBox0\_Action` via `CCCSetTrait 0 0`;
   its own state effect has not been separately probed), `CCCSetEquipped`, `CCCSetNCCS`,
-  `CCCSMS`, `CCCSayTo`, `CCCRunResultScripts`, `CCCLoadNCCS`, and `CCCSavedForm` still
+  `CCCSMS`, `CCCRunResultScripts`, `CCCLoadNCCS`, and `CCCSavedForm` still
   answer 0 and need probes on a game whose load order has the mod.
 - LockEquipment's reach beyond EquipItem, MoveAwayFromPlayer's move, KillActorAlt against
   KillActor, GetHitNode after a hit, DisableScriptedActivate, ToggleDetectionFix and
@@ -294,3 +308,7 @@ NVForever implements a clean-room `CCC*` HUD bridge in `crates/fnv-game/src/nvse
   reference or the base form; SetContainerOpenSound on a reference changes the base) but
   not built here: an outside contributor's pull request (#2300) covers them.
 - The other 208 registered commands with no row (§1) are not called by either list.
+
+## Wave 2 Top-20 Real-Mod Review Live Observation (2026-12-29)
+
+- **`GetCenterPos` unrotated bounds and axis syntax** [observed 2026-12-29, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN 57.30` + `JohnnyGuitar 528` + `ShowOffNVSE 184`, 10 official base masters, isolated staging in `GSDocMitchellHouse` (`0x00103DF9`), catalog `tools/capture/nvse/catalogs/review_grad_top20_wave2_20261229.json`; no DLL or source consulted]: rotating a placed furniture reference (`0x001055B8`) by 90 degrees around Z left `(GetCenterPos X/Y - GetPos X/Y)` unchanged (`rot0 == rot90`), confirming unrotated bounds center; `Player` and a placed static marker (`0x00000034`) also returned non-zero center offsets (so missing-bounds behavior remains open), and numeric axis `88` failed to compile (`numC=0`) (`PROBE|w2_10_getcenterpos|mk=0.0,16.0,66.5|pz=66.2|rot0=0.00,22.00|rot90=0.00,22.00|numC=0`).

@@ -43,7 +43,7 @@ use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, Ex
 use bevy::core_pipeline::prepass::ViewPrepassTextures;
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer};
 use bevy::render::render_resource::{
-    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites, FilterMode, FragmentState,
+    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d, FilterMode, FragmentState,
     Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor,
     ShaderStages, ShaderType, TextureFormat, TextureSampleType,
 };
@@ -98,7 +98,7 @@ pub struct ImageSpaceGrade {
     pub motion: Vec4,
     /// Clip space of this frame to clip space of the last one (`update_motion`).
     pub reproject: Mat4,
-    /// Photo mode's look (`nvf_play::photo_mode::PhotoLook`): warmth (-1 cool to 1 warm),
+    /// Photo mode's look (`nvf_play_photo::photo_mode::PhotoLook`): warmth (-1 cool to 1 warm),
     /// vignette (0 to 1), film grain (0 to 1), letterbox aspect (width over height, 0 none).
     pub photo: Vec4,
     /// Photo mode's lens blur (`crate::bokeh`): the aperture (0 off, to 1), the focus
@@ -174,12 +174,6 @@ impl FullscreenMaterial for ImageSpaceGrade {
     }
 }
 
-/// A camera whose grade holds only the modifiers held in a 3D scope's lens
-/// ([`ScreenModifiers::hold_lens`]), not the image space's or the screen's: its picture is
-/// drawn on the lens and graded with the rest of the screen by the main camera after.
-#[derive(Component, Clone, Copy, Default)]
-pub struct LensGrade;
-
 /// A modifier put on the screen from the command line (`--imod`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Forced {
@@ -197,9 +191,6 @@ pub struct ScreenModifiers {
     /// Modifiers the engine holds on the screen at their first keys while a state lasts:
     /// a night-vision scope's (`scope_view.rs`, docs/spec-notes/weapon-scopes.md §4).
     pub held: Vec<u32>,
-    /// Modifiers held the same way in a 3D scope's lens only ([`LensGrade`]): a
-    /// night-vision scope's while the scope is shown in the lens.
-    pub lens_held: Vec<u32>,
     /// Modifiers the engine plays once (an explosion's, `shot_fx`): the record and when it
     /// started, in `Time::elapsed_secs`.
     played: Vec<(u32, f32)>,
@@ -216,6 +207,9 @@ pub struct ScreenModifiers {
     /// What held the screen black when it was logged last ([`black_text`]); `None` while
     /// the picture is not black.
     black_shown: Option<String>,
+    /// What hides the world on the screen this frame ([`hidden_text`]), for the black the
+    /// intro leaves up until the opening hides the world itself ([`publish_hidden`]).
+    hidden: Option<String>,
     /// The HDR values on the screen now: the image space's (with the weather's adapters)
     /// and the same with the modifiers on it ([`ScreenModifiers::hdr_ratio`]).
     hdr: Option<(Hdr, Hdr)>,
@@ -238,15 +232,6 @@ impl ScreenModifiers {
         self.held.retain(|f| *f != form);
         if on {
             self.held.push(form);
-        }
-    }
-
-    /// Hold modifier `form` in a 3D scope's lens ([`LensGrade`]) at its first keys (`on`),
-    /// or take it off.
-    pub fn hold_lens(&mut self, form: u32, on: bool) {
-        self.lens_held.retain(|f| *f != form);
-        if on {
-            self.lens_held.push(form);
         }
     }
 
@@ -274,15 +259,43 @@ impl ScreenModifiers {
     fn record(&mut self, world: &WorldData, form: u32) -> Option<&ImageModifier> {
         self.records.entry(form).or_insert_with(|| image_modifier(world.lo, world.schema, form)).as_ref()
     }
+
+    fn record_for(&mut self, world: &WorldData, game: Option<&fnv_game::Game<'_>>, form: u32) -> Option<&ImageModifier> {
+        let source = match game {
+            Some(g) => g.unclone_checked(fnv_sim::FormId(form))?.0,
+            None => form,
+        };
+        self.record(world, source)
+    }
 }
 
-/// Current assigned trait values for nonanimated records (image-modifiers.md).
+/// Whether `form` has finished playing at `seconds`, honoring live `SetImageSpaceModTrait`
+/// duration (`0`) and animatable (`64`) overrides on base records and `TempCloneForm` clones
+/// [design].
+fn modifier_finished(m: &ImageModifier, form: u32, seconds: f32, game: Option<&fnv_game::Game<'_>>) -> bool {
+    let (animatable, duration) = game
+        .and_then(|g| g.image_modifier_timing(fnv_sim::FormId(form)))
+        .unwrap_or((m.animatable, f64::from(m.duration)));
+    animatable && f64::from(seconds) >= duration
+}
+
+/// Human-readable label for an active IMAD form, preferring runtime `SetEditorID` names
+/// over the base record's Editor ID [design].
+fn modifier_label(mods: &mut ScreenModifiers, world: &WorldData, game: Option<&fnv_game::Game<'_>>, form: u32) -> String {
+    if let Some(edid) = game.and_then(|g| g.other.edids.get(&fnv_sim::FormId(form))).filter(|e| !e.is_empty()) {
+        return edid.clone();
+    }
+    mods.record_for(world, game, form).map_or_else(|| format!("{form:#010x}"), |m| m.edid.clone())
+}
+
+/// Current assigned trait values for nonanimated records (image-modifiers.md), resolving
+/// `TempCloneForm` overrides on `form` ahead of parent overrides.
 /// Keep the decoded record immutable: another session/lens must not inherit edits.
-fn live_modifier_effect(m: &ImageModifier, seconds: f32, game: Option<&fnv_game::Game<'_>>) -> ScreenEffect {
+fn live_modifier_effect(m: &ImageModifier, form: u32, seconds: f32, game: Option<&fnv_game::Game<'_>>) -> ScreenEffect {
     let mut effect = m.at(seconds);
     let Some(game) = game.filter(|g| !m.animatable && !g.traits.values.is_empty()) else { return effect };
     for trait_id in 1..=63 {
-        let Some(value) = game.traits.image_modifier_override(fnv_sim::FormId(m.form_id), trait_id) else { continue };
+        let Some(value) = game.image_modifier_trait_override(fnv_sim::FormId(form), trait_id) else { continue };
         let value = value as f32;
         if !value.is_finite() { continue; }
         match trait_id {
@@ -347,6 +360,8 @@ impl Plugin for ImageSpacePlugin {
             .add_plugins(FullscreenMaterialPlugin::<ImageSpaceGrade>::default())
             // A modifier's sounds: before sfx plays them.
             .add_systems(Update, update_grade.after(crate::sky::update_sky).before(nvf_play::sfx::SfxSet))
+            .init_resource::<nvf_play::intro::WorldHidden>()
+            .add_systems(Update, publish_hidden.after(update_grade))
             .add_systems(PostUpdate, update_motion.after(bevy::transform::TransformSystems::Propagate).after(bevy::camera::CameraUpdateSystems))
             .add_systems(PostUpdate, tile_menu_blur)
             .add_systems(PostUpdate, readable_scene_depth);
@@ -379,10 +394,18 @@ fn screen_effect(mods: &mut ScreenModifiers, world: &WorldData, script: Option<&
             }
         }
     }
+    let game = script.and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     for f in mods.forced.clone() {
         let seconds = f.at.unwrap_or_else(|| {
             // Again and again, a second apart.
-            let d = mods.record(world, f.form).filter(|m| m.animatable).map_or(0.0, |m| m.duration);
+            let d = mods
+                .record_for(world, game, f.form)
+                .map(|m| {
+                    game.and_then(|g| g.image_modifier_timing(fnv_sim::FormId(f.form)))
+                        .unwrap_or((m.animatable, f64::from(m.duration)))
+                })
+                .filter(|(animatable, _)| *animatable)
+                .map_or(0.0, |(_, d)| d as f32);
             if d > 0.0 {
                 now % (d + 1.0)
             } else {
@@ -394,14 +417,20 @@ fn screen_effect(mods: &mut ScreenModifiers, world: &WorldData, script: Option<&
     playing.extend(mods.held.iter().map(|&f| (f, 0.0)));
     // Those played once: gone when they have run.
     let mut played = std::mem::take(&mut mods.played);
-    played.retain(|&(form, start)| match mods.record(world, form) {
-        Some(m) if m.animatable => !m.finished(now - start),
-        _ => {
-            if !mods.refused.contains(&form) {
-                mods.refused.push(form);
-                warn!("image space modifier 0x{form:08X} played once is not animatable (or not found): left off the screen");
+    played.retain(|&(form, start)| {
+        let timing = mods.record_for(world, game, form).map(|m| {
+            game.and_then(|g| g.image_modifier_timing(fnv_sim::FormId(form)))
+                .unwrap_or((m.animatable, f64::from(m.duration)))
+        });
+        match timing {
+            Some((true, duration)) => f64::from(now - start) < duration,
+            _ => {
+                if !mods.refused.contains(&form) {
+                    mods.refused.push(form);
+                    warn!("image space modifier 0x{form:08X} played once is not animatable (or not found): left off the screen");
+                }
+                false
             }
-            false
         }
     });
     playing.extend(played.iter().map(|&(form, start)| (form, now - start)));
@@ -409,12 +438,13 @@ fn screen_effect(mods: &mut ScreenModifiers, world: &WorldData, script: Option<&
     let mut effects = Vec::new();
     let mut forms = Vec::new();
     for (form, seconds) in playing {
-        let Some(m) = mods.record(world, form) else { continue };
-        // A looping `--imod` is off the screen in its second apart.
-        if m.finished(seconds) {
+        let Some(m) = mods.record_for(world, game, form) else { continue };
+        // A looping `--imod` is off the screen in its second apart; timed `TempCloneForm`
+        // modifiers respect live trait `0` (duration) and `64` (animatable) overrides.
+        if modifier_finished(m, form, seconds, game) {
             continue;
         }
-        effects.push(live_modifier_effect(m, seconds, script.and_then(|s| s.rt.as_ref()).map(|rt| &rt.game)));
+        effects.push(live_modifier_effect(m, form, seconds, game));
         forms.push(form);
     }
     // The strongest depth of field and motion blur are the ones shown (`combine`).
@@ -423,11 +453,11 @@ fn screen_effect(mods: &mut ScreenModifiers, world: &WorldData, script: Option<&
     for (e, &form) in effects.iter().zip(&forms) {
         if e.dof.strength > top {
             top = e.dof.strength;
-            dof_source = mods.record(world, form).map_or_else(|| format!("{form:#010x}"), |m| m.edid.clone());
+            dof_source = modifier_label(mods, world, game, form);
         }
         if e.motion_blur > top_motion {
             top_motion = e.motion_blur;
-            motion_source = mods.record(world, form).map_or_else(|| format!("{form:#010x}"), |m| m.edid.clone());
+            motion_source = modifier_label(mods, world, game, form);
         }
     }
     (combine(&effects), forms, dof_source, motion_source)
@@ -439,16 +469,16 @@ fn screen_effect(mods: &mut ScreenModifiers, world: &WorldData, script: Option<&
 /// fits, NVDLC03BattleBrewDrinkISFX starts a heartbeat and ends with
 /// NVDLC03RedMistWearOff, the stealth suit's ON and OFF modifiers have UIRadioSignalFound
 /// and UIRadioSignalLost as intro]. Logged as "image space modifier sound: …".
-fn modifier_sounds(mods: &mut ScreenModifiers, world: &WorldData, forms: &[u32], mut sounds: Option<ResMut<Messages<nvf_play::sfx::PlaySound>>>) {
+fn modifier_sounds(mods: &mut ScreenModifiers, world: &WorldData, game: Option<&fnv_game::Game<'_>>, forms: &[u32], mut sounds: Option<ResMut<Messages<nvf_play::sfx::PlaySound>>>) {
     let came: Vec<u32> = forms.iter().copied().filter(|f| !mods.sounded.contains(f)).collect();
     let went: Vec<u32> = mods.sounded.iter().copied().filter(|f| !forms.contains(f)).collect();
     if came.is_empty() && went.is_empty() {
         return;
     }
     let mut play = |mods: &mut ScreenModifiers, form: u32, intro: bool| {
-        let Some(m) = mods.record(world, form) else { return };
-        let Some(sound) = (if intro { m.intro_sound } else { m.outro_sound }) else { return };
-        info!("image space modifier sound: {} {} 0x{sound:08X}", m.edid, if intro { "intro" } else { "outro" });
+        let Some(sound) = mods.record_for(world, game, form).and_then(|m| if intro { m.intro_sound } else { m.outro_sound }) else { return };
+        let edid = modifier_label(mods, world, game, form);
+        info!("image space modifier sound: {edid} {} 0x{sound:08X}", if intro { "intro" } else { "outro" });
         if let Some(s) = sounds.as_deref_mut() {
             s.write(nvf_play::sfx::PlaySound { sound: fnv_sim::FormId(sound), at: None });
         }
@@ -487,7 +517,7 @@ struct DofSettings {
 
 impl DofSettings {
     fn read(sim: Option<&nvf_play::sim::SimState>) -> DofSettings {
-        let get = |name: &str, or: f32| sim.and_then(|s| s.forms.setting_f32(name)).unwrap_or(or);
+        let get = |name: &str, or: f32| sim.and_then(|s| s.world.setting_f32(name)).unwrap_or(or);
         DofSettings {
             vats_range: get("fVATSDOFRange", 500.0),
             vats_strength: get("fVATSDOFStrengthCap", 0.6),
@@ -509,9 +539,8 @@ fn engine_dof(s: &DofSettings, vats_grade: f32, vats_focus: Option<f32>, aim_ble
     let vats = vats_focus
         .filter(|_| vats_grade > 0.0 && s.vats_strength > 0.0)
         .map(|f| (Dof { strength: s.vats_strength * vats_grade, distance: 0.0, range: s.vats_range, use_target: true, flags: DOF_BACK }, f.max(0.0), "VATS"));
-    let sights = (aim_blend > 0.0 && s.sights_strength > 0.0).then(|| {
-        (Dof { strength: s.sights_strength * aim_blend, distance: s.sights_distance, range: s.sights_range, use_target: false, flags: 0 }, -1.0, "iron sights")
-    });
+    let sights = (aim_blend > 0.0 && s.sights_strength > 0.0)
+        .then_some((Dof { strength: s.sights_strength * aim_blend, distance: s.sights_distance, range: s.sights_range, use_target: false, flags: 0 }, -1.0, "iron sights"));
     let talk = talk.filter(|(blend, _)| *blend > 0.0).map(|(blend, f)| {
         (Dof { strength: TALK_DOF_STRENGTH * blend, distance: TALK_DOF_DISTANCE, range: TALK_DOF_RANGE, use_target: true, flags: DOF_BACK }, f.max(0.0), "dialogue")
     });
@@ -623,7 +652,7 @@ const WAIT_MENU_BLUR: f32 = 3.0;
 /// The blur behind a menu drawn from its tiles, in the same units, on and off at once as the
 /// wait menu's [design: the original's shots show the world blurred behind the tutorial and
 /// container menus (docs/spec-notes/tutorial-menu.md §5), not how strongly or how fast].
-const TILE_MENU_BLUR: f32 = 3.0;
+pub(crate) const TILE_MENU_BLUR: f32 = 3.0;
 /// The blur behind the pause menu: a third of a tile menu's [design: owner 2026-11-15, "the
 /// bluring of the box behind the whole menu is way too strong" at 3].
 const PAUSE_MENU_BLUR: f32 = 1.0;
@@ -648,6 +677,30 @@ pub(crate) fn black_over(fade: [f32; 4], f: f32) -> [f32; 4] {
     let covered = a + (1.0 - a) * f;
     let keep = if covered > 0.0 { a * (1.0 - f) / covered } else { 0.0 };
     [fade[0] * keep, fade[1] * keep, fade[2] * keep, covered]
+}
+
+/// What hides the world on the screen, in words (`nvf_play::intro::WorldHidden`): a black
+/// screen (`black`, [`black_text`]'s answer), or a fade of any colour that covers the whole
+/// picture (the opening's WhiteISFX over MQ08AllBlackedOutISFX is white); `None` while
+/// anything of the world shows through. `modifiers` names the modifiers on the screen,
+/// asked only for a fade.
+fn hidden_text(fade: [f32; 4], black: Option<&str>, modifiers: impl FnOnce() -> Vec<String>) -> Option<String> {
+    if let Some(held) = black {
+        return Some(format!("a black screen ({held})"));
+    }
+    if fade[3] < 1.0 - BLACK_WITHIN {
+        return None;
+    }
+    let names = modifiers();
+    Some(if names.is_empty() { "a fade over the whole picture".to_string() } else { format!("a fade over the whole picture ({})", names.join(", ")) })
+}
+
+/// The grade's answer to the intro's black ([`ScreenModifiers::hidden`]).
+fn publish_hidden(mods: Res<ScreenModifiers>, hidden: Option<ResMut<nvf_play::intro::WorldHidden>>) {
+    let Some(mut hidden) = hidden else { return };
+    if hidden.0 != mods.hidden {
+        hidden.0.clone_from(&mods.hidden);
+    }
 }
 
 /// How near the grade must come to black to count as a black screen in [`black_text`].
@@ -767,12 +820,12 @@ pub(crate) fn update_grade(
         Option<Res<nvf_play::weapon_wheel::WeaponWheel>>,
         Option<Res<nvf_play::dialogue_zoom::DialogueZoom>>,
         Option<Res<nvf_play::creator::CreatorMenu>>,
-        Option<Res<nvf_play::photo_mode::PhotoMode>>,
+        Option<Res<nvf_play_photo::photo_mode::PhotoMode>>,
         Option<Res<crate::tone_presets::TonePresets>>,
         Option<Res<crate::codemod_vfx::CodemodVfxState>>,
     ),
     mut mods: ResMut<ScreenModifiers>,
-    mut grades: Query<(&mut ImageSpaceGrade, Has<LensGrade>)>,
+    mut grades: Query<&mut ImageSpaceGrade>,
     sounds: Option<ResMut<Messages<nvf_play::sfx::PlaySound>>>,
 ) {
     let now = time.elapsed_secs();
@@ -793,7 +846,8 @@ pub(crate) fn update_grade(
     // A new game shows nothing of the world before its opening runs: until the scripts
     // have started the screen is white, as the opening's first modifier then holds it
     // [engineering choice: the script data loads while the room is already drawn].
-    if new_game.is_some() && script.as_deref().is_some_and(|s| s.rt.is_none() && s.off.is_none()) {
+    let own_white = new_game.is_some() && script.as_deref().is_some_and(|s| s.rt.is_none() && s.off.is_none());
+    if own_white {
         effect.fade = [1.0; 4];
     }
     // Sleeping fades the world to black under the menu (`nvf_play::wait`), and the dead
@@ -870,11 +924,12 @@ pub(crate) fn update_grade(
         preset_vals.post.imagespace_tint,
     );
     let c = graded(&grade_base, &effect);
+    let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     if let Some(w) = &world {
-        modifier_sounds(&mut mods, w, &forms, sounds);
+        modifier_sounds(&mut mods, w, game, &forms, sounds);
     }
     let r = &effect.radial;
-    // Photo mode's sliders on top of the grade (`nvf_play::photo_mode`), and no motion blur
+    // Photo mode's sliders on top of the grade (`nvf_play_photo::photo_mode`), and no motion blur
     // while its camera moves for the shot [design].
     let (photo_b, photo_s, photo_c) = photo.as_deref().and_then(|p| p.look()).unwrap_or((1.0, 1.0, 1.0));
     let motion = if photo.as_deref().is_some_and(|p| p.on) { 0.0 } else { motion };
@@ -948,7 +1003,7 @@ pub(crate) fn update_grade(
     // A black screen says what holds it (issue #7220), once as it goes black, again when
     // that changes, and once as it clears.
     let held = black_text(g.fade.to_array(), g.brightness, || match &world {
-        Some(w) => forms.iter().map(|&f| mods.record(w, f).map_or_else(|| format!("{f:#010x}"), |m| m.edid.clone())).collect(),
+        Some(w) => forms.iter().map(|&f| modifier_label(&mut mods, w, game, f)).collect(),
         None => Vec::new(),
     }, sleep_black, death_black);
     if held != mods.black_shown {
@@ -956,33 +1011,22 @@ pub(crate) fn update_grade(
             Some(t) => info!("screen black: {t}"),
             None => info!("screen black: no longer"),
         }
-        mods.black_shown = held;
+        mods.black_shown = held.clone();
     }
-    // A 3D scope's lens: a neutral grade with only the lens's modifiers on it.
-    let lens = match &world {
-        Some(w) if !mods.lens_held.is_empty() => {
-            let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
-            let effects: Vec<ScreenEffect> = mods.lens_held.clone().into_iter().filter_map(|f| mods.record(w, f).map(|m| live_modifier_effect(m, 0.0, game))).collect();
-            let e = combine(&effects);
-            let c = graded(&fnv_world::imagespace::Cinematic::default(), &e);
-            let r = &e.radial;
-            ImageSpaceGrade {
-                tint: Vec4::new(c.tint[0], c.tint[1], c.tint[2], c.tint_amount),
-                radial: Vec4::new(r.strength, r.ramp_up, r.start, r.ramp_down),
-                radial2: Vec4::new(r.down_start, r.center[0], r.center[1], e.double_vision),
-                saturation: c.saturation,
-                contrast: c.contrast,
-                contrast_avg_lum: c.contrast_avg_lum,
-                brightness: c.brightness,
-                blur: e.blur_radius,
-                time: now,
-                ..ImageSpaceGrade::default()
-            }
-        }
-        _ => ImageSpaceGrade { time: now, ..ImageSpaceGrade::default() },
+    // What hides the world, for the intro's black (`nvf_play::intro`, #8457): not the
+    // engine's own white above, which is gone the moment the scripts start, before the
+    // opening has put anything on the screen.
+    let hidden = if own_white {
+        None
+    } else {
+        hidden_text(g.fade.to_array(), held.as_deref(), || match &world {
+            Some(w) => forms.iter().map(|&f| modifier_label(&mut mods, w, game, f)).collect(),
+            None => Vec::new(),
+        })
     };
-    for (mut grade, in_lens) in &mut grades {
-        *grade = if in_lens { lens } else { g };
+    mods.hidden = hidden;
+    for mut grade in &mut grades {
+        *grade = g;
     }
 }
 
@@ -1002,13 +1046,12 @@ fn tile_menu_blur_text(now: TileMenuBlur) -> String {
 /// weapon wheel), so closing the menu leaves theirs as they were [design]. After `Update`, so
 /// the drawing's decision of this frame (`nvf_play::tiles::draw`) reaches this frame's picture
 /// whatever the order of `update_grade` and the drawing; `update_grade` writes every grade
-/// afresh each frame, so nothing stays when the menu goes. A 3D scope's lens has its own
-/// grade, which holds only the lens's modifiers, and `sharp`, what the Pip-Boy keeps sharp, is
-/// left alone. With nothing drawn from tiles no grade is touched.
+/// afresh each frame, so nothing stays when the menu goes. `sharp`, what the Pip-Boy keeps
+/// sharp, is left alone. With nothing drawn from tiles no grade is touched.
 fn tile_menu_blur(
     drawing: Option<Res<TileMenuBlur>>,
     mut last: Local<TileMenuBlur>,
-    mut grades: Query<&mut ImageSpaceGrade, Without<LensGrade>>,
+    mut grades: Query<&mut ImageSpaceGrade>,
     (paused, main_menu, mut was_paused): (Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::main_menu::MainMenu>>, Local<bool>),
 ) {
     // The pause menu over a game blurs the world behind it as a tile menu does, so its text
@@ -1189,6 +1232,19 @@ fn readable_scene_depth(mut cams: Query<&mut Camera3d, With<ImageSpaceGrade>>) {
     }
 }
 
+/// The log line of what the depth of field reads (#10228), said when it changes.
+fn dof_reads_text(picture: Extent3d, depth: Extent3d, samples: u32, render: Option<UVec2>, main: bool) -> String {
+    format!(
+        "depth of field reads: picture {}x{}, {} depth {}x{} with {samples} samples a pixel, {}",
+        picture.width,
+        picture.height,
+        if main { "main" } else { "prepass" },
+        depth.width,
+        depth.height,
+        render.map_or("not upscaled".to_string(), |r| format!("upscaled from {}x{}", r.x, r.y))
+    )
+}
+
 /// Smear the picture by its motion while a motion blur is on, draw photo mode's lens blur
 /// while its Blur is up, then blur it across and down while a modifier blurs or a depth of
 /// field is on (a view without a depth prepass is not blurred).
@@ -1202,6 +1258,7 @@ pub(crate) fn blur_pass(
     device: Res<RenderDevice>,
     mut depth_shown: Local<Option<bool>>,
     mut expansion_shown: Local<bool>,
+    mut sizes_shown: Local<String>,
     mut ctx: RenderContext,
 ) {
     let (target, index, grade, ids, prepass, main_depth, upscaled) = view.into_inner();
@@ -1242,6 +1299,14 @@ pub(crate) fn blur_pass(
         (None, _) => main_depth.map(|d| &**d),
     };
     let Some(depth) = main_depth.or_else(|| prepass.depth_only_view().map(|d| &**d)) else { return };
+    // What a report of lines in the blur needs (#10228): the sizes, the samples and which depth.
+    if grade.dof.x != 0.0 {
+        let text = dof_reads_text(target.main_texture().size(), depth.texture().size(), depth.texture().sample_count(), upscaled.map(|p| p.render_size), main_depth.is_some());
+        if text != *sizes_shown {
+            info!("{text}");
+            *sizes_shown = text;
+        }
+    }
     let wanted = [smear, bokeh, bokeh, bokeh, blur, blur];
     let mut passes = Vec::with_capacity(wanted.len());
     for (id, on) in ids.0.iter().zip(wanted) {
@@ -1276,11 +1341,22 @@ pub(crate) fn blur_pass(
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_preset_tint, black_over, black_text, bokeh_text, dof_text, effective_grade_base, engine_dof, graded, motion_blur, motion_frames, split_tone_uniforms,
-        tile_menu_blur, tile_menu_blur_text, DofSettings, Hdr, ImageSpaceGrade, LensGrade, ScreenEffect, TileMenuBlur, MOTION_EXPOSURE, PIPBOY_BLUR, TALK_DOF_DISTANCE,
+        apply_preset_tint, black_over, black_text, bokeh_text, dof_reads_text, hidden_text, dof_text, Extent3d, effective_grade_base, engine_dof, graded, motion_blur, motion_frames, split_tone_uniforms,
+        tile_menu_blur, tile_menu_blur_text, DofSettings, Hdr, ImageSpaceGrade, ScreenEffect, TileMenuBlur, MOTION_EXPOSURE, PIPBOY_BLUR, TALK_DOF_DISTANCE,
         TALK_DOF_RANGE, TALK_DOF_STRENGTH, WAIT_MENU_BLUR,
     };
     use bevy::prelude::*;
+
+    /// #10228: the log line names what a report of lines in the blur needs.
+    #[test]
+    fn the_log_names_what_the_depth_of_field_reads() {
+        let size = |width, height| Extent3d { width, height, depth_or_array_layers: 1 };
+        assert_eq!(dof_reads_text(size(1280, 800), size(1280, 800), 4, None, true), "depth of field reads: picture 1280x800, main depth 1280x800 with 4 samples a pixel, not upscaled");
+        assert_eq!(
+            dof_reads_text(size(1280, 800), size(1280, 800), 1, Some(UVec2::new(853, 533)), false),
+            "depth of field reads: picture 1280x800, prepass depth 1280x800 with 1 samples a pixel, upscaled from 853x533"
+        );
+    }
 
     /// `imagespace_blur.wesl` `depth_texel`: the texel of the bound depth at the picture's point
     /// `uv`, across the whole texture.
@@ -1327,19 +1403,18 @@ mod tests {
     #[derive(Resource, Default)]
     struct Own(f32, f32);
 
-    fn write_own(own: Res<Own>, mut grades: Query<&mut ImageSpaceGrade, Without<LensGrade>>) {
+    fn write_own(own: Res<Own>, mut grades: Query<&mut ImageSpaceGrade>) {
         for mut grade in &mut grades {
             *grade = ImageSpaceGrade { blur: own.0, sharp: own.1, ..ImageSpaceGrade::default() };
         }
     }
 
-    /// The main camera's grade and a scope lens's, as `update_grade` and the blur run in a frame.
-    fn grades_app() -> (App, Entity, Entity) {
+    /// The main camera's grade, as `update_grade` and the blur run in a frame.
+    fn grades_app() -> (App, Entity) {
         let mut app = App::new();
         app.init_resource::<Own>().init_resource::<TileMenuBlur>().add_systems(Update, write_own).add_systems(PostUpdate, tile_menu_blur);
         let main = app.world_mut().spawn(ImageSpaceGrade::default()).id();
-        let lens = app.world_mut().spawn((ImageSpaceGrade::default(), LensGrade)).id();
-        (app, main, lens)
+        (app, main)
     }
 
     fn frame(app: &mut App, entity: Entity, own: (f32, f32), tutorial: bool) -> (f32, f32) {
@@ -1360,7 +1435,7 @@ mod tests {
             ("death, at once", crate::death_cam::blur_at(0.0), 3.0),
             ("death, at its strongest", crate::death_cam::blur_at(crate::death_cam::BLUR_IN), 4.0),
         ] {
-            let (mut app, main, _) = grades_app();
+            let (mut app, main) = grades_app();
             assert_eq!(frame(&mut app, main, (own, 0.0), false).0, own, "{case}: before the menu");
             assert_eq!(frame(&mut app, main, (own, 0.0), true).0, want, "{case}: the first tiled frame");
             assert_eq!(frame(&mut app, main, (own, 0.0), true).0, want, "{case}: and again, not summed");
@@ -1595,14 +1670,12 @@ mod tests {
         );
     }
 
-    /// The Pip-Boy's near depth stays sharp under the menu's blur, and a scope's lens keeps its
-    /// own grade.
+    /// The Pip-Boy's near depth stays sharp under the menu's blur.
     #[test]
-    fn a_tile_menus_blur_keeps_the_pipboys_sharp_depth_and_leaves_a_scope_lens() {
-        let (mut app, main, lens) = grades_app();
+    fn a_tile_menus_blur_keeps_the_pipboys_sharp_depth() {
+        let (mut app, main) = grades_app();
         assert_eq!(frame(&mut app, main, (PIPBOY_BLUR, 0.25), true), (3.5, 0.25));
         assert_eq!(frame(&mut app, main, (0.0, 0.25), true), (3.0, 0.25));
-        assert_eq!(app.world().get::<ImageSpaceGrade>(lens).unwrap().blur, 0.0);
     }
 
     /// With nothing drawn from tiles, or no tile drawing at all (the resource absent), the
@@ -1724,6 +1797,18 @@ mod tests {
         // Half black over a half white fade: three quarters covered, a third of it white.
         let [r, _, _, a] = black_over([1.0, 1.0, 1.0, 0.5], 0.5);
         assert!((a - 0.75).abs() < 1e-6 && (r - 1.0 / 3.0).abs() < 1e-6, "{r} {a}");
+    }
+
+    #[test]
+    fn the_world_is_hidden_by_a_black_screen_or_a_fade_over_the_whole_picture() {
+        let opening = || vec!["WhiteISFX".to_string(), "MQ08AllBlackedOutISFX".to_string()];
+        assert_eq!(hidden_text([0.0; 4], None, Vec::new), None, "nothing on the screen: the world shows");
+        assert_eq!(hidden_text([1.0, 1.0, 1.0, 0.9], None, opening), None, "a fade the world shows through");
+        // The opening: white over a picture at no brightness, which is not a black screen.
+        assert_eq!(black_text([1.0, 1.0, 1.0, 1.0], 0.0, opening, 0.0, 0.0), None);
+        assert_eq!(hidden_text([1.0, 1.0, 1.0, 1.0], None, opening).as_deref(), Some("a fade over the whole picture (WhiteISFX, MQ08AllBlackedOutISFX)"));
+        assert_eq!(hidden_text([0.2, 0.3, 0.4, 1.0], None, Vec::new).as_deref(), Some("a fade over the whole picture"));
+        assert_eq!(hidden_text([0.0; 4], Some("held by the sleep fade (1.00)"), Vec::new).as_deref(), Some("a black screen (held by the sleep fade (1.00))"));
     }
 
     #[test]

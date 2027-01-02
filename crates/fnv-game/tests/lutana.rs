@@ -175,7 +175,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
+    fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
 }
 
 fn q(g: &mut Game, body: &str) -> XVal {
@@ -345,6 +345,48 @@ AddRecipeInputForm TestRecipe ItemC 2");
     assert_eq!(n(&mut g, "ar_Size (GetRecipeOutputForms ItemA)"), -1.0);
     assert_eq!(n(&mut g, "ar_Size (GetFormRecipes ItemC)"), 0.0);
     assert_eq!(n(&mut g, "ar_Size (GetFormRecipeOutputs ItemC)"), -1.0);
+}
+
+#[test]
+fn a_moved_recipe_is_found_where_it_is_now() {
+    let f = fixture();
+    let mut g = game(&f);
+    let listed = |g: &Game| -> Vec<u32> { fnv_game::live_reads::recipes_in_category(g, FormId(RCCT)).iter().map(|r| r.form.0).collect() };
+    assert_eq!(listed(&g), vec![RCPE]);
+    q(&mut g, "SetRecipeSubcategory TestRecipe2 TestCategory");
+    assert_eq!(n(&mut g, "GetRecipeSubcategory TestRecipe2"), f64::from(RCCT));
+    assert_eq!(n(&mut g, "GetRecipeCategory TestRecipe2"), 0.0);
+    let mut both = listed(&g);
+    both.sort();
+    assert_eq!(both, vec![RCPE, RCPE2]);
+    assert_eq!(forms(&mut g, "GetFormRecipes ItemA TestCategory"), vec![RCPE, RCPE2]);
+    // ItemA is no category: the recipe is at no station any more.
+    q(&mut g, "SetRecipeCategory TestRecipe ItemA");
+    assert_eq!(n(&mut g, "GetRecipeCategory TestRecipe"), f64::from(ITEM_A));
+    assert_eq!(listed(&g), vec![RCPE2]);
+    // A form that is no recipe has nothing to change.
+    q(&mut g, "SetRecipeCategory ItemB TestCategory");
+    assert_eq!(n(&mut g, "GetRecipeCategory ItemB"), 0.0);
+}
+
+/// A mod that changes recipes once (GetGameRestarted) keeps them at a load within one process.
+#[test]
+fn changed_recipes_are_kept_at_a_load_within_one_process() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "SetRecipeInputCount TestRecipe ItemA 7
+SetRecipeRequiredSkillLevel TestRecipe2 12
+SetRecipeSubcategory TestRecipe2 TestCategory");
+    // A recipe that names a form of the old game only goes with it.
+    g.other.lutana.recipes.insert(FormId(0xFF00_0001), fnv_game::crafting::RecipeDef { form: FormId(0xFF00_0001), ingredients: vec![(FormId(0xFF00_0002), 1)], ..Default::default() });
+    let session = g.take_session();
+    let mut fresh = game(&f);
+    assert_eq!(n(&mut fresh, "GetRecipeInputCount TestRecipe ItemA"), 2.0);
+    fresh.put_session(session);
+    assert_eq!(n(&mut fresh, "GetRecipeInputCount TestRecipe ItemA"), 7.0);
+    assert_eq!(n(&mut fresh, "GetRecipeRequiredSkillLevel TestRecipe2"), 12.0);
+    assert_eq!(n(&mut fresh, "GetRecipeSubcategory TestRecipe2"), f64::from(RCCT));
+    assert_eq!(fresh.other.lutana.recipes.len(), 2);
 }
 
 #[test]
@@ -590,7 +632,7 @@ fn set_password_note_reaches_terminal_opening_prompt_player_has_key_and_session(
     // 5a. Fresh-run restore (without Session transfer) reverts to authored TestNote (which player holds).
     let snap: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&g.checked_snapshot().unwrap()).unwrap()).unwrap();
     let fresh_world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    let mut fresh = Game::restore(&f.data, fresh_world, GameConfig::default(), &snap).unwrap();
+    let mut fresh = fnv_extender::restore(&f.data, fresh_world, GameConfig::default(), &snap).unwrap();
     fresh.tweaks.terminal_password_prompt = true;
     assert_eq!(n(&mut fresh, "GetPasswordNote TestTerminal"), f64::from(NOTE));
     assert_eq!(n(&mut fresh, "TestTerminalRef.PlayerHasKey"), 1.0);
@@ -602,7 +644,7 @@ fn set_password_note_reaches_terminal_opening_prompt_player_has_key_and_session(
     let world_session = g.world.take_session();
     let mut same_world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
     same_world.put_session(world_session);
-    let mut same_run = Game::restore(&f.data, same_world, GameConfig::default(), &snap).unwrap();
+    let mut same_run = fnv_extender::restore(&f.data, same_world, GameConfig::default(), &snap).unwrap();
     same_run.put_session(session);
     same_run.tweaks.terminal_password_prompt = true;
     assert_eq!(n(&mut same_run, "GetPasswordNote TestTerminal"), f64::from(NOTE2));
@@ -655,7 +697,7 @@ fn cell_water_height_loaded_vs_unloaded_exterior_and_interior() {
     let refs = RefTable::build(&lo, &schema);
     let data = GameData::build(&lo, &schema, table, &j, &refs);
     let world = World::new(&forms, &refs, SimConfig::default());
-    let mut g = Game::new(&data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&data, world, GameConfig { strict: true, ..GameConfig::default() });
 
     // Interior cell reads XCLW sentinel directly.
     assert_eq!(n(&mut g, "GetCellWaterHeight TestIntRoom"), f64::from(-2147483648.0_f32));

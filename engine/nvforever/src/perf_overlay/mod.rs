@@ -86,13 +86,7 @@ pub use readings::{Low, Rows};
 use readings::Frames;
 pub(crate) use readings::Readings;
 
-/// Viewport-space pixel obstacle rectangles published by visible touch controls so the
-/// overlay evaluates its full panel footprint against all HUD buttons [#7982].
-#[derive(Resource, Default, Debug, Clone, PartialEq)]
-pub(crate) struct TouchHudObstacles {
-    pub(crate) window_size: Vec2,
-    pub(crate) rects: Vec<Rect>,
-}
+use nvf_touch::seams::TouchHudObstacles;
 
 /// Whether the overlay is shown, and its rows.
 #[derive(Resource, Clone, Copy, Debug, Default)]
@@ -661,3 +655,6 @@ mod tests {
         assert_eq!(usage_text(None, Some(5.0), false), "  CPU Not available  GPU 5%");
     }
 }
+
+#[cfg(test)]
+mod touch_tests;

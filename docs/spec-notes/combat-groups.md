@@ -18,9 +18,119 @@ town's side.
 - **The original** [observed: §3.5]: in the Goodsprings gunfight an actor's combat allies
   stood a median 1,044 units from it, 4,864 at the 95th percentile and up to 9,026
   (19,752 pairs).
-- **NVForever** [design]: an actor that starts fighting or notices a hostile alarms
-  comrades within `ALARM_RADIUS`, **9,216 units** (the farthest observed pair rounded up
-  to a quarter cell; 2,048 until playtest list 5 item 31, 4,096 until #972).
+- **How far one fighter's alarm reaches, outdoors** (#8021) [observed: capture jobs
+  `p53A_alarm_reach_8021` and `p53B_alarm_pinned_8021`, 2026-12-24, save nvfairport, daylight,
+  flat open ground, the player sneaking; one Powder Ganger (0x0016BA69) begins to fight the
+  player from 450 units, one comrade of the same base stands alone, turned away, at the distance
+  given; 25 s each; in the second job the comrade moves at 5 % of its speed]:
+
+  | Distance from the fighter | Joined |
+  |---|---|
+  | 2,000 to 3,000 | all 10 trials, 1.7 to 3.3 s after the fight began |
+  | 3,200 to 3,600 | 4 of 9: at 2.5, 2.5, 8.2 and 16.3 s |
+  | 4,000 | none of 2; two more, free to walk, joined at 9.7 and 19.0 s, by then 3,284 and 3,335 units away |
+  | 5,000 to 9,000 | none of 8 (one of 5,000 watched for 60 s; two of 5,000, free to walk, were 3,280 and 3,368 units away when the 25 s ended) |
+
+  - They joined in Combat, the player their target, before they detected the player (in the
+    trials nearer than 2,000 units and one at 2,000, left out of the table, they detected the
+    player first). With no fighter there, a comrade at 2,000 and at 3,000 units stayed out for
+    26 s.
+  - The distance counts from the fighter, not from the player: one 4,000 units from the fighter
+    and 3,550 from the player stayed out, one 3,600 from the fighter and 4,050 from the player
+    joined.
+  - So a comrade within 3,000 units always joins, and from about 3,700 none was seen to. Why
+    it is not sure in between was not found; no game setting is known for it. The Goodsprings
+    allies farther apart than that can have been called by others between them [hypothesis].
+- **Indoors it reaches about half as far** (#8021) [observed: capture jobs
+  `p53C_indoors_8021_9443` and `p53D_indoor_reach_8021`, 2026-12-24, the Searchlight gold mine
+  (0x001555FE), the fighter 130 to 295 units from the sneaking player, one comrade alone, slowed
+  to 5 %, 20 to 25 s each; trials in which the fighter never found the player left out]:
+
+  | Distance from the fighter | Joined, not having detected the player |
+  |---|---|
+  | 988 | not in 20 s (one trial); in the runs of §5 both comrades at about this distance joined, at 2.4 to 7.0 s |
+  | 1,370 to 1,390 | all 3: at 1.5, 6.6 and 17.8 s |
+  | 1,640 | the one trial, at 8.0 s |
+  | 1,750 to 2,020 | none of 5 |
+  | 2,100 to 4,110 | none of 4 |
+
+  - So none was seen to join from farther than about 1,640 units, against about 3,560 outdoors.
+    Two trials at the same distance differ by 11 s: the time is as uneven as between 3,200 and
+    3,600 outdoors. That the reach is halved indoors as the detection distance is
+    (`fSneakExteriorDistanceMult`) is a [hypothesis].
+- **A bare-handed player's attacker calls its comrades all the same** (#8021) [observed: capture
+  job `p53G_unarmed_open_8021`, 2026-12-24, save nvfairport, open ground, the player sneaking, the
+  fighter at 450 units, one comrade 2,500 units from it, slowed to 5 %, 15 s each]:
+
+  | Player | Joined, not having detected the player |
+  |---|---|
+  | no weapon at all, the save's outfit and other items kept | 3 of 3, at 1.5, 1.5 and 2.8 s |
+  | the .22 pistol, otherwise the same | 3 of 3, at 2.0, 1.5 and 2.0 s |
+  | then the whole inventory emptied: bare hands / the pistol given back | 0 of 3 / 0 of 3 |
+  | then the outfit put on again, with the pistol | 0 of 2 |
+
+  - So the weapon makes no difference here: a player without one is not too weak to be worth
+    a call.
+  - Why nobody was called after `RemoveAllItems` is not known, and dressing again did not undo
+    it. An earlier run (`p53F_unarmed_alarm_8021`, comrades behind the goods wagon) emptied the
+    inventory before every trial and saw the same: none joined in 6, with the pistol, bare hands
+    or an anti-materiel rifle. The trials after the emptying were also the last of their run, so the order
+    is not ruled out; `p53A` and `p53B` had 16 and more in a row with no such change.
+  - Behind the wagon, with outfit and pistol, both joined in one trial (1.4 and 1.6 s) and
+    neither in the other (21 s): as uneven as in §5.
+- **An enemy that only notices the player calls nobody** (#8021) [observed: capture jobs
+  `p116a_notice_calls_out_8021_0` and `_1`, `p116b_notice_calls_in_8021_0` and `_1`,
+  `p116c_helios_stasis_8021`, posted on #8021 on 2026-12-27; two Powder Gangers (0x0016BA69),
+  the first facing the sneaking player from 1,900 units outdoors or 900 indoors
+  (`HooverDamIntPowerPlant01`), the helper behind it, turned away]:
+
+  | | It only notices the player, 25 s | It detects the player, the next 10 s |
+  |---|---|---|
+  | outdoors | none joined in 9 trials, the helper at 510 to 6,000 units | joined at 290 to 2,280 units (6 trials), not at 2,990 to 6,250 (6) |
+  | indoors | none joined in 12 trials, at 500 to 3,300 units | joined at 530 to 1,270 units (4 trials), not at 1,770 to 3,550 (8) |
+
+  - Noticed: a detection value from -20 to 0, `GetPCDetectionState` 1. The second column
+    shows that the same helpers do come. Its near ones may have seen or heard the player
+    themselves, and it only brackets the reach: between 2,280 and 2,990 units outdoors,
+    between 1,270 and 1,770 indoors, which fits the tables above.
+  - `IsInCombat` reads 1 for the one that only notices, with the player as its combat target,
+    so in the original it does not tell who calls. Nor is it a mere alert: the same recordings
+    show it with its weapon out and closing in on the player all the while (actor-behaviour.md
+    §2.3, #10426).
+  - HELIOS One, the player standing at (-2987, -648): 0x0009A260 noticed them in 24 of 25
+    readings and never detected them. It brought in none of the four robots at their
+    stations 490 to 1,240 units from the player.
+- **Against an NPC, too, only a comrade that detects the enemy calls** [observed: #9213, job
+  `p162j`, 2026-12-28; B set on C by script from 1,600 to 2,900 units, A's own value for C -21 to
+  -29]: with C cloaked B never detected it and A joined in 0 of 9, though B fought it each time;
+  uncloaked B detected it in 8 of 9 and A joined in the same 8, 0.1 to 1.6 s later.
+  - **NVForever** (`Game::raise_alarms`, `Game::joins_against_npc`): an actor that fights an NPC
+    it has not itself detected (it noticed it, a script set it on it, or it was hit) keeps its
+    call back and sends it once it detects it. Its comrades that are that NPC's enemies too go
+    into Combat with it at once, as they do about a player (§5); each calls on when it detects it
+    itself. One with an alarm about that enemy already (it heard a shot) is still passed over
+    [design: not measured, observer check 9213-noticed-player-and-walls]. That a hit alone does
+    not call is [hypothesis].
+  - Assistance (combat-ai.md §10.3) is as it was: whoever sees an ally fight takes a grudge
+    against its foes by its Assistance, whether or not the ally detects them [design].
+- **NVForever** (#8021): an alarm reaches **3,000 units outdoors** (also where the sender's
+  cell is not known) and **1,500 units in an interior**, from the actor that sends it
+  (`Game::alarm_reach`, `ALARM_REACH_EXTERIOR`, `ALARM_REACH_INTERIOR`) [observed: the tables
+  above; design: one sharp distance each. The original is not sure from 3,200 to 3,600 units,
+  where ours never calls, and one comrade at about 1,000 units indoors did not join in 20 s,
+  where ours does].
+  - An actor that only **notices** a hostile (Normal → Alert) calls nobody [observed: the
+    table above], nor does one made Alert by a noise or a hit [design: not tried]. Only one
+    that starts Combat calls, which here is one that detects its foe or was put in a fight.
+    Until then it called over the same distances [design].
+  - A receiver that detects the foe itself goes to Combat and sends its own alarm, so a fight
+    still spreads group by group as its members see the player.
+  - Before #8021 both reached 9,216 units (the farthest observed pair rounded up to a quarter
+    cell; 2,048 until playtest list 5 item 31, 4,096 until #972), so one enemy sent every one
+    of its kind in an area to the player. That distance stays, as `FAR_ALARM_RADIUS`, for the
+    foes a teammate takes up against (#3456), an Evil faction's area (#1538, the owner's
+    decision) and how near an actor in a fight beside the player holds the level-up menu
+    (#9444); all three are unchanged.
 - Hearers are the actors measured in that detection round (drawn, in the high process)
   **and** the other actors of the loaded cells, at the position the world keeps for them
   [design: the original's allies reached past the actors near the player; our engine
@@ -47,6 +157,24 @@ town's side.
   disabled attackers even while their combat targets are still recorded prior to
   awareness settlement. The reported NVForever reproduction is
   [issue #5181](https://github.com/LootJunkieAzza/NVForever/issues/5181).
+
+- **Scripted fights in co-op** [design, #8571]. Assistance and combat alarms leave alone a
+  fight a script started against a player whom the actor would otherwise leave alone, until
+  the actor detects that player (combat-ai.md, "A fight a script gave", #9901). A guest's
+  stand-in counts as a player here and is detected by itself: allies join against the guest
+  the actor has detected, not yet against the host's player or another guest it has not. The
+  actor's comrades get an alarm about each player when it detects that one.
+  An actor its script sends out of the fight leaves it for a guest too.
+  An order on the host's player can account for a fight against a guest's stand-in, and
+  an order can also name the stand-in directly. Grudges and Hurt alarms about the host
+  or target guest count when checking for provocation. With shared faction standing
+  enabled, the target guest's own disguise still decides its faction standing
+  (disguises.md §6). A creature fighting under either order is outside the assist-only
+  relay rule above.
+- [observed: NVForever PR #9099, two-player log summary for sr8571-desk-guest on
+  4741d58cfa] In cell 0x0010E029, reference 0x00124121 targeted the guest's stand-in
+  during the intro. The log recorded allies staying out and the reference being
+  disabled, with no assist against the stand-in or VMS29a stage 200.
 
 ## 2. Joiners fight the first of the foes to start
 
@@ -130,3 +258,88 @@ killed Gibson's dogs.
 - Not measured: how far the original's dogs hear it (the one dog that stayed out was the
   farthest, past 1,300 units, in run 2, and joined from 1,335 in run 3), and when their
   combat with the player ends.
+
+## 5. When the others join, and a first fighter killed early (#9443, #9882)
+
+- **The original** [observed: 2026-12-24, three Powder Gangers in the open, the player
+  sneaking, one run each; the full notes: docs/design/combat-ai.md §12.3 and hud.md §9 once
+  #9854 is merged]:
+  - The first one's fight begins at once (`[DANGER]` within about 0.6 s). The others join
+    1 to 2 s after that (1.1 and 1.5 s in one run), once they detect the player as well.
+  - The first shot dead before they join (after 0.4 s and 1.4 s): they do not take the fight
+    up, although they detect the player at that moment. The word is `[DETECTED]`, then
+    `[HIDDEN]` if they lose the player. They attacked about 20 s later, close up, in one
+    run, one of them after about 60 s in another, and not within 40 s in the third.
+  - Shot dead after they joined (after 1.8 s and 5.8 s): they fight on to the end of the
+    run, 40 s or more, under `[DANGER]`.
+  - A death alone starts no fight, and `[CAUTION]` never came after a kill.
+- **The original, the comrades behind a wall** [observed: capture job
+  `p53e_comrades_no_view_9443`, 2026-12-24, open ground, the first at 450 units in sight of the
+  player, the other two at 1,007 units behind a goods wagon, no line to the player, one run each;
+  times from the first one's fight beginning]:
+
+  | Run | The first one | The two behind the wall |
+  |---|---|---|
+  | player sneaking | left alive | both in combat with the player at 2.2 and 2.4 s, without detecting the player, and coming on; they detected the player only at 14.7 and 18.2 s |
+  | player sneaking | dead at 0.7 s | did not join; both went off, to 3,500 units and more; one attacked at 59 s, once it detected the player itself, the other 3 s later without detecting them |
+  | player sneaking | dead at 5.9 s | had not joined by then and did not after; the same, attacks at 62 and 64 s |
+  | player standing | dead at 1.5 s | did not join; one attacked at 39.2 s, the other 0.2 s later |
+  | player standing, all three in the open (815 units) | dead at 1.5 s | in combat in the same reading as the first (0.0 s), before they detected the player (0.4 s), and fought on |
+
+  - So a comrade without a view joins the fight itself (Combat, the player its target); it does
+    not search first. The state read *caution* only in the first 0.2 to 0.5 s of a fight, never
+    after a kill: with the first one dead it was *hidden* until one detected the player.
+  - The delay is not one number: 2.2 s in one run, more than 5.9 s in another of the same
+    set-up. What it depends on was not found.
+  - A standing player in the open gets no delay.
+- **The original, indoors** [observed: capture job `p53C_indoors_8021_9443`, 2026-12-24, the
+  Searchlight gold mine (0x001555FE), the first about 295 units from the player, the other two
+  1,122 (B) and 881 (C) units from the player; B had no line to them, C had one at the start but,
+  with the player sneaking, had not detected them; one run each]:
+
+  | Run | The first one | The other two |
+  |---|---|---|
+  | player sneaking | left alive | in combat with the player, B at 2.7 s and C at 7.0 s, without detecting the player |
+  | player sneaking | dead at 1.4 s | did not join, and did not attack in 47 s |
+  | player sneaking | dead at 6.3 s | both joined at 2.4 s, undetected, and fought on after the death |
+  | player standing | dead at 0.8 s | C had come to detect the player and fought at once (0.0 s); B, detecting the player at 0.8 s, joined at 3.1 s |
+
+  The same rule as outdoors, then: they join the fight without having detected the
+  player, B without a line to them too, after about 2 s or more, and stay out when the first is dead by then.
+- **NVForever** (`fnv_game::joining`) [design, the simplest rule that fits those runs]: a
+  hostile in Normal that is called (§1) to a comrade's fight with a player, or that
+  half-notices the player or detects it sneaking while that fight is young, waits: no
+  search, no fight. For `JOIN_DELAY`, 1.5 s, with a view of the player, and
+  `JOIN_DELAY_UNSEEN`, 2 s, without.
+  - The comrade still fights after the delay: it joins. What it detects it fights; one that
+    detects nothing goes into Combat all the same, with the player as its target where the
+    comrade has it (`Awareness::join`). §3 keeps it there while a comrade detects the player.
+    A comrade that only searches by then has it search.
+  - The comrade is dead, down or calm by then: nobody called it. It leaves the player be
+    until it has lost it, or for 20 s (`Timers::alarm`) [design: a bound].
+  - It detects the player standing, hears it fire or is hurt by it: the wait is over at once.
+  - 1.5 s lies between the latest kill that left the others out (1.4 s) and the earliest
+    that did not (1.8 s); 2 s between the 1.5 s kill and the 2.2 s join behind the wagon. No
+    game setting is known for either.
+  - Once in Combat the others keep their own target and timers: the caller's death takes
+    nothing from them. (They go Lost, `[CAUTION]`, only 15 s after none of them detects the
+    player. The word goes by detection alone, alert.md §2: it leaves `[DANGER]` in any
+    moment none of the fighters detects the player [design, #9215]; in the original's runs
+    it never did, with the player in open view.)
+- Before #9443 all that detected the player fought in the same round and the rest were
+  alarmed in it, and until #9882 those without a view searched, so an early kill left
+  `[DANGER]` or `[CAUTION]` behind.
+- **Left as they were, not tried in the original**: targets other than a player (their
+  foes' comrades are called at once and search). Indoors the rule is the same, as in
+  the original [observed: capture job `p53C_indoors_8021_9443`, 2026-12-24, #9892: called
+  without having detected the player they joined after about 2 s or more, and stayed out when
+  the first was dead by then].
+- **One that had noticed the player itself** (Alert) before the first fight began joins after the
+  same delay as one that knows nothing. Until then, and if the caller dies first, it walks at the
+  player for as long as it notices them (actor-behaviour.md §2.3, #10426). In the original two
+  of a gang went for the player in 22 of 24 cases before their comrade fought, so no call starts
+  that [observed: #10426, 2026-12-29]; that a call turns it into a fight is [design]. Until #10426 it was passed over, so it came later than one that had
+  seen nothing. One that heard a shot of the player's, was hurt or was called before is still
+  passed over [design: not measured].
+- **Not as observed yet**: one that joined and never detected the player searches after the fight as any
+  Lost fighter does, up to 5 minutes [hypothesis].

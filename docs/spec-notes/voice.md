@@ -61,6 +61,15 @@ ten masters; the other 181 are leftovers (§3.3). The parts:
 - `<voice type>`: the Editor ID of a voice type record (VTYP). All 130 voice folders
   (81 base game, 6, 14, 24 and 5 in the add-ons; 129 different names) are Editor IDs of
   VTYP records; 24 of the 153 voice types have no folder [observed].
+  A voice type a script gave the base form (`SetActorVoiceType`, `Game::script_voice`) stands
+  for the record's, in the folder and in conditions on the voice type. The files are looked for
+  in that voice alone, and without one there the line is said in silence. One given to the record
+  an actor takes its Traits from is that record's alone; one given to such an actor works as on
+  any other [observed: the original's sound recorded and compared with every voice file of the
+  line, Fallout: New Vegas 1.4 with xNVSE and JIP LN, 2026-12-31, #11119]. Not measured, so
+  [hypothesis]: `GetIsVoiceType` inside a script, lines of a conversation menu, the voice after a
+  save and load. The voice of a line's fixed speaker (ANAM), the radio's and the holotapes' are
+  still the records' [design].
 
 ### 2.2 Quest and topic
 
@@ -234,6 +243,34 @@ Check [observed]: both readers give 125,359 samples (5.223 s) for the first Kimb
   2026-10-30, generic female actors spoke with male voices while the record's own voice
   type stood in, issue #1051]. Tools that see only a base form (`fnvtool voice`,
   `VoiceIndex::voice_of`) still use the record's own voice type there.
+- Lines bound to one actor (INFO `ANAM`, or `GetIsID` on the subject) whose Traits come
+  from a template [observed: the ten masters, `voice_type_survey`, an example of
+  `crates/fnv-voice`; responses]. Of 633, 487 have the same voice either way. For the
+  others:
+
+  | Where the file is | Responses | Actors |
+  | --- | --- | --- |
+  | in the record's own voice and every voice the template can pick | 56 | 14 |
+  | in every or some voices the template can pick, not the record's own | 28 | 9 |
+  | in the record's own voice and some the template can pick | 46 | 7 |
+  | in the record's own voice only | 6 | 2 |
+  | in another voice, or in none | 10 | 2 |
+
+  Many lines were so recorded once for each voice the list can pick, which fits the rule
+  above: the picked voice speaks. The 52 responses of the third and fourth rows are silent
+  when the pick's voice is one without the file. NVForever then plays the record's own
+  (`Game::record_voice`, #10439), for such bound lines only and only while the pick is of
+  the record's sex, which holds for all 52; #1051's barks are bound to nobody and stay as
+  they are [hypothesis: the files do not show whether the original plays it or stays
+  silent; observer check 10439-gambler-greeting-voice].
+- A speaker without a voice type has no folder, so its lines are silent. 12 of the 116
+  super mutants (CREA DATA type 4) name none, every one of them a Nightkin; one of them
+  is placed, at Black Mountain (0x000E79D0), and other records spawn the rest. Quest
+  `vDialogueNightkin` lets them speak by faction, and its files are in
+  `CreatureSuperMutant`'s folder [observed]. No field of the record or its quest names
+  that voice, so NVForever says these lines silent and does not count them as missing
+  files (#10438) [hypothesis: silent in the original too; observer check
+  10438-nightkin-without-a-voice].
 - The game chooses the folder from the speaker's voice type at run time. The reader does
   the same and does not fall back to another voice's file (§3.1's 15 responses then have
   no sound) [hypothesis]. A recording is the exception: a Voice note's response missing
@@ -252,6 +289,21 @@ responses) and the lines of a conversation (docs/spec-notes/dialogue.md §5) fol
 talk` set it by default (`--no-voice-lengths` or `FNVTOOL_VOICE_LENGTHS=0` keep the
 fitted length) and `nvforever --play` sets it once the index is built
 (`NVF_PLAY_VOICE_LENGTHS=0` keeps the fitted length).
+
+**The pause between responses** (#9017): every response of a line but the last is
+followed by 0.5 s of silence before the next begins (`fnv_game::voice::RESPONSE_PAUSE_SECONDS`,
+`Game::response_pause`), in the conversation with the player and in SayTo and Say lines
+alike; a line lasts its responses and the pauses between them (`Game::line_seconds`), and
+no pause follows the last one, so the line ends (end result script, follow-ups, choices)
+when its last sound does, as before. The response just said stays the current one through
+its pause (its subtitle stays up; the next sound starts when the pause is over). A skip
+passes over the pause with the response. Silent pilot runs (`fast_silent_voice`) leave it
+out [design]. Before #9017 the next response began the instant the sound before it ended:
+a player's log showed Lt. Hayes's three-part line (INFO 0x000E528F) step from response 1 to
+2 3.199 s after it began, the length of its 3.20 s file [observed: player report
+R-A3UAR43W]. The length is [hypothesis]: the same player's estimate of the original's
+pause ("a subtle half a second (ish)") [reported, not captured]; no game setting in the
+load order is known to set it. Observer check 9017-pause-between-responses measures it.
 
 **Placeholder files** [design, #4825]: a file under 0.25 s that is also under a quarter
 of the response's fitted length (`fnv_game::voice::is_placeholder`) is a stand-in, not a
@@ -315,6 +367,17 @@ instead of 271.7 s.
 
 **Lab.** The four `L5.intro.*` scenarios pass with both lengths, with identical
 observations: their timed steps are timers, not spans of lines [observed].
+
+### 8.1 The pause between the responses of one line [observed: p88a_pause_between_responses_9017]
+
+In a conversation the original leaves a pause between two responses of one INFO: from one
+subtitle to the next takes the voice file's length and 0.34 to 0.50 s more, 0.39 s on average
+(nine steps in four lines: `0x107491`, `0x107493`/`0x107494`, `0x1055D6`, `0x104E6C`). The pause
+differs from step to step but is the same within about 0.05 s when the line is said again, so it
+belongs to the line; what sets it is not known. During it the subtitle stays, and `IsTalking`
+reads 0 only for its last 0.03 to 0.05 s. That sound and text start together is assumed. This is
+the size of the 0.3 to 0.4 s per line the timed spans above are short by [hypothesis: the same
+pause]. Lines said outside a conversation were not measured (#9017).
 
 ## 9. Playback (`nvforever --play`)
 

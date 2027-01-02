@@ -17,7 +17,7 @@
 //!   menu's own screen, keys and mouse ([`barter`]).
 //!
 //! - **Play Caravan**: the Caravan menu against the other player, both games opened at the
-//!   bet (`crate::caravan`, the stake in `crate::stake`). The slice is greyed on the wheel
+//!   bet (`crate::caravan`, the stake in `nvf_minigames::stake`). The slice is greyed on the wheel
 //!   while the player owns too few cards. This module carries the menu's messages
 //!   ([`caravan_bridge`], `crate::caravan::PvpWire`): the stake, each deck, every move,
 //!   and the end of the session (leaving, a lost link).
@@ -25,8 +25,8 @@
 //! The messages ride the players' actions ([`wire`], `crate::coop_tables`); nvforever
 //! `coop.rs` fills [`SocialMates`] with where the others are each frame. The loser's own
 //! game knocks it down and throws it (`Social::fall`); the other players see it lying
-//! through its ordinary state (`nvforever::coop`), not thrown the same: the
-//! throw's velocity is told ([`wire::Msg::Thrown`]) and logged, and nothing more.
+//! through its ordinary state (`nvforever::coop`), its body thrown there with the velocity
+//! [`wire::Msg::Thrown`] tells.
 //!
 //! An invitation is answered with Y or N (Enter and Esc too; on a controller Y and X),
 //! as the pause menu's questions are.
@@ -41,7 +41,8 @@
 //! draw lasts; `turnback` turns the back to the nearest other player over
 //! [`AID_TURNBACK_SECONDS`], only while a duel is getting into position with the two far
 //! enough apart (a duel's stance, for recorded demos: give it again and again);
-//! `pick=duel|trade|caravan` points the open wheel at a slice.
+//! `pick=duel|trade|caravan` points the open wheel at a slice; `teleport` presses the story offer's
+//! key (a host's wait on this guest), only while it is shown.
 
 pub mod barter;
 pub mod draw;
@@ -154,6 +155,14 @@ pub fn caravan_seed(nonce: u16) -> u64 {
 #[derive(Resource, Default, Debug)]
 pub struct Social {
     pub invites: Invites,
+    /// A guest the host's story talk waits for: the host's name, while it is offered a
+    /// teleport to the host (set by `nvforever::coop::scene::story_offer`, only while this
+    /// player plays and the host waits for it; an invitation goes first). It ends with the wait.
+    pub story: Option<String>,
+    /// The story offer's key was held long enough: taken by `nvforever::coop::scene::story_offer`.
+    pub story_accepted: bool,
+    /// Since when (real seconds) the story offer's key is held, while the offer shows.
+    story_hold_since: Option<f32>,
     pub wheel: Option<Wheel>,
     pub duel: Option<Duel>,
     pub trade: Option<TradeUi>,
@@ -168,6 +177,10 @@ pub struct Social {
     /// the knockdown's camera follows the body (`nvforever::player_knockdown`) and takes
     /// this.
     pub thrown: Option<[f32; 3]>,
+    /// The others' throws heard ([`wire::Msg::Thrown`]), by player: when (real seconds) and
+    /// the velocity. Each waits [`duel::OVER_SECONDS`] for that player's body to lie here,
+    /// which `nvforever::coop` takes it for; it knocks nobody down itself.
+    pub throws: std::collections::BTreeMap<u8, (f32, [f32; 3])>,
     /// Attacks begun by this player as last seen (`combat::WeaponAnim::attacks`).
     attacks: Option<u32>,
     /// Caps to give back (buys the other could not honour), and sales to carry out.
@@ -319,7 +332,7 @@ impl Plugin for CoopSocialPlugin {
             .add_systems(Update, input.in_set(PlaySet::Input).after(crate::weapon_wheel::WheelRead).after(crate::flashlight::menu_key).before(crate::control::read_controls))
             .add_systems(Update, hold.in_set(crate::player::MoveStep::SocialHold).after(crate::control::enforce_locks))
             .add_systems(Update, target.in_set(PlaySet::Activation).after(crate::activate::find_target).before(crate::activate::activate))
-            .add_systems(Update, (talk, duel_step, trade_step, caravan_bridge).chain().in_set(PlaySet::Ui))
+            .add_systems(Update, (talk, duel_step.after(crate::menu::MenuCommands), trade_step, caravan_bridge).chain().in_set(PlaySet::Ui))
             .add_systems(Update, trade_screen.in_set(PlaySet::Ui).after(crate::menu::MenuSystems).after(trade_step))
             .add_systems(Last, report);
         draw::build(app);
@@ -346,9 +359,19 @@ fn input(
 ) {
     let now = real.elapsed_secs();
     let s = &mut *social;
-    let playing = *state.get() == PlayState::Playing;
+    // While listening in on a conversation (`crate::coop_listen`) the questions wait, not
+    // drawn and not answered, until it ends.
+    let playing = *state.get() == PlayState::Playing && !crate::coop_listen::holds_input();
     let mut out: Vec<(u8, Msg)> = Vec::new();
     let keys = &input.keys;
+    // The story offer on screen (under an invitation, which goes first): holding the
+    // invitation's accept key for STORY_HOLD_SECONDS takes it, so a tap of the same button
+    // (Jump on a controller) does not; there is nothing to decline.
+    let shown = story_shown(s, playing);
+    if story_hold(s, shown, yes_held(&input), now) {
+        info!("co-op social: the story wait's teleport to the host taken");
+        s.story_accepted = true;
+    }
     // The invitation on screen.
     if playing && s.wheel.is_none() && s.invites.shown().is_some() {
         if let Some(mut yes) = answer(&input) {
@@ -426,6 +449,36 @@ fn input(
     }
 }
 
+/// How long the story offer's key must be held to take it (seconds): longer than a tap, so
+/// the same button's own use (Jump on a controller, North) does not take it [design].
+pub const STORY_HOLD_SECONDS: f32 = 1.0;
+
+/// Whether the story offer is on screen to be taken: no wheel, no invitation over it, and
+/// the player plays.
+fn story_shown(s: &Social, playing: bool) -> bool {
+    playing && s.wheel.is_none() && s.invites.shown().is_none() && s.story.is_some()
+}
+
+/// Tracks the story offer's key hold: true once it has been held, while the offer shows,
+/// for [`STORY_HOLD_SECONDS`]; a release or the offer going away starts over.
+fn story_hold(s: &mut Social, shown: bool, held: bool, now: f32) -> bool {
+    if !(shown && held) {
+        s.story_hold_since = None;
+        return false;
+    }
+    let since = *s.story_hold_since.get_or_insert(now);
+    if now - since >= STORY_HOLD_SECONDS {
+        s.story_hold_since = None;
+        return true;
+    }
+    false
+}
+
+/// The answer's yes key is held this frame: Y or Enter, on a controller Y (North) [design].
+fn yes_held(input: &ControlInput) -> bool {
+    input.keys.any_pressed([KeyCode::KeyY, KeyCode::Enter, KeyCode::NumpadEnter]) || input.pads.iter().any(|p| p.pressed(GamepadButton::North))
+}
+
 /// The answer to the question on screen this frame: Y or Enter yes, N or Esc no (as the
 /// pause menu's questions, `crate::pause`); on a controller Y yes and X no [design].
 fn answer(input: &ControlInput) -> Option<bool> {
@@ -450,6 +503,8 @@ enum AidStep {
     /// Turn the back to the other player, smoothly.
     TurnBack,
     Pick(Kind),
+    /// Press the story offer's key.
+    Teleport,
 }
 
 /// How long the test aid's `drawface` turn takes (seconds).
@@ -481,10 +536,11 @@ fn aid_steps(v: &str) -> Result<Vec<(f32, AidStep)>, String> {
                 "drawface" => AidStep::DrawFace,
                 "drawshoot" => AidStep::DrawShoot,
                 "turnback" => AidStep::TurnBack,
+                "teleport" => AidStep::Teleport,
                 "pick=duel" => AidStep::Pick(Kind::Duel),
                 "pick=trade" => AidStep::Pick(Kind::Trade),
                 "pick=caravan" => AidStep::Pick(Kind::Caravan),
-                _ => return Err(format!("{rest:?}: expected face, drawface, drawshoot, turnback or pick=duel|trade|caravan")),
+                _ => return Err(format!("{rest:?}: expected face, drawface, drawshoot, turnback, teleport or pick=duel|trade|caravan")),
             };
             Ok((t, step))
         })
@@ -570,6 +626,11 @@ fn social_aid(
                 (player.heading, player.pitch) = crate::control::Crosshair::aim_at(control.crosshair.as_ref(), player.eye(), chest);
                 info!("test aid: social face {} at ({:.0}, {:.0}, {:.0}): heading {:.1}", m.name, m.feet[0], m.feet[1], m.feet[2], player.heading.to_degrees().rem_euclid(360.0));
             }
+            AidStep::Teleport => {
+                let shown = story_shown(&social, true);
+                info!("test aid: social teleport: {}", if shown { "taken" } else { "no offer shown" });
+                social.story_accepted = shown;
+            }
             AidStep::Pick(kind) => match social.wheel.as_mut() {
                 Some(w) => {
                     w.picked = Kind::ALL.iter().position(|&k| k == kind).filter(|&i| i < w.n).unwrap_or(0);
@@ -617,10 +678,11 @@ fn caps_of(sim: &SimState) -> u32 {
 fn my_stock(sim: &SimState) -> Vec<Line> {
     let Some(inv) = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()) else { return Vec::new() };
     // One line per row of the barter menu (an item's units at one condition and mods,
-    // `menu::model::listing`), a worn group and a planted charge left out.
+    // `menu::model::listing`), a worn group, a planted charge and an entry that is no item
+    // (#9520) left out.
     let items = inv
         .groups()
-        .filter(|(f, e, _)| !e.equipped && !e.live && !sim.forms.item(*f).is_some_and(|i| i.quest_item))
+        .filter(|(f, e, _)| !e.equipped && !e.live && !sim.forms.is_not_an_item(*f) && !sim.forms.item(*f).is_some_and(|i| i.quest_item))
         .map(|(f, e, n)| (f.0, units_of(sim, f, &e), n))
         .collect::<Vec<_>>();
     let mut out = trade::tradeable(items, fnv_game::caravan::CAPS.0);
@@ -677,7 +739,7 @@ fn start(s: &mut Social, with: u8, kind: Kind, nonce: u16, inviter: bool, mates:
         }
         Kind::Trade => {
             s.stats.trades += 1;
-            let book = Trade::new(with, nonce);
+            let book = Trade::new(with, nonce).numbered_from(nvf_coop::net::new_token() as u32);
             out.push((with, book.browse()));
             let puppet = mate(mates, with).map_or(0, |m| m.reference);
             s.trade = Some(TradeUi { book, name, puppet, opened: false, event: None, closing: None, last_stock: f32::MIN });
@@ -686,7 +748,7 @@ fn start(s: &mut Social, with: u8, kind: Kind, nonce: u16, inviter: bool, mates:
 }
 
 /// The social state and combat `target` reads.
-type TargetState<'w> = (ResMut<'w, Social>, Option<Res<'w, crate::combat::Combat>>, Option<Res<'w, crate::script::ScriptState>>, Option<Res<'w, crate::extra_games::ExtraGames>>);
+type TargetState<'w> = (ResMut<'w, Social>, Option<Res<'w, crate::combat::Combat>>, Option<Res<'w, crate::script::ScriptState>>, Option<Res<'w, crate::extra_games::ExtraGames>>, Option<Res<'w, crate::coop_talk::TalkGuard>>, Option<Res<'w, crate::coop_listen::Listen>>);
 
 /// Whether `t` is the world's targeting of another player's stand-in as a person (Talk or
 /// Interact), which the social layer takes over or drops. Not the Revive a downed player's
@@ -721,7 +783,7 @@ impl MenuUp {
 
 /// The Interact prompt on another player in reach, and E on it opens the wheel.
 #[allow(clippy::too_many_arguments)]
-fn target(
+pub(crate) fn target(
     input: ControlInput,
     real: Res<Time<Real>>,
     player: Option<Res<Player>>,
@@ -729,7 +791,7 @@ fn target(
     control: Res<crate::control::PlayerControl>,
     mates: Res<SocialMates>,
     mut found: ResMut<crate::activate::Target>,
-    (mut social, combat, script, extra): TargetState,
+    (mut social, combat, script, extra, talk, listen): TargetState,
     vats: Option<Res<crate::vats_mode::VatsMode>>,
     (state, menu, weapon_wheel): MenusUp,
 ) {
@@ -753,7 +815,8 @@ fn target(
     // activation (`crate::activate`): no Talk prompt and no wheel on the other player
     // then [observed: buckallobill, in game, NVForever co-op: the host's Accept also
     // opened the wheel on the guest while the attacks played].
-    if mates.me.is_none() || social.holds_input() || vats.is_some_and(|v| v.holds_input()) {
+    // Nor while this player listens to a conversation (`crate::coop_listen`).
+    if mates.me.is_none() || social.holds_input() || vats.is_some_and(|v| v.holds_input()) || crate::coop_listen::holds_input() {
         return;
     }
     let (eye, dir) = crate::control::Crosshair::ray(control.crosshair.as_ref(), player.eye(), player.look_dir());
@@ -782,11 +845,21 @@ fn target(
     if found.0.as_ref().is_some_and(|t| t.distance + 8.0 < d && t.form_id != m.reference) {
         return;
     }
-    let t = crate::activate::Targeted { form_id: m.reference, name: m.name.clone(), action: crate::activate::outcome::Action::Player, distance: d, source: crate::activate::pick::Source::Collision, crime: false, empty: false, through: None };
+    // A player in a conversation: "Listen to Conversation" in the wheel's place (none of
+    // its games could be answered meanwhile) (`crate::coop_listen`). The wheel as before on a
+    // player whose game has no listening.
+    let talking = talk.as_deref().and_then(|t| t.talk_of(m.id)).is_some() && listen.is_some_and(|l| l.has_listening(m.id, real.elapsed_secs()));
+    let action = if talking { crate::activate::outcome::Action::Listen { player: m.id } } else { crate::activate::outcome::Action::Player };
+    let t = crate::activate::Targeted { form_id: m.reference, name: m.name.clone(), action, distance: d, source: crate::activate::pick::Source::Collision, crime: false, empty: false, through: None };
     if found.0.as_ref() != Some(&t) {
         found.0 = Some(t);
     }
     if !input.just_pressed(Control::Activate) || social.frozen() || social.wheel_had_input {
+        return;
+    }
+    if talking {
+        info!("co-op social: {} (player {}) is in a conversation: listening in instead of the wheel", m.name, m.id + 1);
+        crate::coop_listen::ask(m.id);
         return;
     }
     let now = real.elapsed_secs();
@@ -834,7 +907,7 @@ fn pistol_in_hand(combat: Option<&crate::combat::Combat>) -> bool {
 
 /// The duel's countdown holds the player still; the trade panel too (its keys are the
 /// panel's).
-fn hold(social: Res<Social>, mut intent: ResMut<MoveIntent>, mut control: ResMut<crate::control::PlayerControl>) {
+pub(crate) fn hold(social: Res<Social>, mut intent: ResMut<MoveIntent>, mut control: ResMut<crate::control::PlayerControl>) {
     if !social.frozen() && !social.trade.as_ref().is_some_and(|t| t.closing.is_none()) {
         return;
     }
@@ -852,6 +925,8 @@ fn talk(real: Res<Time<Real>>, mut tables: ResMut<Tables>, mut social: ResMut<So
     let mut out: Vec<(u8, Msg)> = Vec::new();
     let Some(me) = tables.me.filter(|_| tables.on) else {
         // Out of co-op: everything ends.
+        s.throws.clear();
+        s.thrown = None;
         if s.duel.is_some() || s.trade.is_some() || s.caravan.is_some() || s.wheel.is_some() || s.invites.out.is_some() || !s.invites.asked.is_empty() {
             info!("co-op social: the session ended: everything with the others is off");
             if s.caravan.as_ref().is_some_and(|c| !c.gone) {
@@ -899,8 +974,7 @@ fn talk(real: Res<Time<Real>>, mut tables: ResMut<Tables>, mut social: ResMut<So
                 s.invites.withdrawn(from, nonce);
             }
             Msg::Thrown { velocity, .. } => {
-                let velocity = velocity.map(|v| v as f32);
-                info!("co-op social: player {} was thrown at ({:.0}, {:.0}, {:.0}) units/s in its own game", from + 1, velocity[0], velocity[1], velocity[2]);
+                s.throws.insert(from, (now, velocity.map(|v| v as f32)));
             }
             m @ (Msg::Quit { .. } | Msg::DuelReady { .. } | Msg::DuelFreeze { .. } | Msg::DuelHit { .. } | Msg::DuelOver { .. }) if s.duel.as_ref().is_some_and(|d| d.nonce == nonce && d.with == from) => {
                 let d = s.duel.as_mut().unwrap();
@@ -936,6 +1010,8 @@ fn talk(real: Res<Time<Real>>, mut tables: ResMut<Tables>, mut social: ResMut<So
     }
     // A player gone (left, lost): its sessions end.
     let gone = |id: u8| mate(&mates, id).is_none_or(|m| m.lost);
+    // A throw whose fall was never seen is not a later fall's.
+    s.throws.retain(|&id, (at, _)| !gone(id) && now - *at < duel::OVER_SECONDS);
     // A duel ends when either player goes. A link lost looks the same from both ends, so
     // the session decides: the host stays, and a guest that has lost the host for
     // DROPPED_SECONDS (or has no session left) is the one who disconnected.
@@ -1138,7 +1214,7 @@ fn duel_step(
             if down {
                 let nonce = s.duel.as_ref().map_or(0, |d| d.nonce);
                 for m in mates.mates.iter().filter(|m| Some(m.id) != mates.me) {
-                    out.push((m.id, Msg::Thrown { nonce, velocity: shove.map(|v| v.round() as i32) }));
+                    out.push((m.id, Msg::Thrown { nonce, velocity: shove.map(|v| v as i32) }));
                 }
             }
         }
@@ -1164,7 +1240,7 @@ fn trade_heard(s: &mut Social, m: Msg, sim: &SimState, now: f32, out: &mut Vec<(
         }
         Msg::TradeStock { page, pages, items, .. } => t.book.stock_heard(page, pages, items),
         Msg::TradeRequest { item, units, count, .. } => {
-            let value = sim.forms.item(FormId(item)).and_then(|i| i.value).unwrap_or(1).max(1) as u32;
+            let value = sim.world.effective_worth(FormId(item)).unwrap_or(1).max(1) as u32;
             t.book.request_heard(item, units, count, have(item, units), value);
             say = Some(if count == 0 {
                 trf("{name} no longer asks for {item}", &[("name", &t.name), ("item", &item_name(sim, item))])
@@ -1431,6 +1507,25 @@ mod tests {
     const GUN: u32 = 0x0001_4EA9;
     const GUN_MOD: u32 = 0x0001_4EAA;
 
+    /// A guest's load starts its invitations' count again while the host still knows the
+    /// deals of before: two trades under one nonce do not number their buys alike.
+    #[test]
+    fn a_trade_after_a_load_does_not_reuse_the_deals_of_the_one_before() {
+        let first_deal = || {
+            let mut s = Social::default();
+            start(&mut s, 1, Kind::Trade, 1 << 12 | 1, true, &SocialMates::default(), 0.0, &mut Vec::new());
+            let mut book = s.trade.expect("the trade is open").book;
+            book.asks.push(trade::Ask { item: GUN, units: Default::default(), count: 1, state: trade::AskState::Priced(10), deal: 0, got: Vec::new() });
+            match book.buy(0, 10) {
+                Ok((_, Msg::TradeBuy { deal, .. })) => deal,
+                other => panic!("no buy: {other:?}"),
+            }
+        };
+        // Four runs: all alike by chance once in 2^96.
+        let deals = [first_deal(), first_deal(), first_deal(), first_deal()];
+        assert!(deals.iter().any(|d| *d != deals[0]), "{deals:?}");
+    }
+
     /// A world that knows one weapon, with a first mod slot, and the two players' inventories
     /// are made by the tests.
     fn gun_sim() -> SimState {
@@ -1452,6 +1547,36 @@ mod tests {
 
     fn gun_groups(sim: &SimState) -> Vec<(fnv_sim::inventory::Extra, i32)> {
         sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map_or_else(Vec::new, |i| i.groups().filter(|g| g.0 == FormId(GUN)).map(|g| (g.1, g.2)).collect())
+    }
+
+    /// #11187: the first price for an item the other asks for is the one its row shows, a
+    /// script's when one set it.
+    #[test]
+    fn a_trades_first_price_is_what_the_item_is_worth() {
+        for (set, first) in [(None, 100), (Some(250), 250), (Some(0), 1)] {
+            let mut sim = gun_sim();
+            sim.world.inventory_mut(FormId::PLAYER_REF).unwrap().add(FormId(GUN), 1);
+            sim.world.mutate_item_override(FormId(GUN), |o| o.value = set);
+            let units = my_stock(&sim).iter().find(|l| l.0 == GUN).unwrap().1;
+            let mut s = Social::default();
+            start(&mut s, 1, Kind::Trade, 7, true, &SocialMates::default(), 0.0, &mut Vec::new());
+            trade_heard(&mut s, Msg::TradeRequest { nonce: 7, item: GUN, units, count: 1 }, &sim, 0.0, &mut Vec::new());
+            let offers: Vec<_> = s.trade.unwrap().book.offers.iter().map(|o| (o.item, o.each)).collect();
+            assert_eq!(offers, [(GUN, first)]);
+        }
+    }
+
+    /// #9520: a carried entry naming a record that is no item (the player's NPC_ here) is not
+    /// offered; one the load order does not define is, as in the other menus.
+    #[test]
+    fn a_trade_offers_no_entry_that_is_no_item() {
+        let mut sim = gun_sim();
+        for id in [GUN, 7, 0xABC] {
+            sim.world.inventory_mut(FormId::PLAYER_REF).unwrap().add(FormId(id), 1);
+        }
+        let mut offered: Vec<u32> = my_stock(&sim).iter().map(|l| l.0).collect();
+        offered.sort_unstable();
+        assert_eq!(offered, [fnv_game::caravan::CAPS.0, 0xABC, GUN]);
     }
 
     /// What the host would drop is not committed by the owner: a sale of units whose owner
@@ -1598,6 +1723,33 @@ mod tests {
     }
 
     #[test]
+    fn the_story_offer_is_taken_only_while_it_shows_and_the_player_plays() {
+        let mut s = Social::default();
+        assert!(!story_shown(&s, true), "no offer");
+        s.story = Some("Host".into());
+        assert!(story_shown(&s, true));
+        assert!(!story_shown(&s, false), "in a menu");
+        let mut sink = Vec::new();
+        s.invites.heard(0, 1, Kind::Trade, 1 << 12 | 1, 0.0, false, &mut sink);
+        assert!(!story_shown(&s, true), "an invitation answers first");
+    }
+
+    #[test]
+    fn the_story_offer_takes_a_hold_not_a_tap() {
+        let mut s = Social::default();
+        // A tap (Jump on a controller shares the button) never reaches the hold time.
+        assert!(!story_hold(&mut s, true, true, 10.0));
+        assert!(!story_hold(&mut s, true, true, 10.1));
+        assert!(!story_hold(&mut s, true, false, 10.2), "released");
+        assert!(!story_hold(&mut s, true, true, 10.3), "a new press starts over");
+        assert!(!story_hold(&mut s, true, true, 10.3 + STORY_HOLD_SECONDS - 0.05));
+        assert!(story_hold(&mut s, true, true, 10.3 + STORY_HOLD_SECONDS), "held long enough");
+        assert!(!story_hold(&mut s, true, true, 20.0), "taken once; holding on starts over");
+        assert!(!story_hold(&mut s, false, true, 30.0), "no offer on screen");
+        assert!(!story_hold(&mut s, true, true, 30.0 + STORY_HOLD_SECONDS - 0.05), "the hold began when it showed");
+    }
+
+    #[test]
     fn the_footer_names_the_device_in_use() {
         use crate::bindings::{Bindings, InputDevice};
         let mut b = Bindings::default();
@@ -1635,6 +1787,7 @@ mod tests {
     fn the_social_aid_reads_its_steps() {
         assert_eq!(aid_steps("3:face, 4.5:pick=trade, 6:drawface, 7:turnback, 8:drawshoot").unwrap(), vec![(3.0, AidStep::Face), (4.5, AidStep::Pick(Kind::Trade)), (6.0, AidStep::DrawFace), (7.0, AidStep::TurnBack), (8.0, AidStep::DrawShoot)]);
         assert_eq!(aid_steps("4:pick=caravan").unwrap(), vec![(4.0, AidStep::Pick(Kind::Caravan))]);
+        assert_eq!(aid_steps("3:teleport").unwrap(), vec![(3.0, AidStep::Teleport)]);
         assert!(aid_steps("3:wave").is_err());
     }
 
@@ -1695,6 +1848,24 @@ mod caravan_link_tests {
 
     fn hear(app: &mut App, from: u8, me: u8, m: Msg) {
         app.world_mut().resource_mut::<Tables>().actions_in.push((from, u32::from(me), game::SOCIAL, m.encode()));
+    }
+
+    /// A throw told to this player is kept for the thrower's body, whichever of the host
+    /// and a guest this is; one told to another player is not, and an old one goes.
+    #[test]
+    fn a_throw_heard_waits_for_the_body_and_then_lapses() {
+        for (me, from) in [(0, 1), (1, 0)] {
+            let mut app = app(me);
+            hear(&mut app, from, me, Msg::Thrown { nonce: 7, velocity: [-226, 226, 180] });
+            hear(&mut app, from, from, Msg::Thrown { nonce: 7, velocity: [0; 3] });
+            frame(&mut app);
+            let kept = |app: &App| app.world().resource::<Social>().throws.iter().map(|(id, t)| (*id, t.1)).collect::<Vec<_>>();
+            assert_eq!(kept(&app), vec![(from, [-226.0, 226.0, 180.0])]);
+            for _ in 0..10 {
+                frame(&mut app);
+            }
+            assert!(kept(&app).is_empty());
+        }
     }
 
     #[test]

@@ -167,6 +167,7 @@ fn make(ui: &mut Ui, piece: &str, template: &str, role: &str) -> Option<TileId> 
     let tile = ui.add_code_tile_from_template(&MemSource::default(), &format!("{HUD}/{piece}"), template, None)?;
     ui.set_trait(tile, "_NVFHudTemplate", Value::Str(template.into()));
     ui.set_trait(tile, ROLE, Value::Str(role.into()));
+    fnv_game::ui_hud::give_box_brightness(ui, tile);
     Some(tile)
 }
 
@@ -403,8 +404,10 @@ pub fn texts(ui: &Ui) -> Vec<TileId> {
 /// 281 wide, under the 330 the hand-built HUD wraps at; the width of a copy holding a
 /// wrapped string was not read].
 ///
+/// With UIO a copy's zoom scales it ([`Ui::text_zoom_scale`]).
+///
 /// `last` keeps what each copy was last measured from: a copy whose string, font, wrap
-/// width and written width are all as they were is not measured again (#1062; seven or
+/// width, zoom and written width are all as they were is not measured again (#1062; seven or
 /// more text layouts a frame otherwise, with nothing changed).
 pub fn write_widths(ui: &mut Ui, last: &mut WidthsWritten, measure: &dyn Fn(f64, &str, Option<f64>) -> f64) {
     let tiles = texts(ui);
@@ -415,14 +418,16 @@ pub fn write_widths(ui: &mut Ui, last: &mut WidthsWritten, measure: &dyn Fn(f64,
         let font = t.get("font").map_or(0.0, Value::num);
         let wrap = t.get("wrapwidth").map(Value::num).filter(|w| *w > 0.0);
         let width = t.get("width").map(Value::num);
+        let scale = ui.text_zoom_scale(tile);
         if let Some(w) = last.get(&tile) {
-            if w.string == string && w.font == font && w.wrap == wrap && Some(w.width) == width {
+            if w.string == string && w.font == font && w.wrap == wrap && w.scale == scale && Some(w.width) == width {
                 continue;
             }
         }
-        let width = measure(font, &string, wrap);
+        // Made smaller first and wrapped then (menu-xml.md "Text and zoom").
+        let width = measure(font, &string, wrap.map(|w| w / scale)) * scale;
         ui.set_trait(tile, "width", Value::Num(width));
-        last.insert(tile, Written { string, font, wrap, width });
+        last.insert(tile, Written { string, font, wrap, scale, width });
     }
 }
 
@@ -432,6 +437,7 @@ pub struct Written {
     string: String,
     font: f64,
     wrap: Option<f64>,
+    scale: f64,
     width: f64,
 }
 
@@ -516,6 +522,25 @@ mod tests {
         Notices { message: Some(Message { text: text.into(), icon: "interface\\icons\\message icons\\glow_message_vaultboy_neutral.dds".into(), strength, source: None }), ..Default::default() }
     }
 
+    /// #11230: a HUD mod's text template is a box round the text, which takes the box's
+    /// `brightness`; the quest texts are as bright as with the game's own template.
+    #[test]
+    fn a_quest_text_in_a_box_is_not_black() {
+        let src = MemSource::default().with(
+            "hud.xml",
+            r#"<menu name="HUDMainMenu"><rect name="QuestReminder"/>
+              <template name="template_justify_left_text"><rect name="justify_left_text">
+                <text name="Words"><brightness><copy src="parent()" trait="brightness"/></brightness></text></rect></template></menu>"#,
+        );
+        let mut ui = Ui::new();
+        ui.load_menu(&src, "hud.xml").unwrap();
+        write(&mut ui, &discovery("Made-up Place", 1.0), &lines);
+        ui.update();
+        for n in 0..2 {
+            assert_eq!(f(&ui, &format!("QuestReminder/justify_left_text:{n}/Words/brightness")), 255.0);
+        }
+    }
+
     #[test]
     fn the_message_copies_are_made_in_the_observed_order_and_fade_with_the_queue() {
         let mut ui = hud();
@@ -549,13 +574,13 @@ mod tests {
     fn a_scripts_icon_for_the_shown_message_is_kept_until_the_next_message() {
         let mut ui = hud();
         let icon = |ui: &Ui| ui.get_string("HUDMainMenu/Messages/*:2/filename");
-        write(&mut ui, &message("Critical hit on Radroach's torso", 0.2), &lines);
+        write(&mut ui, &message("Critical hit on Mudroach's torso", 0.2), &lines);
         assert_eq!(icon(&ui).as_deref(), Some("interface\\icons\\message icons\\glow_message_vaultboy_neutral.dds"));
         let tile = ui.find_tile("HUDMainMenu/Messages/*:2").unwrap();
         ui.set_trait(tile, "filename", Value::Str("interface\\icons\\mod\\crit.dds".into()));
         // The frames after: the same message fades in and out, the script's icon drawn.
         for strength in [0.6, 1.0, 1.0, 0.4] {
-            write(&mut ui, &message("Critical hit on Radroach's torso", strength), &lines);
+            write(&mut ui, &message("Critical hit on Mudroach's torso", strength), &lines);
             assert_eq!(icon(&ui).as_deref(), Some("interface\\icons\\mod\\crit.dds"));
             assert_eq!(f(&ui, "Messages/*:2/alpha"), 255.0 * strength);
         }
@@ -682,7 +707,7 @@ mod tests {
         let added = Quest::Banner { label: "Quest added".into(), name: "Dust on the Boots".into(), strength: 1.0, discovered: false };
         write(&mut ui, &Notices { quest: Some(added.clone()), ..Default::default() }, &lines);
         assert!(copies(&ui, "Region_Location", "label").is_empty());
-        write(&mut ui, &discovery("Goodsprings", 0.5), &lines);
+        write(&mut ui, &discovery("Dustyhollow", 0.5), &lines);
         let label = copies(&ui, "Region_Location", "label")[0];
         let title = copies(&ui, "Region_Location", "title")[0];
         fn traits(ui: &Ui, t: TileId) -> [f64; 4] {
@@ -693,7 +718,7 @@ mod tests {
         assert_eq!(traits(&ui, label), [0.0, -505.0, 127.5, 0.0]);
         assert_eq!(traits(&ui, title), [-1.5, -447.0, 127.5, 0.0]);
         assert_eq!(ui.tile(label).get("string").unwrap().text(), "You have discovered");
-        assert_eq!((ui.tile(title).get("string").unwrap().text(), ui.tile(title).get("font").unwrap().num()), ("GOODSPRINGS".into(), 8.0));
+        assert_eq!((ui.tile(title).get("string").unwrap().text(), ui.tile(title).get("font").unwrap().num()), ("DUSTYHOLLOW".into(), 8.0));
         // QuestReminder's banner holds the same and is the one shown.
         let shown = copies(&ui, "QuestReminder", "label")[0];
         assert_eq!((ui.tile(shown).get("string").unwrap().text(), ui.tile(shown).get("visible").unwrap().num()), ("You have discovered".into(), 1.0));
@@ -709,7 +734,7 @@ mod tests {
         // Another notice, then none: alpha 0, the discovery held, no more copies.
         write(&mut ui, &Notices { quest: Some(added), ..Default::default() }, &lines);
         assert_eq!((traits(&ui, label)[2], traits(&ui, title)[2]), (0.0, 0.0));
-        assert_eq!(ui.tile(title).get("string").unwrap().text(), "GOODSPRINGS");
+        assert_eq!(ui.tile(title).get("string").unwrap().text(), "DUSTYHOLLOW");
         write(&mut ui, &Notices::default(), &lines);
         assert_eq!(traits(&ui, label)[2], 0.0);
         assert_eq!(ui.tile(ui.find_tile("HUDMainMenu/Region_Location").unwrap()).children.len(), 2);
@@ -754,8 +779,8 @@ mod tests {
         // name there, once however often it is written.
         let region = ui.find_tile("HUDMainMenu/Region_Location").unwrap();
         assert!(ui.tile(region).children.is_empty());
-        write(&mut ui, &discovery("Goodsprings", 1.0), &lines);
-        write(&mut ui, &discovery("Goodsprings", 1.0), &lines);
+        write(&mut ui, &discovery("Dustyhollow", 1.0), &lines);
+        write(&mut ui, &discovery("Dustyhollow", 1.0), &lines);
         assert_eq!((copies(&ui, "Region_Location", "label").len(), copies(&ui, "Region_Location", "title").len()), (1, 1));
         assert_eq!(ui.tile(region).children.len(), 2);
         // No HUD: nothing, quietly.
@@ -826,19 +851,54 @@ mod tests {
         assert_eq!(calls.get(), 5);
     }
 
+    /// Every area's text copies follow their zoom with UIO, made smaller first and wrapped
+    /// then, and are measured again when only the zoom changed; without UIO it does nothing.
+    #[test]
+    fn a_text_copys_width_follows_its_zoom_only_with_uio() {
+        for uio in [true, false] {
+            let mut ui = hud();
+            if uio {
+                ui.configure_uio(&MemSource::default().with("uio/supported.txt", ""), |_| false);
+            }
+            let list = vec![("x".repeat(69), false)];
+            write(&mut ui, &Notices { quest: Some(Quest::Objectives { list, strength: 1.0 }), subtitles: vec!["Hi.".into()], ..message("Bomb disarmed.", 1.0) }, &lines);
+            write(&mut ui, &Notices { subtitles: vec!["Hi.".into()], ..discovery("Dustyhollow", 1.0) }, &lines);
+            let measure = |_: f64, text: &str, wrap: Option<f64>| (10.0 * text.chars().count() as f64).min(wrap.unwrap_or(f64::MAX));
+            let mut last = WidthsWritten::new();
+            write_widths(&mut ui, &mut last, &measure);
+            let widths = |ui: &Ui| texts(ui).into_iter().map(|t| ui.tile(t).get("width").map(Value::num)).collect::<Vec<_>>();
+            let full = widths(&ui);
+            assert_eq!(full.iter().flatten().count(), texts(&ui).len(), "every copy holds a text");
+            for zoom in [50.0, 0.0, -1.0] {
+                for t in texts(&ui) {
+                    ui.set_trait(t, "zoom", Value::Num(zoom));
+                }
+                write_widths(&mut ui, &mut last, &measure);
+                let long = copies(&ui, "QuestReminder", "objective")[0];
+                let want: Vec<_> = texts(&ui)
+                    .into_iter()
+                    .zip(&full)
+                    // 690 long and wrapped at 570: at half size it stands in one line of 345.
+                    .map(|(t, w)| if uio && zoom > 0.0 { Some(if t == long { 345.0 } else { w.unwrap() / 2.0 }) } else { *w })
+                    .collect();
+                assert_eq!(widths(&ui), want, "uio {uio}, zoom {zoom}");
+            }
+        }
+    }
+
     #[test]
     fn the_log_names_what_each_area_shows() {
         let n = Notices {
             message: Some(Message { text: "Two\nlines".into(), icon: String::new(), strength: 1.0, source: Some("message 0000ABCD".into()) }),
-            quest: Some(Quest::Banner { label: "You have discovered".into(), name: "Goodsprings".into(), strength: 1.0, discovered: true }),
+            quest: Some(Quest::Banner { label: "You have discovered".into(), name: "Dustyhollow".into(), strength: 1.0, discovered: true }),
             subtitles: vec!["Hi.".into()],
         };
         assert_eq!(
             describe(&n),
             [
                 Some("tiles: Messages text \"Two / lines\" [message 0000ABCD]".to_string()),
-                Some("tiles: QuestReminder banner You have discovered: GOODSPRINGS".to_string()),
-                Some("tiles: Region_Location banner You have discovered: GOODSPRINGS (not drawn)".to_string()),
+                Some("tiles: QuestReminder banner You have discovered: DUSTYHOLLOW".to_string()),
+                Some("tiles: Region_Location banner You have discovered: DUSTYHOLLOW (not drawn)".to_string()),
                 Some("tiles: Subtitles text \"Hi.\"".to_string()),
             ]
         );

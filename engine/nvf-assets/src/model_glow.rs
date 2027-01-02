@@ -559,7 +559,7 @@ fn read_glow(data: &GameData, path: &str) -> Option<ModelGlow> {
         let scale = max_axis_scale(&t);
         let radius = sphere.float("radius").unwrap_or(0.0) * scale;
         let props = shape_props(&file, &dec, o, &by_block);
-        if props.is_helper(shaded) {
+        if props.is_helper(shaded) || props.stored_unseen(&dec, path) {
             continue;
         }
         let alpha = shape_alpha_mode(&props);

@@ -162,10 +162,17 @@ pub const STAMP_MARK: &[u8; 17] = b"NVF-BUILD-COMMIT=";
 /// The size of a [`stamp_of`] stamp: the mark, up to 64 characters of the commit, and zeros.
 pub const STAMP_LEN: usize = STAMP_MARK.len() + 64 + 1;
 
-/// The commit stamp of `raw`, a file that starts with the commit (a git ref file, `.git/HEAD`
-/// when detached, or the build script's own file): [`STAMP_MARK`], then the file's leading
-/// letters and digits (at most 64: a SHA-1 or SHA-256 commit, or `unknown`), then zeros.
-/// A `const fn`, so the game's binary holds the stamp as one run of bytes (#7894).
+/// The commit stamp of `raw`: [`STAMP_MARK`], then the commit (at most 64 letters and digits:
+/// a SHA-1 or SHA-256 commit, or `unknown`), then zeros. `raw` is one of two files (the
+/// game's build script picks, #10407):
+///
+/// - one that starts with the commit (the script's own file, or `.git/HEAD` when detached);
+/// - git's log of `HEAD` (`logs/HEAD`), whose last line starts with the commit `HEAD` left and,
+///   after a space, the one it is on now [observed: git 2.43].
+///
+/// An empty file gives an empty stamp (`git reflog expire` can empty the log; the next commit
+/// or checkout adds a line). A `const fn`, so the game's binary holds the stamp as
+/// one run of bytes (#7894); it reads the last line only, however long the log has grown.
 pub const fn stamp_of(raw: &[u8]) -> [u8; STAMP_LEN] {
     let mut out = [0u8; STAMP_LEN];
     let mut i = 0;
@@ -173,12 +180,34 @@ pub const fn stamp_of(raw: &[u8]) -> [u8; STAMP_LEN] {
         out[i] = STAMP_MARK[i];
         i += 1;
     }
+    // The start of the last line.
+    let mut end = raw.len();
+    while end > 0 && (raw[end - 1] == b'\n' || raw[end - 1] == b'\r') {
+        end -= 1;
+    }
+    let mut at = end;
+    while at > 0 && raw[at - 1] != b'\n' {
+        at -= 1;
+    }
+    // A log line's second commit: only a line of two words of letters and digits has one.
+    let first = word_end(raw, at);
+    if first > at && first < end && raw[first] == b' ' && word_end(raw, first + 1) > first + 1 {
+        at = first + 1;
+    }
     let mut j = 0;
-    while j < raw.len() && j < 64 && raw[j].is_ascii_alphanumeric() {
-        out[i + j] = raw[j];
+    while at + j < end && j < 64 && raw[at + j].is_ascii_alphanumeric() {
+        out[i + j] = raw[at + j];
         j += 1;
     }
     out
+}
+
+/// Where the letters and digits that start at `at` end.
+const fn word_end(raw: &[u8], mut at: usize) -> usize {
+    while at < raw.len() && raw[at].is_ascii_alphanumeric() {
+        at += 1;
+    }
+    at
 }
 
 /// The commit a [`stamp_of`] stamp holds: a hex commit, lowercased by git already; none for
@@ -231,6 +260,10 @@ pub const ORIGIN: &str = match option_env!("NVF_BUILD_ORIGIN") {
 /// `nvf_signal::wire::OFFICIAL_ORIGIN` is the same; a test in nvf-coop keeps them equal).
 pub const MAIN_ORIGIN: &str = "lootjunkieazza/nvforever";
 
+/// The same repository once it has moved to its organisation (#9647;
+/// `nvf_signal::wire::MOVED_ORIGIN` is the same).
+pub const MOVED_ORIGIN: &str = "forever-engine/nvforever";
+
 /// What made a build: the project's release or nightly workflow, a fork's copy of them, or
 /// anything else (a local build, which may hold changes of its own) [design: #5092].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -257,7 +290,7 @@ impl Provenance {
             return Provenance::Local;
         }
         match origin.map(str::trim) {
-            Some(o) if !o.eq_ignore_ascii_case(MAIN_ORIGIN) => {
+            Some(o) if !o.eq_ignore_ascii_case(MAIN_ORIGIN) && !o.eq_ignore_ascii_case(MOVED_ORIGIN) => {
                 let safe = !o.is_empty() && o.len() <= 64 && o.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b));
                 Provenance::Fork(if safe { o.to_string() } else { String::new() })
             }
@@ -407,6 +440,8 @@ mod tests {
         assert_eq!(Provenance::of(false, None, Channel::Stable), Local);
         assert_eq!(Provenance::of(false, Some(MAIN_ORIGIN), Channel::Nightly), Local, "the origin alone makes nothing official");
         assert_eq!(Provenance::of(true, Some("LootJunkieAzza/NVForever"), Channel::Stable), Release);
+        assert_eq!(Provenance::of(true, Some("Forever-Engine/NVForever"), Channel::Stable), Release, "after the move (#9647)");
+        assert_eq!(Provenance::of(true, Some(MOVED_ORIGIN), Channel::Nightly), Nightly);
         assert_eq!(Provenance::of(true, None, Channel::Stable), Release, "from before NVF_BUILD_ORIGIN");
         assert_eq!(Provenance::of(true, Some(MAIN_ORIGIN), Channel::Nightly), Nightly);
         assert_eq!(Provenance::of(true, Some("someone/nvforever"), Channel::Nightly), Fork("someone/nvforever".into()));
@@ -443,8 +478,25 @@ mod tests {
         assert_eq!(stamp_commit(&stamp_of(b"ref: refs/heads/main\n")), None, "a symbolic ref is no commit");
         let long = "a".repeat(80);
         assert_eq!(stamp_commit(&stamp_of(long.as_bytes())).map(str::len), Some(64), "at most 64 digits");
+        assert_eq!(stamp_commit(&stamp_of(b"\n")), None);
         const AT_COMPILE_TIME: [u8; STAMP_LEN] = stamp_of(b"0123456789abcdef0123456789abcdef01234567\n");
         assert_eq!(stamp_commit(&AT_COMPILE_TIME), Some("0123456789abcdef0123456789abcdef01234567"));
+    }
+
+    /// #10407: from git's log of `HEAD`, the commit its last line moved to.
+    #[test]
+    fn a_stamp_of_heads_log_holds_the_last_commit() {
+        let (zero, a, b) = ("0".repeat(40), "a1".repeat(20), "b2".repeat(20));
+        let first = format!("{zero} {a} Some One <one@example.com> 1700000000 +0000\tclone: from somewhere\n");
+        let second = format!("{a} {b} Some One <one@example.com> 1700000060 +0000\tcommit: a line 1234567 more\n");
+        assert_eq!(stamp_commit(&stamp_of(first.as_bytes())), Some(a.as_str()));
+        assert_eq!(stamp_commit(&stamp_of(format!("{first}{second}").as_bytes())), Some(b.as_str()));
+        assert_eq!(stamp_commit(&stamp_of(second.trim_end().as_bytes())), Some(b.as_str()), "no line end");
+        let bare = format!("{a} {b} \n");
+        assert_eq!(stamp_commit(&stamp_of(bare.as_bytes())), Some(b.as_str()), "no message");
+        let (a, b) = ("a1".repeat(32), "b2".repeat(32));
+        let sha256 = format!("{a} {b} Some One <one@example.com> 1700000060 +0000\tcommit: x\n");
+        assert_eq!(stamp_commit(&stamp_of(sha256.as_bytes())), Some(b.as_str()));
     }
 
     /// A test build sets none of the variables, so it is what a stable release is.

@@ -3,10 +3,12 @@
 //! and reputation getters, position strings, the centre of the bounds, ListToArray,
 //! KillActorAlt, AttachLight on the node mirror and the answers of the rest.
 
+use fnv_extender::traits::*;
 use crate::common;
 
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
+use fnv_game::combat::HitInfo;
 use fnv_game::game::{Game, GameConfig, RunCtx};
 use fnv_game::nif_blocks::{SceneEdit, SceneNode};
 use fnv_game::GameData;
@@ -26,6 +28,7 @@ const REPU: u32 = 0x906;
 const WEAP: u32 = 0x907;
 const LIGH: u32 = 0x908;
 const FLST: u32 = 0x909;
+const QUEST: u32 = 0x90A;
 
 fn f32b(v: f32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
@@ -59,6 +62,22 @@ fn plugin_bytes() -> Vec<u8> {
     let weap = edid(b"WEAP", WEAP, "TestGun", &[]);
     let ligh = edid(b"LIGH", LIGH, "TestLight", &[]);
     let flst = edid(b"FLST", FLST, "TestList", &[sub(b"LNAM", WEAP.to_le_bytes().to_vec()), sub(b"LNAM", LIGH.to_le_bytes().to_vec())]);
+    let qust = edid(
+        b"QUST",
+        QUEST,
+        "TestQuest",
+        &[
+            sub(b"FULL", z("Synthetic Quest")),
+            sub(b"QOBJ", 10i32.to_le_bytes().to_vec()),
+            sub(b"NNAM", z("First objective")),
+            sub(b"QOBJ", 20i32.to_le_bytes().to_vec()),
+            sub(b"NNAM", z("Second objective")),
+            sub(b"QOBJ", 30i32.to_le_bytes().to_vec()),
+            sub(b"NNAM", z("Third objective")),
+            sub(b"QOBJ", 40i32.to_le_bytes().to_vec()),
+            sub(b"NNAM", z("Fourth objective")),
+        ],
+    );
     // An interior cell with a name.
     let cell = edid(b"CELL", CELL, "TestCell", &[sub(b"FULL", z("Test Room")), sub(b"DATA", vec![1])]);
     let refs = [placed(b"ACHR", NPC_REF, "NpcRef", NPC, [0.0, 0.0, 0.0]), placed(b"REFR", BOX_REF, "BoxRef", BOX, [300.0, 400.0, 100.0])].concat();
@@ -72,6 +91,7 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"WEAP", &weap),
         top(b"LIGH", &ligh),
         top(b"FLST", &flst),
+        top(b"QUST", &qust),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children].concat()))),
     ]
     .concat()
@@ -84,7 +104,11 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let plugins = vec![Plugin::parse(&plugin_bytes(), "Unlisted.esm".into()).unwrap()];
+    fixture_from(&plugin_bytes())
+}
+
+fn fixture_from(bytes: &[u8]) -> Fixture {
+    let plugins = vec![Plugin::parse(bytes, "Unlisted.esm".into()).unwrap()];
     let lo = LoadOrder::new(&plugins).unwrap();
     let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
@@ -98,7 +122,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     g
 }
@@ -245,11 +269,107 @@ fn list_to_array_in_list_order() {
 }
 
 #[test]
+fn fasin_clamps_inputs_and_returns_degrees() {
+    let f = fixture();
+    let mut g = game(&f);
+    for (x, degrees) in [(-2.0, -90.0), (-1.0, -90.0), (0.0, 0.0), (0.5, 30.0), (1.0, 90.0), (2.0, 90.0)] {
+        let angle = n(&mut g, &format!("fAsin {x}"));
+        assert!((angle - degrees).abs() < 1e-5, "fAsin {x} returned {angle}");
+    }
+}
+
+#[test]
+fn foreachinlist_visits_each_current_member_in_order() {
+    let f = fixture();
+    let mut g = game(&f);
+    let visit = r#"let aList := ar_Construct Array
+let rItem := (begin Function {ref member}
+    ar_Append aList member
+end)
+ForEachInList TestList rItem
+SetFunctionValue (sv_Construct "%g|%i|%i" (ar_Size aList) aList[0] aList[1])"#;
+    assert_eq!(q(&mut g, visit), XVal::Str(format!("2|{WEAP:08X}|{LIGH:08X}")));
+    q(&mut g, "ListRemoveNthForm TestList 0\nListAddForm TestList TestGun");
+    assert_eq!(q(&mut g, visit), XVal::Str(format!("2|{LIGH:08X}|{WEAP:08X}")));
+}
+
+#[test]
 fn kill_actor_alt_kills_with_the_killer() {
     let f = fixture();
     let mut g = game(&f);
     assert_eq!(n(&mut g, "NpcRef.KillActorAlt PlayerREF"), 0.0);
     assert_eq!(n(&mut g, "NpcRef.GetDead"), 1.0);
+}
+
+/// A second person beside NpcRef.
+fn other_npc(g: &mut Game) -> FormId {
+    FormId(n(g, "BoxRef.PlaceAtMe TestNpc 1") as u32)
+}
+
+fn hit_by(g: &mut Game, target: FormId, attacker: FormId, damage: f64) {
+    g.hit(target, damage, HitInfo { attacker: Some(attacker), ..HitInfo::default() });
+}
+
+/// How many of two hits on NpcRef, one by the player and one by somebody else, and one by
+/// the player on the other, the handler hears with these filters. `rItem` is never filled.
+fn hits_heard(f: &Fixture, function: &str, filters: &str) -> [f64; 3] {
+    let mut g = game(f);
+    let other = other_npc(&mut g);
+    let set = format!("{function} \"OnHit\" (begin Function {{ref rHit, ref rBy}}\n  BoxRef.AddItem TestGun 1\nend) {filters}");
+    assert_eq!(n(&mut g, &set), 1.0, "{set}: registered");
+    let mut heard = 0.0;
+    [(FormId(NPC_REF), FormId::PLAYER_REF), (FormId(NPC_REF), other), (other, FormId::PLAYER_REF)].map(|(target, by)| {
+        hit_by(&mut g, target, by, 1.0);
+        let now = n(&mut g, "BoxRef.GetItemCount TestGun");
+        let new = now - heard;
+        heard = now;
+        new
+    })
+}
+
+#[test]
+fn an_empty_filter_is_none_for_seteventhandler_and_blocks_the_alt_one() {
+    // [observed: #11308, docs/spec-notes/ext-events.md §3]
+    let f = fixture();
+    let set = |filters: &str| hits_heard(&f, "SetEventHandler", filters);
+    assert_eq!(set(""), [1.0, 1.0, 1.0]);
+    assert_eq!(set("\"first\"::rItem"), [1.0, 1.0, 1.0]);
+    assert_eq!(set("\"second\"::rItem"), [1.0, 1.0, 1.0]);
+    assert_eq!(set("\"first\"::rItem \"second\"::PlayerREF"), [1.0, 0.0, 1.0]);
+    assert_eq!(set("\"first\"::NpcRef \"second\"::rItem"), [1.0, 1.0, 0.0]);
+    let alt = |filters: &str| hits_heard(&f, "SetEventHandlerAlt", filters);
+    assert_eq!(alt("2::PlayerREF"), [1.0, 0.0, 1.0]);
+    assert_eq!(alt("1::rItem"), [0.0; 3]);
+    assert_eq!(alt("2::rItem"), [0.0; 3]);
+    assert_eq!(alt("1::rItem 2::PlayerREF"), [0.0; 3]);
+}
+
+#[test]
+fn kill_actor_alt_counts_from_the_hit_handler_and_not_on_the_dead() {
+    // [observed: #11308, docs/spec-notes/ext-unlisted-commands.md §2.4]
+    use fnv_game::misc_stats::PEOPLE_KILLED;
+    let f = fixture();
+    let npc = FormId(NPC_REF);
+    // In the handler, before a killing hit's damage: the player's kill, once.
+    let mut g = game(&f);
+    let other = other_npc(&mut g);
+    let set = "SetEventHandler \"OnHit\" (begin Function {ref rHit, ref rBy}\n  rHit.KillActorAlt PlayerREF\nend) \"first\"::rItem";
+    assert_eq!(n(&mut g, set), 1.0);
+    let karma = n(&mut g, "PlayerREF.GetAV Karma");
+    hit_by(&mut g, npc, other, 10_000.0);
+    assert_eq!(n(&mut g, "NpcRef.GetKiller"), f64::from(FormId::PLAYER_REF.0));
+    assert_eq!(g.misc_stat(PEOPLE_KILLED), 1.0);
+    assert!(n(&mut g, "PlayerREF.GetAV Karma") < karma);
+    // On somebody another one has killed: nothing.
+    let mut g = game(&f);
+    let other = other_npc(&mut g);
+    let karma = n(&mut g, "PlayerREF.GetAV Karma");
+    hit_by(&mut g, npc, other, 10_000.0);
+    assert_eq!(n(&mut g, "NpcRef.GetDead"), 1.0);
+    n(&mut g, "NpcRef.KillActorAlt PlayerREF");
+    assert_eq!(n(&mut g, "NpcRef.GetKiller"), f64::from(other.0));
+    assert_eq!(g.misc_stat(PEOPLE_KILLED), 0.0);
+    assert_eq!(n(&mut g, "PlayerREF.GetAV Karma"), karma);
 }
 
 #[test]
@@ -263,13 +383,13 @@ fn attach_light_adds_a_node_and_remove_takes_it() {
     g.scene.take_edits();
     assert_eq!(n(&mut g, "NpcRef.AttachLight \"NoSuchNode\" TestLight 0 0 0"), 0.0);
     assert_eq!(n(&mut g, "NpcRef.AttachLight \"Bip01 Head\" TestGun 0 0 0"), 0.0, "not a light");
-    assert_eq!(n(&mut g, "NpcRef.AttachLight \"Bip01 Head\" TestLight 0 0 10"), 1.0);
-    let lname = fnv_game::nvse_unlisted::light_node_name(FormId(LIGH));
+    assert_eq!(n(&mut g, "NpcRef.AttachLight \"Bip01 Head\" TestLight 2.5 -3 10"), 1.0);
+    let lname = fnv_extender::nvse_unlisted::light_node_name(FormId(LIGH));
     assert_eq!(n(&mut g, &format!("NpcRef.GetNifBlockScale \"{lname}\"")), 1.0, "the light's node is in the mirror");
     let edits = g.scene.take_edits();
-    assert!(edits.iter().any(|e| matches!(e, SceneEdit::Light { target, light, offset, .. } if target == "Bip01 Head" && light.0 == LIGH && offset[2] == 10.0)), "{edits:?}");
+    assert!(edits.iter().any(|e| matches!(e, SceneEdit::Light { target, light, offset, .. } if target == "Bip01 Head" && light.0 == LIGH && *offset == [2.5, -3.0, 10.0])), "{edits:?}");
     // Again on the same node: still 1, one light there.
-    assert_eq!(n(&mut g, "NpcRef.AttachLight \"Bip01 Head\" TestLight 0 0 10"), 1.0);
+    assert_eq!(n(&mut g, "NpcRef.AttachLight \"Bip01 Head\" TestLight 2.5 -3 10"), 1.0);
     assert_eq!(n(&mut g, "NpcRef.RemoveLight \"Bip01 Head\""), 0.0);
     assert_eq!(n(&mut g, &format!("NpcRef.GetNifBlockScale \"{lname}\"")), 0.0, "gone from the mirror");
     assert_eq!(n(&mut g, "NpcRef.RemoveLight \"Bip01 Head\""), 0.0);
@@ -452,6 +572,7 @@ fn knvse_answers_and_play_group_alt() {
     for (call, want) in [
         ("NpcRef.GetAnimWeight \"characters/_male/locomotion/mtidle.kf\"", 0.0),
         ("NpcRef.GetAnimHandType \"characters/_male/locomotion/mtidle.kf\"", -1.0),
+        ("NpcRef.SetAnimInterpPriority \"characters/_male/locomotion/mtidle.kf\" \"Bip01 Head\" 70", 0.0),
         ("NpcRef.GetAnimInterpPriority \"characters/_male/locomotion/mtidle.kf\" \"Bip01 Head\"", -1.0),
         ("NpcRef.GetAnimTextKeyTime \"characters/_male/locomotion/mtidle.kf\" \"Start\"", -1.0),
         ("NpcRef.IsAnimQueued \"x.kf\"", 0.0),
@@ -472,6 +593,77 @@ fn knvse_answers_and_play_group_alt() {
     assert_eq!(n(&mut g, "ar_Size (GetDirectoryFiles \"Data\\NoFolder\")"), 0.0);
 }
 
+#[test]
+fn accuracy_overrides_are_actor_local_and_removable() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(n(&mut g, "NpcRef.GetExtraAccuracyPenaltyMult"), 1.0);
+    assert_eq!(n(&mut g, "NpcRef.SetExtraAccuracyPenaltyMult 2.5"), 1.0);
+    assert_eq!(n(&mut g, "NpcRef.SetExtraAccuracyPenaltyMult 3"), 2.5);
+    assert_eq!(n(&mut g, "NpcRef.SetExtraAccuracyPenaltyMult 4 \"group\""), 1.0);
+    assert_eq!(n(&mut g, "NpcRef.GetExtraAccuracyPenaltyMult \"group\""), 4.0);
+    assert_eq!(n(&mut g, "NpcRef.GetExtraAccuracyPenaltyMult"), 3.0);
+    assert_eq!(n(&mut g, "PlayerREF.GetExtraAccuracyPenaltyMult"), 1.0);
+    assert_eq!(g.other.unlisted2.npc_spread(FormId(NPC_REF), 2.0), 6.0);
+    let bad = fnv_extender::nvse::call(&mut g, &RunCtx::default(), "setextraaccuracypenaltymult", Some(FormId(NPC_REF)), &[XVal::Num(f64::NAN)]);
+    assert_eq!(bad, Some(Ok(XVal::Num(3.0))));
+    assert_eq!(n(&mut g, "BoxRef.SetExtraAccuracyPenaltyMult 10"), 1.0);
+    assert_eq!(n(&mut g, "BoxRef.GetExtraAccuracyPenaltyMult"), 1.0);
+    assert_eq!(n(&mut g, "NpcRef.GetExtraAccuracyPenaltyMult"), 3.0);
+    assert_eq!(n(&mut g, "NpcRef.RemoveExtraAccuracyPenaltyMult"), 1.0);
+    assert_eq!(g.other.unlisted2.npc_spread(FormId(NPC_REF), 2.0), 2.0);
+    assert_eq!(n(&mut g, "NpcRef.GetExtraAccuracyPenaltyMult"), 1.0);
+    assert_eq!(n(&mut g, "NpcRef.GetExtraAccuracyPenaltyMult \"group\""), 4.0);
+    assert_eq!(n(&mut g, "NpcRef.RemoveExtraAccuracyPenaltyMult \"group\""), 1.0);
+    assert_eq!(n(&mut g, "NpcRef.GetExtraAccuracyPenaltyMult \"group\""), 1.0);
+}
+
+#[test]
+fn inventory_tokens_follow_the_actor_and_stack_through_a_save() {
+    let token = |id, name| {
+        let data = [0i32.to_le_bytes(), 100i32.to_le_bytes(), 0f32.to_le_bytes()].concat();
+        edid(b"ARMO", id, name, &[sub(b"BMDT", vec![0; 8]), sub(b"DATA", data)])
+    };
+    let armor = [token(0x981, "FirstMark"), token(0x982, "OtherMark")].concat();
+    let aid = edid(b"ALCH", 0x983, "TestAid", &[sub(b"DATA", f32b(1.0))]);
+    let f = fixture_from(&[plugin_bytes(), top(b"ARMO", &armor), top(b"ALCH", &aid)].concat());
+    let mut g = game(&f);
+    q(&mut g, "NpcRef.SetTokenValueAndRef FirstMark 9 BoxRef\nNpcRef.AddItem FirstMark 1");
+    assert_eq!(n(&mut g, "NpcRef.GetTokenValue FirstMark"), 0.0);
+    assert_eq!(n(&mut g, "NpcRef.GetTokenRef FirstMark"), 0.0);
+    q(&mut g, "NpcRef.SetTokenValueAndRef FirstMark 2.5 BoxRef\nNpcRef.AddItem OtherMark 1\nNpcRef.SetTokenValue OtherMark 8");
+    q(&mut g, "PlayerREF.AddItem FirstMark 1\nPlayerREF.SetTokenRef FirstMark NpcRef");
+    q(&mut g, "NpcRef.AddItem TestAid 1\nNpcRef.SetTokenValueAndRef TestAid 4 BoxRef");
+    assert_eq!(n(&mut g, "NpcRef.GetTokenValue TestAid"), 0.0);
+    assert_eq!(n(&mut g, "NpcRef.GetTokenRef TestAid"), 0.0);
+    q(&mut g, "BoxRef.AddItem OtherMark 1\nBoxRef.SetTokenValue OtherMark 5");
+    assert_eq!(n(&mut g, "BoxRef.GetTokenValue OtherMark"), 0.0);
+    let invalid = [XVal::Ref(0x981), XVal::Num(f64::INFINITY), XVal::Ref(WEAP)];
+    let rejected = fnv_extender::nvse::call(&mut g, &RunCtx::default(), "settokenvalueandref", Some(FormId(NPC_REF)), &invalid);
+    assert_eq!(rejected, Some(Ok(XVal::Num(0.0))));
+    let bytes = serde_json::to_vec(&g.snapshot()).unwrap();
+    let snap: fnv_game::game::GameSnapshot = serde_json::from_slice(&bytes).unwrap();
+    let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
+    let mut g = fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap();
+    assert_eq!(n(&mut g, "NpcRef.GetTokenValue FirstMark"), 2.5);
+    assert_eq!(n(&mut g, "NpcRef.GetTokenRef FirstMark"), f64::from(BOX_REF));
+    assert_eq!(n(&mut g, "NpcRef.GetTokenValue OtherMark"), 8.0);
+    assert_eq!(n(&mut g, "PlayerREF.GetTokenValue FirstMark"), 0.0);
+    assert_eq!(n(&mut g, "PlayerREF.GetTokenRef FirstMark"), f64::from(NPC_REF));
+    q(&mut g, "NpcRef.SetTokenValue FirstMark 3");
+    assert_eq!(n(&mut g, "NpcRef.GetTokenRef FirstMark"), f64::from(BOX_REF));
+    q(&mut g, "NpcRef.SetTokenRef FirstMark TestGun");
+    assert_eq!(n(&mut g, "NpcRef.GetTokenValue FirstMark"), 3.0);
+    assert_eq!(n(&mut g, "NpcRef.GetTokenRef FirstMark"), f64::from(WEAP));
+    q(&mut g, "NpcRef.AddItem FirstMark 1\nNpcRef.SetTokenValue FirstMark 7");
+    assert_eq!(n(&mut g, "NpcRef.GetTokenValue FirstMark"), 0.0);
+    q(&mut g, "NpcRef.RemoveItem FirstMark 1");
+    assert_eq!(n(&mut g, "NpcRef.GetTokenValue FirstMark"), 3.0);
+    q(&mut g, "NpcRef.RemoveItem FirstMark 1\nNpcRef.AddItem FirstMark 1");
+    assert_eq!(n(&mut g, "NpcRef.GetTokenValue FirstMark"), 0.0);
+    assert_eq!(n(&mut g, "NpcRef.GetTokenRef FirstMark"), 0.0);
+}
+
 // ---- #2326, batch 4: ShowOff, SUP, One111, ITR, JohnnyGuitar ----
 
 #[test]
@@ -482,7 +674,6 @@ fn batch_four_answers() {
     for (call, want) in [
         ("NpcRef.GetActorCoverState", -1.0),
         ("GetWeapAdditionalFloat TestGun 0", -1.0),
-        ("NpcRef.GetExtraAccuracyPenaltyMult", 1.0),
         ("NpcRef.IsTemporaryReference", 0.0),
         ("GetLevelUpMenuUnspentPoints 0", 0.0),
         ("SetMusicTypePath TestGun \"x.mp3\"", 1.0),
@@ -501,6 +692,69 @@ fn batch_four_answers() {
 // ---- #2326, batch 5: JIP ----
 
 #[test]
+fn extended_skill_budget_keeps_level_and_perk_page() {
+    use fnv_game::levelup::{perk_due, points_for, SkillSheet};
+
+    let f = fixture();
+    for (level, perk) in [(2, true), (3, false)] {
+        let mut g = game(&f);
+        g.player.level = Some(level);
+        for (input, budget) in [(0, 0), (1, 1), (15, 15), (-1, 0)] {
+            assert_eq!(n(&mut g, &format!("ShowLevelUpMenuEx {input}")), 0.0);
+            assert_eq!(g.open_menu_code(), Some(fnv_game::game::menus::LEVEL_UP));
+            assert_eq!(g.player_level(), f64::from(level));
+            let sheet = SkillSheet::of_player(&mut g, level);
+            assert_eq!(sheet.remaining(), budget);
+            assert_eq!(perk_due(&g, level), perk);
+            if budget == 0 {
+                assert!(sheet.complete());
+            }
+            g.close_menu();
+        }
+        n(&mut g, "ShowLevelUpMenuEx 1");
+        assert_eq!(g.drop_undrawn_menus(), Some(fnv_game::game::menus::LEVEL_UP));
+        q(&mut g, "ShowLevelUpMenu");
+        let normal = points_for(&mut g, level);
+        assert_eq!(SkillSheet::of_player(&mut g, level).points, normal);
+    }
+}
+
+#[test]
+fn combat_movement_toggle_swaps_one_session_flag() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(n(&mut g, "PlayerREF.ToggleNoMovementCombat 1"), 0.0);
+    assert_eq!(n(&mut g, "NpcRef.ToggleNoMovementCombat"), 1.0);
+    assert_eq!(n(&mut g, "BoxRef.ToggleNoMovementCombat"), 1.0);
+    assert_eq!(n(&mut g, "NpcRef.ToggleNoMovementCombat 0"), 1.0);
+    assert_eq!(n(&mut g, "PlayerREF.ToggleNoMovementCombat"), 0.0);
+    assert_eq!(n(&mut g, "BoxRef.ToggleNoMovementCombat 2"), 0.0);
+    assert_eq!(n(&mut g, "PlayerREF.ToggleNoMovementCombat"), 1.0);
+    assert_eq!(n(&mut game(&f), "PlayerREF.ToggleNoMovementCombat"), 0.0);
+}
+
+#[test]
+fn controller_reload_clears_only_actor_fall_readings() {
+    let f = fixture();
+    let mut g = game(&f);
+    for (name, actor) in [("PlayerREF", FormId::PLAYER_REF), ("NpcRef", FormId(NPC_REF))] {
+        g.set_fall_time_remaining(actor, Some(3.5));
+        g.gaps.air_times.insert(actor, 0.25);
+        g.senses.motion.entry(actor).or_default().in_air = true;
+        assert_eq!(n(&mut g, &format!("{name}.ReloadCharController")), 0.0);
+        for getter in ["GetFallTimeRemaining", "GetFallTimeElapsed", "IsInAir"] {
+            assert_eq!(n(&mut g, &format!("{name}.{getter}")), 0.0);
+        }
+        assert_eq!(g.take_fall_resets(), [actor]);
+        assert!(g.take_fall_resets().is_empty());
+    }
+    g.set_fall_time_remaining(FormId(BOX_REF), Some(2.5));
+    assert_eq!(n(&mut g, "BoxRef.ReloadCharController"), 0.0);
+    assert_eq!(g.fall_time_remaining(FormId(BOX_REF)), 2.5);
+    assert!(g.take_fall_resets().is_empty());
+}
+
+#[test]
 fn batch_five_answers() {
     let f = fixture();
     let mut g = game(&f);
@@ -517,6 +771,75 @@ fn batch_five_answers() {
     for call in ["SetWindSpeedMult 1", "ResetClouds", "NpcRef.ToggleNoZPosReset 0", "SuppressQuestMessages", "EnableImprovedRecipeMenu"] {
         assert_eq!(n(&mut g, call), 0.0, "{call}");
     }
+}
+
+#[test]
+fn suppress_quest_messages_is_per_frame_and_creation_time() {
+    use fnv_game::trace::EventKind;
+
+    let f = fixture();
+    let mut g = game(&f);
+    let qid = FormId(QUEST);
+
+    // (a) Same script right after SuppressQuestMessages: notice is dropped (silent),
+    // while quest state and objectives still update.
+    assert!(!g.ui.suppress_quest_messages);
+    g.events.clear();
+    q(&mut g, "SuppressQuestMessages\nSetObjectiveDisplayed TestQuest 10 1\nSetObjectiveCompleted TestQuest 10 1");
+    assert!(g.ui.suppress_quest_messages);
+    assert!(!g.ui.quest_messages_off);
+    assert_eq!(n(&mut g, "GetQuestRunning TestQuest"), 1.0);
+    assert_eq!(n(&mut g, "GetObjectiveDisplayed TestQuest 10"), 1.0);
+    assert_eq!(n(&mut g, "GetObjectiveCompleted TestQuest 10"), 1.0);
+    assert!(
+        g.events.iter().any(|e| matches!(e.kind, EventKind::ObjectiveDisplayed { quest, index: 10, on: true, silent: true } if quest == qid)),
+        "same-script objective display after SuppressQuestMessages must be silent: {:?}",
+        g.events
+    );
+    assert!(
+        g.events.iter().any(|e| matches!(e.kind, EventKind::ObjectiveCompleted { quest, index: 10, on: true, silent: true } if quest == qid)),
+        "same-script objective completion after SuppressQuestMessages must be silent: {:?}",
+        g.events
+    );
+
+    // (b) Next frame (after tick ends the frame's script pass): suppression clears and
+    // new quest notices show again.
+    g.tick();
+    assert!(!g.ui.suppress_quest_messages, "tick must clear per-frame suppression");
+    g.events.clear();
+    q(&mut g, "SetObjectiveDisplayed TestQuest 20 1");
+    assert!(
+        g.events.iter().any(|e| matches!(e.kind, EventKind::ObjectiveDisplayed { quest, index: 20, on: true, silent: false } if quest == qid)),
+        "next-frame objective display must show: {:?}",
+        g.events
+    );
+
+    // (c) Two SuppressQuestMessages calls in one script do NOT toggle suppression off.
+    g.events.clear();
+    q(&mut g, "SuppressQuestMessages\nSuppressQuestMessages\nSetObjectiveDisplayed TestQuest 30 1");
+    assert!(g.ui.suppress_quest_messages, "repeat call in same frame must keep suppression active");
+    assert!(
+        g.events.iter().any(|e| matches!(e.kind, EventKind::ObjectiveDisplayed { quest, index: 30, on: true, silent: true } if quest == qid)),
+        "two calls in one script must still suppress the notice: {:?}",
+        g.events
+    );
+
+    // (d) A notice already queued before SuppressQuestMessages is called is kept and
+    // shown, while a notice created after the call in the same frame is dropped.
+    g.tick();
+    assert!(!g.ui.suppress_quest_messages);
+    g.events.clear();
+    q(&mut g, "SetObjectiveDisplayed TestQuest 40 1\nSuppressQuestMessages\nSetObjectiveCompleted TestQuest 40 1");
+    assert!(
+        g.events.iter().any(|e| matches!(e.kind, EventKind::ObjectiveDisplayed { quest, index: 40, on: true, silent: false } if quest == qid)),
+        "notice queued before SuppressQuestMessages must be kept: {:?}",
+        g.events
+    );
+    assert!(
+        g.events.iter().any(|e| matches!(e.kind, EventKind::ObjectiveCompleted { quest, index: 40, on: true, silent: true } if quest == qid)),
+        "notice created after SuppressQuestMessages must be dropped: {:?}",
+        g.events
+    );
 }
 
 #[test]
@@ -573,7 +896,7 @@ fn has_action_ref_tracks_active_action_furniture_and_scripted_doors() {
     let refs = RefTable::build(&lo, &schema);
     let data = GameData::build(&lo, &schema, table, &j, &refs);
     assert_eq!(data.script_of_base(FormId(DOOR_SCR)), Some(FormId(SCPT_DOOR)), "synthetic door script must be admitted");
-    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    let mut g = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
 
     // Standing Player, standing NPC, unscripted door, furniture, and container all return 0.
     assert_eq!(n(&mut g, "PlayerREF.HasActionRef"), 0.0);
@@ -590,7 +913,9 @@ fn has_action_ref_tracks_active_action_furniture_and_scripted_doors() {
     // [observed: w4c_a03c_has_action_ref_doc_real].
     g.set_furniture_use(FormId(NPC_REF), Some(FurnitureUse { reference: FormId(FURN_REF), marker_id: 0, state: 3 }));
     assert_eq!(n(&mut g, "NpcRef.HasActionRef"), 1.0);
+    assert_eq!(n(&mut g, "NpcRef.GetCurrentFurnitureRef"), f64::from(FURN_REF));
     g.set_furniture_use(FormId(NPC_REF), None);
+    assert_eq!(n(&mut g, "NpcRef.GetCurrentFurnitureRef"), 0.0);
     assert_eq!(n(&mut g, "NpcRef.HasActionRef"), 0.0);
 
     // Freshly spawned/idle NPC transitions 0 -> 1 once an AI package becomes active
@@ -629,7 +954,7 @@ fn refresh_anim_data_queues_one_shot_and_refreshes_folder_entries() {
     let player = FormId::PLAYER_REF;
 
     // Seed a conditional AnimGroupOverride entry that only activates once player level >= 5.
-    g.anim_folders.entries.push(fnv_game::nvse_anim_folders::FolderEntry {
+    g.anim_folders.entries.push(fnv_extender::nvse_anim_folders::FolderEntry {
         forms: vec![player],
         folder: "TestRefresh".into(),
         condition: Some("GetLevel >= 5".into()),
@@ -654,7 +979,7 @@ fn refresh_anim_data_queues_one_shot_and_refreshes_folder_entries() {
 
     // Transient: snapshot + restore drops queued refresh requests.
     let snap = g.snapshot();
-    let restored = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
+    let restored = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
     assert!(!restored.anim_refresh_pending(player));
     assert!(!restored.anim_refresh_pending(npc));
 
@@ -673,7 +998,7 @@ fn refresh_anim_data_queues_one_shot_and_refreshes_folder_entries() {
 
 #[test]
 fn reload_equipped_models_queues_slot_masks_coalesces_and_is_transient() {
-    use fnv_game::nvse_gaps::{ALL_EQUIP_SLOTS, EQUIP_SLOT_WEAPON_BIT};
+    use fnv_extender::nvse_gaps::{ALL_EQUIP_SLOTS, EQUIP_SLOT_WEAPON_BIT};
     let f = fixture();
     let mut g = game(&f);
     let npc = FormId(NPC_REF);
@@ -692,7 +1017,7 @@ fn reload_equipped_models_queues_slot_masks_coalesces_and_is_transient() {
 
     // Transient: snapshot + restore drops queued reload masks.
     let snap = g.snapshot();
-    let restored = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
+    let restored = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
     assert_eq!(restored.equipped_model_reload_mask(player), 0);
     assert_eq!(restored.equipped_model_reload_mask(npc), 0);
 
@@ -716,7 +1041,7 @@ fn update_player_3d_queues_one_shot_and_is_transient() {
     assert!(g.update_player_3d_pending());
 
     let snap = g.snapshot();
-    let restored = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
+    let restored = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
     assert!(!restored.update_player_3d_pending());
 
     assert!(g.take_update_player_3d());

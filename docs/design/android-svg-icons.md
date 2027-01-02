@@ -26,7 +26,7 @@ commands, circles, lines, polylines and polygons. Styling is one shared stroke; 
 transforms, CSS, text rendering, filters, images, references, entities or scripting are
 accepted. Unsupported input fails validation instead of being drawn incorrectly. A bounded
 Python standard-library tool (`tools/android/svg_icons.py`) validates the XML/manifest and
-emits typed geometry into the committed `engine/nvforever/src/touch/icons_generated.rs`
+emits typed geometry into the committed `engine/nvf-touch/src/touch/icons_generated.rs`
 file when run by hand after editing SVGs. `engine/nvforever/build.rs` does not invoke
 Python during Cargo builds; `tools/android/tests/test_svg_icons.py` verifies the committed
 Rust file stays byte-for-byte in sync with the SVG sources. Limits cover source size,
@@ -81,10 +81,10 @@ Selectable original generic appearances/layouts remain a separate follow-up.
 ## Source packet limits and build impact
 
 [design] The generated icon geometry is committed at
-`engine/nvforever/src/touch/icons_generated.rs` and included directly by
-`engine/nvforever/src/touch/icons.rs`, so desktop and Android Cargo builds require no
+`engine/nvf-touch/src/touch/icons_generated.rs` and included directly by
+`engine/nvf-touch/src/touch/icons.rs`, so desktop and Android Cargo builds require no
 Python (`engine/nvforever/build.rs` is unchanged vs `main`). Run
-`python tools/android/svg_icons.py --out engine/nvforever/src/touch/icons_generated.rs`
+`python tools/android/svg_icons.py --out engine/nvf-touch/src/touch/icons_generated.rs`
 by hand whenever SVGs under `engine/nvforever/assets/touch/` change. Runtime touch
 activation remains Android-only; normal desktop input/UI behaviour is unchanged. Generated
 geometry is embedded, so no runtime SVG files need Android asset staging.

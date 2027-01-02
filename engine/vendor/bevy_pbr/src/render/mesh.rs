@@ -4092,6 +4092,18 @@ impl SpecializedMeshPipeline for MeshPipeline {
     }
 }
 
+/// NVForever batch sets of this frame (engine/vendor/README.md, #10442): whether the four-byte
+/// draw count at `offset` lies inside a draw count buffer of `size` bytes. A draw whose count
+/// does not is left out for the frame, with a warning (once): wgpu refuses the whole
+/// submission for one such draw, and with it everything else that submission draws.
+pub fn nvf_draw_count_fits(offset: u64, size: u64) -> bool {
+    let fits = offset.checked_add(size_of::<u32>() as u64).is_some_and(|end| end <= size);
+    if !fits {
+        bevy_log::warn_once!("a draw left out: its draw count at byte {offset} lies past the end of the draw count buffer ({size} bytes) (NVForever batch sets of this frame)");
+    }
+    fits
+}
+
 // NVForever surface buffer (engine/vendor/README.md, #6151).
 /// The shader def a pipeline with [`MeshPipelineKey::NVF_SURFACE_BUFFER`] gets: under it,
 /// `forward_io.wesl`'s `FragmentOutput` has one `nvf_surface_<n>` member a target.
@@ -5387,6 +5399,10 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
                             Some(batch_set_index) => {
                                 let count_offset = u32::from(batch_set_index)
                                     * (size_of::<IndirectBatchSet>() as u32);
+                                // NVForever batch sets of this frame (#10442): never past the end.
+                                if !nvf_draw_count_fits(count_offset as u64, batch_sets_buffer.size()) {
+                                    return RenderCommandResult::Skip;
+                                }
                                 pass.multi_draw_indexed_indirect_count(
                                     indirect_parameters_buffer,
                                     indirect_parameters_offset,
@@ -5455,6 +5471,10 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
                         Some(batch_set_index) => {
                             let count_offset =
                                 u32::from(batch_set_index) * (size_of::<IndirectBatchSet>() as u32);
+                            // NVForever batch sets of this frame (#10442): never past the end.
+                            if !nvf_draw_count_fits(count_offset as u64, batch_sets_buffer.size()) {
+                                return RenderCommandResult::Skip;
+                            }
                             pass.multi_draw_indirect_count(
                                 indirect_parameters_buffer,
                                 indirect_parameters_offset,

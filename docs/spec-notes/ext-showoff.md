@@ -1,11 +1,10 @@
 # ShowOff events, explosion damage, aux timer stops and the jam animation
 
-Plain-language notes for `crates/fnv-game/src/nvse_showoff.rs`. Sources: the GECK wiki
+Plain-language notes for `crates/fnv-extender/src/nvse_showoff.rs`. Sources: the GECK wiki
 pages of each function [documented] and the showoff1 probe set run in the original game on
-2026-10-27 [observed] (`tools/capture/jip_probes.py`; goldens stay private). The pages of
-the ShowOff events themselves are not in the wiki dump, so their arguments come only from
-showoff1: each event had one handler taking no arguments and one taking two refs, and both
-ran.
+2026-10-27 [observed] (`tools/capture/jip_probes.py`; goldens stay private). The ShowOff event
+pages are absent from the wiki dump. For events tested by showoff1, both the
+zero-argument and two-reference handlers ran. Later probes are cited separately.
 
 ## 1. ShowOff:OnAdd and GetAddedItemRefShowOff
 
@@ -80,6 +79,21 @@ this section).
     projectile-impact event, while the shot's reference is still there (its damage readable
     with `GetProjectileRefDamage`) [hypothesis: JIP's before ShowOff's]. The impacted
     reference is `0` for the terrain or anything not placed.
+- **`ShowOff:OnProjectileCreate`** and **`ShowOff:OnProjectileDestroy`** [documented: GECK
+  wiki, their pages, ShowOff 1.50]: run when a projectile is created and when it is about
+  to be destroyed. The calling reference is the projectile; the arguments are its source
+  actor and its source weapon (base form). Filters: `0::` the projectile's type, `1::` (or
+  `"first"::`) the owner. Flushed on load.
+  - NVForever runs the first from `Game::projectile_fired`, for each projectile of a shot,
+    after `ShowOff:OnFireWeapon` [hypothesis: the order], and the second from
+    `Game::projectile_gone` and `retire_deleted_projectile` while the shot's getters still
+    read (#10037).
+  - `PlaceAtMe` also runs `OnProjectileCreate` without an owner [documented: GECK
+    wiki ShowOff:OnProjectileCreate]. NVForever raises it once per placed `PROJ`
+    reference with owner and weapon both `0` [design]. `MarkForDelete` raises
+    `OnProjectileDestroy` with the same arguments before deleting a live non-shot
+    `PROJ` reference [design]. `Disable` is reversible. Creation through
+    `PlaceAtReticle` remains unprobed and does not raise the event.
 - **`ShowOff:OnPreProjectileExplode`** [documented: GECK wiki
   ShowOff:OnPreProjectileExplode, ShowOff 1.70]: runs when a projectile is about to
   explode. The calling reference is the projectile; the arguments are its owner and
@@ -270,6 +284,13 @@ on 000E8911 gives the three texts the page's example lists, the first one word f
 | ModNumericINISetting `setting by` | GetNumericINISetting plus the amount, set back; 0 for no such setting [documented] |
 | TopicInfoGetResponseStrings `info` | the response texts in order [documented; observed: showoff3 so3.responses.caravan, three of 144, 120 and 90 characters]; no array (ar_Size -1) for a form that is not a line [observed: so3.responses.stimpak] |
 
+### Top-15 Real-Mod Review Live Observations (`ShowSkillMenu`, `SetOnTimerUpdateHandler`, 2026-12-28)
+
+- **`ShowSkillMenu` zero points & menu-already-open behavior** [observed 2026-12-28, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 5.28 (528)` + `ShowOffNVSE 1.84 (184)` + `SUP NVSE 8.55 (855)` + `ClimateControl 1.0`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (`harness.py emit`), catalog `tools/capture/nvse/catalogs/review_grad_top15_real_mods_20261228.json`; no DLL, PDB, or third-party source consulted, probe `t15_11_showskillmenu_and_clickmenutile`: `PROBE|t15_11_showskillmenu_and_clickmenutile|sm(z0=0/m=0,z1=1/m=1027,busy=1,aft=0)|clk(miss=0,hud=0,non=0,tgt=1)`]: `ShowSkillMenu 0 0` returned `0` and kept `GetActiveMenuMode == 0`; `ShowSkillMenu 0 1` returned `1` and opened `LevelUpMenu` (`1027`); calling `ShowSkillMenu 3 1` while `LevelUpMenu` was already open returned `1` (`busy=1`).
+- **`ShowSkillMenu` zero points & `LevelUpMenu`-already-open re-open** [observed 2026-12-28, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `ShowOffNVSE 1.84 (184)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (`harness.py emit`), catalog `tools/capture/nvse/catalogs/fix_show_skill_menu_20261228.json`; no DLL, PDB, or third-party source consulted, probe `fix_so_01_showskillmenu`: `PROBE|fix_so_01_showskillmenu|z0=0(m=0)|open=1(m=1027,p=0)|b3=1(m=1027,p=3)|b0=0(m=0,p=-1)|aft=0`]: `ShowSkillMenu 0 0` returns `0` (and closes `LevelUpMenu` if already open), `ShowSkillMenu 0 1` opens `LevelUpMenu` (`1027`) with `0` points returning `1`, and `ShowSkillMenu 3 1` while `LevelUpMenu` is already open updates points to `3` and returns `1`. NVForever (`crates/fnv-extender/src/nvse_showoff5.rs` and `engine/nvf-play/src/levelup.rs`) tracks `script_opened` on `LevelUpAsk` (cleared when `menus::LEVEL_UP` closes) so `ShowSkillMenu`/`ShowPerkMenu` only reopen or close a script-opened `LevelUpMenu` and refuse with `0` without mutating `open_as` or closing while a real player level-up or any other menu is open [design].
+- **`SetOnTimerUpdateHandler` alias probe** [observed 2026-12-28, same session/catalog, probe `t15_10_setontimerupdatehandler`: `PROBE|t15_10_setontimerupdatehandler|reg=0,unreg=0|c1=0,c2=0|snul=-1,own=-1,dt=-1.0000`]: calling `SetOnTimerUpdateHandler 1/0 rCb "*t15_upd_timer" rP` returned `0` for both `set=1` and `set=0`. Because `t15_10` passed flags `260` (`256 + 4`) to `AuxTimerStart` with both bit 1 (menu mode) and bit 2 (game mode) off, the timer could not tick or invoke the update callback (earlier `showoff3` probes used flags `263`/`259` and did run), so only the `0` registration/unregistration return was established here.
+- **`SetOnTimerUpdateHandler` / `SetOnAuxTimerUpdateHandler` return value & firing** [observed 2026-12-28, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `ShowOffNVSE 1.84 (184)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (`harness.py emit`), catalog `tools/capture/nvse/catalogs/fix_timer_update_handler_20261228.json`; no DLL, PDB, or third-party source consulted, probe `fix_so_02_timer_update`: `PROBE|fix_so_02_timer_update|reg(a=0,b=0,c=0,d=0,e=0,bad=0)|unreg(a=0,b=0,c=0,d=0,e=0)|cnt(a=50,b=50,c=50,d=50,e=50)`]: both `SetOnTimerUpdateHandler` and `SetOnAuxTimerUpdateHandler` return `0` on registration and unregistration and fire across calling-ref, explicit-owner, and default-owner forms when started with GameMode flag bit `2` (`263 = 256|7`); `SetOnTimerUpdateHandler` was also directly probed with a null handler (`bad=0`) and returned `0` (in NVForever, `SetOnAuxTimerUpdateHandler` shares the same `nvse_showoff3.rs` dispatch path).
+
 Left unbuilt (73), with the reason:
 
 - No page, or an empty one, in the export: the seven Matrix functions, SayTo_GetTopic,
@@ -315,10 +336,10 @@ ShowOff function left. GetHitLocationLingering on the unhurt player crashed the 
 | SetLevelUpMenuCurrentPage (SetLevelUpMenuPage) `page` | 1 as Continue (which closes the menu when no perk is due), 0 as Back, 2 closes it, each whatever points are left; 0 when closed or already there [documented]. Closing keeps what was allotted [hypothesis] |
 | GetLevelUpMenuPoints `[checkPerks] [checkAssigned]` | the skill points or perks to allot, or allotted; -1 closed [documented]. The page and points read at once after ShowSkillMenu, in the same script: ShowSkillMenu 3 then page 0, points 3, allotted 0, perks 0 [observed 2026-11-08: levelup.skillmenu]. After `ShowPerkMenu 2`, `GetLevelUpMenuPoints 1 0` and `1 1` both read `0` immediately same-frame, then `SetLevelUpMenuCurrentPage 2` returns `1` and `GetLevelUpMenuPoints 1 0` reads `-1` [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + ShowOffNVSE 184 with the 10 official base masters, clean-room script probe `so_26_levelup_perk_menu_points`: `1,0,0,1,-1`; no DLL or source consulted]. SetLevelUpMenuCurrentPage 2 returned 1 and the menu read closed (-1) the next step [observed: levelup.after]; NVForever's engine closes it (`nvf_play::levelup`), the headless query tool has no level-up menu to close, so the lab row stays 0 there |
 | SetLevelUpMenuCanExitEarly `1/0` | Continue and Done work with points left; 0 does not undo it [documented] |
-| ShowPerkMenu `[numPerks] [title]` | the menu on its perks page alone, Back hidden, no level gained; by default the level's perk (1 at a perk level, else 0, browsing); 0 with no perk to take [documented]. Returns `1` for `ShowPerkMenu 0` and `ShowPerkMenu 2`, and when `SkillMenu` / `LevelUpMenu` (`menus::LEVEL_UP`, 1027) is already open [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + ShowOffNVSE 184, 2026-11-23/24, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, `so_36_show_perk_menu_while_open` (`tools/capture/nvse/catalogs/wave4a_extenders.json`, #3679: `ShowSkillMenu 3`, `ShowPerkMenu 1`, `SetLevelUpMenuCurrentPage 2` -> `1,1,1`) and `w4d_38_showoff_perk_stagger_fade` (`tools/capture/nvse/catalogs/wave4d_extenders.json`, #3679: `perk(1,1)` for `ShowPerkMenu 0`, `ShowPerkMenu 2`); no DLL or source consulted]; returns `0` without replacing `Game::menu` while any other menu (Container, Pip-Boy, Barter, etc.) is open so the active menu does not lose its `MenuClosed` / JIP `menuclose` event [hypothesis: non-`LevelUpMenu` menus unprobed; design: preserve open-menu close lifecycle] |
+| ShowPerkMenu `[numPerks] [title]` | the menu on its perks page alone, Back hidden, no level gained; by default the level's perk (1 at a perk level, else 0, browsing); 0 with no perk to take [documented]. Returns `1` for `ShowPerkMenu 0` and `ShowPerkMenu 2`, and when a script-opened `SkillMenu` / `LevelUpMenu` (`menus::LEVEL_UP`, 1027) is already open [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + ShowOffNVSE 184, 2026-11-23/24, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, `so_36_show_perk_menu_while_open` (`tools/capture/nvse/catalogs/wave4a_extenders.json`, #3679: `ShowSkillMenu 3`, `ShowPerkMenu 1`, `SetLevelUpMenuCurrentPage 2` -> `1,1,1`) and `w4d_38_showoff_perk_stagger_fade` (`tools/capture/nvse/catalogs/wave4d_extenders.json`, #3679: `perk(1,1)` for `ShowPerkMenu 0`, `ShowPerkMenu 2`); no DLL or source consulted]; returns `0` without mutating `open_as` or replacing `Game::menu` while a genuine player level-up (`script_opened == false`) or any other menu (Container, Pip-Boy, Barter, etc.) is open so a script cannot clobber a real level-up or drop an active menu's `MenuClosed` / JIP `menuclose` event [hypothesis: genuine level-up and non-`LevelUpMenu` menus unprobed; design: protect real player level-ups and preserve open-menu close lifecycle] |
 | ShowSkillMenu (ShowSkillsMenu) `[numSkills] [showDespiteNoPoints] [title]` | the skills page as the last page, the level's points by default; 0 with no points and showDespiteNoPoints 0 [documented] |
 | ShowPauseMenu `[mode]` | the engine opens the pause menu on each call: 1 its load page, 3 its settings; 2 (save) and 4 (help) its main page, NVForever's pause menu having neither [documented: the modes; hypothesis: the fallback] |
-| Get/SetExplosionRefRadius, Get/SetExplosionRefSource | the blast's live reference, placed by the engine for its frame (`Game::explosion_placed`) [documented]; GetExplosionRefRadius -1 on a reference that is no explosion [observed 2026-11-08: explosion.none, the player]. The engine works out who the blast reaches in the frame it places it, so a change reaches later reads only [not built: no script runs in between] |
+| Get/SetExplosionRefRadius, Get/SetExplosionRefSource | the blast's live reference, placed by the engine for its frame (`Game::explosion_placed`) [documented]; of an explosion a script placed, the reference PlaceAtMe returned (`Game::placed_explosion_goes_off`) [hypothesis, #9550, observer check 9550-placed-explosion-reference]; GetExplosionRefRadius -1 on a reference that is no explosion [observed 2026-11-08: explosion.none, the player]. The engine works out who the blast reaches in the frame it places it, so a change reaches later reads only [not built: no script runs in between] |
 | GetProjectileRefIsStuck | a shot that hit something and stays (`ProjState`) [hypothesis: the isStuck flag] |
 | SpawnTracingProjectile | 0 [not built: the engine has no request to fire a bare projectile; follow-up] |
 | SetForceDrawHitscanProjectiles `[forceDraw]`, SetProjectileTracerChanceOverride `[chance]` | whether before / the override before; the engine draws hitscan shots, never or always rolls tracers by them (`nvf_play::combat::shot_switches`) [documented] |
@@ -327,7 +348,7 @@ ShowOff function left. GetHitLocationLingering on the unhurt player crashed the 
 | GetNumCombatActorsFromActor `[maxDistance] [flags]` | the caller's combat targets (2) and allies (1), 0 meaning 3; 4 no invisible ones, 8 only detected ones [documented]; an ally fights one of the caller's targets and would not attack the caller [hypothesis] |
 | ForceHitStaggerReaction (ForceHitReaction), ForceRecoilAnim | stagger: 1 when the actor has a hit location (and, when asked, no Ignore Crippled Limbs) [documented; observed: 0 on unhurt Player and Doc Mitchell in `w4d_38_showoff_perk_stagger_fade` (`stag(0,0)`)]; recoil: 1 for a living actor unarmed or with a melee weapon equipped (`Baseball Bat`, `DNAM/animation_type == 2`), and 0 with a ranged gun equipped (`10mm Pistol`, `DNAM/animation_type == 3`) [documented: ForceRecoilAnim, "typically only works for melee/unarmed weapons"; observed 2026-11-08: recoil.player 1; observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + ShowOffNVSE 184, 2026-11-23/24, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, `so_33_force_recoil_unarmed_vs_gun` (unarmed `1`, holstered 10mm Pistol `0`, ForceHitReaction `0` -> `1,0,0`) and `w4d_38_showoff_perk_stagger_fade` (`tools/capture/nvse/catalogs/wave4d_extenders.json`, #3679): `stag(0,0)\|rec(1,1,0)` (stagger on Player/Doc Mitchell; recoil unarmed, Baseball Bat, 10mm Pistol); no DLL or source consulted]; `Combat Knife` (`DNAM/animation_type == 1`) returns `1` while `Frag Grenade` (`DNAM/animation_type == 10`), a door, and a dead actor return `0` [observed: 2026-11-24, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, ShowOffNVSE 184, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, `tools/capture/nvse/catalogs/wave6d1_showoff_xnvse_events_observed.json` probe `w6d1_38_showoff_recoil_stagger_invis_combat_actors`: `rec(kf=1,gr=0,dr=0,dead=0)`; no DLL, PDB, or third-party source consulted]; remaining unprobed weapon animation types (`4..=9`) classified by `DNAM/animation_type <= 2` [hypothesis]; the engine does not play the animations [not built, as ForceWeaponJamAnim §4] |
 | KillAllHostiles `[killer]` | KillActor on each loaded actor hostile to the player [documented; hypothesis: "within range" is the loaded area] |
-| GetCalculatedItemValue `[barter]` | the value at the item's condition (fItemConditionValue…, as the barter menu) plus attached weapon mods' IMOD values, which condition does not lower (`FormStore::mods_value`) [observed: o26_value, weapon-mods.md §6]; honours `SetItemValue` overrides; with the flag while bartering, multiplies by the active trade's `SetBarterPriceMult` override or live `BarterView` buy/sell multiplier [hypothesis], falling back to the Barter skill GMST formula headless; -1 for no item [documented]; Calculate Buy Price perks outside a live `BarterView` not counted [hypothesis]. An item with a health is at full condition when it has none of its own and the formula holds there too, rounded to the nearest whole number: a fresh 10mm pistol (Value 750) 749 [observed 2026-11-08: itemvalue.pistol "749 749"; 750 · 0.0316 · 10^1.5 = 749.46] and a Varmint Rifle (Value 75) 75 at full condition / 49 at 75 % [observed: o26_value, weapon-mods.md §6; 74.946 → 75, 48.679 → 49] |
+| GetCalculatedItemValue `[barter]` | the value at the item's condition (fItemConditionValue…, as the barter menu) plus attached weapon mods' IMOD values, which condition does not lower (`FormStore::mods_value`) [observed: o26_value, weapon-mods.md §6]; honours `SetItemValue` overrides; with the flag while bartering, multiplies by the active trade's `SetBarterPriceMult` override or live `BarterView` buy/sell multiplier [hypothesis], the discount of ShowBarterMenu counted [hypothesis: observer check 9879-barter-multiplier-with-a-discount], falling back to the Barter skill GMST formula headless; -1 for no item [documented]; Calculate Buy Price perks outside a live `BarterView` not counted [hypothesis]. An item with a health is at full condition when it has none of its own and the formula holds there too, rounded to the nearest whole number: a fresh 10mm pistol (Value 750) 749 [observed 2026-11-08: itemvalue.pistol "749 749"; 750 · 0.0316 · 10^1.5 = 749.46] and a Varmint Rifle (Value 75) 75 at full condition / 49 at 75 % [observed: o26_value, weapon-mods.md §6; 74.946 → 75, 48.679 → 49] |
 | GetCalculatedAPCost (GetCalculatedWeaponAttackAPCost) `attack [weapon]` | 0 the weapon's override or its animation type's fActionPointsAttack… setting [documented]: the 10mm pistol 17, its override [observed 2026-11-08: ap.pistol]; Fists 22, fActionPointsAttackUnarmed, their override AP 18 not used [observed: ap.fists]; other unarmed weapons use their own override AP for attack `0` with `0` for attacks `1`/`2` (`Power Fist` 28/0/0, `Brass Knuckles` `0x4324` 18/0/0), and melee weapons use their own AP for attack `0` with `0` for attack `1` (`Combat Knife` 17/0, `Baseball Bat` 25/0, `Sledgehammer` 38/0) [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + ShowOffNVSE 184, 2026-11-23/24, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only `PrintToConsole` probes `so_20_calculated_ap_cost_melee_unarmed` (`tools/capture/nvse/catalogs/wave4a_extenders.json`, #3679): `PROBE\|so_20_calculated_ap_cost_melee_unarmed\|18,0,17,0,38,0,22` and `w6d1_36_showoff_calc_ap_cost_and_item_value` (`tools/capture/nvse/catalogs/wave6d1_showoff_xnvse_events_observed.json`): `pf=28/0/0\|kn=18/0/0\|kf=17/0\|bt=25/0\|val(full=749,dmg50=370,bad=-1)`; no DLL, PDB, or third-party source consulted]. 1 and 2 give 0 for the pistol and for Fists [observed: "17 0 0", "22 0 0"; the page's uppercut and cross settings not read], a melee weapon's 1 its VATS attack's AP [documented, not observed]; applies `Action Point Cost` (EP 40) perks on positive AP costs and returns the unrounded float [observed: Fallout: New Vegas `1.4.0.525` (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `ShowOffNVSE Plugin 184`, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, `w6d6_20_calc_ap_cost_with_perks` (`tools/capture/nvse/catalogs/wave6d6_calc_ap_cost_perks.json`): `PROBE\|w6d6_20_calc_ap_cost_with_perks\|10(0,mw,mwfs,mwtd)=17.00,15.30,12.24,18.36\|pl(0,ps)=30.00,24.00\|gr(0,lc)=24.00,16.80`; zero DLL, PDB, or third-party source consulted]; clamps negative post-perk results at `0.0` [design] |
 | GetVATSMaxEngageDistance, GetVATSTargetable | fVATSMaxEngageDistance [documented], 5000 when no plugin sets it [observed 2026-11-08: vats.engage, base game and DLCs]; enabled and present, a living actor or a reference VATS may mark (`Game::vats_targetable`) [documented]. The player is targetable [observed: vats.target.player 1]; Doc Mitchell, in his house while the player stood at the airport, was not [observed: vats.target.doc 0; hypothesis: an actor out of the loaded cells is not] |
 | ToANSIChar | `Scancode:int [ignoreShift:bool]` queries the host-injected OS keyboard-layout channel (`ScriptInput::key_layout`, `nvf_play::os_key_layout`) [design]. Headless runs (no channel installed), out-of-range scancodes (`0` or `>= 256`), dead keys, control characters, and unsupported platforms return `""` [decision: owner's 2026-11-08 rule and 2026-12-07 #6412 ruling; no fixed US-QWERTY fallback]. Windows captures the UI thread ID during `ScriptInputPlugin::build` (`capture_main_thread`) and queries `GetKeyboardLayout(window_thread_id)` (falling back to `0`) + `GetAsyncKeyState` for live Shift/Ctrl/Alt across Bevy worker threads (`GetKeyState` for `VK_CAPITAL` toggle) + `MapVirtualKeyExW(MAPVK_VSC_TO_VK_EX)` + non-destructive `ToUnicodeEx(..., 0x4)` [documented: Microsoft Learn ToUnicodeEx / MapVirtualKeyExW / GetAsyncKeyState; design: extended DIK `0x80+` -> `0xE000` mask, dead-key/control rejection]; macOS queries Carbon `TISCopyCurrentKeyboardLayoutInputSource` + `UCKeyTranslate` (`kUCKeyActionDisplay`, `kUCKeyTranslateNoDeadKeysMask`) [documented: Apple Text Input Source Services / Unicode Utilities; design]; Linux and Android return `""` pending an OS layout backend [design]. On the owner's machine scan code 16 gave "q" and 2 gave "1" [observed 2026-11-08: ansi.16, ansi.2; machine-dependent, the lab rows stay apart] |
@@ -367,10 +388,10 @@ their titles have a space where the name has an underscore).
 | Get/SetPlayerCanPickpocketEquippedItems (Get/SetPCCanStealEqItems) | off by default; on, the pickpocket menu lists the victim's equipped items, never a child's (`Game::pickpocket_worn`, `nvf_play::menu::model::Steal::worn`) [documented] |
 | ClearCinematicTextQueue (ClearQuestMessageQueue) | the quest lines waiting are dropped, as KillQuestUpdates [documented: "Clears the quest message queue"; hypothesis: the line on screen finishes] |
 | ToggleQuestMessages `[bOn]` | 0 hides every quest line (`UiRequests::quest_messages_off`, read by `nvf_play::script`), 1 shows them; 1 when that changed, 0 when unchanged; -1 or nothing reads 1 while they are on and 0 while off [documented; observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + ShowOffNVSE 184, 2026-11-23/24, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only `PrintToConsole` probes `so_07_toggle_quest_messages` (`tools/capture/nvse/catalogs/wave4a_extenders.json`, #3679, calling `ToggleQuestMessages`, `-1`, `0`, `0`, no-arg, `1`, no-arg): `PROBE\|so_07_toggle_quest_messages\|1,1,1,0,0,1,1` and `w6d1_34_showoff_toggle_quest_msg_and_reset_int` (`tools/capture/nvse/catalogs/wave6d1_showoff_xnvse_events_observed.json`): `tqm=1,1,1,0,0,1\|ri=1,0\|fa=0,0,1\|ic(defLen=60,o0=[],ov=[interface\icons\w6d1.dds],clr=[])`; no DLL, PDB, or third-party source consulted] |
-| SetShowOffOnCornerMessageEventHandler (SetOnCornerMessageEventHandler) `1/0 handler [flag]` | each corner message queued (ShowMessage, MessageEx…) reaches the handlers with its text, icon type 0, icon path, sound path and seconds, an empty string as "<void>" [documented]; run on the next frame, and the sound always "<void>" [hypothesis]; the lines `nvf-play`'s systems push straight into the corner (a challenge, a critical hit, a note) too, once each, not a repeat the corner leaves out [design, #9041]; a handler's SetUIString on the shown message's icon (`HUDMainMenu/Messages/*:2` `filename`) holds until the next message (hud.md §14.11) [hypothesis, #9217; observer check 9217-corner-message-icon-tile] |
+| SetShowOffOnCornerMessageEventHandler (SetOnCornerMessageEventHandler) `1/0 handler [flag]` | each corner message queued (ShowMessage, MessageEx…) reaches the handlers with its text, icon type 0, icon path, sound path and seconds, an empty string as "<void>" [documented; observed: o49e, 2026-12-22]; run in the frame the message is queued, MessageExAlt's too, and not for quest notices [observed: o49b, o49e, #9310; ours: inside the queueing call]; ours always pass "<void>" for the sound [design], where the original passes one for an item's notice [observed: o49e]; the lines `nvf-play`'s systems push straight into the corner (a challenge, a critical hit, a note) too, once each, not a repeat the corner leaves out [design, #9041]; a handler's SetUIString on the shown message's icon (`HUDMainMenu/Messages/*:2` `filename`) holds until the next message in ours [design, #9217]; in the original the message's own icon replaces it when the message comes on (hud.md §14.11) [observed: o49g, 2026-12-22; observer check 9217-corner-message-icon-tile] |
 | FreezeAmmoRegen `[toggle]` | whether it was frozen; while frozen no regenerating weapon gains rounds (`fnv_combat::attack::Cycle::regen_frozen`) [documented] |
 | PatchFreezeTime | nothing to do: NVForever never stops loading cells while FreezeTime holds the clock [documented: the patch's only effect] |
-| ResetInteriorAlt (IWantThisRoomCleanRightNow) `cell` | ResetInterior that also brings back dead actors flagged to respawn (`FormChanges::expired_cells_full`, `crate::respawn`) [documented]; returns `1` for an interior cell and `0` for a non-cell `WEAP` or null form [observed: 2026-11-24, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, ShowOffNVSE 184, `GSDocMitchellHouse` (`0x00103DF9`) / `GSMapMarker` (`0x000CDF51`), 10 official base masters, `tools/capture/nvse/catalogs/wave6d1_showoff_xnvse_events_observed.json` probes `w6d1_34_showoff_toggle_quest_msg_and_reset_int` (`ri=1,0`) and `w6d1p3_34_ext_cell_and_quat_neg` (`ext(t=0,isInt=0,ri=0)`); no DLL, PDB, or third-party source consulted]; an exterior cell refused (0) [hypothesis, as ResetInterior] |
+| ResetInteriorAlt (IWantThisRoomCleanRightNow) `cell` | ResetInterior that also brings back dead actors flagged to respawn (`FormChanges::expired_cells_full`, `crate::respawn`) [documented]; returns `1` for an interior cell and `0` for an exterior `CELL` (`0x000DDF1C`), non-cell `WEAP`/`ALCH`, or null form [observed: 2026-11-24, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, ShowOffNVSE 184, `GSDocMitchellHouse` (`0x00103DF9`) / `GSMapMarker` (`0x000CDF51`), 10 official base masters, `tools/capture/nvse/catalogs/wave6d1_showoff_xnvse_events_observed.json` probes `w6d1_34_showoff_toggle_quest_msg_and_reset_int` (`ri=1,0`) and `w6d1p3_34_ext_cell_and_quat_neg` (`ext(t=0,isInt=0,ri=0)`); 2026-12-28, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 + JIP LN 57.30 + JohnnyGuitarNVSE 528 + ShowOffNVSE 184, `tools/capture/nvse/catalogs/review_grad_jg_jip_showoff_20261228.json`, `rg26_06_showoff_reset_fade_vats`: `ri=0,1,0,0`; no DLL, PDB, or third-party source consulted]; next-load respawn revival remains [documented], and interior acceptance for alias `IWantThisRoomCleanRightNow` is inferred from the shared handler |
 | SetOwnershipTemp `[newOwner] [cell]` | SetOwnership or SetCellOwnership for the session: a save writes the owner from before (`Game::snapshot`); SetOwnership / SetCellOwnership afterwards is saved as usual [documented] |
 | ClearShowoffSavedData `0 auxTimers` | 1 the calling mod's private permanent aux timers, 2 every public permanent one, gone without their stop event [documented]. "*" starts a temporary timer's name and "_" a public one's [hypothesis: the aux variables' naming; the timers' own page is not in the export] |
 | DisableAlt (SnigOff), EnableAlt (SnigOn) `[fade]` | Disable and Enable that also work on a reference with an enable parent: from then on its own flag counts (`World::keep_own_enable`) [documented: "Ignores Disable's limitation"; hypothesis: until SetEnableParent] |
@@ -480,7 +501,14 @@ RemoveAllItemsShowOff.
   action, `set_weapon_out` / `hud_tick` still dispatches PRE-update while `IsWeaponOut`
   reads `0` [design]. Save restore writes `extra` directly without firing a spurious
   unholster event [design].
-- [design] All three events short-circuit on `Game::handled(...)` before allocating
+- **`ShowOff:OnWeaponHolster`** [documented: GECK wiki,
+  [ShowOff:OnWeaponHolster](https://geckwiki.com/index.php?title=ShowOff%3AOnWeaponHolster),
+  ShowOff 1.80]: runs whenever a weapon is holstered; the calling reference is the actor
+  and the single argument the weapon. NVForever runs it as IsWeaponOut goes from 1 to 0
+  (`Game::set_weapon_out`, `hud_tick` for `SetWeaponOut 0`, `HolsterWeapon`), which is
+  when the put-away begins on a drawn body, with IsWeaponOut still 1 inside [hypothesis:
+  from the unholster event's timing], and not for a dead actor [design] (#10037).
+- [design] All these events short-circuit on `Game::handled(...)` before allocating
   argument vectors or resolving weapon forms, leaving unmodded vanilla gameplay
   unchanged with zero allocations. No ShowOff NVSE DLL, PDB, or C++ source code was
   consulted.
@@ -540,5 +568,265 @@ RemoveAllItemsShowOff.
 ## Wave 6D-9 Live Observations (2026-11-25)
 
 - **Container transfers (`DuplicateAllItems`, `RemoveAllTypedItems`, `RemoveAllItemsShowOff`, `RemoveAllItems`, `ResetInventory`)** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `ShowOffNVSE Plugin 184`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_33_container_removeall_duplicateall_showoff_and_reset`: `PROBE|w6d9_33_container_removeall_duplicateall_showoff_and_reset|dup(s=4,d=4)|t0=4|t40(dG=0,sG=2)|so(r=1,dS=0,sS=6)|rmAll(s=0,d=4)|rst=0`]: confirms `RemoveAllTypedItems` with `typeCode=0` is a no-op (`t0=4`) while `40` transfers weapons (`t40(dG=0,sG=2)`), `RemoveAllItemsShowOff` returns `1` and transfers type `47` ingestibles (`so(r=1,dS=0,sS=6)`), `RemoveAllItems` empties the source, and `ResetInventory` resets the container.
+  - `DuplicateAllItems` [observed]: the probe measured four items in each container after the copy. [hypothesis] Copies retain ownership and condition, include quest and non-playable items, clear equipped state and fire `OnAdd` once per distinct base item. The probe measured counts only.
 - **`GetItemCanHaveHealth` & `AddItem` vs `AddItemOwnership` vs `AddItemHealthPercent`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `ShowOffNVSE Plugin 184`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_40_item_health_base_object_and_additemhealthpercent`: `PROBE|w6d9_40_item_health_base_object_and_additemhealthpercent|bh(80->120)|can(11000)|add(79.92,0.999)|own=80.00|hp50(40.00,0.50,80.0)->60=60.00|hp150=79.92`]: confirms `GetItemCanHaveHealth` returns `1` for WEAP/ARMO and `0` for ALCH/MISC/KEYM (`can(11000)`), `AddItem` adds at `99.9%` (`79.92` of `80`), `AddItemOwnership` adds at `100%` (`80.00`), `AddItemHealthPercent 0.5` adds at `40.00` (`0.50`), and `AddItemHealthPercent 1.5` caps at `79.92` (`99.9%`).
 - **`Get/SetRepairList` & `GetCalculatedItemValue` condition curve** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `ShowOffNVSE Plugin 184`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_42_repair_list_get_set_and_calc_item_value_cond`: `PROBE|w6d9_42_repair_list_get_set_and_calc_item_value_cond|rl(0=1,sw=1,bad=1,rst=1)|val(100=748,50=265,25=94,0=0,s1k0=0)`]: confirms `SetRepairList` swaps valid `FLST` lists and rejects non-`FLST` forms (`bad=1`), and confirms `GetCalculatedItemValue` follows `base * cond^1.5` (`748, 265, 94, 0` on 750-cap Weap10mmPistol).
+
+## 12. `ShowOff:OnShowCornerMessage`
+
+- **`ShowOff:OnShowCornerMessage`** [hypothesis: two mods' scripts in the Forever-Sunset
+  author's Nuclear Sunset list register it with `SetEventHandlerAlt`, 2026-12-13; exact
+  mod versions, files, and reader tool not recorded here; we have not read a page for it,
+  and no capture of the original was made]: a handler gets, in this order, the message's
+  text, its icon path, its sound path and its seconds [hypothesis: the parameters Smooth
+  Notifications' handler declares].
+- Sent for every corner message, NVForever's own too (challenges, "Game saved"), inside the
+  queueing call (§7), its text with the codes replaced (ext-format.md §6) [design, #11134].
+  A message without an icon gives the default one's
+  path, the sound path is empty [hypothesis, both].
+- Such a mod draws the messages itself and moves the original's `HUDMainMenu/Messages` off the
+  screen once, when the game loads [hypothesis: the same script], so its `x` and `y` are written
+  only when their values change (`ui_hud::write`), as `Info`'s and `ReticleCenter`'s.
+- The mod moves its box half a row for each new message [hypothesis: the same mod's shift
+  function]: its pictures and texts copy the box's `x` and `y` inside a box with `locus` on,
+  so on screen the box's place counts twice. That is the layout's rule, not an error.
+
+## 13. ShowOff:OnPlayerJump
+
+[observed] 2026-12-27, Fallout: New Vegas 1.4.0.525 (`040020D0`), xNVSE 6.4.9,
+ShowOffNVSE 184, JohnnyGuitarNVSE 528, JIP LN NVSE 57.30 (`5730`), 10 official
+base masters, Goodsprings. Isolated staging copy, console-only `PrintToConsole`
+probe. No DLL, PDB or third-party source consulted.
+
+Both `SetEventHandler` and `SetEventHandlerAlt` returned 1. Each grounded
+`Player.Jump` fired once (count 1, then 2), with Player (`00000014`) as
+`GetSelfAlt` and no arguments (extra ref and float parameters read
+zero). An airborne retry (`IsInAir == 1`), `rNpc.Jump` on a spawned actor
+(`0x104C7F`) and a 120-unit `Player.SetPos Z` lift followed by a fall and
+landing produced no additional calls.
+
+Probe `jump_final` in `tools/capture/nvse/catalogs/issue10261_showoff_player_jump.json`.
+For the recorded run, stage this probe alone in an isolated copy. Set the loop
+interval to 1, center on Goodsprings and wait 60 ticks after enabling controls.
+Inside the loop's `wt > 0` branch, call the compiled `nvseprobe_jump_sample.gek`
+when `*np_ph == 2` before decrementing the wait counter. Console output:
+
+```text
+PROBE|jump_ready|r0=1 r1r=1 r1n=1 r2=1 rold=1 air=0 z=8283.41
+PROBE|after_jump1|air=0 z=8283.41 c0=0 c1r=0 c1n=0 c2=0 cold=0
+PROBE|jump_h0|c=1 self=00000014 isP=1 inAir=0 z=8283.43
+PROBE|jump_h1ref|c=1 self=00000014 isP=1 a1=00000000 a1IsP=0
+PROBE|jump_h1num|c=1 self=00000014 a1=0
+PROBE|jump_h2|c=1 self=00000014 a1=00000000 a2=00000000
+PROBE|jump_old|c=1 self=00000014 isP=1
+PROBE|jump_midair|air=1 z=8304.86 maxZ=8301.26 c0=1 c1r=1 c1n=1 c2=1 cold=1
+PROBE|after_midair_jump|air=1 c0=1
+PROBE|after_land|air=0 z=8288.54 c0=1
+PROBE|after_npc_jump|c0=1
+PROBE|after_fall|air=0 z=8284.34 c0=1
+PROBE|jump_h0|c=2 self=00000014 isP=1 inAir=0 z=8284.34
+PROBE|jump_h1ref|c=2 self=00000014 isP=1 a1=00000000 a1IsP=0
+PROBE|jump_h1num|c=2 self=00000014 a1=0
+PROBE|jump_h2|c=2 self=00000014 a1=00000000 a2=00000000
+PROBE|jump_old|c=2 self=00000014 isP=1
+PROBE|jump_final|air=1 maxZ=8301.26 z=8323.64 c0=2 c1r=2 c1n=2 c2=2 cold=2
+```
+
+## 14. Player statistics, skill books and the quest journal
+
+[documented: GECK wiki event pages linked below, public behavior documentation
+only, no extender source or binaries consulted] Register with SetEventHandler or
+SetEventHandlerAlt.
+
+- [ShowOff:OnPCMiscStatChange](https://geckwiki.com/index.php?title=ShowOff%3AOnPCMiscStatChange)
+  `begin Function { int iStatCode, int iModVal, int iNewVal }`
+  (1.50) runs on the player after a vanilla counter changes. Integer arguments
+  are the stat code, signed change and new value, in order. Extra stats are separate.
+  [design] Compare integer totals before and after, including discovered markers,
+  so fractional progress only reports a change when the whole counter changes.
+- [ShowOff:OnReadBook](https://geckwiki.com/index.php?title=ShowOff%3AOnReadBook)
+  `begin Function { rBaseBook }`
+  (1.60) runs on the player after reading and before the UI notice. Its sole
+  argument is the base book. [design] Use the successful skill-book read in
+  skill-books.md. Picking up a book or viewing BookMenu alone does not read it.
+- [ShowOff:OnQuestAdded](https://geckwiki.com/index.php?title=ShowOff%3AOnQuestAdded)
+  `begin Function { ref rQuest }`
+  (1.50) supplies the quest when it first appears in the journal or the added
+  notice appears. [design] No caller (None, 0). Use the journal rule in
+  quest-messages.md section 5, a named quest with a displayed or completed
+  objective. Remember insertion before calling handlers, even without listeners.
+  Older saves with a visible entry already count as listed. Earlier hidden
+  entries cannot be inferred when the save lacks insertion history.
+
+## 15. `ShowOff:OnLockpickMenuClose`
+
+[observed] 2026-12-27, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9,
+ShowOffNVSE 184, JIP LN NVSE 57.30, JohnnyGuitarNVSE 528, lStewieAl's Tweaks 1005,
+10 official base masters (listed in the catalog), starting in
+`GSProspectorSaloonInterior` in an isolated copy. No install or save writes.
+No DLL, PDB or third-party source consulted.
+
+Both `SetEventHandlerAlt` (h1i) and `SetEventHandler` (hold) registered.
+The one-integer handler saw the floor safe as `GetSelfAlt` (zero on practice
+Exit) with `GetActiveMenuMode` still 1014. JIP reported menu 1014 closing.
+
+- Manual pick: `OnLockpickSuccess`, then code 0 (unlocked).
+- Force success (3/3 in v8 B/E and v10): code 1 (locked), `OnLockpickSuccess`,
+  code 0 (unlocked).
+- Force failure (2/2 in v8 C and v11): code 1 (locked), `OnLockBroken`, then
+  menu close with `GetLocked` 2. No second ShowOff event.
+- Exit: code 3 with pins remaining, at zero pins or on practice Exit.
+- Scripted `CloseActiveMenu`: zero ShowOff calls (v8 D, c1i stayed at 4 as
+  cmc rose from 3 to 4). Code 2 was never observed.
+
+For #9045 the xNVSE handlers received the safe as their first argument.
+`OnLockpickBroken` saw one pin before removal. At zero pins the menu stayed
+open with no ShowOff call until Exit. Failed forcing in v11 left the pin
+intact and cpbrk at zero. The success lines show event order. Only the
+subsequent h1i sampled the unlocked state in those captures.
+
+Replay probe `lockpick_close_watch` in
+`tools/capture/nvse/catalogs/issue10340_showoff_lockpick_menu_close.json`.
+Stage it alone with its helpers and use `script_lines` as `gr_nvseprobe.txt`
+in place of the generated startup script. Enter the cell and wait for ready.
+The observer uses temporary counters and read-only `PrintToConsole` output.
+It samples menu and pin changes and adds a lock read inside the success
+handler. Supply the fixtures and inputs manually in fresh isolated sessions:
+
+1. Activate floor safe 0010873F with pins available. Choose Exit (button 10).
+   Reopen and use `CloseActiveMenu` separately.
+2. Try Force Lock (button 9) on level 1 at skill 115 and level 100 at skill
+   100. Repeat with one pin. Record both outcomes.
+3. Open `ShowLockPickMenu 1` and choose Exit.
+4. Pick a level 1 lock manually with A. On level 100 with one pin, hold A
+   off angle until it breaks. Wait for the zero-pin sample before Exit.
+
+The original runner used `WriteStringToFile` to write `nvseprobe_out.log`.
+These verbatim excerpts are grouped by capture file (v7, v8, v9, v10, v11,
+v15, v16, whose run header says v17). Counters include warmups and reset
+between runs. The replay replaces runner checkpoints with state samples.
+
+```text
+PROBE|ready|r0=1 r1i=1 r2i=1 rold=1 rmc=0 rbrk=1 rsuc=1 safe=0010873F locked=1 pins=20 lockpick=115 soVer=184
+PROBE|h1i|c=1 self=0010873F a1=3 safeLocked=1 mm=1014
+PROBE|hold|c=1 self=0010873F isSafe=1 safeLocked=1 mm=1014
+PROBE|onmenuclose|c=1 menu=1014 safeLocked=1 mm=0
+
+PROBE|ready|r1i=1 r2i=1 rmc=0 rbrk=1 rsuc=1 safe=0010873F pins=30 lockpick=115 soVer=184
+PROBE|caseA_click_exit|mm=1014 locked=1
+PROBE|h1i|c=1 self=0010873F isSafe=1 a1=3 safeLocked=1 mm=1014
+PROBE|onmenuclose|c=1 menu=1014 safeLocked=1 mm=0
+PROBE|caseA_done|mm=0 locked=1 c1i=1 cmc=1
+PROBE|caseB_click_force|mm=1014 locked=1 lockLvl=1 skill=115
+PROBE|h1i|c=2 self=0010873F isSafe=1 a1=1 safeLocked=1 mm=1014
+PROBE|onlockpicksuccess|c=1 a1=0010873F mm=1014
+PROBE|h1i|c=3 self=0010873F isSafe=1 a1=0 safeLocked=0 mm=1014
+PROBE|onmenuclose|c=2 menu=1014 safeLocked=0 mm=0
+PROBE|caseB_done|mm=1008 locked=0 c1i=3 cmc=2 cbrk=0 csuc=1
+PROBE|caseC_click_force|mm=1014 locked=1 lockLvl=100 skill=100
+PROBE|h1i|c=4 self=0010873F isSafe=1 a1=1 safeLocked=1 mm=1014
+PROBE|onlockbroken|c=1 a1=0010873F mm=1014
+PROBE|onmenuclose|c=3 menu=1014 safeLocked=2 mm=0
+PROBE|caseC_done|mm=0 locked=2 c1i=4 cmc=3 cbrk=1 csuc=1
+PROBE|caseD_closeactive|mm=1014 locked=1
+PROBE|onmenuclose|c=4 menu=1014 safeLocked=1 mm=1014
+PROBE|caseD_done|mm=0 locked=1 c1i=4 cmc=4
+PROBE|caseE_click_force|mm=1014 locked=1 lockLvl=1 skill=115
+PROBE|h1i|c=5 self=0010873F isSafe=1 a1=1 safeLocked=1 mm=1014
+PROBE|onlockpicksuccess|c=2 a1=0010873F mm=1014
+PROBE|h1i|c=6 self=0010873F isSafe=1 a1=0 safeLocked=0 mm=1014
+PROBE|onmenuclose|c=5 menu=1014 safeLocked=0 mm=0
+PROBE|caseE_done|mm=1008 locked=0 c1i=6 cmc=5 cbrk=1 csuc=2
+
+PROBE|case3_open_practice|mm=0
+PROBE|case3_before_exit|mm=1014
+PROBE|h1i|c=1 self=00000000 isSafe=0 a1=3 safeLocked=1 pins=21 mm=1014
+PROBE|onmenuclose|c=8 menu=1014 safeLocked=1 pins=21 mm=0
+PROBE|case3_done|mm=0 c1i=1 cmc=8
+
+PROBE|case3_force_lastpin|mm=1014 locked=1 pins=1
+PROBE|h1i|c=1 self=0010873F isSafe=1 a1=1 safeLocked=1 pins=1 mm=1014
+PROBE|onlockpicksuccess|c=1 a1=0010873F mm=1014
+PROBE|h1i|c=2 self=0010873F isSafe=1 a1=0 safeLocked=0 pins=1 mm=1014
+PROBE|onmenuclose|c=8 menu=1014 safeLocked=0 pins=1 mm=0
+PROBE|case3_done|mm=1008 locked=0 pins=1 c1i=2 cbrk=0 cpbrk=0 cmc=8
+
+PROBE|ready|r1i=1 rmc=0 rbrk=1 rpbrk=1 rsuc=1 safe=0010873F soVer=184
+PROBE|case3_force_lastpin|ftry=0 mm=1014 locked=1 pins=1
+PROBE|h1i|c=1 self=0010873F isSafe=1 a1=1 safeLocked=1 pins=1 mm=1014
+PROBE|onlockbroken|c=1 a1=0010873F pins=1 mm=1014
+PROBE|onmenuclose|c=8 menu=1014 safeLocked=2 pins=1 mm=0
+PROBE|case3_res|ftry=0 mm=0 locked=2 pins=1 c1i=1 cbrk=1 cpbrk=0 cmc=8
+
+PROBE|HOLD_A|tag=case2_1 mm=1014 locked=1 pins=25
+PROBE|onlockpicksuccess|c=1 a1=0010873F mm=1014
+PROBE|h1i|c=1 self=0010873F isSafe=1 a1=0 safeLocked=0 pins=25 mm=1014
+PROBE|onmenuclose|c=4 menu=1014 safeLocked=0 pins=25 mm=0
+PROBE|case2_res|try=1 mm=1008 locked=0 pins=25 c1i=1 cpbrk=1 csuc=1 cmc=4
+
+PROBE|ready|r1i=1 rmc=0 rpbrk=1 safe=0010873F soVer=184
+PROBE|onmenuclose|c=1 menu=1014 safeLocked=1 pins=5 mm=1014
+PROBE|HOLD_A|tag=lastpin mm=1014 locked=1 pins=1
+PROBE|onlockpickbroken|c=1 a1=0010873F pins=1 mm=1014
+PROBE|lastpin_before_exit|mm=1014 locked=1 pins=0 c1i=0 cpbrk=1 cmc=1
+PROBE|h1i|c=1 self=0010873F isSafe=1 a1=3 safeLocked=1 pins=0 mm=1014
+PROBE|onmenuclose|c=2 menu=1014 safeLocked=1 pins=0 mm=0
+PROBE|lastpin_after_exit|mm=0 locked=1 pins=0 c1i=1 cpbrk=1 cmc=2
+```
+
+[design] Emit at accepted Force input (also with the spare-lock tweak), successful
+opening and explicit Exit. Use the session target, never the object's identity.
+Practice uses a null caller throughout (only Exit probed). Generic teardown and
+unlocks outside the menu do not synthesize a ShowOff action.
+
+## Review Graduation Batch (2026-12-28)
+
+Clean-room black-box observation in Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE
+6.4.9 + JIP LN 57.30 + JohnnyGuitarNVSE 528 + ShowOffNVSE 184, `GSDocMitchellHouse`
+(`0x00103DF9`), 10 official base masters, isolated staging copy (`harness.py emit` on
+`tools/capture/nvse/catalogs/review_grad_jg_jip_showoff_20261228.json`, probe
+`rg26_06_showoff_reset_fade_vats`; zero DLL, PDB, or third-party source
+consulted):
+
+```text
+PROBE|rg26_06_showoff_reset_fade_vats|ri=0,1,0,0|fd=0,-1,-1|vt=1,0,0
+PROBE|rg26_06b_showoff_sayto_status_clear|st=1,1|cmb=0|st3=0,0,0|clr2=1,0,0|clr1=1,0
+```
+
+- **`ResetInteriorAlt` / `IWantThisRoomCleanRightNow`**: exterior `CELL` (`0x000DDF1C`)
+  returns `0`, interior `CELL` (`0x000B9352`) returns `1`, and non-`CELL` (`0x00015169`)
+  returns `0` (`ri=0,1,0,0`), confirming exterior-cell refusal [observed]; next-load
+  respawn revival remains [documented], and interior acceptance for alias
+  `IWantThisRoomCleanRightNow` is inferred from the shared handler.
+- **`GetActorFadeState`**: loaded actor (`DocMitchellRef` `0x00104C0F`) returns `0`,
+  unloaded actor (`Trudy` `0x00104C6D`) returns `-1`, and non-actor reference (`0x00103E61`)
+  returns `-1` (`fd=0,-1,-1`) [observed]; non-zero fade states remain unbuilt in NVForever.
+- **`GetVATSTargetable`**: loaded living actor returns `1`, unloaded actor returns `0`,
+  and non-actor door reference without destruction data returns `0` (`vt=1,0,0`)
+  [observed]; engage range and LOS remain unchecked in NVForever.
+- **`SayTo_GetTopic` / `SayTo_GetTopicInfo`**, **`GetNumCombatActorsFromActor`**,
+  **`IsPlayerLookingAround`**, **`PlayerIsDrinkingPlacedWater`**, and
+  **`PlayerHasNightVisionActive`**: all return `0` in their silent / out-of-combat /
+  stationary / not-drinking / unscoped-daytime baselines (`st=1,1|cmb=0|st3=0,0,0`)
+  [observed]; active-speech, combat-ally, turn-threshold, drink-window, and night-window
+  edge cases remain [hypothesis].
+- **`ClearShowOffSavedData`** (kept in `review`): after calling `AuxTimerStart` for
+  `"*rg26_tmp"`, `"_rg26_pub"`, and `"rg26_prv"` on `Player` and then calling
+  `ClearShowOffSavedData 0 2` followed by `ClearShowOffSavedData 0 1`, post-call
+  `AuxTimerTimeLeft > 0` read `clr2=1,0,0` (only `"*rg26_tmp"` active) and `clr1=1,0`
+  (pre-call existence of the persistent timers was not printed and `"rg26_prv"` was not
+  restarted before mode `1`, so timer deletion is not yet independently proven; row stays
+  in `review` pending a follow-up probe with pre-call checks).
+- **Wave 4 Live Observation (`ClearFileCacheShowOff` / `CloseFileSO` `toClearType`, 2026-12-29)** [documented: GECK wiki `ClearFileCacheShowOff` (`toClearType = 0` targets cached INI files under `Data\Config\` / INI base; `toClearType = 1` targets cached JSON files relative to the game root folder, where the exe is); observed 2026-12-29, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 5.28 (528)` + `ShowOffNVSE 1.84 (184)`, 10 official base masters, isolated clean-room staging, standalone probe `tools/capture/probes/closefileso_clear_type/closefileso_clear_type_probe.gek` and companion harness-safe `ClearFileCacheShowOff`-only catalog `tools/capture/nvse/catalogs/w4_closefileso_clear_type_20261229.json`; no DLL, PDB, or third-party source consulted]: `toClearType = 0` evicts only the INI cache (`rI0=1`, `vI0=0`, `rJ0=0`, `vJ0=88`), `toClearType = 1` evicts only the JSON cache (`rI1=0`, `vI1=77`, `rJ1=1`, `vJ1=22`), and `toClearType = 2` evicts neither (`rI2=0`, `vI2=77`, `rJ2=0`, `vJ2=88`); the `CloseFileSO` alias behaves identically (`rCI1=0`, `rCJ1=1`, `rCJ2=0`), and the read-only catalog probe matches (`rI1=0`, `vI1=77`, `rJ1=1`, `rI2=0`, `rJ2=0`, `rI0=1`, `vI0=0`, `rJ0=0`, `rJ1b=1`).
+  `PROBE|w4_closefileso_t12|rI1=0|vI1=77|rJ1=1|vJ1=22|rI2=0|vI2=77|rJ2=0|vJ2=88`
+  `PROBE|w4_closefileso_t0|rI0=1|vI0=0|rJ0=0|vJ0=88|rCI1=0|rCJ1=1|rCJ2=0`
+  `PROBE|w4_closefileso_clear_type|rI1=0|vI1=77|rJ1=1|rI2=0|rJ2=0|rI0=1|vI0=0|rJ0=0|rJ1b=1`
+
+## Wave 2 Top-20 Real-Mod Review Live Observations (2026-12-29)
+
+- **`ClickMenuTile` hidden target, `Menu#<id>` prefix, and button click** [observed 2026-12-29, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN 57.30` + `JohnnyGuitar 528` + `ShowOffNVSE 184`, 10 official base masters, isolated staging in `GSDocMitchellHouse` (`0x00103DF9`), catalog `tools/capture/nvse/catalogs/review_grad_top20_wave2_20261229.json`; no DLL or source consulted]: in menu `1027`, clicking a hidden target button (`visible=0`) returned `1`, `Menu#1027/...` returned `0`, clicking a nonexistent child suffix returned `0`, and clicking the continue button returned `1` while same-frame `GetActiveMenuMode` remained `1027` (`PROBE|w2_02_clickmenutile|open=1,m0=1027|mid=0|hid=1|ch=0|cont=1,m1=1027,m2=0`).
+- **`SetEnableParent` parent binding, `0` non-clearing, and arity** [observed 2026-12-29, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN 57.30` + `JohnnyGuitar 528` + `ShowOffNVSE 184`, 10 official base masters, isolated staging in `GSDocMitchellHouse` (`0x00103DF9`), catalog `tools/capture/nvse/catalogs/review_grad_top20_wave2_20261229.json`; no DLL or source consulted]: setting an enable parent on a placed reference returned `0` and updated `GetParentRef`, but same-frame `Disable 0` on the parent left child `GetDisabled` at `0`; passing `0` (`rNull`) returned `0` without clearing `GetParentRef` (`pr0=0`, discrepancy previously observed in NVForever's `nvse_showoff4.rs` which cleared on `0`, resolved below), self-parent left `GetParentRef` non-zero, and a 2-argument call failed to compile (`oppC=0`) (`PROBE|w2_15_setenableparent|set=0,pr=1|prop=0->0|clr=0,pr0=0,dClr=0|self=0,prS=0|oppC=0`).
+
+## Live Observation: `SetEnableParent` / `SetParentRef` (2026-12-29)
+
+- **`SetEnableParent` / `SetParentRef` null non-clearing, omitted clear, self-parent, and multi-tick propagation** [observed 2026-12-29, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN 57.30` + `ShowOffNVSE 184`, 10 official base masters, isolated interior staging cell, catalog `tools/capture/nvse/catalogs/fix_set_enable_parent_null_and_propagation_20261229.json`; no DLL or source consulted]: disabling/enabling the parent kept the child's prior `GetDisabled` state on the same frame (`d0=0`, `e0=1`) and updated on subsequent ticks (`d1=1`, `e1=0`; exact tick latency within the wait window is not pinned to a single tick); passing explicit null `0` keeps the existing parent (`keep(z=1)`), passing self binds `GetParentRef` to self (`sEq=1`), omitting the argument compiles and clears `GetParentRef` to `0` (`omit(c=1,clr=1)`), and alias `SetParentRef` compiles and binds `GetParentRef` (`al=1`): `PROBE|fix_sep_01_setenableparent|dis(p=1,d0=0,d1=1)|en(e0=1,e1=0)|keep(z=1,self=0,sEq=1)|omit(c=1,clr=1)|al=1`. NVForever (`crates/fnv-extender/src/nvse_showoff4.rs`) is scoped here to argument handling: clearing only on omitted arg, preserving the existing parent on explicit null `0` or non-reference forms, and safely cycle-guarding self-parenting in `World::enabled_inner`. `[known difference]`: NVForever currently propagates parent `Disable`/`Enable` state synchronously rather than deferring to subsequent ticks (deferred multi-tick propagation in `fnv-sim` is a separate follow-up; persistence and opposite-state/pop-in preservation remain unverified).

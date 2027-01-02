@@ -253,67 +253,7 @@ fn parse_triple(s: &str, line_no: usize, label: &str) -> Result<[f32; 3], String
     Ok([parse_f(a)?, parse_f(b)?, parse_f(c)?])
 }
 
-/// Validate a relative `.cube` path referenced from `[lut] file` in a preset file and return
-/// it with `/` separators. Only the string is looked at, the same way on every platform
-/// (no `Path` parsing, which differs between Windows and Unix), so a shared preset can only
-/// name a file inside `<home>\Tonemapping\` [design]. Refused: an empty path, a leading
-/// separator (root or UNC), any `:` (drive letters, NTFS alternate data streams), the
-/// characters Windows refuses in names (`< > " | ? *`), control characters, empty, `.` and
-/// `..` segments (with both `/` and `\` as separators), a segment ending in a dot or a space,
-/// a segment whose stem is a Windows device name, and a name not ending in `.cube`.
-pub fn validate_lut_rel_path(raw: &str) -> Result<String, String> {
-    if raw.is_empty() {
-        return Err("lut.file is empty".into());
-    }
-    if let Some(c) = raw.chars().find(|c| c.is_control()) {
-        return Err(format!("lut.file holds a control character (U+{:04X})", u32::from(c)));
-    }
-    if raw.contains(':') {
-        return Err("lut.file must not contain ':' (no drive letters or alternate data streams)".into());
-    }
-    if let Some(c) = raw.chars().find(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
-        return Err(format!("lut.file must not contain '{c}'"));
-    }
-    if raw.starts_with(['/', '\\']) {
-        return Err("lut.file must be a relative path inside the Tonemapping folder (no leading separator)".into());
-    }
-    let segments: Vec<&str> = raw.split(['/', '\\']).collect();
-    for seg in &segments {
-        if seg.is_empty() {
-            return Err("lut.file has an empty path segment".into());
-        }
-        if *seg == "." || *seg == ".." {
-            return Err("lut.file must stay inside the Tonemapping folder (no '.' or '..' segments)".into());
-        }
-        if seg.ends_with('.') || seg.ends_with(' ') {
-            return Err(format!("lut.file segment '{seg}' ends in a dot or a space"));
-        }
-        if is_windows_device_name(seg) {
-            return Err(format!("lut.file segment '{seg}' is a reserved device name"));
-        }
-    }
-    let name = segments.last().copied().unwrap_or_default();
-    let ext_ok = name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("cube"));
-    if !ext_ok {
-        return Err("lut.file must name a .cube file".into());
-    }
-    Ok(segments.join("/"))
-}
-
-/// Whether a path segment's stem (the part before its first dot, trailing spaces dropped) is
-/// a Windows device name: CON, PRN, AUX, NUL, COM1-9, LPT1-9 in any case [documented:
-/// Microsoft Learn, "Naming Files, Paths, and Namespaces"]. COM0/LPT0 and the superscript
-/// digit forms are refused as well [design: stricter than needed costs nothing].
-fn is_windows_device_name(segment: &str) -> bool {
-    let stem = segment.split('.').next().unwrap_or(segment).trim_end_matches(' ');
-    if ["CON", "PRN", "AUX", "NUL"].iter().any(|d| stem.eq_ignore_ascii_case(d)) {
-        return true;
-    }
-    let (Some(prefix), Some(digit)) = (stem.get(..3), stem.get(3..)) else { return false };
-    let mut digit = digit.chars();
-    (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
-        && matches!((digit.next(), digit.next()), (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None))
-}
+pub use nvf_platform::tone_presets::validate_lut_rel_path;
 
 /// Read and parse a `.cube` file under `base_dir` (`<home>\Tonemapping\`). Fails closed: the
 /// folder and the file must both resolve (`canonicalize`), the resolved file must lie inside

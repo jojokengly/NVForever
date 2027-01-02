@@ -38,9 +38,12 @@
 //! crossing into a place never drawn is over, however long its pipelines take on the
 //! machine (#7325). `--run-seconds` is lengthened by the crossings too.
 //!
-//! - `NVF_PLAY_TEST_START_SETTINGS=<key>[,…]`: switch these rows of the settings page on at
-//!   the start, once the INI is read, as a click on each row would (`settings: <key> on`);
-//!   a row on already stays on.
+//! - `NVF_PLAY_TEST_START_SETTINGS=<key>[,…]` or `<key>=<choice>`: switch these rows of
+//!   the settings page on at the start, once the INI is read, as a click on each row
+//!   would (`settings: <key> on`), and take a list row's named choice as the page would
+//!   (`settings: <key> <choice>`); a row on or a choice already taken stays as it is. A
+//!   choice holding a comma (e.g. `seamless-door-transition=Fade, door opens a little`)
+//!   may be quoted: `key="Fade, door opens a little"`.
 //!
 //! - `NVF_PLAY_TEST_SHOT_FLATNESS=1`: each of those shots also logs how much of the view is
 //!   one colour and that colour's brightest channel ([`one_colour`]: `<n> % of the view is one
@@ -60,7 +63,7 @@
 //! - `NVF_PLAY_TEST_SHOTS=<seconds>[:<path.png>][,...]`: save a screenshot at each time,
 //!   to the path given, else as `play-<seconds>s.png` in `NVF_PLAY_TEST_SHOT_DIR`
 //!   (default: the current folder).
-//! - `NVF_PLAY_TEST_FACE=<seconds:reference FormID hex,...>`: at each time, put the player
+//! - `NVF_PLAY_TEST_FACE=<seconds:reference,...>` (a FormID in hex, else an editor ID): at each time, put the player
 //!   [`FACE_DISTANCE`] units in front of the reference, by the arrival rule, facing it
 //!   level. In front: towards the door's own arrival point (where its partner door's XTEL
 //!   puts travellers, so on the side the door is used from), else towards the player. A
@@ -85,7 +88,10 @@
 //!   `sneak` (Left Ctrl), `weapon` (R), `aim` (the right mouse button, pressed or
 //!   released), `view` (F), `jump` (Space), `zoom=<units>` (the third-person distance),
 //!   `orbit=<yaw deg>:<pitch deg>` (Toggle POV held with the camera circled that far
-//!   round the player) or `release` (Toggle POV let go); for combat (step C4): `fire`
+//!   round the player), `release` (Toggle POV let go) or `camera` (log how far the camera
+//!   stands from the player and, square to it, from the terrain's slope: `test aid: camera
+//!   101 units from 117.7 above the feet, 101 to the side, 113 up, 5.8 off the slope, in the
+//!   last frame`); for combat (step C4): `fire`
 //!   (Use pressed, or let go if held), `reload` (a Ready Item tap with the weapon out),
 //!   `swap` (Ammo Swap), `aimactor` (turn the view to the nearest actor's aim point: its
 //!   torso, or the middle of its single capsule), `aimflat` (face the nearest actor
@@ -176,6 +182,10 @@
 //!   change places, counted under the current place's root and the staged one's (seamless
 //!   doors, #5771), and one for each at the exit. It only measures.
 //!
+//! - `NVF_PLAY_TEST_BODY_SHAPES=1` (nvforever's `body_shapes.rs`): a line whenever a shape of
+//!   the player's body, seen from outside, was left out of the main camera's picture and is
+//!   back, and the counts at the exit (#9547). It only measures.
+//!
 //! With any `NVF_PLAY_TEST_*` variable set the run is unattended ([`Unattended`]): the
 //! cursor is not grabbed, so the desktop's mouse neither leaves the user nor turns the
 //! view (as with `--auto-walk`). Not the aids that only measure ([`MEASURING_AIDS`]:
@@ -183,7 +193,8 @@
 //! `NVF_PLAY_TEST_PROFILE_HITCH_MS`, `NVF_PLAY_TEST_PROFILE_HITCH_SPANS`,
 //! `NVF_PLAY_TEST_PROFILE_SOLVER_SPANS`, `NVF_PLAY_TEST_TILE_COUNTS`, `NVF_PLAY_TEST_HITVOL_SCAN`,
 //! `NVF_PLAY_TEST_HITVOL_COMPARE`, `NVF_PLAY_TEST_MOD_LOG`, `NVF_PLAY_TEST_GAME_DIGEST`,
-//! `NVF_PLAY_TEST_POSE_WATCH`, `NVF_PLAY_TEST_BODY_WATCH`, and `NVF_PLAY_TEST_MUTE`, which
+//! `NVF_PLAY_TEST_POSE_WATCH`, `NVF_PLAY_TEST_BODY_WATCH`, `NVF_PLAY_TEST_BODY_SHAPES`, and
+//! `NVF_PLAY_TEST_MUTE`, which
 //! only silences the output device, `crate::audio_out`): with them alone the run is played by
 //! hand as usual and only logs its frame times, and a load's new run keeps them
 //! (nvforever handoff.rs) [owner 2026-10-27: hitch logging for a session played from MO2].
@@ -291,6 +302,8 @@ enum Press {
     Zoom(f32),
     Orbit(f32, f32),
     Release,
+    /// `camera`: log where the camera stands from the player's feet ([`camera_place`]).
+    Camera,
     Fire,
     Reload,
     /// Lower Weapon (H): lower or raise the weapon (`PlayerControl::lowered`).
@@ -326,6 +339,7 @@ fn press(rest: &str) -> Result<Press, String> {
         "view" => Press::View,
         "jump" => Press::Jump,
         "release" => Press::Release,
+        "camera" => Press::Camera,
         "fire" => Press::Fire,
         "reload" => Press::Reload,
         "lower" => Press::Lower,
@@ -359,7 +373,7 @@ fn press(rest: &str) -> Result<Press, String> {
             } else if let Some(Ok((y, p))) = rest.strip_prefix("orbit=").map(look_angles) {
                 Press::Orbit(y, p)
             } else {
-                return Err(format!("{rest:?}: expected sneak, weapon, aim, view, jump, zoom=<units>, orbit=<yaw>:<pitch>, release, fire, reload, swap, aimactor or aimmate"));
+                return Err(format!("{rest:?}: expected sneak, weapon, aim, view, jump, zoom=<units>, orbit=<yaw>:<pitch>, release, camera, fire, reload, swap, aimactor or aimmate"));
             }
         }
     })
@@ -544,14 +558,10 @@ fn shots(v: &str, dir: &Path) -> Vec<(f32, PathBuf)> {
         .collect()
 }
 
-/// `"14:116424, 30:0x13BB0D"` → (time, reference); bad entries are skipped.
-fn faces(v: &str) -> Vec<(f32, FormId)> {
-    v.split(',')
-        .filter_map(|e| {
-            let (t, id) = e.trim().split_once(':')?;
-            Some((t.trim().parse().ok()?, id.trim().parse().ok()?))
-        })
-        .collect()
+/// The reference `NVF_PLAY_TEST_FACE` names: a FormID where it can be read as one, else an
+/// editor ID.
+fn faced(name: &str, refs: &fnv_sim::RefTable) -> Option<FormId> {
+    name.parse().ok().or_else(|| refs.edids.get(&name.to_ascii_lowercase()).copied())
 }
 
 /// The ones of `due` whose time has come (removed from it), in time order.
@@ -568,7 +578,7 @@ fn take_due<T: Clone>(due: &mut Vec<(f32, T)>, now: f32) -> Vec<T> {
 /// for anyone also sets `NVF_PLAY_TEST_UNATTENDED`, which does nothing but drive the run:
 /// `drives_run` looks at the name alone, so any value counts, and a load's new run drops it
 /// like any driving aid (`profile-slow-frames`).
-pub const MEASURING_AIDS: [&str; 14] = [
+pub const MEASURING_AIDS: [&str; 15] = [
     "NVF_PLAY_TEST_SAMPLE",
     "NVF_PLAY_TEST_PROFILE",
     "NVF_PLAY_TEST_PROFILE_COUNTS",
@@ -587,6 +597,8 @@ pub const MEASURING_AIDS: [&str; 14] = [
     "NVF_PLAY_TEST_POSE_WATCH",
     // Logs where watched actors' bodies hang (nvforever body_watch.rs, seamless doors, #5771).
     "NVF_PLAY_TEST_BODY_WATCH",
+    // Logs shapes of the player's body left out of a frame (nvforever body_shapes.rs, #9547).
+    "NVF_PLAY_TEST_BODY_SHAPES",
     // Gives the output device silence, the smoke runner's default for every game it starts
     // (`crate::audio_out`): a run it is the only aid of is attended as before, and a load's
     // new run stays muted.
@@ -670,16 +682,74 @@ fn drop_desktop_pads(mut commands: Commands, pads: Query<Entity, (With<Gamepad>,
     }
 }
 
-/// `NVF_PLAY_TEST_START_SETTINGS=<key>[,…]`: switch these rows on at the start, once the
-/// INI is read and before the world is drawn, as a player whose INI has them on: through
-/// `crate::settings::flip`, which logs `settings: <key> on` (module notes).
-fn switch_on_at_start(world: &mut World, keys: &[String]) {
-    for key in keys {
+/// `NVF_PLAY_TEST_START_SETTINGS` items: `<key>` (switch that row on) or `<key>=<choice>`
+/// (take that choice of a list row). Items are comma-separated; a choice holding a comma
+/// is quoted (`key="Fade, door opens a little"`), and unquoted a fragment holding a space
+/// belongs to the choice before it (a row's key never holds one).
+fn start_settings(v: &str) -> Vec<(String, Option<String>)> {
+    let mut fragments: Vec<String> = Vec::new();
+    let mut quoted = false;
+    let mut current = String::new();
+    for ch in v.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                current.push(ch);
+            }
+            ',' if !quoted => fragments.push(std::mem::take(&mut current)),
+            _ => current.push(ch),
+        }
+    }
+    fragments.push(current);
+    let mut items: Vec<(String, Option<String>)> = Vec::new();
+    for fragment in fragments {
+        let fragment = fragment.trim();
+        if fragment.is_empty() {
+            continue;
+        }
+        if let Some((key, choice)) = fragment.split_once('=') {
+            let choice = choice.trim().trim_matches('"').trim().to_string();
+            items.push((key.trim().to_string(), Some(choice)));
+        } else if fragment.contains(' ') {
+            match items.last_mut() {
+                Some((_, Some(choice))) => {
+                    choice.push_str(", ");
+                    choice.push_str(fragment);
+                }
+                _ => items.push((fragment.to_string(), None)),
+            }
+        } else {
+            items.push((fragment.to_string(), None));
+        }
+    }
+    items
+}
+
+/// `NVF_PLAY_TEST_START_SETTINGS=<key>[,…]` / `<key>=<choice>[,…]`: switch these rows on
+/// at the start, once the INI is read and before the world is drawn, as a player whose
+/// INI has them on: through `crate::settings::flip`, which logs `settings: <key> on`
+/// (module notes); a `<key>=<choice>` takes the choice through `crate::settings::pick`,
+/// as the page does.
+fn switch_on_at_start(world: &mut World, items: &[(String, Option<String>)]) {
+    for (key, choice) in items {
         let found = world.get_resource::<crate::settings::Settings>().and_then(|s| s.index(key).map(|i| (i, (s.list()[i].get)(world))));
-        match found {
-            None => warn!("test aid NVF_PLAY_TEST_START_SETTINGS: no row {key:?}"),
-            Some((_, true)) => info!("test aid NVF_PLAY_TEST_START_SETTINGS: {key} is on already"),
-            Some((i, false)) => {
+        match (found, choice) {
+            (None, _) => warn!("test aid NVF_PLAY_TEST_START_SETTINGS: no row {key:?}"),
+            (Some((i, _)), Some(name)) => {
+                let chosen = world.get_resource::<crate::settings::Settings>().and_then(|s| s.choices(i)).map(|c| (c.chosen)(world));
+                match chosen {
+                    None => warn!("test aid NVF_PLAY_TEST_START_SETTINGS: {key} is not a list row that can take a choice"),
+                    Some(already) if already == *name => info!("test aid NVF_PLAY_TEST_START_SETTINGS: {key}={name} is taken already"),
+                    Some(_) => {
+                        info!("test aid NVF_PLAY_TEST_START_SETTINGS: {key}={name}");
+                        if !crate::settings::pick(world, i, name) {
+                            warn!("test aid NVF_PLAY_TEST_START_SETTINGS: {key}={name} not taken (not one of its choices, or greyed)");
+                        }
+                    }
+                }
+            }
+            (Some((_, true)), None) => info!("test aid NVF_PLAY_TEST_START_SETTINGS: {key} is on already"),
+            (Some((i, false)), None) => {
                 info!("test aid NVF_PLAY_TEST_START_SETTINGS: {key}");
                 if crate::settings::flip(world, i).is_none() {
                     warn!("test aid NVF_PLAY_TEST_START_SETTINGS: {key} is not a switch that can be flipped (a list, a slider or greyed)");
@@ -854,7 +924,7 @@ pub(crate) fn wait_crossings(
 #[derive(Resource, Default)]
 struct Aids {
     shots: Vec<(f32, PathBuf)>,
-    face: Vec<(f32, FormId)>,
+    face: Vec<(f32, String)>,
     looks: Vec<(f32, (f32, f32))>,
     gotos: Vec<(f32, [f32; 3])>,
     moves: Vec<(f32, MoveIntent)>,
@@ -876,8 +946,8 @@ pub(crate) fn setup(app: &mut App) {
         leave_out_desktop_input(app);
     }
     if let Ok(v) = std::env::var("NVF_PLAY_TEST_START_SETTINGS") {
-        let keys: Vec<String> = v.split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
-        app.add_systems(PostStartup, (move |world: &mut World| switch_on_at_start(world, &keys)).after(crate::settings::apply_stored));
+        let items = start_settings(&v);
+        app.add_systems(PostStartup, (move |world: &mut World| switch_on_at_start(world, &items)).after(crate::settings::apply_stored));
     }
     if crate::pause::WorldAidClock::from_env().waits_ready() {
         app.add_systems(Startup, || info!("test aid: NVF_PLAY_TEST_WAIT_READY: the aids wait until the game is fully loaded, then count from 0"))
@@ -943,7 +1013,10 @@ pub(crate) fn setup(app: &mut App) {
         aids.shots = shots(&v, &dir);
     }
     if let Some(v) = var("NVF_PLAY_TEST_FACE") {
-        aids.face = faces(&v);
+        match timed(&v) {
+            Ok(f) => aids.face = f.into_iter().map(|(s, r)| (s, r.to_string())).collect(),
+            Err(e) => warn!("NVF_PLAY_TEST_FACE: {e}"),
+        }
     }
     if let Some(v) = var("NVF_PLAY_TEST_LOOK") {
         match timed(&v).and_then(|items| items.into_iter().map(|(s, r)| look_angles(r).map(|a| (s, a))).collect()) {
@@ -991,6 +1064,7 @@ fn keys_and_controls(
     mut sim: ResMut<SimState>,
     mut flashlight: ResMut<crate::flashlight::Flashlight>,
     (vats, script, mates): (Res<crate::vats_mode::VatsMode>, Option<Res<crate::script::ScriptState>>, Option<Res<crate::coop_mates::SocialMates>>),
+    cams: Query<&Transform, With<crate::PlayerCamera>>,
 ) {
     let Some(now) = time.world_secs() else { return };
     for m in take_due(&mut aids.moves, now) {
@@ -1019,6 +1093,14 @@ fn keys_and_controls(
                 control.orbit = crate::control::Orbit { yaw, pitch, held: true, moved: true, ..default() };
             }
             Press::Release => control.orbit = control.orbit.released(),
+            Press::Camera => {
+                if let Ok(t) = cams.single() {
+                    let at = crate::space::to_game(t.translation);
+                    let (from, side, up) = camera_place(at, player.feet);
+                    let gap = slope_gap(at, |x, y| phys.terrain_z(x, y)).map(|g| format!(", {g:.1} off the slope")).unwrap_or_default();
+                    info!("test aid: camera {from:.0} units from {CAMERA_FROM} above the feet, {side:.0} to the side, {up:.0} up{gap}, in the last frame");
+                }
+            }
             Press::Fire => aids.fire_held = !aids.fire_held,
             Press::Reload => control.reload = true,
             Press::Lower => control.lowered = !control.lowered,
@@ -1072,6 +1154,27 @@ fn keys_and_controls(
     if aids.fire_held {
         control.trigger = control.weapon_out;
     }
+}
+
+/// The height above the feet the `camera` press measures from: the point the original's camera
+/// turns around [observed: docs/spec-notes/controls.md §3.1].
+const CAMERA_FROM: f32 = 117.7;
+
+/// Where a camera at `at` stands: how far from the point [`CAMERA_FROM`] above `feet`, how
+/// far to the side of the feet and how high over them.
+fn camera_place(at: [f32; 3], feet: [f32; 3]) -> (f32, f32, f32) {
+    let side = (at[0] - feet[0]).hypot(at[1] - feet[1]);
+    let up = at[2] - feet[2];
+    (side.hypot(up - CAMERA_FROM), side, up)
+}
+
+/// How far `at` is from the terrain `ground`, square to its slope under that spot (taken over
+/// 16 units each way), as the original's camera was measured (controls.md §3.1).
+fn slope_gap(at: [f32; 3], ground: impl Fn(f32, f32) -> Option<f32>) -> Option<f32> {
+    let [x, y, z] = at;
+    let lean = |dx: f32, dy: f32| Some((ground(x + dx, y + dy)? - ground(x - dx, y - dy)?) / 32.0);
+    let steep = lean(16.0, 0.0)?.hypot(lean(0.0, 16.0)?);
+    Some((z - ground(x, y)?) / steep.hypot(1.0))
 }
 
 /// Turn the view to the middle of the nearest actor hit volume that `keep` accepts
@@ -1291,7 +1394,11 @@ fn one_colour(pixels: &[u8], width: usize, height: usize) -> (u32, u8) {
 
 fn face_reference(time: crate::pause::AidTime, mut aids: ResMut<Aids>, sim: Res<SimState>, mut phys: ResMut<PhysState>, mut player: ResMut<Player>) {
     // The stage's clock (`AidTime::stage_secs`): nothing is due before it starts.
-    for id in take_due(&mut aids.face, time.stage_secs().unwrap_or(f32::NEG_INFINITY)) {
+    for name in take_due(&mut aids.face, time.stage_secs().unwrap_or(f32::NEG_INFINITY)) {
+        let Some(id) = faced(&name, sim.refs) else {
+            warn!("test aid: face {name}: unknown reference");
+            continue;
+        };
         let Some(at) = sim.world.peek(id).map(|s| s.pos).or_else(|| sim.refs.get(id).map(|p| p.pos)) else {
             warn!("test aid: face {id}: unknown reference");
             continue;
@@ -1327,7 +1434,7 @@ fn goto_and_look(
     mut player: ResMut<Player>,
     (locks, crossing, idle_hold): (Res<crate::control::ControlLocks>, Option<Res<crate::seamless::fade::Held>>, Option<Res<crate::control::IdleHold>>),
     mut stats: ResMut<crate::control::LockStats>,
-    (driven, kill_cam): (Option<Res<crate::player::ViewDriven>>, Option<Res<crate::kill_cam::KillCam>>),
+    (driven, kill_cam): (Option<Res<crate::player::ViewDriven>>, Option<Res<crate::camera_hooks::KillCamState>>),
     (state, zoom): (Res<State<crate::PlayState>>, Option<Res<crate::dialogue_zoom::DialogueZoom>>),
     mut turned: Option<ResMut<crate::player::LookTurn>>,
 ) {
@@ -1376,7 +1483,7 @@ fn goto_and_look(
             info!("test aid: look heading {:.1} pitch {:.1} ignored: an animation drives the view", h.to_degrees(), p.to_degrees());
             continue;
         }
-        // As the mouse, held while a kill camera plays (`crate::kill_cam`).
+        // As the mouse, held while a kill camera plays (`nvf_play_photo::kill_cam`).
         if kill_cam.as_deref().is_some_and(|k| k.active()) {
             info!("test aid: look heading {:.1} pitch {:.1} ignored: the kill camera has the view", h.to_degrees(), p.to_degrees());
             continue;
@@ -1393,6 +1500,19 @@ fn goto_and_look(
 
 #[cfg(test)]
 mod tests {
+    /// `NVF_PLAY_TEST_START_SETTINGS`: a bare key switches a row on, `<key>=<choice>`
+    /// takes a list choice, and a choice holding a comma survives quoted or not.
+    #[test]
+    fn start_settings_reads_switches_and_choices() {
+        let on = |k: &str| (k.to_string(), None::<String>);
+        let pick = |k: &str, v: &str| (k.to_string(), Some(v.to_string()));
+        assert_eq!(start_settings("seamless-doors"), vec![on("seamless-doors")]);
+        assert_eq!(start_settings("seamless-doors,seamless-door-transition=Fade"), vec![on("seamless-doors"), pick("seamless-door-transition", "Fade")]);
+        assert_eq!(start_settings("seamless-doors,seamless-door-transition=Fade, door opens a little"), vec![on("seamless-doors"), pick("seamless-door-transition", "Fade, door opens a little")]);
+        assert_eq!(start_settings("seamless-door-transition=\"Fade, door opens a little\""), vec![pick("seamless-door-transition", "Fade, door opens a little")]);
+        assert_eq!(start_settings(""), Vec::<(String, Option<String>)>::new());
+    }
+
     #[test]
     fn aimmate_takes_a_down_player_first_at_its_body_and_skips_the_absent() {
         use crate::coop_mates::Mate;
@@ -1619,7 +1739,9 @@ mod tests {
             shots("6, 12.5,x, 7:C:/a/b.png", dir),
             vec![(6.0, dir.join("play-6s.png")), (12.5, dir.join("play-12.5s.png")), (7.0, PathBuf::from("C:/a/b.png"))]
         );
-        assert_eq!(faces("14:116424, 30:0x13BB0D, bad"), vec![(14.0, FormId(0x116424)), (30.0, FormId(0x13BB0D))]);
+        let mut refs = fnv_sim::RefTable::default();
+        refs.edids.insert("ownedref".into(), FormId(0x801));
+        assert_eq!(["116424", "0x13BB0D", "OwnedREF", "nobody"].map(|n| faced(n, &refs)), [Some(FormId(0x116424)), Some(FormId(0x13BB0D)), Some(FormId(0x801)), None]);
         let mut due = vec![(2.0, 'b'), (1.0, 'a')];
         assert_eq!(take_due(&mut due, 1.5), vec!['a']);
         assert_eq!(take_due(&mut due, 1.6), Vec::<char>::new());
@@ -1680,6 +1802,13 @@ mod tests {
         assert!(press("shoot").is_err());
         assert_eq!(press("orbit=180:0").unwrap(), Press::Orbit(std::f32::consts::PI, 0.0));
         assert_eq!(press("release").unwrap(), Press::Release);
+        assert_eq!(press("camera").unwrap(), Press::Camera);
+        let (from, side, up) = camera_place([13.0, 24.0, 135.7], [10.0, 20.0, 30.0]);
+        assert!((from - 13.0).abs() < 1e-3 && side == 5.0 && (up - 105.7).abs() < 1e-3, "{from} {side} {up}");
+        // A slope of 3 in 4: 10 over the ground straight down is 8 square to it.
+        let gap = slope_gap([100.0, 200.0, 160.0], |_, y| Some(y * 0.75)).unwrap();
+        assert!((gap - 8.0).abs() < 1e-3, "{gap}");
+        assert_eq!(slope_gap([0.0; 3], |_, _| None), None);
     }
 
     #[test]

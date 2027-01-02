@@ -15,7 +15,6 @@ use fnv_sim::RefTable;
 use fnv_world::{cell_of, WorldIndex};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path as FsPath;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -49,6 +48,18 @@ pub struct PathOpts {
     /// A large creature (keeps off "No Large Creatures" triangles).
     #[arg(long)]
     pub large: bool,
+    /// Harmless drops up to this height may be used where there is no other way (an
+    /// actor without Allow Falls: the load order's fJumpFallHeightMin).
+    #[arg(long)]
+    pub safe_drop: Option<f32>,
+    /// What a unit of water costs against 1 on land (an actor whose package does not
+    /// allow swimming: 50).
+    #[arg(long)]
+    pub water_cost: Option<f32>,
+    /// The most triangles one leg's search looks at before it is searched straight for
+    /// its end.
+    #[arg(long)]
+    pub max_expanded: Option<usize>,
     /// A creature that does not swim (keeps off water triangles).
     #[arg(long)]
     pub no_water: bool,
@@ -58,6 +69,10 @@ pub struct PathOpts {
     /// [design, #2716] In-place door known to stand open (FormID; repeatable).
     #[arg(long = "open-door", value_parser = crate::parse_formid)]
     pub open_doors: Vec<u32>,
+    /// Obstacle that stands now (FormID; repeatable): enabled, as a script may have it,
+    /// whatever the data place it as.
+    #[arg(long = "obstacle", value_parser = crate::parse_formid)]
+    pub obstacles: Vec<u32>,
     /// Keys the actor carries (FormIDs, comma-separated): the locked doors they open may
     /// be used.
     #[arg(long, value_delimiter = ',', value_parser = crate::parse_formid)]
@@ -70,6 +85,9 @@ impl PathOpts {
         PathParams {
             radius: self.clearance.unwrap_or(d.radius),
             ledges: self.ledges,
+            safe_drop_max: self.safe_drop,
+            water_cost: self.water_cost.unwrap_or(d.water_cost),
+            max_expanded: self.max_expanded.unwrap_or(d.max_expanded),
             doors: !self.no_doors,
             large: self.large,
             water: !self.no_water,
@@ -152,6 +170,16 @@ impl<'a> Nav<'a> {
             RefTable::default()
         };
         Nav { lo, schema, ix, refs, graph, timings }
+    }
+
+    /// Cut by what is solid of the obstacles' models, as the game does
+    /// (`NavGraph::fit_obstacles`); the models come from the archives
+    /// of the plugins loaded.
+    fn fit_obstacles(&mut self, w: &crate::WorldArgs) -> anyhow::Result<()> {
+        if let Some(m) = Meshes::open_for(&w.lo.data_dir, &w.schema, None, &w.lo.resolved()?)? {
+            self.graph.fit_obstacles_to_models(self.lo, self.schema, |path| fnv_collide::nif::still_parts(&m.vfs.read(path)?.ok()?, &m.schema));
+        }
+        Ok(())
     }
 
     fn space_of_cell(&self, cell: u32) -> Option<Space> {
@@ -311,8 +339,10 @@ pub fn graph_cmd(lo: &LoadOrder, schema: &Schema, only: Option<&str>) -> anyhow:
 /// of its footprint's middle over the navmesh (`Obstacle::cover`), the triangles under it
 /// and their area over its footprint's (`ObstacleCut::spread`), whether
 /// it ever cuts and whether it cuts at the start; sorted by space and reference.
-pub fn obstacles_cmd(lo: &LoadOrder, schema: &Schema, only: Option<&str>) -> anyhow::Result<Value> {
-    let nav = Nav::open(lo, schema, false);
+pub fn obstacles_cmd(lo: &LoadOrder, schema: &Schema, only: Option<&str>, w: &crate::WorldArgs) -> anyhow::Result<Value> {
+    let mut nav = Nav::open(lo, schema, false);
+    let by_bounds: BTreeMap<u32, usize> = nav.graph.obstacles.iter().map(|(&r, c)| (r, c.tris.len())).collect();
+    nav.fit_obstacles(w)?;
     let g = &nav.graph;
     let only = only.map(|s| nav.space_by_name(s)).transpose()?;
     let edid = |id: u32| fnv_world::fields::winner(lo, id).and_then(|(pi, r)| fnv_world::fields::Fields::new(r, pi, schema).ok()?.string(b"EDID"));
@@ -335,6 +365,8 @@ pub fn obstacles_cmd(lo: &LoadOrder, schema: &Schema, only: Option<&str>) -> any
                 "enable_parent": parent.map(|(r, opposite)| json!({"reference": fid(r), "edid": edid(r), "opposite": opposite})),
                 "enabled_at_start": c.enabled,
                 "triangles": c.tris.len(),
+                "triangles_by_bounds": by_bounds.get(&o.reference),
+                "triangles_closed_to_large_only": c.overhead.len(),
                 "cover": (c.cover * 1000.0).round() / 1000.0,
                 "ever_cuts": c.ever_cuts(),
                 "cuts_at_start": c.cuts_now(),
@@ -432,8 +464,13 @@ pub fn near_cmd(lo: &LoadOrder, schema: &Schema, at: &str, space: &str, radius: 
     }))
 }
 
-pub fn path_cmd(lo: &LoadOrder, schema: &Schema, ends: &Ends, opts: &PathOpts) -> anyhow::Result<Value> {
-    let nav = Nav::open(lo, schema, true);
+pub fn path_cmd(lo: &LoadOrder, schema: &Schema, ends: &Ends, opts: &PathOpts, w: &crate::WorldArgs) -> anyhow::Result<Value> {
+    let mut nav = Nav::open(lo, schema, true);
+    nav.fit_obstacles(w)?;
+    if let Some(&o) = opts.obstacles.iter().find(|o| !nav.graph.obstacles.contains_key(o)) {
+        return Err(anyhow!("{} is no obstacle on the navmesh that can be enabled or disabled", fid(o)));
+    }
+    nav.graph.sync_obstacles(opts.obstacles.iter().map(|&o| (o, true)));
     let (from, fr) = nav.place(&ends.from, &ends.space)?;
     let (to, tr) = nav.place(&ends.to, &ends.space)?;
     let params = opts.params();
@@ -457,7 +494,17 @@ pub fn path_cmd(lo: &LoadOrder, schema: &Schema, ends: &Ends, opts: &PathOpts) -
         },
     });
     match res {
-        Ok(p) => v["path"] = nav.path_json(&p),
+        Ok(p) => {
+            v["path"] = nav.path_json(&p);
+            // A long way round: what the direct one is closed by.
+            if fnv_nav::detour::is_detour(&p, from, to) {
+                v["direct"] = nav.graph.direct_way(from, to, &params).map_or(Value::Null, |d| {
+                    let ids = |l: &[u32]| l.iter().map(|&r| fid(r)).collect::<Vec<_>>();
+                    json!({"length": d.length, "obstacles": ids(&d.obstacles), "doors": ids(&d.doors), "navmeshes": ids(&d.navmeshes),
+                        "large": d.large, "water": d.water, "steep": d.steep, "narrow": d.narrow, "avoided": d.avoided})
+                });
+            }
+        }
         Err(e) => v["error"] = json!(e.to_string()),
     }
     Ok(v)
@@ -531,7 +578,7 @@ fn owner_json(o: &Owner) -> Value {
     serde_json::to_value(o).unwrap_or(Value::Null)
 }
 
-pub fn walk_cmd(lo: &LoadOrder, schema: &Schema, ends: &Ends, opts: &PathOpts, walk: &WalkOpts, (data_dir, esm_schema): (&FsPath, &FsPath)) -> anyhow::Result<Value> {
+pub fn walk_cmd(lo: &LoadOrder, schema: &Schema, ends: &Ends, opts: &PathOpts, walk: &WalkOpts, w: &crate::WorldArgs) -> anyhow::Result<Value> {
     let nav = Nav::open(lo, schema, true);
     let (from, fr) = nav.place(&ends.from, &ends.space)?;
     let (to, tr) = nav.place(&ends.to, &ends.space)?;
@@ -541,7 +588,7 @@ pub fn walk_cmd(lo: &LoadOrder, schema: &Schema, ends: &Ends, opts: &PathOpts, w
     let path = nav.graph.find_path(from, to, &params).map_err(|e| anyhow!("no path: {e}"))?;
     let search_ms = ms(t);
     let first_path = nav.path_json(&path);
-    let mut meshes = if walk.no_meshes { None } else { Meshes::open(data_dir, esm_schema, walk.nif_schema.as_deref())? };
+    let mut meshes = if walk.no_meshes { None } else { Meshes::open_for(&w.lo.data_dir, &w.schema, walk.nif_schema.as_deref(), &w.lo.resolved()?)? };
     let phys = PhysParams::default();
     let dt = phys.dt;
     // An actor at the goal stands on it with its own body: arriving means getting next

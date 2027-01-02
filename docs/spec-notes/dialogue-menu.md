@@ -125,7 +125,8 @@ From these, all [hypothesis] fitted to the pictures:
   brackets, the choices, the frame on the selected one, the scroll bar when needed.
 - A choice reads as the runtime gives it, with a check's tag and two spaces before it;
   no numbers. A choice answered before is drawn at brightness 128; the frame of a check
-  the player falls short of is red.
+  the player falls short of is red (not with the Skill Check Tags tweak on Skill only or
+  Hidden, [tweaks.md](../design/tweaks.md) [design]).
 - The line and the choices are shown without the acting notes in braces
   (`dialogue::shown_text`: "{questioning}You know how to play Caravan?" reads "You know
   how to play Caravan?") [owner statement 2026-10-11: the original shows no `{…}`
@@ -324,6 +325,18 @@ target taking the click. Anything else: the whole hand-built menu, a warning
 once per reason, the made rows unloaded, the safe zone given back, and the preparation tried
 again next frame. The Tab hint and the frame's fill never stand alone.
 
+Two exceptions. A line needs no band when the band's own `visible` is off [design]: a file may
+keep the band for the choices. Vanilla UI Plus 9.48 and Vanilla UI Extension 2024.8.31 do: their
+band takes the topic list's `visible`, which is off while `_ShowingText` is on [observed: read in
+the two mods' `dialog_menu.xml`]. A band that is not hidden and draws nothing is still a broken
+file, and the choices always need theirs.
+
+The other [design, #9606]: once a conversation's menu has been drawn whole, a script that
+hides its name, band, line or list (`visible` 0 or `alpha` 0, on the part or above it) keeps the
+tile menu, drawn as the script left it. The Dialogue History mod puts those parts away while its
+own list, in the same tree, is up [hypothesis: from a player's log]. A picture or a click region
+lost while nothing is hidden is still a broken file.
+
 ### 6.5a The order in a frame
 
 - At each transition of the conversation, inside the runtime's own work, when a line goes up,
@@ -385,3 +398,9 @@ Not read, and still [hypothesis] or open:
   choices came up after a button step, and Enter took a choice where a named and a mouse try did
   not; nothing here changes `crate::dialogue`'s keys on them;
 - the band and the name for a line with no text; dragging the marker.
+
+## Fallback after repeated layout failures
+
+[design] After three failed tile layout attempts for the same dialogue view and list
+(`FAILED_DRAWS` in `engine/nvf-play/src/tiles/dialog_menu.rs`), the hand-built dialogue
+menu is kept until the view or list changes or the conversation ends.

@@ -2,8 +2,8 @@
 resolver = "2"
 # tools/capture/nvf_capture: the capture plugin is a workspace of its own (a 32-bit Windows
 # DLL); fnv-game links its job runner only (no default features).
-exclude = ["vendor/rapier3d", "tools/capture/nvf_capture"]
-members = ["crates/fnv-util", "crates/fnv-install", "crates/fnv-save", "crates/fnv-inflate", "crates/fnv-bsa", "crates/fnv-esm", "crates/fnv-nif", "crates/fnv-dds", "crates/fnv-spt", "crates/fnv-font", "crates/fnv-vfs", "crates/fnv-pbr", "crates/fnv-world", "crates/fnv-sim", "crates/fnv-actor", "crates/fnv-combat", "crates/fnv-collide", "crates/fnv-phys", "crates/fnv-script", "crates/fnv-game", "crates/fnv-nav", "crates/fnv-ai", "crates/fnv-voice", "crates/fnv-ui", "crates/fnv-codemod", "crates/nvforever-codemod", "crates/fnvtool", "crates/nvf-launcher", "crates/nvf-dlss-files", "crates/nvf-settings-layout", "crates/nvf-build", "crates/nvf-nat", "crates/nvf-signal", "crates/nvf-relay", "crates/nvf-signal-server", "crates/nvf-test-data"]
+exclude = ["vendor/rapier3d", "vendor/wasmtime-internal-fiber", "tools/capture/nvf_capture"]
+members = ["crates/fnv-util", "crates/fnv-install", "crates/fnv-save", "crates/fnv-save-convert", "crates/fnv-inflate", "crates/fnv-bsa", "crates/fnv-esm", "crates/fnv-nif", "crates/fnv-dds", "crates/fnv-spt", "crates/fnv-font", "crates/fnv-vfs", "crates/fnv-pbr", "crates/fnv-world", "crates/fnv-sim", "crates/fnv-actor", "crates/fnv-combat", "crates/fnv-collide", "crates/fnv-phys", "crates/fnv-script", "crates/fnv-extender", "crates/fnv-game", "crates/fnv-nav", "crates/fnv-ai", "crates/fnv-voice", "crates/fnv-ui", "crates/fnv-codemod", "crates/fnv-codemod-wit", "crates/nvforever-codemod", "crates/fnvtool", "crates/nvf-launcher", "crates/nvf-dlss-files", "crates/nvf-settings-layout", "crates/nvf-build", "crates/nvf-nat", "crates/nvf-signal", "crates/nvf-relay", "crates/nvf-signal-server", "crates/nvf-test-data"]
 
 [workspace.package]
 # The release's version, the same as engine/Cargo.toml's: saves are stamped with it and
@@ -15,17 +15,31 @@ repository = "https://github.com/LootJunkieAzza/NVForever"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+# float_roundtrip: a save (fnv-save writes JSON) loads the very numbers it wrote; without it a
+# long one can come back a unit in the last place off, script timers among them (#9815).
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 thiserror = "2"
 wasmtime = { version = "=51.0.2", default-features = false, features = ["anyhow", "std", "runtime", "cranelift", "component-model", "gc-drc", "backtrace", "demangle"] }
 wasmtime-wasi = { version = "=51.0.2", default-features = false, features = ["p2"] }
 
-# Same bounded no-time collision refresh correction in both workspaces.
 [patch.crates-io]
+# Same bounded no-time collision refresh correction in both workspaces.
 rapier3d = { path = "vendor/rapier3d" }
+# Free the fiber entry box on Windows in both workspaces.
+wasmtime-internal-fiber = { path = "vendor/wasmtime-internal-fiber" }
 
 [profile.release]
 debug = 1
+# Integer overflow panics in the project's own crates instead of wrapping (#7913): both
+# `--release` and CI's `[profile.ci-test]` (which inherits from `release`) keep overflow
+# checked wherever root tests run. Every root test passed with it on (2026-12-14). Only this
+# workspace's builds (its tests, fnvtool, the launcher); the engine's release profile is
+# unchanged until it is measured.
+overflow-checks = true
+
+# Dependencies keep the release default (unchecked).
+[profile.release.package."*"]
+overflow-checks = false
 
 # For iterating (#1956): release with incremental compilation, in target/release-quick, so it never
 # invalidates target/release (engine/Cargo.toml has the same profile and the numbers).
@@ -39,3 +53,16 @@ incremental = true
 
 [profile.release-quick.package."*"]
 opt-level = 3
+
+# For CI test jobs: release semantics (debug-assertions = false, overflow-checks = true,
+# dependencies at opt-level = 3) with fast non-incremental workspace codegen (opt-level = 1,
+# debug = 0) so CI avoids LLVM opt-level = 3 compilation bottlenecks while keeping release
+# binaries and AppImages on `--release`.
+[profile.ci-test]
+inherits = "release"
+opt-level = 1
+debug = 0
+
+[profile.ci-test.package."*"]
+opt-level = 3
+overflow-checks = false

@@ -96,7 +96,7 @@ fn fixture() -> Fixture {
     Fixture { data, forms, refs }
 }
 fn game(f: &Fixture) -> Game<'_> {
-    Game::new(
+    fnv_extender::new_game(
         &f.data,
         World::new(&f.forms, &f.refs, Default::default()),
         GameConfig {
@@ -119,6 +119,10 @@ fn value(g: &mut Game, expression: &str) -> XVal {
 fn level_abbreviation_has_a_string_default_and_accepts_overrides() {
     let mut f = fixture();
     assert_eq!(value(&mut game(&f), "GetStringSetting \"sLevelAbbrev\""), XVal::Str("Level".into()));
+    // Day names and the clock hypothesis: docs/spec-notes/wait-menu.md §3.
+    for day in ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"] {
+        assert_eq!(value(&mut game(&f), &format!("GetStringSetting \"sDay{day}\"")), XVal::Str(day.into()));
+    }
     f.forms.settings.insert("slevelabbrev".into(), Setting::Str("Lvl.".into()));
     let mut g = game(&f);
     assert_eq!(value(&mut g, "GetStringSetting \"SLEVELABBREV\""), XVal::Str("Lvl.".into()));

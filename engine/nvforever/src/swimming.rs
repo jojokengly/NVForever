@@ -293,9 +293,9 @@ mod tests {
                 clip: Arc::new(nvf_assets::anim_play::Clip {
                     name: String::new(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0, tracks: Vec::new(), priorities: Vec::new(),
                     skipped: 0, accum_root: None, text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(),
-                    free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+                    free: Vec::new(), head_track: None, free_visibility: Vec::new(), lights: Vec::new(),
                 }),
-                tracks: Vec::new(), root: None, root_track: None, carried: None, hold_xy: None, unbound: Default::default(),
+                tracks: Vec::new(), root: None, root_track: None, carried: None, hold_xy: None, drifts: None, unbound: Default::default(),
             });
             s.clips.insert(m, SetClip { bound, info: ClipInfo { duration, speed, foot_phase: 0.0, blend_time: 0.2 }, path: format!("{prefix}{}.kf", m.group().to_ascii_lowercase()) });
         }

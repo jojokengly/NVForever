@@ -252,7 +252,9 @@ pub(super) fn host_link(port: u16, name: &str, o: &HostOptions, place: &str, fri
     }
     info!("co-op: hosting on UDP port {port} (encrypted; this game's key {})", stack.identity().fingerprint());
     let admission = stack.admission();
-    let link = Link::new(Session::host_on(Box::new(stack), Box::new(admission))).map_err(|e| e.to_string())?;
+    let mut session = Session::host_on(Box::new(stack), Box::new(admission));
+    session.set_password(&o.password);
+    let link = Link::new(session).map_err(|e| e.to_string())?;
     link.set_join_profile(nvf_build::describe(), &plugins());
     link.set_name(name);
     Ok((link, control))
@@ -274,7 +276,8 @@ pub(super) fn network_side(service: &str, port: u16, name: &str, o: &HostOptions
 }
 
 /// A guest's link to the host `at` names (an online code, an address code, or an address),
-/// with the lobby's password (empty: none; the service checks it for an online code).
+/// with the lobby's password (empty: none; the service checks it for an online code, and
+/// a protected host requests a proof on every network path, #7452).
 pub(super) fn guest_link(at: &str, name: &str, password: &str) -> Result<(Link, Control, Option<u16>), Box<nvf_coop::join_error::JoinError>> {
     use nvf_coop::join_error::{AuthOrCodeKind, JoinError};
 
@@ -293,7 +296,8 @@ pub(super) fn guest_link(at: &str, name: &str, password: &str) -> Result<(Link, 
             .map_err(|e| Box::new(JoinError::unreachable(trf("Cannot open a connection: {e}", &[("e", &e)]).to_string(), None)))?;
         info!("co-op: joining online code {at} through {service} as {name} (encrypted; this game's key {fp})");
         let admission = stack.admission();
-        let s = Session::join_on(Box::new(stack), Box::new(admission), &[stack::ONLINE_HOST], 0, name, token);
+        let mut s = Session::join_on(Box::new(stack), Box::new(admission), &[stack::ONLINE_HOST], 0, name, token);
+        s.set_password(password);
         let link = Link::new(s).map_err(|e| Box::new(JoinError::other(e.to_string())))?;
         link.set_join_profile(nvf_build::describe(), &my_plugins);
         return Ok((link, control, None));
@@ -317,10 +321,50 @@ pub(super) fn guest_link(at: &str, name: &str, password: &str) -> Result<(Link, 
     info!("co-op: joining {candidates:?} as {name} (encrypted; this game's key {})", me.fingerprint());
     let (stack, control) = Stack::guest(socks, me, key);
     let admission = stack.admission();
-    let s = Session::join_on(Box::new(stack), Box::new(admission), &candidates, key, name, token);
+    let mut s = Session::join_on(Box::new(stack), Box::new(admission), &candidates, key, name, token);
+    s.set_password(password);
     let link = Link::new(s).map_err(|e| Box::new(JoinError::other(e.to_string())))?;
     link.set_join_profile(nvf_build::describe(), &my_plugins);
     Ok((link, control, lan_port))
+}
+
+/// How many times a guest's run that a load started tries for the local port the run before
+/// it held, a quarter of a second apart (that run lets its link go before this one starts,
+/// and may hold the port a moment longer).
+const OLD_PORT_TRIES: u32 = 12;
+
+/// A guest's link straight back to the host the run before it was with (a load restarted
+/// the game; `nvf_coop::stack::Resume`): from the same local port, so the routers on the
+/// way still know the path, and to no host but the one that proves the same key. Without
+/// that port (still held, or taken) it asks from another: enough on a network that lets the
+/// host's answers in from any of this PC's ports.
+pub(super) fn guest_link_again(r: &stack::Resume, name: &str) -> Result<(Link, Control), String> {
+    let to = [r.host];
+    let mut socks = Sockets::guest_on(&to, r.v4.unwrap_or(0), r.v6.unwrap_or(0));
+    for _ in 1..OLD_PORT_TRIES {
+        if socks.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        socks = Sockets::guest_on(&to, r.v4.unwrap_or(0), r.v6.unwrap_or(0));
+    }
+    let same_port = socks.is_ok();
+    let socks = socks.or_else(|_| Sockets::guest(&to)).map_err(|e| e.to_string())?;
+    let me = identity();
+    let token = stack::token_of(&me.public());
+    info!(
+        "co-op: going straight back to the host at {} as {name} (a load restarted the game; encrypted; this game's key {}; {})",
+        r.host,
+        me.fingerprint(),
+        if same_port { "from the local port the run before held" } else { "from another local port: the one the run before held is taken" }
+    );
+    let (stack, control) = Stack::guest_again(socks, me, r.host_key);
+    let admission = stack.admission();
+    let mut s = Session::join_on(Box::new(stack), Box::new(admission), &to, 0, name, token);
+    // The network thread can receive a welcome as soon as it starts.
+    s.set_join_profile(nvf_build::describe(), &plugins());
+    let link = Link::new(s).map_err(|e| e.to_string())?;
+    Ok((link, control))
 }
 
 /// An address typed in (a host name or IP, with or without the port).

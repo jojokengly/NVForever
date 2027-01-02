@@ -2,6 +2,7 @@
 //! AddNewEffect, primitives, the requests to the engine (dismemberment, shots, sounds),
 //! models, VATS, the gun wobble, sequence frequencies and the nothing values.
 
+use fnv_extender::traits::*;
 use crate::common;
 
 use common::*;
@@ -88,7 +89,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     g
 }
@@ -265,8 +266,8 @@ fn requests_and_switches() {
     assert_eq!(
         g.combat_requests,
         vec![
-            CombatRequest::Dismember { actor: FormId(NPC_REF), location: 7, by: None, explode: Some(true) },
-            CombatRequest::Fire { from: FormId(NPC_REF), weapon: FormId(WEAP), muzzle: None },
+            CombatRequest::Dismember { actor: FormId(NPC_REF), location: 7, by: None, explode: Some(true), dressing: false },
+            CombatRequest::Fire { from: FormId(NPC_REF), weapon: FormId(WEAP), stand: fnv_game::combat::Stand::of(&g, FormId(NPC_REF)), muzzle: None, aim: None },
         ]
     );
     q(&mut g, "NpcRef.PlaySound3DNode TestSound \"Bip01 Head\"");
@@ -336,6 +337,14 @@ fn anim_sequence_frequency_semantics_and_sanitization() {
     assert_eq!(g.anim_frequency(stat, "Idle"), Some(1.5));
     assert_eq!(n(&mut g, "StatRef.GetAnimSeqFreq \"FORWARD\""), 2.25);
 
+    // For an actor's own clips: a file or a sequence's name before "*", per reference.
+    let set = g.anim_frequencies(stat);
+    assert_eq!(set.len(), 2, "{set:?}");
+    assert!(g.anim_frequencies(acti).is_empty());
+    let of = |name: &str, path: &str| fnv_extender::nvse_jip14::clip_frequency(&set, name, path);
+    assert_eq!((of("Forward", "x\\a.kf"), of("Idle", "FORWARD"), of("Idle", "x\\a.kf")), (Some(2.25), Some(2.25), Some(1.5)));
+    assert_eq!(fnv_extender::nvse_jip14::clip_frequency(&[], "Forward", ""), None);
+
     // 0.0 (pause) and negative values clamp to 0.0 without producing -0.0.
     q(&mut g, "StatRef.SetAnimSequenceFrequency \"Forward\" 0");
     assert_eq!(g.anim_frequency(stat, "Forward"), Some(0.0));
@@ -344,11 +353,11 @@ fn anim_sequence_frequency_semantics_and_sanitization() {
     assert!(g.anim_frequency(stat, "Forward").unwrap().is_sign_positive());
 
     // Direct sanitization helper rejects NaN/Inf and normalizes negative/signed zero.
-    assert_eq!(fnv_game::nvse_jip14::sanitize_anim_frequency(f32::NAN), None);
-    assert_eq!(fnv_game::nvse_jip14::sanitize_anim_frequency(f32::INFINITY), None);
-    assert_eq!(fnv_game::nvse_jip14::sanitize_anim_frequency(f32::NEG_INFINITY), None);
-    assert_eq!(fnv_game::nvse_jip14::sanitize_anim_frequency(-1.0), Some(0.0));
-    assert_eq!(fnv_game::nvse_jip14::sanitize_anim_frequency(-0.0).unwrap().to_bits(), 0.0_f32.to_bits());
+    assert_eq!(fnv_extender::nvse_jip14::sanitize_anim_frequency(f32::NAN), None);
+    assert_eq!(fnv_extender::nvse_jip14::sanitize_anim_frequency(f32::INFINITY), None);
+    assert_eq!(fnv_extender::nvse_jip14::sanitize_anim_frequency(f32::NEG_INFINITY), None);
+    assert_eq!(fnv_extender::nvse_jip14::sanitize_anim_frequency(-1.0), Some(0.0));
+    assert_eq!(fnv_extender::nvse_jip14::sanitize_anim_frequency(-0.0).unwrap().to_bits(), 0.0_f32.to_bits());
 
     // Non-finite map entries are ignored on read (falling back to wildcard) and
     // negative map entries clamp to 0.0.
@@ -381,6 +390,12 @@ fn projectile_ref_impact_material_returns_0_on_non_projectile_and_minus_1_on_liv
     // Live unimpacted projectile ref returns -1 [observed: w6d6p2_38_proj_ref_live_shot].
     let r = g.projectile_fired(FormId(ACTI), FormId(NPC_REF), FormId(WEAP), 10.0, [0.0; 3]).expect("a shot");
     let on = RunCtx { self_ref: Some(r), ..RunCtx::default() };
+    let source = g.run_query("Begin Function { }\nSetFunctionValue (GetProjectileRefSource)\nEnd\n", on).unwrap();
+    assert_eq!(source, XVal::Ref(NPC_REF));
+    let weapon = g.run_query("Begin Function { }\nSetFunctionValue (GetProjectileRefWeapon)\nEnd\n", on).unwrap();
+    assert_eq!(weapon, XVal::Ref(WEAP));
+    let changed = g.run_query("Begin Function { }\nSetProjectileRefSource PlayerREF\nSetFunctionValue (GetProjectileRefSource)\nEnd\n", on).unwrap();
+    assert_eq!(changed, XVal::Ref(FormId::PLAYER_REF.0));
     let got = g.run_query("Begin Function { }\nSetFunctionValue (GetProjectileRefImpactMaterial)\nEnd\n", on).unwrap();
     assert_eq!(got, XVal::Num(-1.0));
 }
@@ -403,4 +418,19 @@ fn set_no_gun_wobble_takes_its_unnamed_argument() {
     assert!(!g.gun_wobble_off(a), "the alias, 0: the wobble again");
     q(&mut g, "set fX to 0\nNpcRef.SetNoGunWobble fX");
     assert!(!g.gun_wobble_off(a), "a variable holding 0");
+}
+
+#[test]
+fn impact_callback_runs_on_the_live_projectile() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, r#"SetOnProjectileImpactEventHandler (Begin Function { }
+    PlayerREF.AuxVarSetRef "*impactShot" GetSelfAlt
+End) 1"#);
+    let shot = g.projectile_fired(FormId(ACTI), FormId(NPC_REF), FormId(WEAP), 10.0, [0.0; 3]).unwrap();
+    g.projectile_impact(shot, FormId(NPC_REF), None).unwrap();
+    let on = RunCtx { self_ref: Some(shot), ..RunCtx::default() };
+    let hit = g.run_query("Begin Function { }\nSetFunctionValue (GetProjectileRefImpactRef)\nEnd\n", on).unwrap();
+    assert_eq!(hit, XVal::Ref(NPC_REF));
+    assert_eq!(n(&mut g, r#"PlayerREF.AuxVarGetRef "*impactShot""#), f64::from(shot.0));
 }

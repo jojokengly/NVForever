@@ -52,3 +52,10 @@ native and installed-mod behavior remain unqualified.
   (`tools/capture/nvse/catalogs/wave6d11_lists_arrays_strings_aux_math.json`):
   `yes(lu=[Yes],nv=[Yes],lo=[Yes]/[Yes])|mis(lu=0,nv=0)|xStr(lu=0,nv=0)|num(i=40,f=64,lo=64,mis=-1,str=-1)`;
   no DLL or source consulted].
+
+## Script-only fallback labels
+
+[design] When a load order leaves a string setting undefined, `GetStringSetting` checks
+`fnv_ui::strings::script_label` (`sDaySunday`..`sDaySaturday`, matching the English day
+names in `wait-menu.md` §3) before falling back to `fnv_ui::strings::shown`. A plugin's
+GMST record still wins.

@@ -77,7 +77,7 @@ moves to it (all found on `main`, 2026-12-10):
 | `crates/fnv-save` `SaveHeader` | add an optional `build` field next to `nvforever_version` (optional fields keep the format version) so a save says it came from a nightly (§6) |
 | `engine/nvf-coop/src/online.rs` `build` | **must** include the build id: a guest checks only the co-op protocol number, which a day's changes need not bump. A nightly joins only the very same nightly; two stable builds go by the protocol number as before |
 | `engine/nvforever/src/reports/` (`mod.rs`, `summary.rs`, `form.rs`) | dashboard per build and per channel (§8) |
-| `engine/nvforever/src/crash.rs` | crash reports name the build |
+| `engine/nvf-platform/src/crash.rs` | crash reports name the build |
 | `engine/nvf-play/src/pause.rs` version line | the player sees which build runs |
 | `engine/nvf-play/src/settings_menu.rs` / launcher `catalog.rs` | the catalogue is keyed by version + layout stamp; add the build id so two builds of "0.9.2" never share one |
 | `benchmark` `engine_version` | benchmark results tell builds apart |
@@ -144,10 +144,13 @@ C:\Games\NVForever\                 ← Stable install (unchanged, updater as to
     update\previous\<last nightly>\ ← at most one earlier nightly, for Roll back
 ```
 
-- **Side by side, not swapped in place.** The nightly lives in `nightly\` inside the stable
-  install. The stable updater already leaves alone any file the archive did not bring
-  (`update::plan`: a file the player put in the folder is in neither list), so a stable
-  update never touches `nightly\`, and nothing in `nightly\` touches the stable files.
+- **Side by side, not swapped in place.** On folder installs, the nightly lives in `nightly\`
+  inside the stable install. The stable updater already leaves alone any file the archive did not
+  bring (`update::plan`: a file the player put in the folder is in neither list), so a stable
+  update never touches `nightly\`, and nothing in `nightly\` touches the stable files. On the
+  Linux AppImage (#9871), whose mount is read-only, the nightly `.tar.gz` is unpacked into the
+  per-user local data folder (`~/.local/share/nvforever/nightly`, or `$XDG_DATA_HOME/nvforever/nightly`)
+  instead, and moving the home (`copy_home`) skips top-level `nightly/`.
   Switching is instant both ways and never needs a download to go back.
 - **Self-overwriting.** Updating the nightly uses the existing updater (`update::prepare`,
   `plan`, `apply`, its journal and crash-safe swap) pointed at `nightly\`. It replaces the
@@ -221,9 +224,15 @@ who finds it can still download a nightly zip by hand and unpack it into its own
   was built with (settings catalogue, command-line options, updater). Switching writes the
   INI and restarts into the other install's launcher (`update::restart` already does this
   for updates). Both launchers read the same `Channel` key, so either one opens the right
-  build next time.
-- **Look.** On Nightly the launcher shows a clear "NIGHTLY" badge and the build's date; the
-  game's pause-menu version line says the same (§3).
+  build next time. For an AppImage and its nightly (#9871), two notes in `<nightly>/` keep
+  them linked: `stable-appimage.txt` stores the AppImage's path (refreshed on every AppImage
+  start so a moved or renamed file is found again), and `returns-to-appimage.txt` stores the
+  manifest version of the nightly that opened and can return to the AppImage. The AppImage
+  hands over at start only when that version matches the installed nightly. See
+  [linux-appimage.md](linux-appimage.md#nightly-channel-from-the-appimage-9871).
+- **Look.** On Nightly the launcher highlights the "Nightly <date>" version line in the
+  theme's accent colour with a hover tooltip explaining what a nightly is (instead of a
+  separate "NIGHTLY" badge); the game's pause-menu version line says the same (§3).
 - **Updates on Nightly.** The nightly launcher reads
   `api.github.com/repos/LootJunkieAzza/NVForever-Nightly/releases/latest` (one request, with
   the news fetch, the same 60-an-hour budget) and offers "Update to Nightly 11 Dec" when its
@@ -277,7 +286,8 @@ said no sends nothing from either channel [design: owner 2026-12-10, #7279].
   are written exactly as now, only for stable releases.
 - A nightly release's body is **generated**, never hand-written: the merged pull requests
   since the previous nightly (titles, numbers, links), from `git log --first-parent`
-  between the two commits, and a header: "Experimental build of `main` at b7a7d5c. These
+  between the two commits, each title as GitHub has it (a merge commit's own message can
+  be anything; it is used only when GitHub does not answer), and a header: "Experimental build of `main` at b7a7d5c. These
   are not release notes; the next release's notes will cover these changes." A second
   section lists everything since the last stable tag (`v0.9.2..HEAD`).
 - Nothing the nightly workflow writes goes into the main repository: no commits, no tags,

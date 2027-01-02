@@ -388,8 +388,9 @@ fn face_speaker(
         return;
     }
     // Through a talking activator the view turns to the activator, not to the actor
-    // speaking from elsewhere (`fnv_game::talking_activators`).
-    let actor = conv.through.unwrap_or(conv.actor);
+    // speaking from elsewhere (`fnv_game::talking_activators`). With the tweak Show Who Is
+    // Speaking it turns to whoever's line it is, each time another one speaks.
+    let actor = crate::dialogue::speaker_form(game).unwrap_or(conv.actor);
     if view.talk.as_ref().is_none_or(|t| t.actor != actor) {
         view.talk = Some(Talk { actor, name: game.data.name(actor), opened: false, choosing: false, ease: None, elapsed: 0.0, framing: None });
     }

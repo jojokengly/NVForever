@@ -66,6 +66,7 @@ use crate::ui_sounds::{UiEvent, UiMenu, UiSound};
 use crate::{PlaySet, PlayState};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{ImageRenderTarget, RenderTarget};
+use bevy::ecs::system::SystemParam;
 use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
@@ -146,6 +147,15 @@ impl TerminalOpening {
 /// Open the terminal reference (a placed TERM) for the player.
 #[derive(Message, Clone, Copy, Debug)]
 pub struct OpenTerminal {
+    pub reference: u32,
+}
+
+/// This player lost a terminal's hacking game and the terminal is now locked out for good
+/// (`fnv_game::terminal::Access::LockedOut`; not when the no-lockout tweak kept it as it
+/// was). Co-op tells the other players (#9277), as it does a hacked one
+/// (`crate::lockpick::LockOpened`).
+#[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalLockedOut {
     pub reference: u32,
 }
 
@@ -239,6 +249,76 @@ impl ProjectedGlassScale {
 #[derive(Resource)]
 pub struct MonitorView {
     pub image: Handle<Image>,
+}
+
+/// The key of the row that uses terminals on their own screens ([`WorldScreen::enabled`],
+/// `crate::settings`).
+pub const REAL_TERMINALS_KEY: &str = "real-terminals";
+
+/// [design] Whether the open terminal is used on its own screen in the world (nvforever
+/// `terminal_view/world.rs`) and not on the close-up monitor.
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct WorldScreen {
+    /// The setting: Use real terminal screens (experimental). Off by default.
+    pub enabled: bool,
+    pub state: WorldScreenState,
+    /// The view has come all the way to the screen ([`PointerWait`]).
+    pub there: bool,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorldScreenState {
+    /// No terminal is open, or the engine has not looked at the one that just opened.
+    #[default]
+    Undecided,
+    On,
+    /// The open terminal has no screen the engine knows: the monitor is drawn.
+    Off,
+}
+
+/// Register [`WorldScreen`] and its settings row.
+fn register_world_screen(app: &mut App) {
+    app.init_resource::<WorldScreen>();
+    crate::settings::add_setting(
+        app,
+        crate::settings::Setting {
+            key: REAL_TERMINALS_KEY,
+            group: crate::pause::GROUP_MENUS,
+            label: "Use real terminal screens (experimental)",
+            note: "On: using a terminal moves the view up to its own screen in the world. Off: a close-up monitor is shown, as in the original.",
+            switches: "",
+            get: |w| w.resource::<WorldScreen>().enabled,
+            set: |w, on| w.resource_mut::<WorldScreen>().enabled = on,
+            slider: None,
+        },
+    );
+}
+
+impl WorldScreen {
+    pub fn on(&self) -> bool {
+        self.enabled && self.state == WorldScreenState::On
+    }
+
+    /// Neither the monitor nor the flat picture is drawn: the terminal is on its own
+    /// screen, or may be in a moment.
+    pub fn holds_back(&self) -> bool {
+        self.enabled && self.state != WorldScreenState::Off
+    }
+}
+
+/// Whether the mouse pointer waits for the view to come to the open terminal's own screen
+/// ([`WorldScreen`]). Until then it is not shown and lights nothing: the rows and characters
+/// move under it with the view, and each one it came over would sound [design].
+#[derive(SystemParam)]
+pub struct PointerWait<'w> {
+    screen: Option<Res<'w, TerminalScreen>>,
+    world: Option<Res<'w, WorldScreen>>,
+}
+
+impl PointerWait<'_> {
+    pub fn waits(&self) -> bool {
+        self.screen.as_ref().is_some_and(|s| s.0.is_some()) && self.world.as_ref().is_some_and(|w| w.holds_back() && !w.there)
+    }
 }
 
 /// Where the window's pointer lies on the screen's canvas (interface units from its top
@@ -571,7 +651,7 @@ fn parse_aid(v: &str) -> Result<Vec<(f32, AidStep)>, String> {
 }
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct TerminalDrawSet;
+pub struct TerminalDrawSet;
 
 pub struct TerminalPlugin;
 
@@ -586,6 +666,7 @@ impl Plugin for TerminalPlugin {
             Err(_) => Vec::new(),
         };
         crate::save::add_save_hook(app, READ_ENTRIES_SAVE_HOOK);
+        register_world_screen(app);
         app.init_resource::<TerminalScreen>()
             .init_resource::<TerminalStats>()
             .init_resource::<Words>()
@@ -600,10 +681,11 @@ impl Plugin for TerminalPlugin {
             .insert_resource(TerminalAid { steps, science: None })
             .add_message::<OpenTerminal>()
             .add_message::<TerminalInput>()
+            .add_message::<TerminalLockedOut>()
             .add_systems(Startup, (read_words, setup_image, touch::load))
             .add_systems(
                 Update,
-                (run_aid, follow_open, open, image_scale, backdrop, touch::input, (keys, mouse, apply, leave_for_barter, timers).chain().run_if(in_state(PlayState::Menu)), draw.in_set(TerminalDrawSet))
+                (run_aid, follow_open, open, image_scale, backdrop, touch::input, (keys, mouse, apply, relist, leave_for_barter, timers).chain().run_if(in_state(PlayState::Menu)), draw.in_set(TerminalDrawSet))
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
@@ -733,6 +815,7 @@ fn backdrop(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut cams: Query<&mut Camera>,
     mut pointer: ResMut<TerminalPointer>,
+    world: Option<Res<WorldScreen>>,
 ) {
     let Some(image) = image else { return };
     let open = screen.0.is_some();
@@ -740,6 +823,12 @@ fn backdrop(
         if c.is_active != open {
             c.is_active = open;
         }
+    }
+    if open && world.is_some_and(|w| w.holds_back()) {
+        for (e, _) in &roots {
+            commands.entity(e).despawn();
+        }
+        return;
     }
     // The flat picture until the monitor is drawn (the engine draws it a frame or more
     // after the terminal opens), then the monitor; `None` once closed.
@@ -1143,7 +1232,9 @@ type TerminalApplyOut<'w> = (
     MessageWriter<'w, crate::lockpick::LockOpened>,
     ResMut<'w, ReadEntries>,
     Res<'w, MenuRows>,
-    Option<ResMut<'w, crate::codemod_p2b::Phase2bEventQueue>>,
+    Option<ResMut<'w, crate::codemod_hooks::Phase2bEventQueue>>,
+    // Optional: a test app without the plugin's messages still runs `apply`.
+    Option<ResMut<'w, Messages<TerminalLockedOut>>>,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -1158,7 +1249,7 @@ fn apply(
     mut stats: ResMut<TerminalStats>,
     mut rng: Local<Option<ChaCha8Rng>>,
     touch: Option<Res<touch::TouchState>>,
-    (mut sounds, mut opened, mut read, drawn, mut p2b_hooks): TerminalApplyOut,
+    (mut sounds, mut opened, mut read, drawn, mut p2b_hooks, mut locked_out): TerminalApplyOut,
 ) {
     let now = time.elapsed_secs();
     // The hover sound's gap is real time: the menu's pause and the game's speed do not
@@ -1168,7 +1259,7 @@ fn apply(
     let mut sound = |event| {
         sounds.write(UiSound { menu: UiMenu::Terminal, event });
     };
-    // RefreshTerminalMenu (`fnv_game::nvse_jg9`): the open menu's list is read again; with
+    // RefreshTerminalMenu (`fnv_extender::nvse_jg9`): the open menu's list is read again; with
     // no terminal open the request is dropped.
     if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
         if std::mem::take(&mut rt.game.other.jg9.refresh_terminal) {
@@ -1242,8 +1333,8 @@ fn apply(
                         // karma, and the owner's side that sees it turns hostile
                         // (`crate::crime`; the owner, 2026-10-22).
                         opened.write(crate::lockpick::LockOpened { reference: reference.0, owner: None, how: crate::lockpick::OpenedBy::Hacked });
-                        if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(crate::codemod_p2b::Phase2bHook::Hack)) {
-                            q.push(crate::codemod_p2b::Phase2bEvent::Hack { reference, granted: true, locked_out: false, guesses: stats.guesses });
+                        if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(crate::codemod_hooks::Phase2bHook::Hack)) {
+                            q.push(crate::codemod_hooks::Phase2bEvent::Hack { reference, granted: true, locked_out: false, guesses: stats.guesses });
                         }
                         h.ended = Some(now);
                     }
@@ -1253,8 +1344,13 @@ fn apply(
                         stats.locked_out += 1;
                         info!("terminal: >{entered}: wrong word, no attempts left: the terminal is locked for good");
                         rules::hacked(&mut rt.game, reference, false);
-                        if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(crate::codemod_p2b::Phase2bHook::Hack)) {
-                            q.push(crate::codemod_p2b::Phase2bEvent::Hack { reference, granted: false, locked_out: true, guesses: stats.guesses });
+                        if rt.game.terminals.access.get(&reference) == Some(&rules::Access::LockedOut) {
+                            if let Some(m) = locked_out.as_deref_mut() {
+                                m.write(TerminalLockedOut { reference: reference.0 });
+                            }
+                        }
+                        if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(crate::codemod_hooks::Phase2bHook::Hack)) {
+                            q.push(crate::codemod_hooks::Phase2bEvent::Hack { reference, granted: false, locked_out: true, guesses: stats.guesses });
                         }
                         h.ended = Some(now);
                     }
@@ -1420,6 +1516,35 @@ fn aid_pick(p: &Puzzle, a: AidPick) -> Option<usize> {
 /// string settings over NVForever's labels; menu-xml.md §2.4).
 fn lockout_lines(game: &fnv_game::Game<'_>) -> [String; 2] {
     [fnv_game::ui_loading::game_string(game, "sHackingLockout3"), fnv_game::ui_loading::game_string(game, "sHackingLockout4")]
+}
+
+/// Seconds between two looks at a Party mode guest's open menu ([`relist`]) [design].
+const RELIST_EVERY: f32 = 0.5;
+
+/// A guest's menu in Party mode lists what the host's quests say, and those change after the
+/// host has run a pick (`fnv_game::coop_party_menu`): the list follows them while it is open.
+fn relist(time: Res<Time<Real>>, mut since: Local<f32>, mut screen: ResMut<TerminalScreen>, mut sim: ResMut<SimState>, mut script: Option<ResMut<ScriptState>>) {
+    let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.coop_guest && rt.game.party.remote) else { return };
+    if !matches!(&screen.0, Some(s) if matches!(s.page, Page::Menu(_))) {
+        return;
+    }
+    *since += time.delta_secs();
+    if *since < RELIST_EVERY {
+        return;
+    }
+    *since = 0.0;
+    let Some(s) = screen.0.as_mut() else { return };
+    let Page::Menu(m) = &mut s.page else { return };
+    let (reference, terminal) = (s.reference, m.terminal);
+    let items = with_world(rt, &mut sim, |rt| rules::items(&mut rt.game, reference, terminal));
+    if items == m.items {
+        return;
+    }
+    // The cursor stays on its item, where that is still listed.
+    let on = m.items.get(m.selected).copied();
+    m.selected = on.and_then(|i| items.iter().position(|&x| x == i)).unwrap_or(m.selected).min(items.len().saturating_sub(1));
+    list(rt, m, terminal, items);
+    log_menu(rt, m);
 }
 
 /// The ended game turns into the menu or the lockout screen.

@@ -46,7 +46,7 @@ pub const PIN_HEALTH: f32 = 1.0;
 
 /// A lock's difficulty [documented: GECK wiki GetLockLevel and Bethsoft Tutorial
 /// Non-NPC population: 0 Very Easy, 25 Easy, 50 Average, 75 Hard, 100 Very Hard, 255
-/// impossible ("Requires Key")].
+/// impossible ("Requires Key")]; the same names on the original's screen ([`Level::name`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     VeryEasy,
@@ -90,9 +90,11 @@ impl Level {
         }
     }
 
-    /// The name the menu shows: the level's name as the GECK wiki's GetLockLevel and the
-    /// Bethsoft tutorial name the levels [documented: see [`Level`]], not read off a screen
-    /// (#2984).
+    /// The name the menu and the prompt show [observed: p132_lock_level_names_9668,
+    /// p132b_lock_level_names_9668: read off the original's screen, 1.4.0.525 English, one
+    /// container set to each level. 0, 25, 50, 75 and 100 read the same in the prompt under
+    /// the crosshair and on the lockpicking screen; 255 reads "Requires Key" in the prompt,
+    /// and the lockpicking screen does not open for it (#9668, #2984)].
     pub fn name(self) -> &'static str {
         match self {
             Level::VeryEasy => "Very Easy",
@@ -335,10 +337,11 @@ impl Picking {
         (self.pin - self.sweet).abs() <= self.half
     }
 
-    /// Move the pin to `angle`: only with a pin in, no torque held and the lock back at
-    /// rest [design: the pin is held by the turned cylinder]. Whether it moved.
+    /// Move the pin to `angle`: only with a pin in and no torque held; the lock may still
+    /// be springing back [hypothesis: a player's memory of the original, #10562]. Whether
+    /// it moved.
     pub fn set_pin(&mut self, angle: f32) -> bool {
-        if self.phase != Phase::Picking || self.torque || self.turn > 0.0 {
+        if self.phase != Phase::Picking || self.torque {
             return false;
         }
         let a = angle.clamp(0.0, PIN_RANGE);
@@ -382,6 +385,14 @@ impl Picking {
             return out;
         }
         let limit = self.max_turn();
+        // Torque again before the lock was back at rest, the pin moved to where it turns
+        // less far: it goes on springing back to there before it strains the pin [design].
+        if self.turn > limit {
+            self.turn = (self.turn - s.return_speed * dt).max(limit);
+            if self.turn > limit {
+                return out;
+            }
+        }
         if self.turn < limit {
             self.turn = (self.turn + s.turn_speed * dt).min(limit);
             if self.turn >= FULL_TURN {
@@ -419,6 +430,15 @@ impl Picking {
             return base;
         }
         (base + self.settings.force_near_bonus * near).clamp(0.0, self.settings.force_max)
+    }
+
+    /// [observed: ext-showoff.md §15] Force reports the attempt while still
+    /// locked, before either outcome. Ignored input has no event.
+    pub fn force_in_menu(&mut self, g: &mut Game, target: Option<FormId>, roll: f32) -> Option<bool> {
+        if self.phase == Phase::Picking {
+            g.dispatch_showoff_lockpick_menu_close(target, 1);
+        }
+        self.force(roll)
     }
 
     /// Force the lock with a roll in [0, 100): it opens when the roll is under the
@@ -535,17 +555,21 @@ pub fn opening(g: &mut Game, reference: FormId, skill: f32) -> Opening {
     }
 }
 
-/// Take a broken pin out of the player's inventory. With the lock's `reference` (none for
-/// a practice lock, `ShowLockPickMenu`, where nothing in the world is picked [design]),
-/// xNVSE's `OnLockpickBroken` runs with it as the handler's argument, after the pin is gone
-/// [documented: NVSE Event Handling, "a pick breaks", the object; hypothesis: the object is
-/// the handler's one argument, as OnApplyIMOD's modifier is (observed), and the handler
-/// runs after the pin is taken].
+/// [observed: observer check 9045] The handler still counts the snapped pin.
+/// Practice and forced lock breakage supply no pin-break target.
 pub fn pin_broke(g: &mut Game, reference: Option<FormId>) {
-    let _ = g.world.remove_item(FormId::PLAYER_REF, BOBBY_PIN, 1);
     if let Some(r) = reference {
         g.dispatch_event("OnLockpickBroken", vec![fnv_script::vm::XVal::Ref(r.0)], None);
     }
+    let _ = g.world.remove_item(FormId::PLAYER_REF, BOBBY_PIN, 1);
+}
+
+/// [observed: ext-showoff.md §15] Report success after the unlock and xNVSE
+/// event. Only a menu action sends code 0. Practice has no world lock.
+pub fn menu_opened(g: &mut Game, target: Option<FormId>, level: Level, picked: bool) -> Option<FormId> {
+    let owner = target.and_then(|reference| opened(g, reference, level, picked));
+    g.dispatch_showoff_lockpick_menu_close(target, 0);
+    owner
 }
 
 /// The XP for picking a lock of `level` [documented: GECK wiki Experience Settings,
@@ -561,20 +585,16 @@ pub fn xp(g: &Game, level: Level) -> f64 {
 /// player gets the XP (picked, not forced [hypothesis]). Returns the owner of the lock,
 /// whose lock it was a crime to pick (the crime itself is not built).
 ///
-/// A picked lock (`picked`; the skip-easy-locks tweak's too, which stands in for the
-/// game [design]) runs xNVSE's `OnLockpickSuccess` with the reference, once it is unlocked
-/// and the XP given [documented: NVSE Event Handling, "a lock is picked", the object;
-/// hypothesis: after the unlock, the object as the handler's one argument (as
-/// OnApplyIMOD), and nothing for a lock forced open; docs/handoff/observer-checks/
-/// 9045-lock-terminal-repair-events.md].
+/// [observed: observer check 9045] Both manual and forced opens send the
+/// unlocked reference. XP ordering and pick-only rewards remain hypotheses.
 pub fn opened(g: &mut Game, reference: FormId, level: Level, picked: bool) -> Option<FormId> {
     let _ = g.world.unlock(reference);
     if picked {
         g.count_stat(crate::misc_stats::LOCKS_PICKED, 1.0);
         let x = xp(g, level);
         crate::experience::award(g, crate::experience::Source::PickLock, x);
-        g.dispatch_event("OnLockpickSuccess", vec![fnv_script::vm::XVal::Ref(reference.0)], None);
     }
+    g.dispatch_event("OnLockpickSuccess", vec![fnv_script::vm::XVal::Ref(reference.0)], None);
     owner(g, reference)
 }
 
@@ -582,9 +602,8 @@ pub fn opened(g: &mut Game, reference: FormId, level: Level, picked: bool) -> Op
 /// [documented: GECK wiki GetLocked, GetIsLockBroken]. The pin goes too.
 ///
 /// xNVSE's `OnLockBroken` then runs with the reference forced (not the door whose lock it
-/// shares) [documented: NVSE Event Handling, "a lock is broken", the object; hypothesis:
-/// after the lock is marked broken, the object as the handler's one argument, and no
-/// `OnLockpickBroken` for the pin that goes with it].
+/// shares) [observed: observer check 9045, object first and no pin-break
+/// event; hypothesis: already marked broken inside the handler].
 pub fn broke(g: &mut Game, reference: FormId) {
     // Broken/second-try state belongs to the applicable lock [hypothesis, #2538].
     let source = g.world.lock_source(reference);
@@ -741,7 +760,7 @@ mod tests {
         assert!(ev.iter().any(|e| matches!(e, Event::Stopped { .. })), "{ev:?}");
         assert!((p.turn - limit).abs() < 1e-3);
         assert!(p.health < PIN_HEALTH && p.health > 0.0, "{}", p.health);
-        // The pin cannot move while the lock is turned.
+        // The pin cannot move while torque is held.
         assert!(!p.set_pin(10.0));
         // Let go: the lock springs back and the pin keeps its wear.
         let worn = p.health;
@@ -763,6 +782,43 @@ mod tests {
         let ev = run(&mut p, 3.0, true);
         assert!(ev.contains(&Event::PinBroke { left: 0 }));
         assert_eq!(p.phase, Phase::OutOfPins);
+    }
+
+    /// Let go of a lock that stopped short: the pin turns at once, while the lock is still
+    /// springing back (#10562).
+    #[test]
+    fn the_pin_turns_as_soon_as_the_torque_is_let_go() {
+        let mut p = Picking::new(Level::Easy, 25.0, 2, 0.0, s());
+        p.set_pin(p.sweet + p.half + 10.0);
+        run_until(&mut p, 2.0, true, |e| matches!(e, Event::Stopped { .. }));
+        let turned = p.turn;
+        p.step(1.0 / 60.0, false);
+        assert!(p.turn > 0.0 && p.turn < turned, "still springing back: {}", p.turn);
+        assert!(p.set_pin(p.sweet));
+        // Torque again at once, now in the sweet spot: the lock turns on from where it is.
+        let from = p.turn;
+        assert_eq!(p.step(1.0 / 60.0, true), vec![Event::Turning]);
+        assert!(p.turn > from);
+        assert!(run(&mut p, 1.0, true).contains(&Event::Opened));
+    }
+
+    /// Torque again with the pin moved to where the lock turns less far than it still is:
+    /// it springs back to there first, and only then strains the pin.
+    #[test]
+    fn a_lock_turned_too_far_for_the_moved_pin_springs_back_before_it_strains() {
+        let mut p = Picking::new(Level::Easy, 25.0, 2, 0.0, s());
+        p.set_pin(p.sweet + p.half + 5.0);
+        run_until(&mut p, 2.0, true, |e| matches!(e, Event::Stopped { .. }));
+        p.step(1.0 / 60.0, false);
+        assert!(p.set_pin(PIN_RANGE));
+        let (worn, limit) = (p.health, p.max_turn());
+        assert!(p.turn > limit + 20.0, "{} {limit}", p.turn);
+        assert_eq!(p.step(1.0 / 60.0, true), vec![Event::Turning]);
+        assert!(p.turn > limit);
+        assert_eq!(p.health, worn, "no strain while it springs back");
+        let ev = run_until(&mut p, 1.0, true, |e| matches!(e, Event::Stopped { .. }));
+        assert_eq!(ev, vec![Event::Stopped { at: limit }]);
+        assert!(p.health < worn);
     }
 
     #[test]

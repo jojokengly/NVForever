@@ -1,0 +1,31 @@
+{
+  "modName": "SmokeNativeJson",
+  "displayName": "Native Smoke JSON",
+  "description": "Synthetic MCM Extender JSON menu for opt-in Native MCM smoke",
+  "saveFile": "SmokeNativeJson.ini",
+  "submenus": {
+    "0": {
+      "listTitle": "General",
+      "pageTitle": "Native Smoke JSON",
+      "options": {
+        "1": {
+          "title": "JSON toggle",
+          "type": 5,
+          "enable": 1,
+          "vars": [
+            { "configINI": "Main:Toggle", "default": 0 }
+          ]
+        },
+        "2": {
+          "title": "JSON scale",
+          "type": 2,
+          "enable": 1,
+          "scale": { "valueMin": 0, "valueMax": 100, "valueIncrement": 5, "valueDecimal": 0 },
+          "vars": [
+            { "configINI": "Main:Scale", "default": 50 }
+          ]
+        }
+      }
+    }
+  }
+}

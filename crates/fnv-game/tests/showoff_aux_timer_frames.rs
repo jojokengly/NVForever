@@ -35,7 +35,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
+    fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
 }
 
 fn q(g: &mut Game, body: &str) -> XVal {
@@ -160,6 +160,38 @@ SetOnAuxTimerStopHandler 1 cbStop "*fu" player"#,
     g.tick();
     assert_eq!(n(&mut g, r#"player.AuxVarGetFlt "*upd_n""#), 3.0);
     assert_eq!(n(&mut g, r#"player.AuxVarGetFlt "*stop_n""#), 1.0);
+}
+
+#[test]
+fn set_on_timer_update_handler_alias_returns_zero_and_fires_with_gamemode_flag() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    q(
+        &mut g,
+        r#"ref cbUpd
+let cbUpd := (Begin Function {string_var nm, ref owner, float delta}
+  player.AuxVarSetFlt "*alias_n" ((player.AuxVarGetFlt "*alias_n") + 1)
+End)
+player.AuxVarSetRef "*alias_cb" cbUpd"#,
+    );
+    // Live ShowOff 1.84 (fix_so_02_timer_update): reg, unreg, and null-handler calls return 0.
+    assert_eq!(n(&mut g, r#"SetOnTimerUpdateHandler 1 (player.AuxVarGetRef "*alias_cb") "*alias_t" player"#), 0.0);
+    assert_eq!(n(&mut g, r#"SetOnTimerUpdateHandler 1 0 "*alias_bad""#), 0.0);
+    g.tick();
+
+    g.cfg.frame_seconds = 0.25;
+    // Flag 263 = 256 (OnTimerUpdate) | 4 (seconds) | 2 (GameMode) | 1 (MenuMode).
+    q(&mut g, r#"player.AuxTimerStart "*alias_t" 2.0 263"#);
+    g.tick();
+    assert_eq!(n(&mut g, r#"player.AuxVarGetFlt "*alias_n""#), 1.0);
+
+    // Unregister returns 0 and stops firing on the next frame.
+    assert_eq!(n(&mut g, r#"SetOnTimerUpdateHandler 0 (player.AuxVarGetRef "*alias_cb") "*alias_t" player"#), 0.0);
+    g.tick();
+    let after_unreg = n(&mut g, r#"player.AuxVarGetFlt "*alias_n""#);
+    g.tick();
+    assert_eq!(n(&mut g, r#"player.AuxVarGetFlt "*alias_n""#), after_unreg);
 }
 
 #[test]
@@ -335,7 +367,7 @@ fn roundtrip_snapshot(snap: &fnv_game::game::GameSnapshot) -> fnv_game::game::Ga
 
 fn restore_cold<'a>(f: &'a Fixture, snap: &fnv_game::game::GameSnapshot) -> Game<'a> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::restore(&f.data, world, GameConfig { strict: true, ..GameConfig::default() }, snap)
+    fnv_extender::restore(&f.data, world, GameConfig { strict: true, ..GameConfig::default() }, snap)
         .expect("Game::restore")
 }
 
@@ -594,7 +626,7 @@ fn aux_timer_snapshot_preserves_plugin_owner_flags_ordering_and_filters_invalid(
     // Omitted `flags` deserializes to default `7` (seconds mode).
     let mut timer_val = serde_json::to_value(&snap.aux_timers[0]).expect("serialize SavedAuxTimer");
     timer_val.as_object_mut().expect("SavedAuxTimer object").remove("flags");
-    let omitted_flags: fnv_game::nvse_jip2::SavedAuxTimer =
+    let omitted_flags: fnv_extender::nvse_jip2::SavedAuxTimer =
         serde_json::from_value(timer_val).expect("deserialize SavedAuxTimer without flags");
     assert_eq!(omitted_flags.flags, 7);
 
@@ -602,7 +634,7 @@ fn aux_timer_snapshot_preserves_plugin_owner_flags_ordering_and_filters_invalid(
     // case-folded entries with empty plugin clear any stale plugin owner.
     let mut custom_snap = g.snapshot();
     custom_snap.aux_timers = vec![
-        fnv_game::nvse_jip2::SavedAuxTimer {
+        fnv_extender::nvse_jip2::SavedAuxTimer {
             owner: fnv_sim::FormId::PLAYER_REF,
             name: "dup_tmr".into(),
             remaining: 5.0,
@@ -611,7 +643,7 @@ fn aux_timer_snapshot_preserves_plugin_owner_flags_ordering_and_filters_invalid(
             paused: false,
             plugin: "mod_a.esp".into(),
         },
-        fnv_game::nvse_jip2::SavedAuxTimer {
+        fnv_extender::nvse_jip2::SavedAuxTimer {
             owner: fnv_sim::FormId::PLAYER_REF,
             name: "DUP_TMR".into(),
             remaining: 3.0,
@@ -620,7 +652,7 @@ fn aux_timer_snapshot_preserves_plugin_owner_flags_ordering_and_filters_invalid(
             paused: false,
             plugin: String::new(),
         },
-        fnv_game::nvse_jip2::SavedAuxTimer {
+        fnv_extender::nvse_jip2::SavedAuxTimer {
             owner: fnv_sim::FormId::PLAYER_REF,
             name: "bad_nan".into(),
             remaining: f64::NAN,
@@ -629,7 +661,7 @@ fn aux_timer_snapshot_preserves_plugin_owner_flags_ordering_and_filters_invalid(
             paused: false,
             plugin: String::new(),
         },
-        fnv_game::nvse_jip2::SavedAuxTimer {
+        fnv_extender::nvse_jip2::SavedAuxTimer {
             owner: fnv_sim::FormId::PLAYER_REF,
             name: "bad_neg".into(),
             remaining: -1.0,

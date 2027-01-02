@@ -102,7 +102,7 @@ pub fn build(app: &mut App) {
     if app.world().contains_resource::<bevy::asset::io::embedded::EmbeddedAssetRegistry>() {
         bevy::asset::embedded_asset!(app, "slice.wesl");
         app.add_plugins(bevy::ui_render::UiMaterialPlugin::<SliceMaterial>::default());
-        app.init_resource::<WheelView>().add_systems(Update, draw.in_set(PlaySet::Ui));
+        app.init_resource::<WheelView>().add_systems(Update, draw.in_set(PlaySet::Ui).after(crate::menu::MenuCommands));
     }
 }
 
@@ -207,7 +207,7 @@ fn shown(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::C
         let weapon = combat.and_then(|c| c.forms.weapons.get(&id));
         let icon = item.as_ref()
             .and_then(|_| crate::hotkeys::icon_override(id, script))
-            .or_else(|| item.as_ref().and_then(|it| it.icon.clone()).filter(|p| !p.trim().is_empty()))
+            .or_else(|| item.as_ref().and_then(|_| sim.world.item_icon(id)))
             .or_else(|| item.as_ref().map(|it| crate::pipboy::hotkey_panel::type_icon(it.kind, weapon.and_then(|w| w.skill.as_deref())).to_string()));
         let n = match (item.as_ref().map(|i| i.kind), combat, weapon) {
             (Some(ItemKind::Weapon), Some(c), Some(w)) if !c.forms.ammo_choices(w).is_empty() => {
@@ -300,7 +300,7 @@ fn base_of(face: &Face) -> f32 {
 
 /// One line of text, its top at `top`: centred on `x` (`align` 0), from `x` (-1) or
 /// ending at `x` (1).
-pub(crate) fn text(p: &mut ChildSpawnerCommands, face: &Face, s: &str, x: f32, top: f32, align: i32, color: Color) {
+pub fn text(p: &mut ChildSpawnerCommands, face: &Face, s: &str, x: f32, top: f32, align: i32, color: Color) {
     let Some(line) = face.font.lines(s.trim(), None).into_iter().next() else { return };
     let left = match align {
         0 => x - line.width / 2.0,
@@ -678,7 +678,7 @@ mod tests {
         let bar = |l| (l, 0.5, "100%".to_string());
         let weapon = HubView {
             kind: "Weapons".into(),
-            name: "Sturdy Caravan Shotgun".into(),
+            name: "Sturdy Wayside Shotgun".into(),
             bars: vec![bar("DAM"), bar("DPS"), bar("WG"), bar("VAL"), bar("CND")],
             ammo: Some(("20ga".into(), "2 / 40".into())),
             ..default()
@@ -692,7 +692,7 @@ mod tests {
         };
         let long = HubView {
             kind: "Apparel".into(),
-            name: "Lucky Shades of the Very Long Mod Name Collection".into(),
+            name: "Smoky Shades of the Very Long Mod Name Collection".into(),
             bars: vec![bar("DT"), bar("WG"), bar("VAL"), bar("CND")],
             note: Some("Not carried".into()),
             ..default()
@@ -705,7 +705,7 @@ mod tests {
         let texts = |h: &HubView| -> Vec<String> {
             hub_layout(h, &large, &medium, r).into_iter().filter_map(|p| if let Piece::Text { s, .. } = p { Some(s) } else { None }).collect()
         };
-        assert_eq!(texts(&weapon), ["WEAPONS", "Sturdy Caravan", "Shotgun", "<  20ga  >", "2 / 40"]);
+        assert_eq!(texts(&weapon), ["WEAPONS", "Sturdy Wayside", "Shotgun", "<  20ga  >", "2 / 40"]);
         assert_eq!(hub_layout(&weapon, &large, &medium, r).iter().filter(|p| matches!(p, Piece::Bar { .. })).count(), 5);
         assert!(texts(&empty).iter().all(|l| !l.ends_with("...")), "{:?}", texts(&empty));
     }

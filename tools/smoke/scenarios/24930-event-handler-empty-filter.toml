@@ -1,0 +1,17 @@
+[[scenario]]
+name = "event-handler-empty-filter"
+source = "[observed, #11308] docs/spec-notes/ext-events.md §3: an empty form as SetEventHandler's filter is no filter, with SetEventHandlerAlt it blocks the handler. A mod registers OnHit with an empty first filter and its stand-in as the second, to blame the player for the stand-in's hits"
+note = "Sunny, as the stand-in, hits Ringo; once he fights, she shoots at him too, so the lines come several times. That other attackers are left out is the unit tests' (crates/fnv-game/tests/unlisted.rs). The handlers are set from the console, as a mod's script would; the empty form is the linked reference of the player, who has none"
+areas = ["scripts", "combat"]
+paths = ["crates/fnv-game/src/game.rs", "crates/fnv-game/src/combat.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_HIT = "11:RingoRef:1:WeapNV9mmPistol:by=SunnyREF", NVF_PLAY_TEST_CONSOLE = "8:SetEventHandler \"OnHit\" ({ref rT, ref rB} => PrintC \"nvf empty first\") \"first\"::(player.GetLinkedRef) \"second\"::SunnyREF;SetEventHandler \"OnHit\" ({ref rT, ref rB} => rT.StartCombat player) \"first\"::(player.GetLinkedRef) \"second\"::SunnyREF;SetEventHandlerAlt \"OnHit\" ({ref rT, ref rB} => PrintC \"nvf empty alt\") 1::(player.GetLinkedRef) 2::SunnyREF;SetEventHandlerAlt \"OnHit\" ({ref rT, ref rB} => PrintC \"nvf alt second\") 2::SunnyREF;9:RingoRef.MoveTo player 0 200 0;9.5:SunnyREF.MoveTo player 200 0 0;10:close" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice"]
+run_seconds = 16
+expect = [
+  { re = 'script: print "nvf empty first"', label = "the handler with the empty first filter hears the stand-in's hit" },
+  { re = 'script: print "nvf alt second"', label = "SetEventHandlerAlt with the stand-in alone hears it too" },
+  { re = 'RingoRef.*(starts? combat|fights|attacks)', label = "the handler sets Ringo on the player" },
+]
+forbid = [
+  { re = 'script: print "nvf empty alt"', label = "SetEventHandlerAlt with an empty filter does not run" },
+]

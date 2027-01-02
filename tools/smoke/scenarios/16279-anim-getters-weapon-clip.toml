@@ -1,0 +1,15 @@
+[[scenario]]
+name = "anim-getters-weapon-clip"
+source = "docs/spec-notes/anim-state.md §3 (the weapon clip beside the body's)"
+note = "As each of the player's pistol clips starts, the handler asks the getters about it: the group, IsAnimPlayingEx's attack, sights and reload answers, slot 4, and whether the file plays; then again with the pistol at rest"
+areas = ["scripts", "actors", "combat"]
+paths = ["crates/fnv-game/src/anim_state.rs", "crates/fnv-extender/src/nvse_anim.rs", "crates/fnv-extender/src/nvse_plugins.rs", "crates/fnv-extender/src/nvse_jg_nif.rs", "engine/nvforever/src/anim_state.rs", "engine/nvforever/src/player_body.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_EQUIP = "0000434F", NVF_PLAY_TEST_GIVE = "00004241:50", NVF_PLAY_TEST_CONSOLE = "5:SetOnPlayGroupEventHandler ({int iG} => PrintC \"nvf group %g attack %g right %g sights %g reload %g slot %g shot %g sighted %g\", iG, (player.IsAnimPlayingEx 3), (player.IsAnimPlayingEx 3 2), (player.IsAnimPlayingEx 3 0 4), (player.IsAnimPlayingEx 4), (player.GetSequenceAnimGroup 4), (player.IsAnimSequencePlaying \"characters\\_1stperson\\1hpattackright.kf\"), (player.IsAnimPlayingAlt \"AttackRightIS\")) 1 player;5.2:close;19:PrintC \"nvf rest attack %g slot %g shot %g\", (player.IsAnimPlayingEx 3), (player.GetSequenceAnimGroup 4), (player.IsAnimSequencePlaying \"characters\\_1stperson\\1hpattackright.kf\");19.2:close", NVF_PLAY_TEST_CONTROL = "7:weapon,9.5:fire,9.7:fire,12.5:aim,13.5:fire,13.7:fire,14.5:aim,15.5:reload" }
+args = ["--cell", "Goodsprings", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 21
+expect = [
+  { re = 'nvf group 32 attack 1 right 1 sights 0 reload 0 slot 32 shot 1 sighted 0" ', count = 1, label = "a shot from the hip" },
+  { re = 'nvf group 35 attack 1 right 1 sights 1 reload 0 slot 35 shot 0 sighted 1" ', count = 1, label = "a shot down the sights" },
+  { re = 'nvf group 177 attack 0 right 0 sights 0 reload 1 slot 177 shot 0 sighted 0" ', count = 1, label = "a reload" },
+  { re = 'nvf rest attack 0 slot 24 shot 0" ', count = 1, label = "at rest none of them, and the draw in slot 4" },
+]

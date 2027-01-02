@@ -27,8 +27,16 @@ Not built, and why:
 
 - **Short Burst / Long Burst** (flags 2 bits 9 and 11; 0 and 13 weapons): how many shots a
   burst is, is not documented; VATS mode's bursts come from the fire rate (vats-mode.md).
-- **Don't Use 1st / 3rd Person IS Animations** (63 and 44 weapons): which clip plays
-  instead is not documented; the aim clips are chosen by weapon type (animation.md).
+- **Don't Use 1st Person IS Animations** (63 weapons): built 2026-12-19 (#8381). It decides
+  whether the first-person arms play the down-the-sights clips while aimed; with it they
+  keep the hip clips and the view only zooms (camera.md §4.1) [documented: GECK wiki
+  Weapons, "the player will not use the weapon's iron sight animation in 1st person
+  mode"; hypothesis: that the flag, not the model's sighting node, is what decides;
+  observer check 8381]. The fire clip of a gun aimed through a scope is the
+  down-the-sights one even so (combat-rules.md §3) [observed]. Read as `fnv_actor::records::Weapon::no_first_person_is`.
+- **Don't Use 3rd Person IS Animations** (44 weapons): which clip plays instead is not
+  documented; the third-person body always plays the down-the-sights clips (camera.md
+  §4.1).
 - **Hide Backpack** (16 weapons over the masters): built 2026-10-24 (weapon-data-fields.md
   §7). This note said there was nothing to hide; 4 ARMO and 7 ARMA use the Backpack slot
   (the power armours' backpack addons, the flamer and Rock-It hoses, `NVSlaveBackpack`)
@@ -42,7 +50,8 @@ Not built, and why:
   placed objects' own sounds are (audio.md §15.2): 1 MISC names one, 26 placed; no key.
 - **AMMO QNAM** "Abbrev." is shown on the HUD left of the ammo counter, the HUD's
   `AmmoTypeLabel` (hud.md §4); standard rounds have none.
-- **ARMO MOD4 and ICO2/MIC2** (female world model and icons; 107 armours have MOD4): the
+- **ARMO ICO2** (female inventory icon): built, §2.1.
+- **ARMO MOD4 and MIC2** (female world model and message icon; 107 armours have MOD4): the
   ground model stays the male one; whose sex picks the ground model (the player's, the
   last wearer's) is not documented. **BNAM** "Overrides Animation Sounds" (5 of 378 set):
   armour foley is played for every armour that names sounds; what is overridden when the
@@ -52,6 +61,36 @@ Not built, and why:
   kept (casino.rs); which deck back a table uses when a casino names several is not
   documented.
 
+### 2.1 Which icon the menus show of an item (#9643)
+
+One answer, `fnv_sim::World::item_icon` (`item_icons.rs`), read by the Pip-Boy's ITEMS,
+barter (the co-op one too), containers, item mods, both repair menus, crafting and the
+weapon wheel. In this order:
+
+1. The player is female and the item is an armour with a female icon: that one. The field
+   is `ICO2` [documented: xEdit wbDefinitionsFNV.pas ARMO], or what `SetBipedIconPathAlt
+   path 1` or `SetBipedIconPath path 1` put there [documented: the G.E.C.K. wiki
+   pages in ext-jg5.md]. That the menus pick it by the **player's** sex is [hypothesis: no source
+   in the repo says when the original reads ICO2; observer check
+   9643-female-inventory-icon].
+2. Else `ICON`, or what `SetTexturePath`, `SetIconPath` or a biped setter's male code put
+   there.
+
+- `SetTexturePath` writes `ICON` only, so an armour with an `ICO2` keeps its female icon
+  for a female player after it [hypothesis: the same observer check].
+- An empty path stands for an empty field: an armour without its female icon shows the
+  male one, an item without `ICON` shows none [design].
+- A temporary clone without a path of its own shows its original's, as `GetTexturePath`
+  reads it.
+- The game layer copies the set paths and the player's sex to the world once a frame, only
+  when they changed (`Game::sync_world_icons`), as it does the names SetName sets [design].
+- **Loads:** the set paths last until the game is closed: a load keeps them, a save file
+  does not hold them, so a game started afresh begins with the records (`Game::take_session`,
+  and ext-save.md §5 for a load during play, #11202)
+  [hypothesis: the original keeps a base form's change until it exits; the same observer
+  check]. Names set with SetName are lost at every load.
+- A perk's icon in STATS shows a `SetTexturePath` path too.
+
 ## 3. Checks
 
 Unit test `weapon_rumble_from_the_record` (rumble.rs). The jam rule is logged per jam
@@ -60,3 +99,13 @@ Unit test `weapon_rumble_from_the_record` (rumble.rs). The jam rule is logged pe
 ## 4. `SetValueAlt` / `GetValueAlt` on `ALCH` ingestibles
 
 - **`SetValueAlt` writes `ENIT/value` on `ALCH`** [observed: 2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated clean-room staging (read-only PrintToConsole; zero writes to game install or Saves), committed catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`, `w6d9_39_item_value_setitemvalue_getvaluealt_setvaluealt`: `PROBE|w6d9_39_item_value_setitemvalue_getvaluealt_setvaluealt|weap(750:750->888:888)|armo(160:160->444:444)|misc(1:1)|stim(0:75->0:123)`; no DLL, PDB, or third-party source consulted]: `SetValueAlt` updates `ENIT/value` for `ALCH` forms (visible to `GetValueAlt`, while vanilla `GetItemValue` stays `0`) and `DATA/value` for `WEAP`/`ARMO`/`MISC`.
+- **One price per base form.** What `SetItemValue`, `SetValueAlt` and `SetBaseItemValue` (`SetValue`)
+  set, the last one winning, is what the item is worth (`World::effective_worth`): the inventory's
+  and the barter menu's rows and totals, the crosshair prompt, a trade between two co-op players, an actor that buys
+  on its package, and `GetCalculatedItemValue` [documented: each sets the base item's value;
+  hypothesis: the menus read the changed one]. On an ingestible `SetBaseItemValue` writes a field
+  the record does not have, so it changes no price [hypothesis]. `SetItemValue`'s is saved with the
+  game, the extenders' last for the session. A value under 0 is worth 0 [design]. The vendors'
+  repair quotes, the pickpocket chance, the crafting menu's figures and Code Mods' item value still read the record's.
+  A vendor shared with a co-op guest uses the host's set prices on both sides, or the
+  records' when either game is too old to share them [design: coop-guest-services.md §4].

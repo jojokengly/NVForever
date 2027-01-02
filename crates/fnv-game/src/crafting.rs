@@ -124,6 +124,20 @@ impl RecipeDef {
         self.category == Some(category) || self.subcategory == Some(category)
     }
 
+    /// What one batch takes: each ingredient once, in the list's order, with the sum of its
+    /// entries' counts. A script's AddRecipeInputForm can list an item twice [observed:
+    /// lutana1 rcpe.addinput.existing]; that both entries are taken is [design].
+    pub fn needs(&self) -> Vec<(FormId, u32)> {
+        let mut out: Vec<(FormId, u32)> = Vec::with_capacity(self.ingredients.len());
+        for &(item, n) in &self.ingredients {
+            match out.iter_mut().find(|e| e.0 == item) {
+                Some(e) => e.1 = e.1.saturating_add(recipe_count(n)),
+                None => out.push((item, recipe_count(n))),
+            }
+        }
+        out
+    }
+
     /// The total quantity made of the first output (what the menu shows after the name).
     pub fn made(&self) -> u32 {
         self.outputs.first().map_or(0, |o| recipe_count(o.1))
@@ -169,9 +183,9 @@ pub fn missing(r: &RecipeDef, times: u32, skill: impl Fn(u16) -> f64, have: impl
             out.push(Missing::Skill(av, v, level));
         }
     }
-    for &(item, n) in &r.ingredients {
+    for (item, n) in r.needs() {
         let h = have(item).max(0) as u32;
-        let need = recipe_count(n).saturating_mul(times.max(1));
+        let need = n.saturating_mul(times.max(1));
         if h < need {
             out.push(Missing::Ingredient(item, h, need));
         }
@@ -181,7 +195,7 @@ pub fn missing(r: &RecipeDef, times: u32, skill: impl Fn(u16) -> f64, have: impl
 
 /// How many times a recipe can be made with what the player has (the skill aside).
 pub fn times_possible(r: &RecipeDef, have: impl Fn(FormId) -> i64) -> u32 {
-    r.ingredients.iter().map(|&(item, n)| (have(item).max(0) as u32).checked_div(recipe_count(n)).unwrap_or(u32::MAX)).min().unwrap_or(u32::MAX)
+    r.needs().into_iter().map(|(item, n)| (have(item).max(0) as u32).checked_div(n).unwrap_or(u32::MAX)).min().unwrap_or(u32::MAX)
 }
 
 /// The skills' names by actor value code [documented: GECK wiki Actor Value Codes; the
@@ -268,6 +282,16 @@ mod tests {
         assert_eq!(times_possible(&r, have(12, 3)), 2);
         assert_eq!(times_possible(&r, have(12, 0)), 0);
         assert_eq!(r.made(), 25);
+    }
+
+    #[test]
+    fn an_ingredient_listed_twice_is_needed_twice() {
+        let r = RecipeDef { ingredients: vec![(FormId(1), 2), (FormId(2), 1), (FormId(1), 3), (FormId(2), -4)], ..Default::default() };
+        assert_eq!(r.needs(), vec![(FormId(1), 5), (FormId(2), 1)]);
+        let have = |n: i64| move |i: FormId| if i == FormId(1) { n } else { 9 };
+        assert_eq!(missing(&r, 1, |_| 0.0, have(4)), vec![Missing::Ingredient(FormId(1), 4, 5)]);
+        assert!(missing(&r, 1, |_| 0.0, have(5)).is_empty());
+        assert_eq!(times_possible(&r, have(14)), 2);
     }
 
     #[test]

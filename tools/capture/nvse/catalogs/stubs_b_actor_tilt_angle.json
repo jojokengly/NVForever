@@ -1,0 +1,94 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "stubs_b_actor_tilt_angle",
+  "description": "Isolated-staging probe for JIP LN GetActorTiltAngle and SetActorTiltAngle on PlayerRef, DocMitchellREF (0x104C0F), and a non-actor placed weapon reference, including next-frame persistence.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)"
+  },
+  "batches": [
+    {
+      "id": "stubs_b_actor_tilt",
+      "title": "GetActorTiltAngle and SetActorTiltAngle (PlayerRef, NPC, non-actor, Z ignored)",
+      "extender": "JIP LN NVSE 57.30",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "sb_03_actor_tilt_angle",
+          "bucket": "A",
+          "extender": "JIP LN NVSE 57.30",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/jip-actors-11.md",
+          "spec_line": 112,
+          "functions_tested": [
+            "GetActorTiltAngle",
+            "SetActorTiltAngle"
+          ],
+          "claim": "GetActorTiltAngle / SetActorTiltAngle store X and Y tilt in degrees on actor refs (returning 0 from setter), ignore Z (always 0.0), persist across frames, and ignore non-actor references.",
+          "expected": "p0=0.00,0.00,0.00|p1=15.00,-10.00,0.00|ret=0/0/0|doc=0.00->20.00(r=0)|prop=0.00->0.00(r=0)",
+          "script_lines": [
+            "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+            "ref rGunBase = GetFormFromMod \"FalloutNV.esm\" \"00434F\"",
+            "ref rProp = Player.PlaceAtMe rGunBase 1",
+            "float fPX0 = Player.GetActorTiltAngle X",
+            "float fPY0 = Player.GetActorTiltAngle Y",
+            "float fPZ0 = Player.GetActorTiltAngle Z",
+            "int iRX = Player.SetActorTiltAngle X 15.0",
+            "int iRY = Player.SetActorTiltAngle Y -10.0",
+            "int iRZ = Player.SetActorTiltAngle Z 25.0",
+            "float fPX1 = Player.GetActorTiltAngle X",
+            "float fPY1 = Player.GetActorTiltAngle Y",
+            "float fPZ1 = Player.GetActorTiltAngle Z",
+            "float fDX0 = rDoc.GetActorTiltAngle X",
+            "int iRD = rDoc.SetActorTiltAngle X 20.0",
+            "float fDX1 = rDoc.GetActorTiltAngle X",
+            "float fWX0 = rProp.GetActorTiltAngle X",
+            "int iRW = rProp.SetActorTiltAngle X 12.0",
+            "float fWX1 = rProp.GetActorTiltAngle X",
+            "rProp.Disable",
+            "rProp.MarkForDelete",
+            "PrintToConsole \"PROBE|sb_03_actor_tilt_angle|p0=%.2f,%.2f,%.2f|p1=%.2f,%.2f,%.2f|ret=%g/%g/%g\" fPX0 fPY0 fPZ0 fPX1 fPY1 fPZ1 iRX iRY iRZ",
+            "PrintToConsole \"PROBE|sb_03_actor_tilt_angle_npc|doc=%.2f->%.2f(r=%g)|prop=%.2f->%.2f(r=%g)\" fDX0 fDX1 iRD fWX0 fWX1 iRW"
+          ],
+          "wait_ticks_after": 1,
+          "extra_steps": [
+            {
+              "suffix": "next_frame",
+              "wait_ticks": 0,
+              "script_lines": [
+                "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+                "float fPX = Player.GetActorTiltAngle X",
+                "float fPY = Player.GetActorTiltAngle Y",
+                "float fPZ = Player.GetActorTiltAngle Z",
+                "float fDX = rDoc.GetActorTiltAngle X",
+                "PrintToConsole \"PROBE|sb_03_actor_tilt_angle|next|px=%.2f,py=%.2f,pz=%.2f|doc=%.2f\" fPX fPY fPZ fDX"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -5,7 +5,7 @@ breath, movement, velocity, leveled list, unarmed effect), base actor values of 
 form, kill XP, radiation at an NPC, falls, active and temporary effects and effect lists,
 the equipped items, armour DR and DT by condition and whether a hit got through, base
 faction ranks, ClearDeadActors, the hardcore stages' effects and the weapon condition
-penalty, in `crates/fnv-game/src/nvse_jip11.rs`. Sources: the GECK wiki export, each
+penalty, in `crates/fnv-extender/src/nvse_jip11.rs`. Sources: the GECK wiki export, each
 function's page [documented: the page named]. The probe set `jip11`
 (`tools/capture/jip_probes.py`, lab `L5.ext.jip11`) asked the original what the
 [hypothesis] values below leave open; its answers are in §6.
@@ -22,7 +22,7 @@ probes, 2026-11-08, for JIP's list getters; hypothesis: the same here].
 | GetCombatAllies | for an actor in combat, the others of its combat group (`Game::combat_group`: those fighting a foe it fights) [documented; hypothesis: the group is the game's allies] |
 | GetCombatTargets | for an actor in combat, its targets now (`awareness` targets) [documented] |
 | GetDetectedActors | the actors whose latest detection by it is in the Detected band, as GetDetected; dead detectors return `ar_Null` (`-1`) [documented; observed: 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), committed catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`, `w6d8p2_42_detection_level_and_dead_detector`: `PROBE|w6d8p2_42_detection_level_and_dead_detector|detAP=0 lvlAP=0 valAP=-100 lvlAB=0 isDetP=0 arr1=-1 dtng1=1 dDet=0 dLvl=0 dVal=-100 dArr=-1`; no DLL, PDB, or third-party source consulted] |
-| GetDetectionValue `target` | the latest detection value of the pair, rounded [documented: int]; -100 for a pair not measured or a dead detector [documented: the value a left cell sets; observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30 with the 10 official base masters, clean-room script probe `jip_33_detection_value_unmeasured` (`-100,-1,-1`), and 2026-11-25 `w6d8p2_42_detection_level_and_dead_detector` (`dVal=-100`, `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`); no DLL, PDB, or third-party source consulted] |
+| GetDetectionValue `target` | the latest detection value of the pair, cut towards 0 [documented: int; observed: #9907, all 1,620 standing readings of the jobs det_02, det_03, det_04 and det_08, of which rounding fits 603]; -100 for a pair not measured or a dead detector [documented: the value a left cell sets; observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30 with the 10 official base masters, clean-room script probe `jip_33_detection_value_unmeasured` (`-100,-1,-1`), and 2026-11-25 `w6d8p2_42_detection_level_and_dead_detector` (`dVal=-100`, `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`); no DLL, PDB, or third-party source consulted] |
 | ForceActorDetectionValue `[value] [asModifier]` | the calling actor's detection value by anyone is the value, or the value plus it as a modifier; none or 0 gives it back to the rules [documented]. Applied in `Game::detect`; the band follows the value |
 | GetTargetUnreachable | 1 while a package the actor could not reach is set aside (`Game::block_package`) [hypothesis: NVForever's form of "unable to find a path"] |
 | GetCurrentStablePackage | the package its list chose (`Game::current_package`) [documented] |
@@ -110,3 +110,16 @@ PROBE|w6d6p3_05_cond_penalty_curve_invref|orig=0.670|set0(0.000,0.000)|set1(0.00
 ## Wave 6D-8 Live Observation (2026-11-25)
 
 - **`ForceActorDetectionValue` baseline (`GetDetectionValue` / `GetDetected` / `GetDetectionLevel`)** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`; no DLL, PDB, or third-party source consulted, probe `w6d8_43_force_detection_value_and_pc_detection_state`: `PROBE|w6d8_43_force_detection_value_and_pc_detection_state|pc0=0 pc1=0 lt=100.0 v0=-42 v1=-42 d1=0 v2=-42 d2=0 l2=0 v3=-42 v4=-42`]: calling `ForceActorDetectionValue` and clearing with `0` completed cleanly with `GetDetectionValue` returning `-42` and `GetDetected` / `GetDetectionLevel` returning `0` on the same tick (`v0=-42 v1=-42 d1=0 v2=-42 d2=0 l2=0 v3=-42 v4=-42`).
+
+## `GetActorTiltAngle` & `SetActorTiltAngle` (2026-12-28)
+
+- **`GetActorTiltAngle` / `SetActorTiltAngle`** [observed 2026-12-28, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (`PrintToConsole`; zero writes to game install or Saves), exact `harness.py emit` run of catalog `tools/capture/nvse/catalogs/stubs_b_actor_tilt_angle.json` (`sb_03_actor_tilt_angle`); no DLL, PDB, or third-party source consulted]:
+  - Same-tick output:
+    - `PROBE|sb_03_actor_tilt_angle|p0=0.00,0.00,0.00|p1=15.00,-10.00,0.00|ret=0/0/0`
+    - `PROBE|sb_03_actor_tilt_angle_npc|doc=0.00->20.00(r=0)|prop=0.00->0.00(r=0)`
+  - Follow-up step (`extra_steps` `next_frame` after `wait_ticks_after: 1`, which skips one runner invocation to verify persistence across frames):
+    - `PROBE|sb_03_actor_tilt_angle|next|px=15.00,py=-10.00,pz=0.00|doc=20.00`
+  - [observed] In the house, the loaded actor retained X = 20 across frames. The player retained X and Y, Z read zero, and a non-actor ignored the write.
+  - [observed: FNV, `L5.ext.gaps10`, `tools/capture/jip-probes/gaps10.steps.json`] In the earlier airport save Doc Mitchell was unloaded. Both `tilt.doc.x` and `tilt.doc.set` read zero, before and after `SetActorTiltAngle X 20`.
+  - [documented: GECK Wiki, SetActorTiltAngle] Positive X leans forward and positive Y leans left. [design] Apply the tilt to the drawn NPC or creature body about its feet, leaving collision unchanged. The player rig supports script readback only. Tilt is unsaved and local to the machine running the script in co-op.
+  - [hypothesis] Compose local Y then local X before heading. Treat a present non-player actor in a loaded cell as loaded. While unloaded, reads return zero and writes are ignored. Reloading the cell in the same game reveals the previous loaded value. The probes did not follow one actor through this transition.

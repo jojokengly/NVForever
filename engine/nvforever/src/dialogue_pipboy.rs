@@ -77,7 +77,7 @@ impl Sources<'_> {
     fn biped_models(&self, worn: &[FormId]) -> fnv_actor::resolve::BipedModels {
         let Some(world) = self.world.as_deref() else { return Default::default() };
         self.script.as_deref().and_then(|s| s.rt.as_ref()).map_or_else(Default::default, |rt| {
-            crate::player_body::equipped_biped_models(&world.actors, worn, |id| rt.game.biped_model_path_overrides(id))
+            crate::player_body::equipped_biped_models(&world.actors, worn, &rt.game)
         })
     }
 }

@@ -105,7 +105,7 @@ End)"#, Default::default()).unwrap();
         .init_resource::<crate::editor::Editor>()
         .add_message::<KeyboardInput>()
         .add_message::<crate::loading::TravelRequest>()
-        .add_message::<crate::poker::OpenPoker>()
+        .add_message::<crate::minigame_hooks::OpenPoker>()
         .add_message::<crate::save::SaveRequest>()
         .add_message::<crate::save::LoadRequest>()
         .add_systems(Update, typing);

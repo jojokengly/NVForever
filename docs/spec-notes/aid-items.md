@@ -81,7 +81,7 @@ record in any master (§5.1).
   120 s, or 240 s with a HasPerk condition, and Sneak +100 [observed]) change their actor
   value as a Value Modifier does: with Recover, a modifier while the effect lasts
   [hypothesis: the archetype names the actor value Chameleon]. Detection reads it: a
-  target whose Invisibility or Chameleon is 1 or more is seen × fSneakStealthboyMult
+  target whose Invisibility or Chameleon is 1 or more has no visual term
   (docs/design/detection.md). The player's body is drawn refracting meanwhile, a bent,
   shimmering outline of what lies behind it [hypothesis, `stealth_field.rs`,
   refraction.md §5].
@@ -127,10 +127,12 @@ The ActorValue page's three pools (actor-values.md §1) [documented: ActorValue]
     [hypothesis]. Cast once it acts at once. A stage change swaps the rate in the frame
     [observed: obs284_rad_child_regen]; a perk added or lost is noticed within a second
     (0.3 to 0.9 s [observed: obs284_rad_child_regen, obs284_stage250]), here at the next
-    condition check (§13). A wait gives the seconds its hours stand for (§6)
-    [hypothesis: observer check 3471-rad-child-regeneration-rate, still open for the Wait
-    menu; moving `GameHour` or `TimeScale` gave nothing extra [observed:
-    obs284_rad_child_regen]]. A game saved before
+    condition check (§13). An hour in the Wait menu gives the seconds it stands for (§6),
+    120: 240 Health at 2 a second (rads 250, twice) and 480 at 4 (rads 450), exactly, all
+    of it in the reading in which the menu closes, and never past the maximum [observed:
+    `p64a_rad_child_wait_3471`, 2026-12-26, TimeScale 30, #3471]. Moving `GameHour` or
+    `TimeScale` by script gives nothing extra [observed:
+    obs284_rad_child_regen]. A game saved before
     2026-11-23 holds it as a single restoration, which a load turns into the rate.
   - Left acting once, for want of evidence that they repeat [hypothesis]: "Restore Health"
     (without the flag) in `GhoulRadHeal` (10, with the subject in radiation), Lonesome
@@ -376,6 +378,22 @@ Food:      fMagicSurvivalSkillBase + fMagicSurvivalSkillMult × Survival / 100  
   2026-11-01 the product was kept whole.
 - A new character (Medicine 15) heals 30 × 1.3 = 39 with a Stimpak, and 6 × 6 = 36 with
   the Hardcore one.
+- **An ingestible cast by a script (`CastImmediateOnSelf`) gets the potency and the perk
+  factors (§10) of a use** [observed: capture
+  `p50b_script_stimpak_9784`, save nvfgsout, Lonesome Road loaded, health 100 of 1000,
+  2026-12-24, #9784]. The health gained, the same in both of two rounds and there in full at
+  the first sample after:
+
+  | | Medicine 117 | Medicine 17 | Medicine 117, Better Healing |
+  |---|---|---|---|
+  | `EquipItem` of the Stimpak (a use) | 90 | 40 | 108 |
+  | `CastImmediateOnSelf` of the Stimpak | 90 | 40 | 108 |
+  | `CastImmediateOnSelf` of `NVDLC04AutoInjectStimpak` | 90 | 40 | 108 |
+
+  (`SetAV Medicine` 100 and 0 read 117 and 17 with this save's bonuses.) 90 to 40
+  is the potency factor's 3 to 1.34 (Medicine 100 and 17), the heal rounded down, so the
+  skill counts no further than 100. The cast makes no addiction roll [hypothesis: not tried in the original]. A spell cast that way keeps its
+  magnitudes [hypothesis].
 
 ## 5. Usage, addiction and withdrawal
 
@@ -386,7 +404,8 @@ Food:      fMagicSurvivalSkillBase + fMagicSurvivalSkillMult × Survival / 100  
   Morphine, Rocket, Slasher, Rebound, Steady …), 12 / 2,880 on two, 20 / 3,600 on Ant
   Nectar]. It is the "UMON" usage monitor of the Addiction Formula page [hypothesis:
   GetSpellUsageNum's example returns "the number of times Psycho has been used, multiplied
-  by 30", the magnitude these effects have].
+  by 30", the magnitude these effects have]. See also the [hypothesis] note at the end of this file
+  on Healing Systems.esp and PipBoyUITweaks.
 - GetSpellUsageNum returns the uses while the monitor is active, times its magnitude
   [documented]. Modelled: the monitor is an active effect of the item; a use while it is
   active adds the magnitude to its count and its duration to its time (the rule for the
@@ -441,6 +460,17 @@ Food:      fMagicSurvivalSkillBase + fMagicSurvivalSkillMult × Survival / 100  
   [observed], so RemoveSpell (scripts.md §7.6) does it.
 - The Cure Addiction archetype (31) removes every addiction of the target [hypothesis
   from its name]; no aid item of the masters uses it [observed].
+- `Dispel` of an addiction takes it off as RemoveSpell does: its effects end, it leaves the
+  spell list and the Pip-Boy, and its withdrawal does not come back (#9321) [observed 2026-12-26:
+  `p61i_addiction_dispelled_9321`, `p61j_dispelled_addiction_loaded_9321`: a Jet addiction
+  ended at once by Dispel or RemoveSpell, off the Pip-Boy too, and still gone after a save
+  and load]. Tale of Two Wastelands' doctors cure with a script function that only calls
+  `player.Dispel` on each addiction of a form list [observed: SCPT 0x0C01CA02's source,
+  its load order's numbering]. Until #9321 Dispel left addictions alone. DispelAllSpells
+  still does [observed: the first job], as it does abilities [hypothesis]. Dispel of a
+  radiation sickness ended its Endurance loss for the 8 s watched, and the loss was not back
+  after rads went to 0 and to 250 again; IsSpellTarget went on reading 1 while the rads stayed
+  [observed: `p61f_karma_addiction`].
 
 ## 6. Effect timers
 
@@ -449,9 +479,11 @@ Food:      fMagicSurvivalSkillBase + fMagicSurvivalSkillMult × Survival / 100  
   Cateye's 120 s].
 - **Waiting and sleeping advance them**: each hour that passes in the Sleep / Wait menu
   counts as the seconds of play in which an hour passes at the TimeScale, 3600 / 30 =
-  120 s (`Game::pass_hours`) [hypothesis: the game's help says "waiting, sleeping, and
+  120 s (`Game::pass_hours`) [observed for a regeneration over an hour waited, §3:
+  `p64a_rad_child_wait_3471`, #3471; for other effects, and for sleeping, hypothesis: the
+  game's help says "waiting, sleeping, and
   Fast Travel will also affect your needs" (HelpHardcoreNeeds, observed in
-  FalloutNV.esm); that effects go with them, and at the TimeScale's pace, is ours].
+  FalloutNV.esm)].
   Buffout (240 s) wears off in the second hour waited; the usage monitors (108,000 s)
   last 900 hours waited. Each effect runs one ScriptEffectUpdate with the hour's
   seconds, a value changed by the second changes by the seconds of its duration left
@@ -692,7 +724,13 @@ Rules (`crates/fnv-game/src/needs.rs`):
   their stages' effects go with them and the needs start from nothing if it is turned
   on again [design: owner 2026-10-25]. The switch follows the game when a script, the
   console or a loaded save sets Hardcore, and a new game that never set it plays by the
-  switch (`nvf_play::hardcore`).
+  switch (`nvf_play::hardcore`). Followed that way, the switch's state is not written to
+  the INI with another row's change: it is that game's, and only the player's own change on
+  the page is kept [design]. A new game begun before the program is closed starts in the
+  loaded game's Hardcore mode [observed: console-toggles.md]. In the New Vegas opening either
+  lasts only until the game asks: either answer to VCG01CasualHardcoreMessageREF
+  (0011F293) sets the mode, so it replaces what was there [observed: FalloutNV.esm, script
+  0011F291 read with fnvtool, 2026-12-30].
 - Only the player has needs [design].
 - The HUD's words H20, FOD and SLP show each need's stage (hud.md §13; words
   [observed: hud.md §14.2]).
@@ -836,9 +874,27 @@ or original-mod acceptance claims.
    resync on live edit]. Overrides on loaded base forms carry across `Game::take_session`
    / `Game::put_session` so startup (`gr_`) edits survive save loads within the same
    session [hypothesis: session-scoped base-form edits are not save-baked; transient
-   `TempCloneForm` overrides are excluded]. Engine-side weapon/explosion hit-effect
-   consumers (`hit_effects.rs`) are not modified by this core-only change and can query
-   `Game::object_effect_override` in a follow-up.
+   `TempCloneForm` overrides are excluded]. The engine's combat table keeps the record's
+   object effect of a weapon and an explosion; what applies or shows it asks
+   `Game::object_effect_or` first, so hits, blasts, burning grass, a planted explosive's
+   victim and the Pip-Boy's cards follow the override (#9747).
+10. **Live effect lists** (#9747): what `SetNthEffectTraitNumeric` and `SetNthEffectBase`
+   set is what applies. `Game::applied_effects` (the record's entries at their places,
+   then AddNewEffect's) and `Game::effect_list` (the scripts' list) give the entries with
+   the changed magnitude, area, duration and base effect, and borrow the record's list
+   when nothing changed. Aid items, spells, worn enchantments, hit and area effects, the
+   radiation of water, OnMagicEffectHit, the repair kit test and the item texts read
+   them.
+   - An effect already running keeps the values it started with; the change counts from
+     the next use, hit or equip [design: not measured in the original].
+     How it ends follows them too, also after a load: `ActiveEffect::scripted`, saved with
+     the effect, says that they are not the record's [design].
+   - A trait below 0 applies as 0, while its getter gives back what was set [design].
+   - A changed base effect brings its own actor value, as an AddNewEffect entry's does;
+     the EFIT's belongs to the old one [design].
+   - The changes of loaded plugins' forms outlast a load in the same session, as a
+     `SetObjectEffect` does (item 9) [hypothesis]; those of `TempCloneForm` clones, and
+     those that name a form made at run time, do not.
 
 Not settled: GetActorValueModifier did not compile in the game's probe script (the
 function needs a different form), and the script name `PoisonResist` (the original answers
@@ -887,6 +943,9 @@ An aid item's EFFECTS card (pipboy.md §5) is what using it would do to the play
 - **`SetHardcore 0` stage spell clearing & `IsAlwaysHardcore`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_23_hardcore_toggle_need_reset_and_always_hardcore`]: `SetHardcore 0` clears active need stage spells (`hcOff(d=0.0,h=0.0,s=0.0,sp=1->0)`) and flips `IsAlwaysHardcore` (`always(1->0)`). Note: original FNV hid needs at `0.0` while preserving underlying values on `SetHardcore 1` (`hcBack(d=250.0,h=250.0,s=250.0,sp=0)`); NVForever retains the 2026-10-25 owner policy clearing needs on `SetHardcore 0`.
 - **Radiation and Dehydration stage boundaries** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_24_rads_and_needs_stage_thresholds_and_replacement`]: stage 1 is absent at `199` and active at `200`, stage 4 (`800`) replaces stage 1, clearing to `0` removes stages, and Deadly Dehydration applies its stat penalties (`rad(199=0,200=1,800=0/1,clr=0)|deh(199=0,200=1,800=0/1,clr=0)|d800(e=-5.0,p=-2.0,i=0.0)`).
 - **`GetHardcoreTracking` / `ToggleHardcoreTracking` live return values** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7p2_25b_hardcore_tracking_toggle`]: JIP `GetHardcoreTracking` read `0` initially and `1` after `ToggleHardcoreTracking 0` (`trk(hc0=0,hc1=0,s1=0,s0=1)|sp(at0=1,at1=1)`).
+- **Wave 4 Live Observation (`ToggleHardcoreTracking` polarity, 2026-12-29)** [observed 2026-12-29, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 5.28 (528)`, 10 official base masters, isolated clean-room staging, catalog `tools/capture/nvse/catalogs/w4_toggle_hardcore_tracking_20261229.json`, probe `w4_toggle_hc_polarity`; no DLL, PDB, or third-party source consulted]: confirms `SetHardcore 1` leaves `GetHardcoreTracking = 0`, `ToggleHardcoreTracking 0` sets `GetHardcoreTracking = 1`, and `ToggleHardcoreTracking 1` sets `GetHardcoreTracking = 0` (matching `w6d7p2_25b_hardcore_tracking_toggle`); preserving sleep recovery while paused is [design], and post-chargen needs-delta & sleep-recovery verification remains open (`review`).
+  `PROBE|w4_toggle_hc_polarity|hcPre=0|trkPre=0|hc1=1|trkHc1=0|trk0=1|trk1=0|trk0b=1`
+- **`ToggleHardcoreTracking` session lifetime** [design]: the toggle lives only in session state (`Jip2State::hardcore_tracking_off`, not serialized in `GameSnapshot`), so loading a save resets `GetHardcoreTracking` to `0` and resumes Hardcore needs accumulation while preserving accumulated need values.
 
 ### Loaded actor lookup
 
@@ -895,3 +954,9 @@ actors and actors away from their authored placements. A touched reference
 replaces its previous bucket membership. Current presence and package checks
 still decide eligibility, and actors with active or dispelled effects still get
 the cleanup pass when they leave loaded cells.
+
+[hypothesis: Nuclear Sunset A; Healing Systems.esp and PipBoyUITweaks loose `MouseDefaultMenu` read via the local plugin loader, exact mod versions and script FormIDs not recorded here]
+Healing Systems.esp compares `GetNthEffectBase` with `UMON` and includes `0x0000014F` in
+its reference table (`SCRO`). PipBoyUITweaks also uses `UMON` in its loose
+`MouseDefaultMenu` function. [design] Resolve this name as the usage monitor magic
+effect when no loaded editor ID takes precedence.

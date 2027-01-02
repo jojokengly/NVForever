@@ -107,9 +107,15 @@ relative to the mod's folder. Both packagers (`fnvtool codemod package` and the
 source template's `generate_index.py`) include everything under `assets/`
 except hidden files and folders, OS clutter (`Thumbs.db`, `ehthumbs.db`,
 `desktop.ini`) and working files (`.blend`, `.blend1`, `.psd`, `.bak`); the
-packager reports what it left out. The existing size and file limits and path
-rules apply to the whole package, and an over-limit package stops with the
-largest files named.
+packager reports what it left out. `fnvtool codemod package` still enforces the
+64 MiB / 4,096-entry limit and stops with the largest files named. [design, #8481]
+The source template's `generate_index.py` splits larger packages into parts:
+Part 1 stays within 32 MiB and holds `codemod.toml`, Parts 2+ roll at 1.9 GiB by
+default (`--part-size`, max 128 parts, max 100,000 paths), `expanded_bytes` and
+`parts` are emitted under `schema_version: 1`, entries over 4 KiB compressing
+more than 100× are stored uncompressed, and any single file over the engine's
+64 MiB `read-package-file` cap (`MAX_PACKAGE_FILE_BYTES`) logs a warning (see
+`launcher.md`, **Large and multi-part packages**).
 
 [design, #8191, #8661] `fnvtool codemod package` also makes no ZIP when a packed
 file has the content (size, then SHA-256) of a file in an official game or add-on
@@ -221,7 +227,7 @@ motion-workers = 1                     # API 0.4 motion instances (code-mods-0.4
 | Work per gameplay call (event, function, hook) | 10 M fuel | **Fuel**, not time: wasmtime counts executed work, about one unit per wasm instruction [documented: wasmtime `Config::consume_fuel`], so the cutoff falls at the same point on every machine (§6.4) |
 | Work per gameplay frame, per mod | 20 M fuel | All of a mod's gameplay calls in one frame together. Running out stops the mod (§6.3), the same on every machine |
 | `init` | 200 M fuel per store | Gameplay initializes first. A visual-enabled mod then initializes its separate instance. |
-| Time per visual tick | 1 ms target per mod; stopped past 8 ms | Cooperative **epoch interruption**. One shared thread advances the engine epoch every 0.5 ms during active ticks. The frame's visual budget starts a mod's tick only with the 1 ms target left; a tick is stopped (and the visual tier retired) only past 16 epochs, as wall time includes time the OS gives other work, and a busy machine made fixed, small ticks miss 1 ms (#8093). The thread shuts down and joins when its last host lease ends. |
+| Time per visual tick | 1 ms target per mod, 8 ms deadline renewed once | Cooperative **epoch interruption**. One shared thread advances the engine epoch every 0.5 ms during active ticks. The frame's visual budget starts a mod's tick only with the 1 ms target left (#8093). The thread shuts down and joins when its last host lease ends. |
 | Visual scheduling budget per frame | 2 ms, `[CodeMods] VisualBudgetMs` in `NVForever.ini` | Start a tick when its full slot fits. Rotate the starting mod each frame. |
 | Motion budget per frame (API 0.4) | 4 ms, Settings › Code Mods › Motion budget › Frame time (`codemod-motion-frame-ms`) | Both motion stages and all motion mods together (code-mods-0.4-animation.md §5.2) |
 | Motion instances per mod (API 0.4) | 2, Motion instances (`codemod-motion-instances`, 1–4) | Only for a mod that asks with `motion-workers`; calls are split between them (code-mods-0.4-animation.md §19) |
@@ -235,7 +241,14 @@ motion-workers = 1                     # API 0.4 motion instances (code-mods-0.4
 | Script function registration | 64 functions per mod, 16 parameters per function, 64 bytes per function or parameter name | The host checks these limits during init. |
 | Code-mod save section | 256 mod records, 1,024 bytes per version, 4,096 keys per mod, 4,096 bytes per key, 1,000,000 combined key and value bytes per mod | The host bounds deserialization and validates unloaded records before restoring any state. |
 | Visual host-call transfer | 16,384 host-call fuel per canonical lift | Wasmtime charges each encoded string byte before validation or copying. The limit applies during visual init and ticks. |
+| Gameplay WASI output [design] | 64 lines/s, 32 KiB/s, 4 KiB/line | stdout and stderr share the budget per mod. |
 | Visual output | 16 writes and 8,192 payload bytes per visual init or tick | API log messages and WASI stdout and stderr share the quota. Writes beyond it are dropped. |
+
+[design] At the first expired deadline (16 epochs), the visual tick gets 16 more
+epochs from the checkpoint where it resumes. A single pause can span many epochs
+while the guest does no work. Continuing the same call preserves its memory and
+staged changes. A second expiry within that call traps and retires the visual tier
+(§6.3). Each tick starts fresh. See [visual deadlines](../spec-notes/code-mod-visual.md).
 
 The visual deadline is cooperative. Wasmtime checks epochs at guest execution
 checkpoints. OS scheduling, canonical ABI transfers and synchronous host work
@@ -289,8 +302,11 @@ exhaustion, or a fatal host error. Then:
 4. The game carries on. Its saved data stays as it was (§10.3).
 
 A visual initialization failure, ticker startup failure, guest trap, memory
-exhaustion or epoch timeout stops only the visual tier for the session. The
-gameplay instance, random stream and frame fuel remain available.
+exhaustion or expiry of the renewed deadline stops only the visual tier for the
+session. The gameplay instance, random stream and frame fuel remain available.
+
+[design] A visual timeout leaves the mod's replicated gameplay state, entities
+and outbound message budget intact. It does not send `ModRetired` to peers.
 
 ### 6.4 Determinism rules (gameplay tier)
 
@@ -358,7 +374,10 @@ returns `error.wrong-stage`.
 random, environment). The host provides them through `wasmtime-wasi` with nothing
 granted: no preopened directories, no sockets, an empty environment, stdout and stderr
 sent to the log with the mod's id, clocks and random as in §6.4. Code mods get no file
-system and no network.
+system and no network. For gameplay mods, stdout and stderr share a per-mod
+budget of 64 lines/s and 32 KiB/s, with a limit of 4 KiB/line [design].
+The host truncates long lines at a UTF-8 boundary and suppresses output
+over budget until the next window.
 
 ## 8. The API, version 0.1 (`nvforever:api@0.1.0`)
 
@@ -431,8 +450,18 @@ interface forms {
 }
 ```
 
+API 0.4 adds `forms-v04` (`game.read`) with one call, `apparel(form)`, for an ARMO form
+[design, #10036]: DT, DR, body slots, full condition, and the actor values that its Apparel
+enchantment holds changed while the piece is worn. It answers with the figures the game
+uses now, script changes of this session included. A bonus is an effect that the engine
+applies as a modifier for as long as it lasts (`Game::apparel_bonuses`, the rule of
+`Game::sync_worn`; aid-items.md §2): a Recover effect, negative when it is Detrimental. An
+effect with conditions is marked `conditional`, and one that restores, damages or runs a
+script is left out.
+
 Writing to base forms (weapon damage and the like) waits for the extender form family
-(extender-compat §7 Phase 3), and is exposed through `script.call` until then.
+(extender-compat §7 Phase 3). `script.call` does not reach the extenders' own setters for
+them (§8.5), leveled lists excepted.
 
 ### 8.4 `refs`, `actors`, `inventory`, `quests`, `globals`
 
@@ -529,9 +558,46 @@ interface script {
 }
 ```
 
-`script.call` gives a code mod the whole function library at once: vanilla, the
-extenders as they are built, and other code mods' functions. The typed interfaces above
-are the fast and convenient path for the common verbs. `call` is the complete one.
+`script.call` reaches vanilla's gameplay functions, other code mods' functions and the
+extender functions listed here. It does not reach the rest of the extender library
+(xNVSE, JIP LN, JohnnyGuitar), which a plugin's scripts can call: a name outside the list
+answers `not-found`, "unknown gameplay function". The typed interfaces above are the fast
+and convenient path for the common verbs.
+
+Two host-only companion queries use the same gate [design]. `IsToldToWait`
+and `GetCoopLeader` are NVForever names outside the extender catalogue.
+See the [examples and argument rules](../codemods/api-0.3.md#gameplay-functions-through-scriptcall).
+
+Extender functions that `script.call` reaches [design; the test
+`script_call_reaches_the_extender_functions_that_the_design_lists` holds this table to
+the code]:
+
+<!-- script-call-extenders: begin -->
+| Family | Functions |
+| --- | --- |
+| Pip-Boy | `TogglePipBoy` |
+| Player and HUD | `GetDebugModeState`, `IsAiming`, `GetIsActivationPromptShown` |
+| Controls | `GetControl`, `GetKeyName`, `IsControlPressed` |
+| Actors and idles | `GetIsRagdolled`, `StopIdle` |
+| Weapon records | `GetAttackDamage`, `GetWeaponNumProjectiles` |
+| Actor queries | `GetPlayerGrabbedRef`, `GetPackageTarget`, `RemoveMerchantContainer` |
+| Faction reactions | `GetFactionReaction`, `ModFactionReaction` |
+| References | `GetFirstRef`, `GetFirstRefInCell`, `GetNextRef`, `GetNumRefs`, `GetNumRefsInCell`, `GetRefs`, `GetRefsInCell`, `GetParentWorldspace`, `IsPersistent`, `GetOwner` |
+| Leveled lists | `AddNPCToLeveledList`, `AddCreatureToLeveledList`, `GetNumLevItems`, `GetNthLevItem`, `GetNthLevItemCount`, `GetNthLevItemLevel`, `GetLevItemIndexByLevel`, `GetLevItemIndexByForm`, `LeveledListHasFormDeep`, `GetChanceNone`, `SetChanceNone`, `SetChanceNoneGlobal`, `GetLeveledListFlags`, `SetLeveledListFlags`, `LeveledListAddForm`, `LeveledListRemoveForm`, `RemoveFormFromLeveledList`, `LeveledListReplaceForm`, `LeveledListClear`, `RemoveNthLevItem`, `SetNthLevItem`, `SetNthLevItemCount`, `SetNthLevItemLevel` |
+| Sound traits | `GetSoundTraitNumeric`, `SetSoundTraitNumeric` |
+<!-- script-call-extenders: end -->
+
+Pending maintainer decision on #10036, `codemod_sound_call` also dispatches nine
+unregistered `NVF…` physical sound falloff bridge functions (not in
+`extender_registry.tsv`; see `docs/spec-notes/sound-falloff.md` §6):
+`NVFSetSoundFalloff`, `NVFSetSoundFalloffBands`, `NVFSetSoundFalloffAlpha`,
+`NVFClearSoundFalloff`, `NVFSetSoundClassFalloff`, `NVFSetSoundClassFalloffBands`,
+`NVFSetSoundClassFalloffAlpha`, `NVFClearSoundClassFalloff`, and
+`NVFClearAllSoundFalloffs`.
+All nine calls require both `game.write` and `audio.control`.
+
+The gate is `Game::invoke_gameplay_extender`: the unrestricted dispatcher also has disk
+and script-loading commands. Which more to let through is an open question (#10036).
 
 ### 8.6 `events`
 
@@ -726,6 +792,28 @@ chains). When the armor is attached, the engine adds them under their parent bon
 so the mesh can skin to them. Whether `engine/nvf-assets/src/actor.rs` already does this
 is unchecked [hypothesis: probably not]. It is a prerequisite of the visual tier (phase M4).
 
+**The held weapon's nodes [design] (#8910).** The weapon in the player's hand is a model of
+its own, hung under the rig's `Weapon` bone; its clips move its nodes by name (`##Slide`,
+`##Clip`, `##Hammer`, `##Crank`: the Animator's extra nodes, animation.md §9.8). Each
+player rig's skeleton carries them too, the way worn parts' extra bones are carried:
+`bone-names` lists them after the skeleton's own bones and any worn part's, `bone` finds
+them by name (a name the skeleton already has still means the skeleton's bone), and
+`parent` leads from the model's top node to an unnamed holder bone (it stands for the
+model's root, whose own transform is left out, #9461) and from there to `Weapon`, so `world-transform` and `local-transform`
+read them like any bone. The model's unnamed nodes are there too, to keep the chain
+whole, but are found only through `parent`. `set-local-override` and `clear-override`
+work on them as on any bone: the clips still write the node each frame and the override
+is laid over that pose. When the weapon changes, the old model's nodes leave the
+skeleton, their indices are retired (a mod holding one gets nothing back, as for a
+removed outfit's bones, and its override goes), and the new model's nodes take new
+indices: look them up by name again after a weapon change. No WIT changed for this, so
+every API line (`0.1` on) sees it. `skeleton-of(PLAYER)` reads the third-person rig in
+both views (§8.11 is unchanged there); the first-person rig's skeleton carries its own
+weapon's nodes in the same way, for when a mod is given that rig. The `0.4` motion tier
+reads the same skeleton, so its skeleton of the player lists them too, its skeleton id
+changes with the weapon, and an upper-body or whole claim covers them as it covers any
+other name.
+
 ### 8.12 The guest world
 
 ```wit
@@ -862,8 +950,8 @@ another reload. The console lists time from the last completed script frame.
   stays inside: `^0.2` is "any 0.2 release", `^0.2.3` "0.2.3 or a later 0.2 release",
   `^0.0.3` "exactly 0.0.3", `>=0.2` "0.2 or later", `*` shows no version. A rule on a version
   above 0 names the whole major it allows (`^1.2` is "1.2 or a later 1.x release"). A rule with
-  no plain form (`<0.3`, a pre-release, several joined by commas) is shown as written; the
-  rule itself is the tooltip. `crates/nvf-launcher/src/codemods/version.rs` `in_words`.
+  no plain form (`<0.3`, a pre-release, several joined by commas) is shown as written; in
+  a mod's details the rule itself is the tooltip. `crates/nvf-launcher/src/codemods/version.rs` `in_words`.
 - **Deliberate `0.1` + `0.2` compatibility window [design].** The host accepts both
   `api = "0.1"` and `api = "0.2"` for `runtime = "wasm"`, `runtime = "luau"`, and
   `runtime = "script-host"`.

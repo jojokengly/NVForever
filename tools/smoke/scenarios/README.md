@@ -44,11 +44,23 @@ smoke command refuses to run.
 - Carry every expectation over; never loosen one to make a run pass (the parity-lab
   rules apply in spirit). A check that fails on main stays, marked
   `known_failing = "why"` on the expectation, or `known_failing = { linux = "why" }`
-  when the check fails on named platforms only.
+  when the check fails on named platforms only. The reason names the issue that follows it
+  up (`"#1234, why"`, in each platform's reason; `exit_known_failing` too): a self-test
+  fails on one that does not (#7916). The marks from before that rule that no issue covers
+  are listed in [known-failing-no-issue.toml](../known-failing-no-issue.toml), which only
+  shrinks.
+  Once a month, `python tools/smoke known-failing` lists the marks whose issues are all
+  closed (one `gh api graphql` call; exit code 1 when there are some; `--all` lists every
+  mark with its issues' states). Each such mark either passes now (a run says "now passes",
+  and the mark goes) or needs an open issue in its reason (smoke/sweep.py).
 - "about N" in the prose is N ± 25 % (rounded outwards); "a dozen" is 9–15; counts
   the prose says vary are not checked beyond "at least one".
 - `paths` are globs over the files a branch changed (`**` any depth); `areas` are
-  names for `--area`.
+  names for `--area`. A changed file no scenario's `paths` match still selects some:
+  tools/smoke/fallback.toml's rules and per-crate baselines (#7893; its header says how).
+  `python tools/smoke plan --uncovered` lists those files; name a new source file in the
+  `paths` of the scenarios that test it (the smoke self-tests fail for a source file the
+  branch adds that no `paths` match, counted from the merge base with origin/main).
 - `launch = "<name>"`: scenarios that share one game run (same arguments; test aids
   in suite.toml's `[timed]` are joined, others must agree). Only shares checked by running both ways
   are written down. `offset` moves a member's timed test aids in a shared run.
@@ -56,12 +68,22 @@ smoke command refuses to run.
   are set (NVIDIA's files: NVF_DLSS_DIR); `"!VAR"` skips it when that one is set.
   NVF_SMOKE_NVIDIA=1 says the machine runs NVIDIA's driver: checks of a known failure in
   that driver require it (a pass elsewhere would wrongly say the mark can go).
+  NVF_SMOKE_HDR=1 says the game's screen has HDR on, for checks that need an HDR surface.
 - `exit_known_failing` with `known_exit = <code>`: that exit code is a known bug (KNOWN,
   same syntax as `known_failing`); any other wrong code still fails (#5282).
 - `xpass_note = "…"`: printed beside each "now passes, drop its known_failing" line, for a
   check whose mark can pass by chance (how many passes it takes to drop it).
 - `data_files = ["Mod.esp", …]`: the scenario is skipped unless the Data folder holds these
   files (a mod the repository cannot ship, such as Just Assorted Mods; names without case).
+- `plain_data = true` (game scenarios): the run gets a Data folder without what mods left
+  loose in this machine's (#7901), for checks that count what loose files add to: the HUD's
+  mod tiles, the Mods page's entries. It is a folder of links under the run's output
+  (`data-views/`) with the game's masters and archives and nothing else, Music and Video
+  included; `data_files` adds what the scenario names from Data (a file, a folder, or a
+  plugin with its archives). Nothing is copied, and nothing is written in the game folder.
+  On Windows the links need the output folder on the game's drive (or Developer Mode); if
+  it is not, set `NVF_SMOKE_DATA_VIEWS` to a folder on that drive, outside the game folder.
+  Without either the scenario is a SKIP that says so (tools/smoke/smoke/dataview.py).
 - NVF_SMOKE_DEV_AIDS=1 says the exe was built with the developer aids (`cargo build --release
   -p nvforever --features dev-aids`; engine/nvforever/src/dev_aids.rs): scenarios that set one
   of those aids require it, the one that checks a release build ignores them runs only

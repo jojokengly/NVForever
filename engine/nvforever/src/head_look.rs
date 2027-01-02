@@ -22,6 +22,12 @@
 //!   and direction (the limits of the turn still hold), before the proximity choice.
 //!   [`NoHeadLook`] on the root switches an actor's tracking off (in a scene), and
 //!   so does its current package's "HeadTracking Off" flag unless a look is forced.
+//! - **The clip's word.** A person whose playing clips have the `HeadTrack` float at 90 or
+//!   more (`fnv_actor::head_look::HEAD_TRACK_OFF`, `BlendPlayer::head_track`) keeps the
+//!   head to its clip: walking, in idles made so, and under a script's `Look` too; the
+//!   head eases back to the animation and out again at its usual rate [observed: actors.md
+//!   §12.1, #9945]. Not asked where the original was not measured ([`clip_decides`]):
+//!   creatures, people on furniture, and a look a spoken line set (`speech_look.rs`).
 //! - **Lying down.** An actor whose chest leans past `dialogue_look::LYING_TILT` from
 //!   upright (in bed, on a bedroll, on the ground) tracks nothing, not even a forced
 //!   look: its head eases back to the animation and turns again once it sits or stands
@@ -48,13 +54,14 @@ use crate::limbs::ActorRig;
 use crate::locomotion::Dying;
 use crate::ragdoll::Corpse;
 use bevy::prelude::*;
-use fnv_actor::head_look::{choose, leaning_yaw_limit, limited_leaning, shares, sided, wrap, yaw_limit, yaw_pitch, Ease, Seen, Target, KEEP_RADIUS};
+use fnv_actor::head_look::{choose, clip_keeps_head, leaning_yaw_limit, limited_leaning, shares, sided, wrap, yaw_limit, yaw_pitch, Ease, Seen, Target, KEEP_RADIUS};
 use fnv_sim::FormId;
+use nvf_assets::anim_play::BlendPlayer;
 use nvf_play::combat::{is_dead, Combat};
 use nvf_play::player::Player;
 use nvf_play::script::ScriptState;
 use nvf_play::space;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Heads are turned only on actors this near the camera, game units (about 36 m)
 /// [design]; further away a head eases back to its animation and rests.
@@ -67,6 +74,8 @@ pub const EYES_UP: f32 = 7.0;
 /// At most this many neck bones above the head share the turn.
 const MAX_NECKS: usize = 2;
 const MAX_CHAIN: usize = MAX_NECKS + 1;
+/// The log tells at most this many times per actor that a clip took or gave back its head.
+const CLIP_LINES: u8 = 6;
 
 /// The body part flag that marks the head-tracking part, and the head bone's name when
 /// no data names one [observed: schemas/fnv/combat.json BPND flags; the human
@@ -152,6 +161,10 @@ pub struct HeadLook {
     /// Per bone of the chain: the local rotation the animation gave it and the one
     /// written over it last frame ([`animated_rotation`]).
     written: [Option<(Quat, Quat)>; MAX_CHAIN],
+    /// The clips kept the head last frame ([`clip_decides`]), and how many changes of it
+    /// the log has told ([`CLIP_LINES`]).
+    clip_keeps: bool,
+    clip_told: u8,
     /// The deepest lean the log has said narrows this actor's turn, radians (a line
     /// each time it leans 10° deeper).
     lean_noted: f32,
@@ -205,6 +218,11 @@ pub struct HeadLookStats {
     pub at_player: HashSet<u32>,
     pub at_actor: HashSet<u32>,
     pub forced: HashSet<u32>,
+    /// How often a clip took a head from tracking and gave one back, and how many heads
+    /// it had in one frame at most.
+    pub clip_took: usize,
+    pub clip_gave: usize,
+    pub clip_peak: usize,
     /// Heads turned this frame, and the most in one frame.
     pub now: usize,
     pub peak: usize,
@@ -236,13 +254,155 @@ impl Plugin for HeadLookPlugin {
         // player's body gave this frame's eye); transforms are propagated in PostUpdate.
         app.insert_resource(HeadLookSettings { enabled: self.enabled, camera_is_player: self.camera_is_player, force_point: self.force_point })
             .init_resource::<HeadLookStats>()
+            .init_resource::<ItrGestureWritten>()
             // After a conversation has turned its actor (dialogue_look.rs), whose head is
             // left to it, and after the lines said to someone set their heads' targets
-            // (speech_look.rs).
-            .add_systems(Update, (attach, track).chain().after(crate::locomotion::drive).after(nvf_play::player::BodySet).after(crate::dialogue_look::turn_speaker).after(crate::speech_look::face).after(crate::script_look::turn_bodies))
+            // (speech_look.rs). Undo last frame's ITR gesture before `track` reads the
+            // head bone so `track` still recognises bones no clip drives.
+            .add_systems(Update, (attach, undo_itr_gestures, track, apply_itr_gestures).chain().after(crate::locomotion::drive).after(nvf_play::player::BodySet).after(crate::dialogue_look::turn_speaker).after(crate::speech_look::face).after(crate::script_look::turn_bodies))
             .add_systems(Last, report);
         if self.force_point.is_some() {
             app.add_systems(Update, force_point.before(track));
+        }
+    }
+}
+
+/// Compute the actor-space head rotation offset (`+X` right, `+Y` forward, `+Z` up) for
+/// an active ITR `Gesture` (`nod`, `shake`, or `tilt`) at game time `now`, or `None` once
+/// expired or invalid [design].
+pub(crate) fn itr_gesture_offset(g: &fnv_game::ext_state::nvse_itr2::Gesture, now: f64) -> Option<Quat> {
+    let elapsed = now - g.started;
+    if elapsed < 0.0 || g.duration <= 0.0 || elapsed >= g.duration || g.speed <= 0.0 || !g.amplitude.is_finite() {
+        return None;
+    }
+    let phase = std::f64::consts::TAU * (elapsed / g.speed);
+    let t = (elapsed / g.duration).clamp(0.0, 1.0);
+    let env = (t * 5.0).min(1.0).min(((1.0 - t) * 5.0).min(1.0));
+    let rad = (g.amplitude * phase.sin() * env).to_radians() as f32;
+    if !rad.is_finite() {
+        return None;
+    }
+    match g.kind.as_str() {
+        "nod" => Some(Quat::from_rotation_x(rad)),
+        "shake" => Some(Quat::from_rotation_z(rad)),
+        "tilt" => Some(Quat::from_rotation_y(rad)),
+        _ => None,
+    }
+}
+
+/// Convert an actor-space gesture offset into `Bip01 Head`'s local axes using its
+/// `bind_world` rotation (`head_bind`), because on game skeletons `Bip01 Head`'s local
+/// `+X` axis points up (`docs/spec-notes/actors.md` §1.2) [design].
+pub(crate) fn itr_gesture_local_offset(offset: Quat, head_bind: Quat) -> Quat {
+    (head_bind.inverse() * offset * head_bind).normalize()
+}
+
+/// Last frame's `(base, written)` head-bone rotations written by [`apply_itr_gestures`],
+/// so [`undo_itr_gestures`] can restore bones no clip drives before [`track`] runs [design].
+#[derive(Resource, Default)]
+struct ItrGestureWritten(HashMap<Entity, (Quat, Quat)>);
+
+/// Undo the previous frame's ITR gesture offset before [`track`] inspects head bones,
+/// keeping `track`'s own `written` detection intact on actors whose head no clip poses
+/// [design].
+fn undo_itr_gestures(mut written: ResMut<ItrGestureWritten>, mut transforms: Query<&mut Transform>) {
+    if written.0.is_empty() {
+        return;
+    }
+    for (node, (base, prev)) in written.0.drain() {
+        if let Ok(mut t) = transforms.get_mut(node) {
+            if t.rotation.abs_diff_eq(prev, 1e-6) {
+                t.rotation = base;
+            }
+        }
+    }
+}
+
+/// Apply active ITR `Gesture` head-bone animations (`Itr2State::gestures`) to living
+/// actors' `Bip01 Head` bones (including the player's third-person rig) after
+/// `head_look::track`, prune expired entries, and restore head rotations on expiry [design].
+fn apply_itr_gestures(
+    mut script: Option<ResMut<ScriptState>>,
+    actors: Query<(&ActorRig, &InheritedVisibility, Has<Dying>, Has<Corpse>)>,
+    player_body: Option<Res<crate::player_body::PlayerBody>>,
+    mut transforms: Query<&mut Transform>,
+    mut written: ResMut<ItrGestureWritten>,
+    mut logged: Local<HashMap<FormId, (f64, String)>>,
+) {
+    let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
+    if rt.game.other.itr2.gestures.is_empty() && written.0.is_empty() {
+        logged.clear();
+        return;
+    }
+    let now = rt.game.time;
+    rt.game.other.itr2.gestures.retain(|_, g| now - g.started < g.duration);
+    logged.retain(|id, _| rt.game.other.itr2.gestures.contains_key(id));
+
+    let head_bind_for = |skel: &nvf_assets::actor::PreparedSkeleton, head_idx: usize| -> Quat {
+        skel.bind_world.get(head_idx).map_or(Quat::IDENTITY, rotation_of).normalize()
+    };
+
+    let mut active_nodes: Vec<(FormId, Entity, Quat, &fnv_game::ext_state::nvse_itr2::Gesture)> = Vec::new();
+    for (rig, vis, dying, corpse) in &actors {
+        if !vis.get() || dying || corpse || rt.game.is_dead(FormId(rig.reference)) {
+            continue;
+        }
+        let id = FormId(rig.reference);
+        let Some(gesture) = rt.game.other.itr2.gestures.get(&id) else { continue };
+        let Some(offset) = itr_gesture_offset(gesture, now) else { continue };
+        let Some(&head_idx) = rig.skel.by_name.get(HEAD_BONE) else { continue };
+        let Some(&node) = rig.nodes.get(head_idx) else { continue };
+        let local_offset = itr_gesture_local_offset(offset, head_bind_for(&rig.skel, head_idx));
+        active_nodes.push((id, node, local_offset, gesture));
+    }
+    if !rt.game.is_dead(FormId::PLAYER_REF) {
+        if let Some(gesture) = rt.game.other.itr2.gestures.get(&FormId::PLAYER_REF) {
+            if let Some(offset) = itr_gesture_offset(gesture, now) {
+                if let Some((_, skel, nodes)) = player_body.as_deref().and_then(|b| b.script_rig_ref(false)) {
+                    if let Some(&head_idx) = skel.by_name.get(HEAD_BONE) {
+                        if let Some(&node) = nodes.get(head_idx) {
+                            let local_offset = itr_gesture_local_offset(offset, head_bind_for(skel, head_idx));
+                            active_nodes.push((FormId::PLAYER_REF, node, local_offset, gesture));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Restore any head bone whose gesture ended or was cleared when `undo_itr_gestures`
+    // has not already drained `written`.
+    if !written.0.is_empty() {
+        let mut still_active = HashSet::with_capacity(active_nodes.len());
+        for &(_, node, _, _) in &active_nodes {
+            still_active.insert(node);
+        }
+        written.0.retain(|&node, &mut (base, prev)| {
+            if still_active.contains(&node) {
+                return true;
+            }
+            if let Ok(mut t) = transforms.get_mut(node) {
+                if t.rotation.abs_diff_eq(prev, 1e-6) {
+                    t.rotation = base;
+                }
+            }
+            false
+        });
+    }
+
+    for (id, node, local_offset, gesture) in active_nodes {
+        if let Ok(mut t) = transforms.get_mut(node) {
+            let base = animated_rotation(t.rotation, written.0.get(&node).copied());
+            let next = (base * local_offset).normalize();
+            t.rotation = next;
+            written.0.insert(node, (base, next));
+            if logged.get(&id).is_none_or(|(s, k)| *s != gesture.started || k != &gesture.kind) {
+                info!(
+                    "itr gesture: {:08X} plays {} (amplitude {:.1}, duration {:.2}s, speed {:.2}s)",
+                    id.0, gesture.kind, gesture.amplitude, gesture.duration, gesture.speed
+                );
+                logged.insert(id, (gesture.started, gesture.kind.clone()));
+            }
         }
     }
 }
@@ -469,6 +629,8 @@ fn attach(
             distance: 0.0,
             aim: None,
             written: [None; MAX_CHAIN],
+            clip_keeps: false,
+            clip_told: 0,
             lean_noted: 0.0,
         });
     }
@@ -493,7 +655,22 @@ type Looker = (
     Option<&'static LookOverride>,
     Option<&'static Name>,
     &'static mut HeadLook,
+    Option<&'static BlendPlayer>,
+    Has<crate::furniture::OnFurniture>,
 );
+
+/// The `HeadTrack` value as the log gives it, rounded down: a value just under the
+/// threshold must not read as one that reached it.
+fn clip_value_text(value: Option<f32>) -> String {
+    value.map_or("none".to_string(), |v| format!("{:.0}", v.floor()))
+}
+
+/// Whether the playing clips' `HeadTrack` float decides if this actor's head tracks: a
+/// person, not on furniture, whose look was not set by a line being spoken. The others
+/// were not measured in the original and track as before [design: #9945].
+fn clip_decides(npc: bool, seated: bool, speaking: bool) -> bool {
+    npc && !seated && !speaking
+}
 
 fn describe(t: LookAt) -> String {
     match t {
@@ -519,8 +696,9 @@ pub(crate) fn track(
     mut stats: ResMut<HeadLookStats>,
     mut people: Local<Vec<Person>>,
     mut seen: Local<Vec<Seen>>,
-    bridge: Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>,
-    mut frame: Option<ResMut<nvf_play::codemod_p4a::MotionFrame>>,
+    bridge: Option<Res<nvf_codemods::codemod_p4a::Phase4aBridge>>,
+    mut frame: Option<ResMut<nvf_codemods::codemod_p4a::MotionFrame>>,
+    speech: Option<Res<crate::speech_look::SpeechLooks>>,
 ) {
     let t0 = std::time::Instant::now();
     let dt = time.delta_secs();
@@ -534,7 +712,7 @@ pub(crate) fn track(
 
     // The actors that can be looked at, and where their eyes are (as drawn last frame).
     people.clear();
-    for (rig, g, vis, dying, corpse, _, _, _, look) in &actors {
+    for (rig, g, vis, dying, corpse, _, _, _, look, _, _) in &actors {
         if !alive(rig, vis, dying, corpse) || !near(g.translation(), ACTIVE_RADIUS + KEEP_RADIUS) {
             continue;
         }
@@ -552,8 +730,8 @@ pub(crate) fn track(
     if let Some(f) = frame.as_deref_mut() {
         f.npc_looks.clear();
     }
-    let mut now = 0;
-    for (rig, g, vis, dying, corpse, off, forced, name, mut look) in &mut actors {
+    let (mut now, mut kept) = (0, 0);
+    for (rig, g, vis, dying, corpse, off, forced, name, mut look, clips, seated) in &mut actors {
         let look = &mut *look;
         if !alive(rig, vis, dying, corpse) {
             // Dead or hidden: the death pose or the ragdoll owns the bones now.
@@ -586,6 +764,25 @@ pub(crate) fn track(
             rt.game.runtime_minor_flags(FormId(rig.base), seed, at).no_head_track
         }));
         let active = settings.enabled && !off && !package_off && (forced.is_some() || near(g.translation(), ACTIVE_RADIUS));
+        // The playing clips' `HeadTrack` float (the module notes).
+        let speaking = forced.is_some_and(|f| speech.as_ref().is_some_and(|s| s.turns_head(rig.reference, f.0)));
+        let value = clips.filter(|_| active && clip_decides(look.npc, seated, speaking)).and_then(BlendPlayer::head_track);
+        let keeps = clip_keeps_head(value);
+        if active && keeps != look.clip_keeps {
+            *(if keeps { &mut stats.clip_took } else { &mut stats.clip_gave }) += 1;
+            if look.clip_told < CLIP_LINES {
+                look.clip_told += 1;
+                info!(
+                    "head tracking: {}: its clip {} (HeadTrack {})",
+                    name.map_or("an actor", |n| n.as_str()),
+                    if keeps { "keeps the head" } else { "gives the head back" },
+                    clip_value_text(value)
+                );
+            }
+        }
+        look.clip_keeps = keeps;
+        kept += usize::from(keeps);
+        let active = active && !keeps;
         if !active && look.ease.at_rest() && !look.holds_bones() {
             (look.target, look.chosen, look.side) = (None, None, None);
             continue;
@@ -724,7 +921,9 @@ pub(crate) fn track(
             // Back on the animation: give back the bones no clip poses.
             for (k, &i) in h.chain.iter().enumerate() {
                 if let (Some(_), Ok(mut t)) = (look.written[k], transforms.get_mut(rig.nodes[i])) {
-                    t.rotation = locals[k];
+                    if t.rotation != locals[k] {
+                        t.rotation = locals[k];
+                    }
                 }
             }
             look.written = [None; MAX_CHAIN];
@@ -735,7 +934,9 @@ pub(crate) fn track(
         turned_locals(&pose, &locals[..n], &h.shares, from, (look.ease.yaw, look.ease.pitch), &mut out[..n]);
         for (k, &i) in h.chain.iter().enumerate() {
             if let Ok(mut t) = transforms.get_mut(rig.nodes[i]) {
-                t.rotation = out[k];
+                if t.rotation != out[k] {
+                    t.rotation = out[k];
+                }
                 look.written[k] = Some((locals[k], out[k]));
             }
         }
@@ -752,6 +953,7 @@ pub(crate) fn track(
         }
     }
     stats.now = now;
+    stats.clip_peak = stats.clip_peak.max(kept);
     stats.peak = stats.peak.max(now);
     stats.total += t0.elapsed();
     stats.frames += 1;
@@ -778,6 +980,7 @@ fn report(mut exit: MessageReader<AppExit>, stats: Res<HeadLookStats>, settings:
         stats.largest.to_degrees(),
         stats.total.as_secs_f64() * 1e6 / f64::from(stats.frames.max(1))
     );
+    info!("head tracking and clips: a clip took a head {} times and gave one back {} times, up to {} heads at once", stats.clip_took, stats.clip_gave, stats.clip_peak);
     let name = |r: u32| actors.iter().find(|a| a.0.reference == r).and_then(|a| a.2).map(|n| n.as_str().to_string());
     let mut looking: Vec<_> = actors.iter().filter_map(|(rig, g, n, look)| look.target().map(|t| (rig.reference, g, n, look, t))).collect();
     looking.sort_by_key(|l| l.0);
@@ -842,6 +1045,23 @@ mod tests {
     fn angles(pose: &ChainPose, locals: &[Quat], k: usize, bind: Quat) -> (f32, f32) {
         let q = locals[..=k].iter().fold(pose.parent, |q, l| q * *l);
         yaw_pitch((pose.frame.inverse() * (q * bind.inverse() * Vec3::Y)).to_array())
+    }
+
+    #[test]
+    fn the_clip_decides_for_people_on_their_feet_who_say_nothing() {
+        assert!(clip_decides(true, false, false));
+        assert!(!clip_decides(false, false, false), "a creature");
+        assert!(!clip_decides(true, true, false), "on furniture");
+        assert!(!clip_decides(true, false, true), "turned to whom it talks");
+    }
+
+    #[test]
+    fn a_clip_value_under_the_threshold_never_reads_as_it() {
+        use fnv_actor::head_look::HEAD_TRACK_OFF;
+        let off = format!("{HEAD_TRACK_OFF:.0}");
+        assert_eq!(clip_value_text(Some(HEAD_TRACK_OFF)), off);
+        assert_ne!(clip_value_text(Some(HEAD_TRACK_OFF - 0.01)), off);
+        assert_eq!(clip_value_text(None), "none");
     }
 
     #[test]
@@ -915,5 +1135,222 @@ mod tests {
         let posed = Quat::from_rotation_x(0.31);
         assert_eq!(animated_rotation(posed, Some((base, wrote))), posed);
         assert_eq!(animated_rotation(posed, None), posed);
+    }
+
+    #[test]
+    fn itr_gesture_offset_animates_nod_shake_tilt_and_expires() {
+        let make = |kind: &str| fnv_game::ext_state::nvse_itr2::Gesture {
+            kind: kind.into(),
+            amplitude: 20.0,
+            duration: 2.0,
+            speed: 0.4,
+            started: 10.0,
+        };
+        // At t = 10.5 -> elapsed = 0.5, phase = 2*pi*(0.5/0.4) = 2.5*pi -> sin = +1, env = 1.0 -> +20 deg.
+        let nod = itr_gesture_offset(&make("nod"), 10.5).expect("nod active");
+        let shake = itr_gesture_offset(&make("shake"), 10.5).expect("shake active");
+        let tilt = itr_gesture_offset(&make("tilt"), 10.5).expect("tilt active");
+        assert!(nod.abs_diff_eq(Quat::from_rotation_x(20f32.to_radians()), 1e-4));
+        assert!(shake.abs_diff_eq(Quat::from_rotation_z(20f32.to_radians()), 1e-4));
+        assert!(tilt.abs_diff_eq(Quat::from_rotation_y(20f32.to_radians()), 1e-4));
+
+        // Expired or unknown kind returns None.
+        assert!(itr_gesture_offset(&make("nod"), 12.0).is_none());
+        assert!(itr_gesture_offset(&make("nod"), 9.5).is_none());
+        assert!(itr_gesture_offset(&make("wave"), 10.5).is_none());
+    }
+
+    #[test]
+    fn itr_gesture_system_rotates_only_target_actors_head_bone() {
+        let mut app = App::new();
+        app.insert_resource(ScriptState::over_plugins(&[]));
+        app.init_resource::<ItrGestureWritten>();
+        app.add_systems(Update, (undo_itr_gestures, apply_itr_gestures).chain());
+
+        let make_skel = |head_bind: Quat| {
+            let mut by_name = HashMap::new();
+            by_name.insert(HEAD_BONE.to_string(), 0);
+            std::sync::Arc::new(nvf_assets::actor::PreparedSkeleton {
+                names: vec![Some(HEAD_BONE.to_string())],
+                by_name,
+                bind_world: vec![bevy::math::Affine3A::from_rotation_translation(head_bind, Vec3::ZERO)],
+                ..Default::default()
+            })
+        };
+        let spawn_actor = |world: &mut World, id: u32, head_bind: Quat| -> Entity {
+            let head = world.spawn(Transform::from_rotation(head_bind)).id();
+            world.spawn((
+                ActorRig {
+                    reference: id,
+                    base: 0,
+                    body: 0,
+                    skeleton: String::new(),
+                    skel: make_skel(head_bind),
+                    nodes: vec![head],
+                    base_scale: 1.0,
+                },
+                InheritedVisibility::VISIBLE,
+            ));
+            head
+        };
+        // Turned bind pose like `chain()` (human Bip01 Head: local +X points up).
+        let (_, _, _, head_bind, _) = chain();
+        let head_a = spawn_actor(app.world_mut(), 0x8001, head_bind);
+        let head_b = spawn_actor(app.world_mut(), 0x8002, head_bind);
+        let player_root = app.world_mut().spawn(Transform::IDENTITY).id();
+        let player_head = app.world_mut().spawn(Transform::from_rotation(head_bind)).id();
+        let mut player_body = crate::player_body::PlayerBody::default();
+        player_body.set_third_rig_for_test(player_root, make_skel(head_bind), vec![player_head]);
+        app.insert_resource(player_body);
+
+        {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            let g = &mut script.rt.as_mut().unwrap().game;
+            g.time = 10.5;
+            g.other.itr2.gestures.insert(
+                FormId(0x8001),
+                fnv_game::ext_state::nvse_itr2::Gesture {
+                    kind: "nod".into(),
+                    amplitude: 15.0,
+                    duration: 2.0,
+                    speed: 0.4,
+                    started: 10.0,
+                },
+            );
+            g.other.itr2.gestures.insert(
+                FormId::PLAYER_REF,
+                fnv_game::ext_state::nvse_itr2::Gesture {
+                    kind: "shake".into(),
+                    amplitude: 12.0,
+                    duration: 2.0,
+                    speed: 0.4,
+                    started: 10.0,
+                },
+            );
+        }
+        app.update();
+
+        let rot_a = app.world().get::<Transform>(head_a).unwrap().rotation;
+        let rot_b = app.world().get::<Transform>(head_b).unwrap().rotation;
+        let rot_p = app.world().get::<Transform>(player_head).unwrap().rotation;
+        // Check where the face points in actor space (head_world * head_bind.inverse() * Vec3::Y):
+        // nod (+15 deg about actor +X) pitches the face up (+Z) with zero yaw (X == 0).
+        let face_a = rot_a * head_bind.inverse() * Vec3::Y;
+        let expected_nod = Quat::from_rotation_x(15f32.to_radians()) * Vec3::Y;
+        assert!(face_a.abs_diff_eq(expected_nod, 1e-4), "actor A nodded in actor space: {face_a:?} vs {expected_nod:?}");
+        assert!(rot_b.abs_diff_eq(head_bind, 1e-5), "actor B untouched: {rot_b:?}");
+        // shake (+12 deg about actor +Z) yaws the face sideways (X) with zero pitch (Z == 0).
+        let face_p = rot_p * head_bind.inverse() * Vec3::Y;
+        let expected_shake = Quat::from_rotation_z(12f32.to_radians()) * Vec3::Y;
+        assert!(face_p.abs_diff_eq(expected_shake, 1e-4), "player third-person head shook in actor space: {face_p:?} vs {expected_shake:?}");
+
+        // Tilt (+18 deg about actor +Y) keeps the face pointing forward while rolling head-up sideways.
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.other.itr2.gestures.insert(
+            FormId(0x8001),
+            fnv_game::ext_state::nvse_itr2::Gesture {
+                kind: "tilt".into(),
+                amplitude: 18.0,
+                duration: 2.0,
+                speed: 0.4,
+                started: 10.0,
+            },
+        );
+        app.update();
+        let rot_tilt = app.world().get::<Transform>(head_a).unwrap().rotation;
+        let face_tilt = rot_tilt * head_bind.inverse() * Vec3::Y;
+        let up_tilt = rot_tilt * head_bind.inverse() * Vec3::Z;
+        assert!(face_tilt.abs_diff_eq(Vec3::Y, 1e-4), "tilt keeps face forward: {face_tilt:?}");
+        assert!(up_tilt.abs_diff_eq(Quat::from_rotation_y(18f32.to_radians()) * Vec3::Z, 1e-4), "tilt rolls head up: {up_tilt:?}");
+
+        // Repeating at the same timestamp must not compound rotations.
+        app.update();
+        let rot_p2 = app.world().get::<Transform>(player_head).unwrap().rotation;
+        assert!(rot_p2.abs_diff_eq(rot_p, 1e-5), "player gesture does not compound: {rot_p2:?}");
+
+        // Once expired, gestures are pruned and both NPC and player head rotations restore to base.
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.time = 13.0;
+        app.update();
+        assert!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.other.itr2.gestures.is_empty());
+        assert!(app.world().get::<Transform>(head_a).unwrap().rotation.abs_diff_eq(head_bind, 1e-5), "actor A head restored");
+        assert!(app.world().get::<Transform>(player_head).unwrap().rotation.abs_diff_eq(head_bind, 1e-5), "player head restored");
+    }
+
+    #[test]
+    fn undo_itr_gestures_preserves_head_track_written_on_unclipped_bone() {
+        // Simulate a creature/actor whose head no animation clip drives: `track` writes
+        // a look turn and remembers `(anim_base, track_out)`, then `apply_itr_gestures`
+        // adds a gesture on top. On the next frame `undo_itr_gestures` must restore
+        // `track_out` before `track` runs, so `track` recovers `anim_base` instead of
+        // compounding the gesture each frame.
+        let mut app = App::new();
+        app.insert_resource(ScriptState::over_plugins(&[]));
+        app.init_resource::<ItrGestureWritten>();
+
+        let (_, _, _, head_bind, _) = chain();
+        let mut by_name = HashMap::new();
+        by_name.insert(HEAD_BONE.to_string(), 0);
+        let skel = std::sync::Arc::new(nvf_assets::actor::PreparedSkeleton {
+            names: vec![Some(HEAD_BONE.to_string())],
+            by_name,
+            bind_world: vec![bevy::math::Affine3A::from_rotation_translation(head_bind, Vec3::ZERO)],
+            ..Default::default()
+        });
+        let head = app.world_mut().spawn(Transform::from_rotation(head_bind)).id();
+        app.world_mut().spawn((
+            ActorRig { reference: 0x8010, base: 0, body: 0, skeleton: String::new(), skel, nodes: vec![head], base_scale: 1.0 },
+            InheritedVisibility::VISIBLE,
+        ));
+
+        #[derive(Resource, Default)]
+        struct FakeTrack {
+            written: Option<(Quat, Quat)>,
+            turn: Quat,
+        }
+        let track_turn = itr_gesture_local_offset(Quat::from_rotation_z(0.25), head_bind);
+        app.insert_resource(FakeTrack { written: None, turn: track_turn });
+
+        let fake_track = move |mut st: ResMut<FakeTrack>, mut transforms: Query<&mut Transform>| {
+            let mut t = transforms.get_mut(head).unwrap();
+            let anim = animated_rotation(t.rotation, st.written);
+            let out = (anim * st.turn).normalize();
+            t.rotation = out;
+            st.written = Some((anim, out));
+        };
+
+        app.add_systems(Update, (undo_itr_gestures, fake_track, apply_itr_gestures).chain());
+
+        {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            let g = &mut script.rt.as_mut().unwrap().game;
+            g.time = 10.5;
+            g.other.itr2.gestures.insert(
+                FormId(0x8010),
+                fnv_game::ext_state::nvse_itr2::Gesture {
+                    kind: "nod".into(),
+                    amplitude: 15.0,
+                    duration: 2.0,
+                    speed: 0.4,
+                    started: 10.0,
+                },
+            );
+        }
+
+        // Run three frames with no clip re-posing the bone: the rotation must stay identical.
+        app.update();
+        let r1 = app.world().get::<Transform>(head).unwrap().rotation;
+        app.update();
+        let r2 = app.world().get::<Transform>(head).unwrap().rotation;
+        app.update();
+        let r3 = app.world().get::<Transform>(head).unwrap().rotation;
+        assert!(r2.abs_diff_eq(r1, 1e-5), "frame 2 did not compound: {r2:?} vs {r1:?}");
+        assert!(r3.abs_diff_eq(r1, 1e-5), "frame 3 did not compound: {r3:?} vs {r1:?}");
+        assert!(app.world().resource::<FakeTrack>().written.unwrap().0.abs_diff_eq(head_bind, 1e-5), "track kept true anim base");
+
+        // After the gesture expires, only track's turn remains on top of head_bind.
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.time = 13.0;
+        app.update();
+        let after = app.world().get::<Transform>(head).unwrap().rotation;
+        let expected = (head_bind * track_turn).normalize();
+        assert!(after.abs_diff_eq(expected, 1e-5), "after expiry only track remains: {after:?} vs {expected:?}");
     }
 }

@@ -1,0 +1,26 @@
+# What the launcher draws goes through one place each, so that a theme or a style that is added
+# later dresses it too (docs/design/launcher.md, "Adding to the launcher"): buttons through
+# `theme::button` / `theme::selectable` / `theme::selectable_value` / `theme::menu_button`, text boxes
+# through `theme::text_line` (src/theme.rs), headings through `skin_paint::heading`
+# (src/skin_paint.rs). Use those, not these.
+disallowed-methods = [
+    { path = "egui::Button::new", reason = "use theme::button (src/theme.rs)" },
+    { path = "egui::Button::selectable", reason = "use theme::selectable (src/theme.rs)" },
+    { path = "egui::Button::image", reason = "use theme::button (src/theme.rs)" },
+    { path = "egui::Button::image_and_text", reason = "use theme::button (src/theme.rs)" },
+    { path = "egui::Button::opt_image_and_text", reason = "use theme::button (src/theme.rs)" },
+    { path = "egui::Ui::button", reason = "use ui.add(theme::button(..)) (src/theme.rs)" },
+    { path = "egui::Ui::small_button", reason = "use ui.add(theme::button(..).small()) (src/theme.rs)" },
+    { path = "egui::Ui::selectable_label", reason = "use ui.add(theme::selectable(..)) (src/theme.rs)" },
+    { path = "egui::Ui::selectable_value", reason = "use theme::selectable_value (src/theme.rs)" },
+    { path = "egui::Ui::toggle_value", reason = "use ui.add(theme::selectable(..)) (src/theme.rs)" },
+    { path = "egui::Ui::menu_button", reason = "use theme::menu_button (src/theme.rs)" },
+    { path = "egui::Ui::menu_image_button", reason = "use theme::menu_button (src/theme.rs)" },
+    { path = "egui::Ui::menu_image_text_button", reason = "use theme::menu_button (src/theme.rs)" },
+    { path = "egui::TextEdit::singleline", reason = "use theme::text_line (src/theme.rs)" },
+    { path = "egui::TextEdit::multiline", reason = "add a wrapper beside theme::text_line (src/theme.rs)" },
+    { path = "egui::Ui::text_edit_singleline", reason = "use ui.add(theme::text_line(..)) (src/theme.rs)" },
+    { path = "egui::Ui::text_edit_multiline", reason = "add a wrapper beside theme::text_line (src/theme.rs)" },
+    { path = "egui::Ui::code_editor", reason = "add a wrapper beside theme::text_line (src/theme.rs)" },
+    { path = "egui::Ui::heading", reason = "use skin_paint::heading, or skin_paint::name for a name (src/skin_paint.rs)" },
+]

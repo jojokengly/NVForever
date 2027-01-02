@@ -2,16 +2,64 @@
 use crate::payload;
 use mlua::{BorrowedStr, Error, Lua, LuaString, Result, Table, Value};
 use nvforever_codemod::{
-    actors, config, events, globals, hooks, inventory, log, quests, random, script, storage, types,
-    ui,
+    actors, config, events, globals, hooks, inventory, log, quests, random, refs, script, storage,
+    types, ui,
 };
 
-fn host<T>(result: std::result::Result<T, types::Error>) -> Result<T> {
+pub(crate) fn host<T>(result: std::result::Result<T, types::Error>) -> Result<T> {
     result.map_err(|e| Error::runtime(format!("{:?}: {}", e.code, e.message)))
 }
 
-fn text(value: &LuaString) -> Result<BorrowedStr> {
+pub(crate) fn text(value: &LuaString) -> Result<BorrowedStr> {
     value.to_str()
+}
+
+fn container_rules(t: &Table) -> Result<nvforever_codemod::v04::container_rules::Rules> {
+    use crate::api_v02::{opt_f32, opt_str, opt_u32};
+    use nvforever_codemod::v04::container_rules::{ItemRule, Rules};
+
+    let only = match t.get::<Option<Table>>("only")? {
+        None => None,
+        Some(rows) => {
+            let len = rows.raw_len();
+            if len > 64 {
+                return Err(Error::runtime("at most 64 container items"));
+            }
+            for pair in rows.clone().pairs::<Value, Value>() {
+                let index = inventory_number(pair?.0)? as usize;
+                if index == 0 || index > len {
+                    return Err(Error::runtime("expected a dense item list"));
+                }
+            }
+            let mut only = Vec::with_capacity(len);
+            for index in 1..=len {
+                let row = rows.raw_get::<Table>(index)?;
+                only.push(ItemRule {
+                    item: opt_u32(&row, "item")?.ok_or_else(|| Error::runtime("missing item"))?,
+                    most: opt_u32(&row, "most")?,
+                    text: opt_str(&row, "text")?,
+                });
+            }
+            Some(only)
+        }
+    };
+    Ok(Rules {
+        only,
+        text: opt_str(t, "text")?,
+        quest_text: opt_str(t, "quest_text")?,
+        max_weight: opt_f32(t, "max_weight")?,
+        weight_text: opt_str(t, "weight_text")?,
+    })
+}
+
+fn inventory_number(value: Value) -> Result<u32> {
+    match value {
+        Value::Integer(n) => u32::try_from(n).map_err(Error::external),
+        Value::Number(n) if n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&n) => {
+            Ok(n as u32)
+        }
+        _ => Err(Error::runtime("expected unsigned integer")),
+    }
 }
 
 fn next_u64() -> u64 {
@@ -372,6 +420,55 @@ fn install_game(lua: &Lua, env: &Table) -> Result<()> {
     )?;
     env.set("actors", actors_tbl)?;
 
+    // `refs` (#8681): the WIT interface, positions and angles as `{x, y, z}`.
+    fn vec3_out(lua: &Lua, v: types::Vec3) -> Result<Table> {
+        let t = lua.create_table()?;
+        t.set("x", v.x)?;
+        t.set("y", v.y)?;
+        t.set("z", v.z)?;
+        Ok(t)
+    }
+    fn vec3_in(t: &Table) -> Result<types::Vec3> {
+        let get = |k: &str| -> Result<f32> {
+            let v: f64 = t.get(k)?;
+            if !v.is_finite() {
+                return Err(Error::runtime(format!("{k} must be finite")));
+            }
+            Ok(v as f32)
+        };
+        Ok(types::Vec3 { x: get("x")?, y: get("y")?, z: get("z")? })
+    }
+    let refs_tbl = lua.create_table()?;
+    refs_tbl.set("base", lua.create_function(|_, r: u32| host(refs::base(r)))?)?;
+    refs_tbl.set("position", lua.create_function(|lua, r: u32| vec3_out(lua, host(refs::position(r))?))?)?;
+    refs_tbl.set("angle", lua.create_function(|lua, r: u32| vec3_out(lua, host(refs::angle(r))?))?)?;
+    refs_tbl.set("cell", lua.create_function(|_, r: u32| host(refs::cell(r)))?)?;
+    refs_tbl.set("is_disabled", lua.create_function(|_, r: u32| Ok(refs::is_disabled(r)))?)?;
+    refs_tbl.set("is_3d_loaded", lua.create_function(|_, r: u32| Ok(refs::is_3d_loaded(r)))?)?;
+    refs_tbl.set("distance", lua.create_function(|_, (a, b): (u32, u32)| host(refs::distance(a, b)))?)?;
+    refs_tbl.set(
+        "move_to",
+        lua.create_function(|_, (r, target, offset): (u32, u32, Option<Table>)| {
+            let offset = match offset {
+                Some(t) => vec3_in(&t)?,
+                None => types::Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            };
+            host(refs::move_to(r, target, offset))
+        })?,
+    )?;
+    refs_tbl.set(
+        "set_position",
+        lua.create_function(|_, (r, p): (u32, Table)| host(refs::set_position(r, vec3_in(&p)?)))?,
+    )?;
+    refs_tbl.set("enable", lua.create_function(|_, (r, fade): (u32, Option<bool>)| host(refs::enable(r, fade.unwrap_or(false))))?)?;
+    refs_tbl.set("disable", lua.create_function(|_, (r, fade): (u32, Option<bool>)| host(refs::disable(r, fade.unwrap_or(false))))?)?;
+    refs_tbl.set(
+        "place_at",
+        lua.create_function(|_, (base, at, count): (u32, u32, Option<i32>)| host(refs::place_at(base, at, count.unwrap_or(1))))?,
+    )?;
+    refs_tbl.set("player", lua.create_function(|_, ()| Ok(refs::player()))?)?;
+    env.set("refs", refs_tbl)?;
+
     let inv_tbl = lua.create_table()?;
     inv_tbl.set(
         "count",
@@ -411,6 +508,31 @@ fn install_game(lua: &Lua, env: &Table) -> Result<()> {
             },
         )?,
     )?;
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        inv_tbl.set(
+            "set_rules",
+            lua.create_function(|lua, (container, rules): (Value, Option<Table>)| {
+                let parse = || -> Result<_> {
+                    Ok((
+                        inventory_number(container)?,
+                        rules.as_ref().map(container_rules).transpose()?,
+                    ))
+                };
+                let result = parse()
+                    .map_err(|e| types::Error {
+                        code: types::ErrorCode::InvalidArg,
+                        message: e.to_string(),
+                    })
+                    .and_then(|(id, rules)| {
+                        nvforever_codemod::v04::container_rules::set_rules(id, rules.as_ref())
+                    });
+                match result {
+                    Ok(()) => crate::api_v02::multi_ok_unit(),
+                    Err(e) => crate::api_v02::multi_err(lua, e),
+                }
+            })?,
+        )?;
+    }
     env.set("inventory", inv_tbl)?;
 
     let forms_tbl = lua.create_table()?;
@@ -426,6 +548,27 @@ fn install_game(lua: &Lua, env: &Table) -> Result<()> {
             Ok(nvforever_codemod::forms::by_editor_id(&text(&name)?))
         })?,
     )?;
+    if crate::is_v03_or_newer() {
+        forms_tbl.set(
+            "weight",
+            lua.create_function(|_, id: u32| Ok(nvforever_codemod::forms::weight(id)))?,
+        )?;
+        forms_tbl.set(
+            "keywords_or_flags",
+            lua.create_function(|_, id: u32| {
+                use nvforever_codemod::forms;
+                // Only the Luau helper includes item kinds. Keep the 0.1 import unchanged.
+                let mut flags = forms::keywords_or_flags(id);
+                match forms::form_type(id).as_deref() {
+                    Ok("WEAP") => flags.push("Weapon".into()),
+                    Ok("ARMO") => flags.push("Armor".into()),
+                    _ => return Ok(flags),
+                }
+                flags.sort_unstable();
+                Ok(flags)
+            })?,
+        )?;
+    }
     forms_tbl.set(
         "value",
         lua.create_function(|lua, id: u32| payload::lua_value(lua, types::Value::Form(id)))?,

@@ -2,7 +2,7 @@
 name = "photo-mode"
 source = "[design] photo mode opens, pauses the game, moves its camera, changes its sliders, saves a PNG and closes (docs/design/photo-mode.md)"
 areas = ["ui"]
-paths = ["engine/nvf-play/src/photo_mode.rs", "engine/nvforever/src/imagespace.rs"]
+paths = ["engine/nvf-play-photo/src/lib.rs", "engine/nvf-play-photo/src/photo_mode.rs", "engine/nvf-play/src/camera_hooks.rs", "engine/nvforever/src/imagespace.rs"]
 env = { NVF_PLAY_TEST_GOTO = "1:-68375:4800:8600", NVF_PLAY_TEST_PHOTO = "10:open,11:orbit=60,11.5:near=200,12:set=zoom=50,12.5:set=saturation=0.4,13:shot,16:close" }
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700"]
 run_seconds = 19

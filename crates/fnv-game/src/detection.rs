@@ -21,9 +21,11 @@
 //! - **Visual** = falloff · seen · light · movement multiplier · blindness · stealth boy:
 //!   light = (fDetectionSneakLightMod + light level × night eye) · fSneakLightMult, night
 //!   eye = fDetectionNightEyeBonus (the product capped at 100) when the detector has Night
-//!   Eye; movement multiplier = 1 + moving · fSneakLightMoveMult + running ·
-//!   fSneakLightRunMult; blindness is always 1 in New Vegas; stealth boy =
-//!   fSneakStealthboyMult when the target's Invisibility or Chameleon is at least 1;
+//!   Eye; movement multiplier = 1 + moving · fSneakLightMoveMult + run mode ·
+//!   fSneakLightRunMult, the run mode counting standing still too
+//!   ([`Situation::run_mode`]); blindness is always 1 in New Vegas; stealth boy = 0 when the
+//!   target's Invisibility or Chameleon is at least 1, whatever fSneakStealthboyMult says
+//!   [observed: #9907, jobs det_08 and det_10, three runs each];
 //! - **Detector skill** = falloff · Perception skill · (1 + alert · fSneakAlertMod + asleep
 //!   · fSneakSleepBonus + in combat with someone else · fSneakCombatMod), Perception skill =
 //!   fSneakPerceptionSkillMin + (Max − Min) · Perception / 10. A fighter perceives its own
@@ -85,7 +87,6 @@ pub struct Settings {
     pub light_run_mult: f64,
     pub light_mod: f64,
     pub light_mult: f64,
-    pub stealthboy_mult: f64,
     pub night_eye_bonus: f64,
     pub perception_skill_min: f64,
     pub perception_skill_max: f64,
@@ -128,7 +129,6 @@ impl Default for Settings {
             light_run_mult: 0.2,
             light_mod: 0.0,
             light_mult: 1.4,
-            stealthboy_mult: 0.0,
             night_eye_bonus: 3.0,
             perception_skill_min: 10.0,
             perception_skill_max: 90.0,
@@ -172,7 +172,6 @@ impl Settings {
             light_run_mult: s("fSneakLightRunMult", d.light_run_mult),
             light_mod: s("fDetectionSneakLightMod", d.light_mod),
             light_mult: s("fSneakLightMult", d.light_mult),
-            stealthboy_mult: s("fSneakStealthboyMult", d.stealthboy_mult),
             night_eye_bonus: s("fDetectionNightEyeBonus", d.night_eye_bonus),
             perception_skill_min: s("fSneakPerceptionSkillMin", d.perception_skill_min),
             perception_skill_max: s("fSneakPerceptionSkillMax", d.perception_skill_max),
@@ -267,9 +266,10 @@ impl Settings {
         let seen = s.line_of_sight && s.in_view;
         let light_level = if p.detector_night_eye { (s.light * self.night_eye_bonus).min(100.0) } else { s.light };
         let light = (self.light_mod + light_level) * self.light_mult;
-        let motion = 1.0 + if moving { self.light_move_mult } else { 0.0 } + if s.running { self.light_run_mult } else { 0.0 };
-        let stealth_boy = if p.target_invisible { self.stealthboy_mult } else { 1.0 };
-        let visual = if seen { a * light * motion * stealth_boy } else { 0.0 };
+        let motion = 1.0 + if moving { self.light_move_mult } else { 0.0 } + if s.running || s.run_mode { self.light_run_mult } else { 0.0 };
+        // A cloak takes all of it: with fSneakStealthboyMult at 0.5 the original still read 64
+        // to 65 under the page's formula [observed: #9907, job det_10, three runs].
+        let visual = if seen && !p.target_invisible { a * light * motion } else { 0.0 };
 
         // Skills.
         let perception_skill =
@@ -303,7 +303,8 @@ impl Settings {
         };
 
         let value = self.base_value + sound + visual + self.skill_mult * (detector_skill - target_skill);
-        Detection { value, band: self.band(value), attenuation: a, sound, visual, detector_skill, target_skill, seen: s.camera_sight.unwrap_or(seen), clear: s.line_of_sight, ambush_sighting: None }
+        let cloaked = p.target_invisible;
+        Detection { cloaked, target_sneaking: s.sneaking, value, band: self.band(value), attenuation: a, sound, visual, detector_skill, target_skill, seen: s.camera_sight.unwrap_or(seen), clear: s.line_of_sight, ambush_sighting: None }
     }
 }
 
@@ -425,6 +426,10 @@ pub struct Situation {
     pub light: f64,
     pub moving: bool,
     pub running: bool,
+    /// The target is in run mode, moving or not: the light bonus for running goes by it
+    /// [observed: #9907, job det_13, a target standing still in run and in walk mode,
+    /// 16 of 16 trials in each of three runs]. The running sound goes by [`Self::running`].
+    pub run_mode: bool,
     pub sneaking: bool,
     /// The loudest action sound the target made this moment (a shot: 100, 50 or 10).
     pub action_sound: f64,
@@ -497,6 +502,12 @@ pub struct Detection {
     /// whichever way the detector faces: `Situation::line_of_sight`. A force greet needs
     /// it ([`Game::greet_sight`]).
     pub clear: bool,
+    /// The target's cloak takes its whole visual term away: all there is to it is its
+    /// noise and the detector's own skill. In plain view and not sneaking, being noticed is
+    /// enough for a fight with it (`crate::awareness`, `cloaked_in_the_open`, #10085).
+    pub cloaked: bool,
+    /// The target was sneaking ([`crate::joining`]).
+    pub target_sneaking: bool,
     /// Where the target and trigger were when a waiting ambusher detected the target.
     pub ambush_sighting: Option<AmbushSighting>,
 }
@@ -589,7 +600,62 @@ impl Detections {
     }
 }
 
+/// What the HUD's sneak word says of the player, and with it `GetPCDetectionState`
+/// ([`Game::player_sneak_state`], docs/spec-notes/hud.md §9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SneakState {
+    /// `[HIDDEN]`
+    Hidden,
+    /// `[CAUTION]`
+    Caution,
+    /// `[DETECTED]`
+    Detected,
+    /// `[DANGER]`
+    Danger,
+}
+
+impl SneakState {
+    /// `GetPCDetectionState`'s number [documented: JIP LN's page of the function, 0 hidden,
+    /// 1 caution, 2 detected, 3 danger; docs/spec-notes/jip-traits-4.md §10].
+    pub fn code(self) -> u8 {
+        match self {
+            SneakState::Hidden => 0,
+            SneakState::Caution => 1,
+            SneakState::Detected => 2,
+            SneakState::Danger => 3,
+        }
+    }
+}
+
 impl Game<'_> {
+    /// The player's sneak state, and an actor behind it: `Danger` with one fighting the
+    /// player ([`Game::fights_player`]); else `Caution` with one searching for the player
+    /// ([`Game::searches_for_player`]); else `Detected` with the most sure detector
+    /// ([`Game::player_detectors_for_sneak`]); else `Hidden` with none [hypothesis: the
+    /// words' meaning as players describe them; the original's rule is not documented].
+    /// The one rule for the HUD's sneak word and `GetPCDetectionState` (#9519): an actor
+    /// that only half-notices the player and does not search for it is neither's caution.
+    /// One that searches and detects a cloaked player, which starts no fight, reads as
+    /// `Detected` [observed: 2026-12-24, one trial of a shot past a hostile,
+    /// GetPCDetectionState 2 with GetDetected 1, #9881].
+    /// On a co-op guest, whose actors' AI is off, the host's word of them
+    /// ([`Game::player_sneak_seen`], #8176).
+    pub fn player_sneak_state(&self) -> (SneakState, Option<FormId>) {
+        self.player_sneak_seen().state()
+    }
+
+    /// Whether `r` is cloaked: Invisibility or Chameleon at least 1, or another player whose
+    /// own game says so ([`Game::coop_cloaked`]). V.A.T.S. and the crosshair ask it (#10926).
+    pub fn is_cloaked(&mut self, r: FormId) -> bool {
+        self.coop_cloaked.contains(&r) || [INVISIBILITY, CHAMELEON].into_iter().any(|v| crate::functions::actor_value_capped(self, r, v) >= 1.0)
+    }
+
+    /// Whether `actor` detects `target`, a player, that is cloaked: its search is then no
+    /// `Caution` ([`Game::player_sneak_state`], [`Game::sneak_seen`]).
+    pub(crate) fn detects_cloaked(&self, actor: FormId, target: FormId) -> bool {
+        self.detection.pairs.get(&(actor, target)).is_some_and(|(d, _)| d.cloaked && d.band == Band::Detected)
+    }
+
     /// Whether an actor not with the player ([`Game::with_player`]) has the player in the
     /// detected band at its latest measurement: the sneak word's `[DETECTED]`
     /// (docs/spec-notes/hud.md §9). A companion's own detection is kept for its AI (#1159).
@@ -678,7 +744,7 @@ impl Game<'_> {
             perception: capped(PERCEPTION, av(self, PERCEPTION)),
             night_eye: av(self, NIGHT_EYE) != 0.0,
             sneak: capped(SNEAK, av(self, SNEAK)),
-            invisible: av(self, INVISIBILITY) >= 1.0 || av(self, CHAMELEON) >= 1.0,
+            invisible: av(self, INVISIBILITY) >= 1.0 || av(self, CHAMELEON) >= 1.0 || self.coop_cloaked.contains(&r),
             armor_weight,
             armor_class,
             level: self.actor_level(r),
@@ -801,9 +867,11 @@ impl Game<'_> {
         self.other.jip11.light.insert(target, s.light);
         if self.other.jip11.forced_detection.contains_key(&target) {
             d.value = self.forced_detection(target, d.value);
+            // The script's word, whatever the cloak.
+            d.cloaked = false;
             d.band = settings.band(d.value);
         }
-        let out_cold = self.extra.get(&detector).is_some_and(|e| e.unconscious || (detector != FormId::PLAYER_REF && e.knocked_out.is_some()));
+        let out_cold = self.extra.get(&detector).is_some_and(|e| e.set_unconscious() || (detector != FormId::PLAYER_REF && e.knocked_out.is_some()));
         if out_cold || self.ghost_hidden_from(detector, target) {
             d.hide(settings);
         }
@@ -1070,6 +1138,39 @@ mod tests {
         assert!(near(other.detector_skill, 0.81 * 50.0 * 0.8));
         assert!(foe.value > s.evaluate(&Pair::default(), &sit).value);
         assert!(other.value < s.evaluate(&Pair::default(), &sit).value);
+    }
+
+    /// #9149: a cloak that takes the whole visual term away leaves the steps and the
+    /// detector's own skill.
+    #[test]
+    fn a_cloaked_target_is_marked_and_keeps_the_formulas_value() {
+        let s = Settings::default();
+        let boy = Pair { target_invisible: true, ..Pair::default() };
+        let near_by = Situation { distance: 170.0, ..outdoors(100.0) };
+        let still = s.evaluate(&boy, &near_by);
+        assert!(still.cloaked && still.band == Band::Noticed, "{still:?}");
+        assert!(s.evaluate(&boy, &Situation { running: true, moving: true, ..near_by }).cloaked);
+        let shot = s.evaluate(&boy, &Situation { action_sound: 10.0, ..near_by });
+        assert!(shot.cloaked && shot.value > still.value);
+        assert!(!s.evaluate(&Pair::default(), &near_by).cloaked);
+    }
+
+    /// #10085: the light bonus for running goes by the run mode, standing still too; the
+    /// sound goes by the movement. Made-up settings.
+    #[test]
+    fn the_run_mode_counts_in_the_light_term_standing_still() {
+        let s = Settings { light_mult: 2.0, light_run_mult: 0.5, light_move_mult: 0.25, ..Settings::default() };
+        let p = Pair::default();
+        let still = outdoors(10.0);
+        let term = 0.81 * 10.0 * 2.0;
+        let mode = s.evaluate(&p, &Situation { run_mode: true, ..still });
+        assert!(near(s.evaluate(&p, &still).visual, term));
+        assert!(near(mode.visual, term * 1.5) && mode.sound == 0.0);
+        let running = Situation { moving: true, running: true, run_mode: true, ..still };
+        assert!(near(s.evaluate(&p, &running).visual, term * 1.75), "once, not twice");
+        // Unseen or cloaked, there is no light term for it to raise.
+        assert_eq!(s.evaluate(&p, &Situation { in_view: false, run_mode: true, ..still }).visual, 0.0);
+        assert_eq!(s.evaluate(&Pair { target_invisible: true, ..p }, &running).visual, 0.0);
     }
 
     #[test]

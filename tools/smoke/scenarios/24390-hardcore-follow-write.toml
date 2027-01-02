@@ -1,0 +1,13 @@
+[[scenario]]
+name = "hardcore-follow-write"
+source = "a loaded Hardcore save's mode was written to NVForever.ini with any other row, so a later game that had not set it yet (a new one, until the opening asks) was in Hardcore: here the game turns Hardcore on (as SetHardcore and a loaded save do), then another row changes; hardcore-follow-read starts from what this run keeps"
+note = "hit-markers is flipped twice, so every row is written after the switch followed the game. A home an older build left with hardcore=1 fails here: delete the home."
+areas = ["hardcore", "settings"]
+paths = ["engine/nvf-play/src/hardcore.rs", "engine/nvf-play/src/settings.rs"]
+env = { NVFOREVER_HOME = "hardcore-follow-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "8:hardcore:1", NVF_PLAY_TEST_PAUSE = "10:14", NVF_PLAY_TEST_SETTINGS = "11:hit-markers,12:hit-markers" }
+args = ["--cell", "GSGeneralStore", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 16
+expect = [
+  "hardcore: the game turned Hardcore mode on; the setting follows",
+  { re = 'settings: hit-markers (on|off)', count = 2, label = "another row is changed twice, each writing every row" },
+]

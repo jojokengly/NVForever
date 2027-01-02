@@ -7,7 +7,8 @@
 //! decode worker decodes one picture at a time and never waits on a read; a decode running over
 //! 60 s is given up and a fresh worker takes the next one. A thread that cannot be stopped is
 //! "stuck" until it ends by itself: one per file, four in all, after which reads wait for a
-//! restart. Two slots load at once, the theme in use and the editor's draft; a newer request in
+//! restart. Each picture has a slot of its own (the background, the button pictures and the window
+//! icon, each for the theme in use and for the editor's draft); a newer request in
 //! a slot replaces an older one, whose late result is dropped by its generation.
 //!
 //! Before a file's picture is decoded the coordinator writes a marker in the launcher's home
@@ -35,6 +36,9 @@ pub enum Slot {
     InUse,
     /// The theme editor's draft.
     Draft,
+    /// One of a theme's button pictures or its icon (phase 3: `custom_theme::part_keys`), of
+    /// the theme in use or of the editor's draft.
+    Part { draft: bool, index: u8 },
 }
 
 /// Where a picture's bytes come from.
