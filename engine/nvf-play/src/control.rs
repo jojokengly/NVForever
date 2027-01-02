@@ -963,9 +963,14 @@ type ControlContext<'w, 's> = (
     Option<Res<'w, crate::controller_aim::Gestures>>, Local<'s, bool>,
 );
 
-/// Aim down sights' row, the player's weapon and the weapon it had last frame (a swap drops a
-/// toggled aim).
-type AimContext<'w, 's> = (Option<Res<'w, AimMode>>, (Option<Res<'w, crate::combat::Combat>>, Local<'s, Option<fnv_sim::FormId>>));
+/// Aim down sights' row, empty-hands zoom settings, the player's weapon and the weapon it
+/// had last frame (a swap drops a toggled aim).
+type AimContext<'w, 's> = (
+    Option<Res<'w, AimMode>>,
+    Option<Res<'w, crate::aim_zoom::EmptyHandZoomSettings>>,
+    Option<Res<'w, crate::combat::Combat>>,
+    Local<'s, Option<fnv_sim::FormId>>,
+);
 
 /// Aim down sights: held, as the original, or toggled by a press (the settings page's
 /// Gameplay › Camera row, `aim-down-sights`) [design: #5952, a player's request].
@@ -1191,16 +1196,20 @@ pub fn read_controls(
     } else {input.pressed(Control::Block)} && !c.wheel;
     // Aim down sights, held or toggled (#5952). The port's own controller toggle
     // (`crate::controller_aim`) already toggles a controller's aim, so it is not toggled twice.
-    let (aim_mode, (combat, mut aim_weapon)) = aim;
+    let (aim_mode, empty_zoom, combat, mut aim_weapon) = aim;
     let mode = match aim_mode.as_deref() {
         Some(m) if !(input.controller() && controller_gestures.is_some()) => *m,
         _ => AimMode::Hold,
     };
     let weapon = combat.as_deref().and_then(crate::combat::Combat::player_weapon);
+    // When empty-hands zoom is on and no weapon is equipped (unarmed), holding Block zooms
+    // the camera instead of raising bare fists via the Aiming Draws the Weapon tweak [design].
+    let squint_unarmed = empty_zoom.is_some_and(|s| s.enabled) && combat.as_deref().is_some_and(|c| !c.has_equipped_weapon());
+    let aim_draws = tweaks.as_ref().is_some_and(|t| t.aiming_draws_weapon) && !squint_unarmed;
     // The player's tweak "aiming draws the weapon" draws it below on this frame's aim, so a
     // weapon a new press of Block will draw counts as out: that press is the toggling press.
     // Only a new press: a weapon put away drops a toggled aim, it is not drawn again.
-    let draws = held && !c.aim_held && !c.weapon_out && !swapping && tweaks.as_ref().is_some_and(|t| t.aiming_draws_weapon);
+    let draws = held && !c.aim_held && !c.weapon_out && !swapping && aim_draws;
     let out = c.weapon_out || draws;
     let gun = out && weapon.is_some() && !combat.as_deref().is_some_and(crate::combat::Combat::player_weapon_blocks);
     // A weapon put in the hands from none (the fists, or the first frame) is no swap: there
@@ -1215,7 +1224,7 @@ pub fn read_controls(
         info!("aim: toggled {}", if c.aim_latched { "on (a press)" } else if held { "off (a press)" } else { "off (it cannot hold)" });
     }
     // The player's tweak: aiming draws the weapon [design: docs/design/tweaks.md].
-    if c.aiming && !c.weapon_out && !swapping && tweaks.as_ref().is_some_and(|t| t.aiming_draws_weapon) {
+    if c.aiming && !c.weapon_out && !swapping && aim_draws {
         c.weapon_out = true;
         info!("Block/aim held: the weapon drawn (tweak)");
     }
@@ -2244,6 +2253,44 @@ mod tests {
         app.update();
         let c = control(&app);
         assert!(!c.weapon_out && !c.aiming && !c.aim_latched, "{c:?}");
+    }
+
+    #[test]
+    fn empty_hands_zoom_spares_unarmed_from_aiming_draws_weapon_while_equipped_weapons_still_draw() {
+        let press_block = |app: &mut App| {
+            let mut m = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            m.clear();
+            m.press(MouseButton::Right);
+            app.update();
+        };
+        // Enabled + unarmed + aiming_draws_weapon: Block holds aim without raising bare fists.
+        let mut unarmed = app();
+        unarmed
+            .insert_resource(crate::aim_zoom::EmptyHandZoomSettings { enabled: true, ..default() })
+            .insert_resource(crate::combat::Combat::for_test_unarmed(fnv_sim::FormId(3)))
+            .insert_resource(crate::tweaks::TweakSettings { aiming_draws_weapon: true, ..default() });
+        press_block(&mut unarmed);
+        let c = control(&unarmed);
+        assert!(!c.weapon_out && c.aiming, "unarmed with empty-hands zoom keeps hands empty: {c:?}");
+
+        // Enabled + equipped gun + aiming_draws_weapon: Block draws the equipped weapon as usual.
+        let mut armed = app();
+        armed
+            .insert_resource(crate::aim_zoom::EmptyHandZoomSettings { enabled: true, ..default() })
+            .insert_resource(crate::combat::Combat::for_test_sighted_gun(fnv_sim::FormId(5), 55.0))
+            .insert_resource(crate::tweaks::TweakSettings { aiming_draws_weapon: true, ..default() });
+        press_block(&mut armed);
+        let c = control(&armed);
+        assert!(c.weapon_out && c.aiming, "equipped weapon still draws under aiming_draws_weapon: {c:?}");
+
+        // Disabled (default) + unarmed + aiming_draws_weapon: vanilla tweak still raises fists.
+        let mut off = app();
+        off.insert_resource(crate::aim_zoom::EmptyHandZoomSettings::default())
+            .insert_resource(crate::combat::Combat::for_test_unarmed(fnv_sim::FormId(3)))
+            .insert_resource(crate::tweaks::TweakSettings { aiming_draws_weapon: true, ..default() });
+        press_block(&mut off);
+        let c = control(&off);
+        assert!(c.weapon_out && c.aiming, "disabled empty-hands zoom leaves aiming_draws_weapon unchanged: {c:?}");
     }
     include!("control/toggle_pov_tests.rs");
     include!("control/steep_hill_tests.rs");

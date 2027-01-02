@@ -34,30 +34,48 @@ fn list(g: &mut Game, items: Vec<XVal>) -> XVal {
 
 /// What this module adds to `Game`.
 pub trait NvseHudGame {
+    /// Queue-time corner-message handlers (`SetShowOffOnCornerMessageEventHandler` and
+    /// `ITR:OnCornerMessage`), run when a corner message enters the queue.
     fn notify_corner_message(&mut self, text: &str, icon: &str, seconds: f64);
+    /// Show-time corner-message handler (`ShowOff:OnShowCornerMessage`), run when a
+    /// corner message actually begins displaying on screen (#11364).
+    fn show_corner_message(&mut self, text: &str, icon: &str, seconds: f64);
 }
 
 impl NvseHudGame for Game<'_> {
-    /// A corner message's handlers: ShowOff's `SetShowOffOnCornerMessageEventHandler`
-    /// functions, then `ITR:OnCornerMessage`'s, both inside the call that queued it, for
-    /// every message (MessageEx, MessageExAlt, the engine's own lines, `nvf-play`'s
-    /// corner lines such as `AddItem`'s notice) [observed: o49e_quest_or_challenge_9041,
-    /// both handlers' counts moved together, in the frame, for every message, MessageExAlt
-    /// too (#9310)]. Does not touch `hud.corner_queue` (the engine syncs it from
-    /// `CornerMessages::total()`). Nothing when no handler listens [design]. ShowOff's
-    /// before ITR's [design: the capture counted both, not their order]. The text's codes
-    /// are replaced first (`&PCName;`, `&sUActnVats;`), so a handler gets the words the
-    /// corner shows [design, #11134: what the original hands them was not captured].
+    /// A corner message's queue-time handlers: ShowOff's
+    /// `SetShowOffOnCornerMessageEventHandler` functions, then `ITR:OnCornerMessage`'s,
+    /// both inside the call that queued it, for every message (MessageEx, MessageExAlt,
+    /// the engine's own lines, `nvf-play`'s corner lines such as `AddItem`'s notice)
+    /// [observed: o49e_quest_or_challenge_9041, both handlers' counts moved together, in
+    /// the frame, for every message, MessageExAlt too (#9310)]. Does not touch
+    /// `hud.corner_queue` (the engine syncs it from `CornerMessages::total()`). Nothing
+    /// when no handler listens [design]. ShowOff's before ITR's [design: the capture
+    /// counted both, not their order]. The text's codes are replaced first (`&PCName;`,
+    /// `&sUActnVats;`), so a handler gets the words the corner shows [design, #11134:
+    /// what the original hands them was not captured].
     fn notify_corner_message(&mut self, text: &str, icon: &str, seconds: f64) {
         let shown = text.contains('&').then(|| self.expand_shown_codes(text));
         let text = shown.as_deref().unwrap_or(text);
         self.showoff_corner_message(text, icon, seconds);
         self.itr_corner_message(text, icon, seconds);
-        if self.handled(crate::nvse_showoff::ON_SHOW_CORNER_MESSAGE) {
-            // [hypothesis] Use the displayed default when no icon was supplied.
-            let icon = if icon.is_empty() { r"Interface\Icons\Message Icons\glow_message_vaultboy_neutral.dds" } else { icon };
-            self.dispatch_event("ShowOff:OnShowCornerMessage", vec![XVal::Str(text.into()), XVal::Str(icon.into()), XVal::Str(String::new()), XVal::Num(seconds)], None);
+    }
+
+    /// Show-time `ShowOff:OnShowCornerMessage` dispatch: fires once when a corner message
+    /// begins displaying (paced by `CornerMessages` in `nvf-play` or the headless
+    /// `HudState` queue timer), rather than bursting at queue time (#11364)
+    /// [observed: FNV 1.4.0.525, 2027-01-02].
+    /// Short-circuits when no handler listens (zero cost in vanilla).
+    fn show_corner_message(&mut self, text: &str, icon: &str, seconds: f64) {
+        if !self.handled(crate::nvse_showoff::ON_SHOW_CORNER_MESSAGE) {
+            return;
         }
+        let shown = text.contains('&').then(|| self.expand_shown_codes(text));
+        let text = shown.as_deref().unwrap_or(text);
+        let seconds = if seconds.is_finite() && seconds > 0.0 { seconds } else { self.default_corner_seconds() };
+        // [hypothesis] Use the displayed default when no icon was supplied.
+        let icon = if icon.is_empty() { r"Interface\Icons\Message Icons\glow_message_vaultboy_neutral.dds" } else { icon };
+        self.dispatch_event("ShowOff:OnShowCornerMessage", vec![XVal::Str(text.into()), XVal::Str(icon.into()), XVal::Str(String::new()), XVal::Num(seconds)], None);
     }
 }
 
@@ -72,14 +90,37 @@ pub(crate) trait NvseHudOwn {
 }
 
 impl NvseHudOwn for Game<'_> {
-    /// A corner message joins the queue (MessageEx, ShowMessage without a box)
-    /// [documented: GetNumQueuedCornerMessages counts the one shown too; observed: hud1,
-    /// three MessageEx calls raise the count by 3 in their frame].
-    /// ShowOff's and ITR's corner-message handlers get it at once
-    /// ([`NvseHudGame::notify_corner_message`]).
+    /// A corner message joins the queue (MessageEx, MessageExAlt, ShowMessage without a
+    /// box) [documented: GetNumQueuedCornerMessages counts the one shown too; observed:
+    /// hud1, three MessageEx calls raise the count by 3 in their frame]. Queue-time
+    /// handlers (`SetShowOffOnCornerMessageEventHandler` and `ITR:OnCornerMessage`) run
+    /// at once; `ShowOff:OnShowCornerMessage` is paced at show time (immediately when
+    /// nothing is showing in headless mode, queued behind the active message otherwise,
+    /// or driven by `CornerMessages` in `nvf-play`) (#11364)
+    /// [observed: FNV 1.4.0.525, 2027-01-02].
     fn queue_corner_message(&mut self, text: &str, icon: &str, seconds: f64) {
-        self.notify_corner_message(text, icon, seconds);
-        self.count_corner_message();
+        let dur = if seconds.is_finite() && seconds > 0.0 { seconds } else { self.default_corner_seconds() };
+        let shown = text.contains('&').then(|| self.expand_shown_codes(text));
+        let expanded = shown.as_deref().unwrap_or(text);
+        let show_now = !self.hud.corner_queue_synced && !self.hud.corner_showing;
+        if !self.hud.corner_queue_synced {
+            if show_now {
+                self.hud.corner_showing = true;
+                self.hud.corner_until = self.time + dur;
+            } else if self.hud.corner_show_waiting.len() < fnv_game::ext_state::nvse_hud::MAX_CORNER_WAITING {
+                self.hud.corner_show_waiting.push_back(fnv_game::ext_state::nvse_hud::PendingCornerMessage {
+                    text: text.to_string(),
+                    icon: icon.to_string(),
+                    seconds: dur,
+                });
+            }
+        }
+        self.hud.corner_queue += 1;
+        self.showoff_corner_message(expanded, icon, dur);
+        self.itr_corner_message(expanded, icon, dur);
+        if show_now && self.hud.corner_showing {
+            self.show_corner_message(text, icon, dur);
+        }
     }
 
     /// `ITR:OnCornerMessage`'s handlers for one corner message, run at once, inside the
@@ -107,22 +148,31 @@ impl NvseHudOwn for Game<'_> {
     }
 
     /// Increment the corner-message queue count (and arm the headless fallback timer when
-    /// unsynced), without running the handlers [design]. `MessageExAlt` counts with it and
-    /// runs the handlers itself (`Game::notify_corner_message`), so a same-frame
-    /// `GetNumQueuedCornerMessages` stays accurate.
+    /// unsynced), without running handlers [design] (`MessageExAltShowOff`).
     fn count_corner_message(&mut self) {
-        if !self.hud.corner_queue_synced && self.hud.corner_queue == 0 {
-            self.hud.corner_until = self.time + CORNER_SECONDS;
+        if !self.hud.corner_queue_synced && !self.hud.corner_showing {
+            self.hud.corner_showing = true;
+            self.hud.corner_until = self.time + self.default_corner_seconds();
         }
         self.hud.corner_queue += 1;
     }
 
-    /// Each frame (`Game::tick`): the shown corner message ends after its time, and the
-    /// weapon changes due take effect.
+    /// Each frame (`Game::tick`): the shown corner message ends after its time (advancing
+    /// to the next headless queued message and firing `ShowOff:OnShowCornerMessage` for
+    /// it), and the weapon changes due take effect.
     fn hud_tick(&mut self) {
         if !self.hud.corner_queue_synced && self.hud.corner_queue > 0 && self.time >= self.hud.corner_until {
             self.hud.corner_queue -= 1;
-            self.hud.corner_until = self.time + CORNER_SECONDS;
+            if let Some(next) = self.hud.corner_show_waiting.pop_front() {
+                self.hud.corner_showing = true;
+                self.hud.corner_until = self.time + next.seconds;
+                self.show_corner_message(&next.text, &next.icon, next.seconds);
+            } else if self.hud.corner_queue > 0 {
+                self.hud.corner_showing = true;
+                self.hud.corner_until = self.time + self.default_corner_seconds();
+            } else {
+                self.hud.corner_showing = false;
+            }
         }
         if self.hud.weapon_due.is_empty() {
             return;
@@ -227,6 +277,8 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // [documented: GECK wiki ClearMessageQueue; observed: hud1, 0 in its frame and the next]
         "clearmessagequeue" => {
             g.hud.corner_queue = 0;
+            g.hud.corner_showing = false;
+            g.hud.corner_show_waiting.clear();
             g.hud.corner_clears += 1;
             g.hud.corner_clear_pending = true;
             g.hud.corner_clear_event_index = Some(g.events.len());
