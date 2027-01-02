@@ -88,10 +88,15 @@ fn show(mut commands: Commands, script: Option<Res<ScriptState>>, world: Option<
             let fighting = game.awareness.state(id).in_combat();
             let unequipped = !fighting && game.package_has(id, flags::WEAPONS_UNEQUIPPED);
             let fleeing = fighting && game.awareness.tactics.flights.contains_key(&id);
-            let want = game.wants_weapon_out(id) || (drawn_by_default && !unequipped && !fleeing);
+            // HolsterWeapon puts it away first; an actor that wants it out draws it again
+            // [hypothesis: as the player held drawn does, docs/spec-notes/ext-hud.md §6].
+            let put_away = game.weapon_expected(id) == Some(false);
+            let want = !put_away && (game.wants_weapon_out(id) || (drawn_by_default && !unequipped && !fleeing));
             if hold.test.is_none() && hold.drawn != want {
                 hold.drawn = want;
-                let why = if fleeing {
+                let why = if put_away {
+                    " (a script)"
+                } else if fleeing {
                     " (it flees)"
                 } else if game.active_weapon_use(id).is_some() {
                     " (a weapon use)"
@@ -122,7 +127,12 @@ fn show(mut commands: Commands, script: Option<Res<ScriptState>>, world: Option<
         }
         let aware = game.awareness.get(id);
         let look = aware.and_then(|a| match a.state {
-            State::Combat => a.combat_target().map(|(t, _)| if t == FormId::PLAYER_REF { LookAt::Player } else { LookAt::Actor(t.0) }),
+            // One it only still knows of: where it last knew it to be (#9215).
+            State::Combat => a.combat_target().map(|(t, x)| match t {
+                _ if !a.perceives(t) => LookAt::Point([x.at[0], x.at[1], x.at[2] + EYE_HEIGHT * CHEST]),
+                FormId::PLAYER_REF => LookAt::Player,
+                _ => LookAt::Actor(t.0),
+            }),
             State::Alert | State::Lost => a.search_alarm().map(|x| LookAt::Point([x.at[0], x.at[1], x.at[2] + EYE_HEIGHT * CHEST])),
             State::Normal => None,
         });

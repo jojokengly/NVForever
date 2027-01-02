@@ -1,0 +1,36 @@
+NVForever 9033b2220, December 31, 2026, 1000x750, CUT (2, 39, 2, 3)
+
+== measure.py view fade (case, picture, game clock, darkness)
+  0   0   0.00  1.00
+  0   8   6.90  1.00
+  0   9   7.90  1.00
+  0  10   8.90  0.92
+  0  11   9.90  0.85
+  0  12  11.90  0.69
+  0  13  13.90  0.53
+  0  14  15.90  0.37
+  0  15  17.90  0.19
+  0  16  19.90  0.01
+  0  17  21.90  0.00
+
+== fit_splats.py view
+case shape way error x y side/width side/height opacity
+  0 3 half a turn 0.0070  654   55 0.237 0.317 0.91
+  0 3 half a turn 0.0061   88  321 0.242 0.324 0.35
+  1 1 half a turn 0.0034  106  693 0.181 0.242 0.35
+  2 3 half a turn 0.0103  693  126 0.210 0.280 1.07
+  3 0 mirrored    0.0162   72   57 0.176 0.236 1.13
+  4 2 half a turn 0.0056  718   52 0.201 0.269 0.64
+6 alone, 4 fitted; each shape [0 1 1 2]; as it is 0, half a turn 4, upside down 0, mirrored 0
+
+== flare, how much darker at 0.5, 5, 10, 14 and 18 s of the session clock (whole picture; the original's game clock runs 1.42 times as fast)
+original  case 20 (10 20 2 2)   0.21 0.21 0.12 0.01 0.00
+original  case 21 (100 20 2 2)  0.85 0.85 0.67 0.09 0.00
+original  case 22 (10 20 2 2)   0.32 0.32 0.19 0.02 0.00
+original  case 23 (100 20 2 2)  0.89 0.89 0.71 0.11 0.00
+NVForever case 21 (100 20 2 2)  0.93 0.93 0.90 0.78 0.39
+NVForever case 22 (10 20 2 2)   0.22 0.22 0.19 0.13 0.05
+NVForever case 23 (100 20 2 2)  0.91 0.91 0.88 0.75 0.39
+
+== the splats each hit left, from NVForever's log (view)
+radscorpion, 60 lost: 8 and 7; gecko, 30 lost: 5

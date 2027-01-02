@@ -48,6 +48,7 @@
 //!
 //! A `world sounds summary` line at the end.
 
+use fnv_extender::traits::*;
 use crate::menu::model::Mode;
 use crate::menu::ActiveMenu;
 use crate::phys::PhysState;
@@ -575,6 +576,12 @@ fn item_sound(ws: &mut WorldSounds, sfx: Option<&Sfx>, item: FormId, up: bool) -
 }
 
 impl WorldSounds {
+    /// Whether an activation of `reference` by hand plays its own activation sound
+    /// ([`Activated`]).
+    pub fn activation_sounds(&self, sim: &SimState, reference: u32) -> bool {
+        sim.base_of(reference).is_some_and(|b| self.forms.activators.contains_key(&b))
+    }
+
     /// The sound an item makes when picked up (`up`) or put down, for the menus
     /// (`crate::ui_sounds`): as [`item_sound`] picks it.
     pub fn item_sound_of(&mut self, sfx: Option<&Sfx>, item: FormId, up: bool) -> Option<FormId> {
@@ -585,6 +592,11 @@ impl WorldSounds {
     /// weapon firing sounds).
     pub fn sound_extender(&self) -> &fnv_game::sound_extender::SoundExtenderTable {
         &self.sound_extender
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_forms(forms: SoundForms) -> Self {
+        Self { forms, ..Default::default() }
     }
 
     #[cfg(test)]
@@ -909,13 +921,13 @@ fn objects(
     }
 
     // Scripts: the engine's answers for the sounds already played, StopSound's stops,
-    // and the new sounds (`fnv_game::nvse_sound`).
+    // and the new sounds (`fnv_extender::nvse_sound`).
     if let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) {
         for (id, seconds) in script_sounds.heard.drain(..) {
             rt.game.gaps.sounds.heard(id, seconds);
         }
         script_sounds.stops.append(&mut rt.game.gaps.sounds.stops);
-        // Sounds made for files and the fades (`fnv_game::nvse_jg9`), before the plays.
+        // Sounds made for files and the fades (`fnv_extender::nvse_jg9`), before the plays.
         let jg9 = &mut rt.game.other.jg9;
         script_sounds.paths.append(&mut jg9.new_paths);
         script_sounds.fades_in.append(&mut jg9.fades_in);
@@ -929,6 +941,13 @@ fn objects(
             most(K::QueueMost, n);
         }
         ws.held.append(&mut rt.game.sound_requests);
+        // Those at a reference of a cell not loaded: its place may be another space's. Its cell
+        // is the live world's: `Game::world` is a stand-in outside a script run
+        // (`crate::script::with_world`), without the spawned and moved references (#9507).
+        let cells = &rt.game.loaded_cells;
+        let cell = |r: FormId| sim.world.peek(r).map_or_else(|| sim.refs.get(r).and_then(|p| p.cell), |s| s.cell);
+        let loaded = |r: FormId| r == FormId::PLAYER_REF || cell(r).is_some_and(|c| cells.contains(&c));
+        script_sounds.away.extend(ws.held.iter().filter(|r| r.at.is_some_and(|at| !loaded(at))).map(|r| r.id));
     }
     let in_game = *state.get() == PlayState::Playing;
     let eye = player.as_deref().map(Player::eye);
@@ -938,7 +957,7 @@ fn objects(
             held.push(r);
             continue;
         }
-        // PlaySound3DNode's node (`fnv_game::nvse_jip14`), else the reference.
+        // PlaySound3DNode's node (`fnv_extender::nvse_jip14`), else the reference.
         let at = match (r.point, r.at) {
             (Some(p), _) => Some(p),
             (None, None) => None,
@@ -950,8 +969,9 @@ fn objects(
         } else {
             ws.stats.script_2d += 1;
         }
-        info!("world sounds: a script plays {}{}", r.sound, r.at.map_or(String::new(), |a| format!(" at {a}")));
-        script_sounds.plays.push((r.id, r.sound, at));
+        let away = if script_sounds.away.contains(&r.id) { ", in no loaded cell" } else { "" };
+        info!("world sounds: a script plays {}{}{away}", r.sound, r.at.map_or(String::new(), |a| format!(" at {a}")));
+        script_sounds.plays.push((r.id, r.sound, r.at, at));
     }
     if !held.is_empty() && held.len() != ws.stats.script_held as usize {
         ws.stats.script_held = ws.stats.script_held.max(held.len() as u32);
@@ -1136,6 +1156,7 @@ struct ScriptSoundSync {
     seen_sources: HashMap<FormId, String>,
     seen_traits: HashMap<(FormId, i64), u64>,
     seen_clones: HashMap<FormId, FormId>,
+    seen_falloff_token: Option<(u64, u64)>,
     originals: HashMap<FormId, fnv_combat::fx::Sound>,
     active_clones: HashSet<FormId>,
     /// The game's trait instance, sound revision and clone revision when last looked at:
@@ -1179,12 +1200,26 @@ fn apply_sound_overrides(game: &fnv_game::Game, id: FormId, sound: &mut fnv_comb
             _ => {}
         }
     }
+    if let Some(mut pf) = game.sound_falloff_for_edid(id, sound.edid.as_deref(), sound.has("2D"), sound.has("Loop")) {
+        if pf.preserve_max_distance {
+            pf.max_distance = sound.max_distance;
+        } else {
+            sound.min_distance = pf.ref_distance;
+            if pf.max_distance > 0.0 {
+                sound.max_distance = pf.max_distance;
+            }
+        }
+        if let Some(db) = pf.static_attenuation_db {
+            sound.static_attenuation_db = db;
+        }
+        sound.physical_falloff = Some(pf);
+    }
 }
 
 /// Sync `SetSoundSourceFile`, `SetSoundTraitNumeric`, and `TempCloneForm` SOUN aliases
 /// from `game` into `sounds`. Returns `true` when any entry changed.
 fn sync_script_sounds(game: &fnv_game::Game, sounds: &mut HashMap<FormId, fnv_combat::fx::Sound>, state: &mut ScriptSoundSync) -> bool {
-    let family = fnv_game::nvse_traits::SOUND_TRAIT_FAMILY;
+    let family = fnv_extender::nvse_traits::SOUND_TRAIT_FAMILY;
     // Nothing a sound reads moved since the last look: no walk at all (#9315). Every
     // write of a sound's source or trait and every change of the clone list moves one of
     // these, and a new game has a trait instance of its own.
@@ -1225,7 +1260,10 @@ fn sync_script_sounds(game: &fnv_game::Game, sounds: &mut HashMap<FormId, fnv_co
     }
     clones_same &= sound_clone_count == state.seen_clones.len();
 
-    if sources_same && traits_same && clones_same {
+    let falloff_token = game.sound_falloff_sync_token();
+    let falloffs_same = state.seen_falloff_token == Some(falloff_token);
+
+    if sources_same && traits_same && clones_same && falloffs_same {
         return false;
     }
 
@@ -1235,7 +1273,8 @@ fn sync_script_sounds(game: &fnv_game::Game, sounds: &mut HashMap<FormId, fnv_co
         sounds.remove(&id);
     }
 
-    // Collect authored SOUN IDs that currently have a direct source or numeric trait override.
+    // Collect authored SOUN IDs that currently have a direct source, numeric trait, or
+    // physical falloff override.
     let mut overridden_authored: HashSet<FormId> = HashSet::new();
     for &id in game.traits.sources.keys() {
         if !game.clones().contains_key(&id) && (state.originals.contains_key(&id) || sounds.contains_key(&id)) {
@@ -1245,6 +1284,28 @@ fn sync_script_sounds(game: &fnv_game::Game, sounds: &mut HashMap<FormId, fnv_co
     for &(id, fam, slot) in game.traits.values.keys() {
         if fam == family && (0..=11).contains(&slot) && !game.clones().contains_key(&id) && (state.originals.contains_key(&id) || sounds.contains_key(&id)) {
             overridden_authored.insert(id);
+        }
+    }
+    for &id in game.traits.falloffs.keys() {
+        if !game.clones().contains_key(&id) && (state.originals.contains_key(&id) || sounds.contains_key(&id)) {
+            overridden_authored.insert(id);
+        }
+    }
+    if !game.traits.falloff_classes.is_empty() {
+        for (&id, entry) in sounds.iter() {
+            if game.clones().contains_key(&id) || overridden_authored.contains(&id) {
+                continue;
+            }
+            let entry = state.originals.get(&id).unwrap_or(entry);
+            if let Some(class) = fnv_util::sound_falloff::classify_sound_edid(
+                entry.edid.as_deref().unwrap_or(""),
+                entry.has("2D"),
+                entry.has("Loop"),
+            ) {
+                if game.traits.falloff_classes.contains_key(class) {
+                    overridden_authored.insert(id);
+                }
+            }
         }
     }
 
@@ -1285,8 +1346,8 @@ fn sync_script_sounds(game: &fnv_game::Game, sounds: &mut HashMap<FormId, fnv_co
         let Some(mut cloned) = state.originals.get(&origin).or_else(|| sounds.get(&origin)).cloned() else {
             continue;
         };
-        cloned.edid = None;
         apply_sound_overrides(game, clone_id, &mut cloned);
+        cloned.edid = None;
         if let Some(v) = game.traits.sources.get(&clone_id) {
             if state.seen_sources.get(&clone_id) != Some(v) {
                 if v.trim().is_empty() {
@@ -1310,25 +1371,32 @@ fn sync_script_sounds(game: &fnv_game::Game, sounds: &mut HashMap<FormId, fnv_co
         .map(|(&(id, _, slot), &v)| ((id, slot), v.to_bits()))
         .collect();
     state.seen_clones = next_clones;
+    state.seen_falloff_token = Some(falloff_token);
     true
 }
 
 /// SetSoundSourceFile, SetSoundTraitNumeric, and TempCloneForm SOUN sync
-/// (`fnv_game::nvse_traits`): a SOUN (or temporary clone) whose file or numeric traits
+/// (`fnv_extender::nvse_traits`): a SOUN (or temporary clone) whose file or numeric traits
 /// a script changed plays with those values [documented: SetSoundSourceFile,
 /// SetSoundTraitNumeric, TempCloneForm; observed: Titans of the New West points
-/// FSTArmorPowerL/R at its silence folders (`fx\fst\TNW_SilenceL\`) (#2541)].
-fn script_sound_files(script: Option<Res<crate::script::ScriptState>>, sfx: Option<ResMut<Sfx>>, mut state: Local<ScriptSoundSync>) {
+/// FSTArmorPowerL/R at its silence folders (`fx\fst\TNW_SilenceL\`) (#2541)]. The folders
+/// among those files are listed on a worker ([`Sfx::list_folders`]): the index of the start
+/// has only those the records name.
+fn script_sound_files(script: Option<Res<crate::script::ScriptState>>, sfx: Option<ResMut<Sfx>>, data: Option<Res<nvf_assets::GameData>>, mut state: Local<ScriptSoundSync>) {
     let (Some(script), Some(mut sfx)) = (script, sfx) else { return };
     let Some(rt) = script.rt.as_ref() else { return };
-    sync_script_sounds(&rt.game, &mut sfx.forms.sounds, &mut state);
+    let changed = sync_script_sounds(&rt.game, &mut sfx.forms.sounds, &mut state);
+    if let (true, Some(data)) = (changed, data) {
+        let files = rt.game.traits.sources.values().map(|f| f.trim()).filter(|f| !f.is_empty());
+        sfx.list_folders(&data.vfs, files);
+    }
 }
 
-/// Session state kept for syncing `Game::weapon_sound_changes` (slots `0..=11`) and
+/// [design] Session state for syncing casing paths, weapon sound slots 0 through 11 and
 /// `TempCloneForm` `WEAP` aliases into `Sfx::forms::weapons` (docs/spec-notes/weapon-sound-bridge.md).
 #[derive(Default)]
 struct WeaponFxSync {
-    stamp: Option<(u64, u64)>,
+    stamp: Option<(u64, u64, u64)>,
     originals: HashMap<FormId, fnv_combat::fx::WeaponFx>,
     inserted: HashSet<FormId>,
     active_clones: HashSet<FormId>,
@@ -1357,7 +1425,7 @@ pub struct WeaponSoundSync {
 /// Apply JIP `SetWeaponSound` slots `0..=11` onto `fx`, preserving untouched slots and
 /// non-sound fields (`shell_casing_model`, `impact_dataset`) [documented: GECK wiki
 /// SetWeaponSound; design: docs/spec-notes/weapon-sound-bridge.md].
-fn apply_weapon_fx_change(fx: &mut fnv_combat::fx::WeaponFx, change: &fnv_game::nvse_gaps::WeaponSoundChange) {
+fn apply_weapon_fx_change(fx: &mut fnv_combat::fx::WeaponFx, change: &fnv_extender::nvse_gaps::WeaponSoundChange) {
     if let Some(s) = change.slots[0] { fx.shoot_3d = s; }
     if let Some(s) = change.slots[1] { fx.shoot_dist = s; }
     if let Some(s) = change.slots[2] { fx.shoot_2d = s; }
@@ -1375,12 +1443,12 @@ fn apply_weapon_fx_change(fx: &mut fnv_combat::fx::WeaponFx, change: &fnv_game::
 /// Apply JIP `SetWeaponSound` slots `12..=13` (`YNAM` pickup / `ZNAM` putdown, shared with
 /// `SetPickupSound` / `SetPutdownSound`) onto `(pickup, putdown)` [documented: GECK wiki
 /// SetWeaponSound; design: docs/spec-notes/weapon-sound-bridge.md].
-fn apply_weapon_item_change(pair: &mut (Option<FormId>, Option<FormId>), change: &fnv_game::nvse_gaps::WeaponSoundChange) {
+fn apply_weapon_item_change(pair: &mut (Option<FormId>, Option<FormId>), change: &fnv_extender::nvse_gaps::WeaponSoundChange) {
     if let Some(s) = change.slots[12] { pair.0 = s; }
     if let Some(s) = change.slots[13] { pair.1 = s; }
 }
 
-/// Sync live `Game::weapon_sound_changes` (slots `0..=11`) and `TempCloneForm` `WEAP`
+/// [design] Sync shell casing paths, sound slots `0..=11` and `TempCloneForm` `WEAP`
 /// aliases from `game` into `weapons`. Returns `true` when the sync ran (stamp changed).
 fn sync_script_weapon_fx(
     game: &fnv_game::Game,
@@ -1389,7 +1457,7 @@ fn sync_script_weapon_fx(
 ) -> bool {
     // The clone list's revision, not a digest of it: adding, removing or reassigning a
     // `TempCloneForm` entry moves it without a walk of every clone (#9315).
-    let key = (game.weapon_sound_stamp(), game.clones_revision());
+    let key = (game.weapon_sound_stamp(), game.weapon_shell_casing_revision(), game.clones_revision());
     if state.stamp == Some(key) {
         return false;
     }
@@ -1411,6 +1479,17 @@ fn sync_script_weapon_fx(
         }
     }
 
+    overridden_authored.extend(game.weapon_shell_casing_changes().into_iter().filter(|id| !game.clones().contains_key(id)));
+
+    let apply = |id, fx: &mut fnv_combat::fx::WeaponFx| {
+        if let Some(change) = changes.get(&id) {
+            apply_weapon_fx_change(fx, change);
+        }
+        if let Some(model) = game.weapon_shell_casing_model(id) {
+            fx.shell_casing_model = model.map(str::to_owned);
+        }
+    };
+
     // Restore previously mutated authored weapons before re-applying active overrides.
     state.originals.retain(|id, orig| {
         if let Some(entry) = weapons.get_mut(id) {
@@ -1420,13 +1499,12 @@ fn sync_script_weapon_fx(
     });
 
     for &id in &overridden_authored {
-        let Some(change) = changes.get(&id) else { continue };
         if let Some(entry) = weapons.get_mut(&id) {
             state.originals.entry(id).or_insert_with(|| entry.clone());
-            apply_weapon_fx_change(entry, change);
+            apply(id, entry);
         } else {
             let mut fx = fnv_combat::fx::WeaponFx::default();
-            apply_weapon_fx_change(&mut fx, change);
+            apply(id, &mut fx);
             weapons.insert(id, fx);
             state.inserted.insert(id);
         }
@@ -1443,9 +1521,7 @@ fn sync_script_weapon_fx(
         let Some(mut cloned) = state.originals.get(&origin).or_else(|| weapons.get(&origin)).cloned() else {
             continue;
         };
-        if let Some(change) = changes.get(&clone_id) {
-            apply_weapon_fx_change(&mut cloned, change);
-        }
+        apply(clone_id, &mut cloned);
         weapons.insert(clone_id, cloned);
         state.active_clones.insert(clone_id);
     }
@@ -1631,6 +1707,65 @@ mod tests {
             .add_message::<ActorSound>()
             .add_systems(Update, objects);
         (app, a, b)
+    }
+
+    /// #9507: whether a script's sound comes from a loaded cell goes by where its reference
+    /// is now, spawned and moved ones too, not by the stand-in world the game holds
+    /// between script runs.
+    #[test]
+    fn a_scripts_sound_is_away_only_where_no_cell_is_loaded() {
+        const NEAR: FormId = FormId(0x500);
+        const FAR: FormId = FormId(0x501);
+        let (mut app, _, _) = objects_app();
+        app.insert_resource(State::new(PlayState::Playing));
+        let mut script = crate::script::ScriptState::over_plugins(Box::leak(vec![empty_plugin()].into_boxed_slice()));
+        let mut sim = app.world_mut().resource_mut::<SimState>();
+        let mut spawn = |cell| sim.world.place(FormId(CARTON), cell, [0.0; 3], [0.0; 3], 1).unwrap();
+        let (near, far, nowhere) = (spawn(Some(NEAR)), spawn(Some(FAR)), spawn(None));
+        let moved = spawn(Some(FAR));
+        sim.world.get(moved).unwrap().cell = Some(NEAR);
+        let game = &mut script.rt.as_mut().unwrap().game;
+        game.loaded_cells.insert(NEAR);
+        let asked = [Some(near), Some(far), Some(nowhere), Some(moved), Some(FormId::PLAYER_REF), None];
+        for at in asked {
+            game.ask_sound(fnv_game::sound::SoundRequest { sound: UP, at, system: false, id: 0, point: None });
+        }
+        app.insert_resource(script);
+        app.update();
+        let heard = app.world().resource::<crate::sfx::ScriptSounds>();
+        let away: Vec<bool> = heard.plays.iter().map(|p| heard.away.contains(&p.0)).collect();
+        assert_eq!(away, [false, true, true, false, false, false]);
+    }
+
+    /// SetSoundSourceFile with a folder no record names: the frame that gives it to the sound
+    /// has a worker list it, so the sound waits for its files and is not taken for empty.
+    #[test]
+    fn a_folder_a_script_gives_a_sound_is_listed_on_a_worker() {
+        let dir = std::env::temp_dir().join(format!("nvf-script-sound-folder-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sound").join("fx").join("takes")).unwrap();
+        let nif = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif");
+        let data = nvf_assets::GameData::new(
+            std::sync::Arc::new(fnv_vfs::Vfs::open(&dir, &[]).unwrap()),
+            std::sync::Arc::new(fnv_nif::Schema::load_dir(&nif).unwrap()),
+        );
+        let mut forms = fnv_combat::fx::FxForms::default();
+        forms.sounds.insert(UP, fnv_combat::fx::Sound { file: Some("fx\\beep.wav".into()), ..Default::default() });
+        let mut script = crate::script::ScriptState::over_plugins(Box::leak(vec![empty_plugin()].into_boxed_slice()));
+        script.rt.as_mut().unwrap().game.traits.sources.insert(UP, "fx\\takes\\".into());
+        let mut app = App::new();
+        app.insert_resource(data).insert_resource(Sfx::new(forms)).insert_resource(script).add_systems(Update, script_sound_files);
+        app.update();
+        let sfx = app.world().resource::<Sfx>();
+        assert_eq!(sfx.forms.sounds[&UP].file.as_deref(), Some("fx\\takes\\"));
+        assert!(crate::sfx::folder_unlisted(sfx, UP), "a worker lists the folder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plugin of a header alone.
+    fn empty_plugin() -> fnv_esm::Plugin {
+        let hedr = [b"HEDR".to_vec(), 12u16.to_le_bytes().to_vec(), vec![0, 0, 0x80, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0]].concat();
+        let bytes = [b"TES4".to_vec(), (hedr.len() as u32).to_le_bytes().to_vec(), vec![0; 16], hedr].concat();
+        fnv_esm::Plugin::parse(&bytes, "WorldSounds.esm".into()).unwrap()
     }
 
     /// Tell these changes and run a frame: the sounds asked for.
@@ -1866,7 +2001,7 @@ mod tests {
         use fnv_script::vm::XVal;
 
         let (data, forms, refs) = test_sound_game();
-        let mut game = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let mut game = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
         let orig = FormId(0x0000_0D60);
         let non_sound = FormId(0x0000_0D61);
 
@@ -1885,11 +2020,11 @@ mod tests {
         let mut sync = ScriptSoundSync::default();
 
         // Create an unmodified SOUN clone BEFORE mutating orig, plus a non-SOUN clone.
-        let XVal::Ref(c_unmod_raw) = fnv_game::nvse::call(&mut game, &Default::default(), "tempcloneform", None, &[XVal::Ref(orig.0), XVal::Num(1.0)]).unwrap().unwrap() else {
+        let XVal::Ref(c_unmod_raw) = fnv_extender::nvse::call(&mut game, &Default::default(), "tempcloneform", None, &[XVal::Ref(orig.0), XVal::Num(1.0)]).unwrap().unwrap() else {
             panic!("expected unmodified sound clone");
         };
         let c_unmod = FormId(c_unmod_raw);
-        let XVal::Ref(bad_raw) = fnv_game::nvse::call(&mut game, &Default::default(), "tempcloneform", None, &[XVal::Ref(non_sound.0), XVal::Num(1.0)]).unwrap().unwrap() else {
+        let XVal::Ref(bad_raw) = fnv_extender::nvse::call(&mut game, &Default::default(), "tempcloneform", None, &[XVal::Ref(non_sound.0), XVal::Num(1.0)]).unwrap().unwrap() else {
             panic!("expected non-sound clone");
         };
         let bad = FormId(bad_raw);
@@ -1897,10 +2032,10 @@ mod tests {
         // Silence/redirect orig AFTER c_unmod exists (B42 Inject silence-original pattern):
         // c_unmod must keep orig's authored file and attenuation, while c1 cloned AFTER
         // this edit snapshots orig's active overrides.
-        fnv_game::nvse::call(&mut game, &Default::default(), "setsoundsourcefile", None, &[XVal::Ref(orig.0), XVal::Str("fx\\owned\\silence.wav".into())]).unwrap().unwrap();
-        fnv_game::nvse::call(&mut game, &Default::default(), "setsoundtraitnumeric", None, &[XVal::Ref(orig.0), XVal::Num(3.0), XVal::Num(-99.0)]).unwrap().unwrap();
+        fnv_extender::nvse::call(&mut game, &Default::default(), "setsoundsourcefile", None, &[XVal::Ref(orig.0), XVal::Str("fx\\owned\\silence.wav".into())]).unwrap().unwrap();
+        fnv_extender::nvse::call(&mut game, &Default::default(), "setsoundtraitnumeric", None, &[XVal::Ref(orig.0), XVal::Num(3.0), XVal::Num(-99.0)]).unwrap().unwrap();
 
-        let XVal::Ref(c1_raw) = fnv_game::nvse::call(&mut game, &Default::default(), "tempcloneform", None, &[XVal::Ref(orig.0), XVal::Num(1.0)]).unwrap().unwrap() else {
+        let XVal::Ref(c1_raw) = fnv_extender::nvse::call(&mut game, &Default::default(), "tempcloneform", None, &[XVal::Ref(orig.0), XVal::Num(1.0)]).unwrap().unwrap() else {
             panic!("expected sound clone 1");
         };
         let c1 = FormId(c1_raw);
@@ -1926,23 +2061,23 @@ mod tests {
 
         // Apply SetSoundSourceFile and SetSoundTraitNumeric to clone 1, then clone c2 from c1,
         // then mutate c1 again; c2 must stay isolated at the snapshot taken from c1.
-        fnv_game::nvse::call(&mut game, &Default::default(), "setsoundsourcefile", None, &[XVal::Ref(c1.0), XVal::Str("fx\\owned\\scope_click.wav".into())]).unwrap().unwrap();
-        fnv_game::nvse::call(&mut game, &Default::default(), "setsoundtraitnumeric", None, &[XVal::Ref(c1.0), XVal::Num(0.0), XVal::Num(250.0)]).unwrap().unwrap();
-        fnv_game::nvse::call(&mut game, &Default::default(), "setsoundtraitnumeric", None, &[XVal::Ref(c1.0), XVal::Num(1.0), XVal::Num(3200.0)]).unwrap().unwrap();
-        fnv_game::nvse::call(&mut game, &Default::default(), "setsoundtraitnumeric", None, &[XVal::Ref(c1.0), XVal::Num(2.0), XVal::Num(12.0)]).unwrap().unwrap();
-        fnv_game::nvse::call(&mut game, &Default::default(), "setsoundtraitnumeric", None, &[XVal::Ref(c1.0), XVal::Num(3.0), XVal::Num(-25.0)]).unwrap().unwrap();
-        fnv_game::nvse::call(&mut game, &Default::default(), "setsoundtraitnumeric", None, &[XVal::Ref(c1.0), XVal::Num(6.0), XVal::Num(80.0)]).unwrap().unwrap();
-        fnv_game::nvse::call(&mut game, &Default::default(), "setsoundtraitnumeric", None, &[XVal::Ref(c1.0), XVal::Num(11.0), XVal::Num(55.0)]).unwrap().unwrap();
+        fnv_extender::nvse::call(&mut game, &Default::default(), "setsoundsourcefile", None, &[XVal::Ref(c1.0), XVal::Str("fx\\owned\\scope_click.wav".into())]).unwrap().unwrap();
+        fnv_extender::nvse::call(&mut game, &Default::default(), "setsoundtraitnumeric", None, &[XVal::Ref(c1.0), XVal::Num(0.0), XVal::Num(250.0)]).unwrap().unwrap();
+        fnv_extender::nvse::call(&mut game, &Default::default(), "setsoundtraitnumeric", None, &[XVal::Ref(c1.0), XVal::Num(1.0), XVal::Num(3200.0)]).unwrap().unwrap();
+        fnv_extender::nvse::call(&mut game, &Default::default(), "setsoundtraitnumeric", None, &[XVal::Ref(c1.0), XVal::Num(2.0), XVal::Num(12.0)]).unwrap().unwrap();
+        fnv_extender::nvse::call(&mut game, &Default::default(), "setsoundtraitnumeric", None, &[XVal::Ref(c1.0), XVal::Num(3.0), XVal::Num(-25.0)]).unwrap().unwrap();
+        fnv_extender::nvse::call(&mut game, &Default::default(), "setsoundtraitnumeric", None, &[XVal::Ref(c1.0), XVal::Num(6.0), XVal::Num(80.0)]).unwrap().unwrap();
+        fnv_extender::nvse::call(&mut game, &Default::default(), "setsoundtraitnumeric", None, &[XVal::Ref(c1.0), XVal::Num(11.0), XVal::Num(55.0)]).unwrap().unwrap();
 
-        let XVal::Ref(c2_raw) = fnv_game::nvse::call(&mut game, &Default::default(), "tempcloneform", None, &[XVal::Ref(c1.0), XVal::Num(1.0)]).unwrap().unwrap() else {
+        let XVal::Ref(c2_raw) = fnv_extender::nvse::call(&mut game, &Default::default(), "tempcloneform", None, &[XVal::Ref(c1.0), XVal::Num(1.0)]).unwrap().unwrap() else {
             panic!("expected sound clone 2");
         };
         let c2 = FormId(c2_raw);
 
         // Post-clone edits on c1 do not leak into c2; empty SetSoundSourceFile clears file to None.
-        fnv_game::nvse::call(&mut game, &Default::default(), "setsoundsourcefile", None, &[XVal::Ref(c1.0), XVal::Str("fx\\owned\\later_c1.wav".into())]).unwrap().unwrap();
-        fnv_game::nvse::call(&mut game, &Default::default(), "setsoundtraitnumeric", None, &[XVal::Ref(c1.0), XVal::Num(3.0), XVal::Num(-40.0)]).unwrap().unwrap();
-        fnv_game::nvse::call(&mut game, &Default::default(), "setsoundsourcefile", None, &[XVal::Ref(c_unmod.0), XVal::Str(String::new())]).unwrap().unwrap();
+        fnv_extender::nvse::call(&mut game, &Default::default(), "setsoundsourcefile", None, &[XVal::Ref(c1.0), XVal::Str("fx\\owned\\later_c1.wav".into())]).unwrap().unwrap();
+        fnv_extender::nvse::call(&mut game, &Default::default(), "setsoundtraitnumeric", None, &[XVal::Ref(c1.0), XVal::Num(3.0), XVal::Num(-40.0)]).unwrap().unwrap();
+        fnv_extender::nvse::call(&mut game, &Default::default(), "setsoundsourcefile", None, &[XVal::Ref(c_unmod.0), XVal::Str(String::new())]).unwrap().unwrap();
 
         assert!(sync_script_sounds(&game, &mut sounds, &mut sync));
         assert!(!sync_script_sounds(&game, &mut sounds, &mut sync));
@@ -1969,7 +2104,7 @@ mod tests {
         assert_eq!(so.static_attenuation_db, 99.0);
 
         // Fresh session (new game / load): cloned SOUNs are pruned and authored original is restored.
-        let fresh = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let fresh = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
         assert!(sync_script_sounds(&fresh, &mut sounds, &mut sync));
         assert!(!sounds.contains_key(&c_unmod));
         assert!(!sounds.contains_key(&c1));
@@ -1999,8 +2134,8 @@ mod tests {
         let mut sync = ScriptSoundSync::default();
 
         // Session 1: first local clone is a SOUN at deterministic FormId 0x00FE_0000.
-        let mut s1 = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
-        let XVal::Ref(c1_raw) = fnv_game::nvse::call(&mut s1, &Default::default(), "tempcloneform", None, &[XVal::Ref(orig.0), XVal::Num(1.0)]).unwrap().unwrap() else {
+        let mut s1 = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let XVal::Ref(c1_raw) = fnv_extender::nvse::call(&mut s1, &Default::default(), "tempcloneform", None, &[XVal::Ref(orig.0), XVal::Num(1.0)]).unwrap().unwrap() else {
             panic!("expected session 1 SOUN clone");
         };
         let c1 = FormId(c1_raw);
@@ -2009,8 +2144,8 @@ mod tests {
         assert!(sync.active_clones.contains(&c1));
 
         // Session 2: before sync runs, a non-SOUN (STAT) clone reuses the exact same FormId.
-        let mut s2 = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
-        let XVal::Ref(reused_raw) = fnv_game::nvse::call(&mut s2, &Default::default(), "tempcloneform", None, &[XVal::Ref(non_sound.0), XVal::Num(1.0)]).unwrap().unwrap() else {
+        let mut s2 = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let XVal::Ref(reused_raw) = fnv_extender::nvse::call(&mut s2, &Default::default(), "tempcloneform", None, &[XVal::Ref(non_sound.0), XVal::Num(1.0)]).unwrap().unwrap() else {
             panic!("expected session 2 STAT clone");
         };
         let reused_id = FormId(reused_raw);
@@ -2021,7 +2156,94 @@ mod tests {
         assert!(!sync.active_clones.contains(&reused_id), "active_clones must prune reused non-SOUN FormId");
     }
 
+    #[test]
+    fn sync_script_sounds_applies_and_clears_physical_falloff() {
+        use fnv_combat::fx::Sound;
+        use fnv_script::vm::XVal;
+
+        let (data, forms, refs) = test_sound_game();
+        let mut game = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let orig = FormId(0x0000_0D60);
+        let mut sounds = HashMap::from([(
+            orig,
+            Sound {
+                edid: Some("OwnedMenuFocus".into()),
+                min_distance: 520.0,
+                max_distance: 2000.0,
+                static_attenuation_db: 7.93,
+                ..Sound::default()
+            },
+        )]);
+        let mut sync = ScriptSoundSync::default();
+
+        // Install physical falloff through invoke_gameplay_extender.
+        let ctx = fnv_game::functions::Ctx {
+            unit: "test".into(),
+            opcode: 0,
+            on: None,
+            self_ref: None,
+            action_ref: None,
+            quest: None,
+            inst: None,
+            in_condition: false,
+        };
+        game.invoke_gameplay_extender(
+            "NVFSetSoundFalloff",
+            &ctx,
+            &[XVal::Ref(orig.0), XVal::Num(140.0), XVal::Num(24000.0), XVal::Num(70.0), XVal::Num(1.0), XVal::Num(0.0), XVal::Num(-12.5)],
+        ).unwrap().unwrap();
+        assert!(sync_script_sounds(&game, &mut sounds, &mut sync));
+        game.invoke_gameplay_extender(
+            "NVFSetSoundFalloff",
+            &ctx,
+            &[XVal::Ref(orig.0), XVal::Num(140.0), XVal::Num(24000.0), XVal::Num(70.0), XVal::Num(1.0), XVal::Num(0.0), XVal::Num(-12.5)],
+        ).unwrap().unwrap();
+        assert!(!sync_script_sounds(&game, &mut sounds, &mut sync));
+        let s = sounds.get(&orig).unwrap();
+        assert_eq!(s.min_distance, 140.0);
+        assert_eq!(s.max_distance, 24000.0);
+        assert_eq!(s.static_attenuation_db, 12.5);
+        assert!(s.physical_falloff.is_some());
+        assert!((crate::sfx::distance_gain(s, 280.0) - 0.5).abs() < 1e-6);
+
+        // Clearing restores the original authored SOUN values.
+        game.invoke_gameplay_extender("NVFClearAllSoundFalloffs", &ctx, &[]).unwrap().unwrap();
+        assert!(sync_script_sounds(&game, &mut sounds, &mut sync));
+        let restored = sounds.get(&orig).unwrap();
+        assert_eq!(restored.min_distance, 520.0);
+        assert_eq!(restored.max_distance, 2000.0);
+        assert_eq!(restored.static_attenuation_db, 7.93);
+        assert!(restored.physical_falloff.is_none());
+
+        // Class rule applies to matching gunshot EDIDs while preserving authored max_distance
+        // when preserve_max_distance == 1.
+        let gun = FormId(0x0000_0E01);
+        sounds.insert(
+            gun,
+            Sound {
+                edid: Some("JSRS2wpn10mmPistolFire3D".into()),
+                min_distance: 650.0,
+                max_distance: 4400.0,
+                ..Sound::default()
+            },
+        );
+        game.invoke_gameplay_extender(
+            "NVFSetSoundClassFalloff",
+            &ctx,
+            &[XVal::Str("gunshot_pistol".into()), XVal::Num(70.0), XVal::Num(60000.0), XVal::Num(70.0), XVal::Num(1.0), XVal::Num(0.0), XVal::Num(344.2), XVal::Num(1.0)],
+        ).unwrap().unwrap();
+        assert!(sync_script_sounds(&game, &mut sounds, &mut sync));
+        let g = sounds.get(&gun).unwrap();
+        assert_eq!(g.max_distance, 4400.0, "preserve_max_distance keeps shoot_3d -> shoot_dist handoff");
+        assert!(g.physical_falloff.is_some());
+        assert!((g.physical_falloff.unwrap().speed_of_sound_m_s - 344.2).abs() < 1e-4);
+    }
+
     fn test_weapon_sound_game() -> (fnv_game::GameData, fnv_sim::FormStore, fnv_sim::RefTable, Vec<fnv_esm::Plugin>) {
+        weapon_sound_game_with_id(0x0000_0E50)
+    }
+
+    fn weapon_sound_game_with_id(weapon: u32) -> (fnv_game::GameData, fnv_sim::FormStore, fnv_sim::RefTable, Vec<fnv_esm::Plugin>) {
         fn sub(sig: &[u8; 4], data: &[u8]) -> Vec<u8> {
             let mut out = Vec::with_capacity(6 + data.len());
             out.extend_from_slice(sig);
@@ -2088,9 +2310,11 @@ mod tests {
         }
         let weap = rec(
             b"WEAP",
-            0x0000_0E50,
+            weapon,
             &[
                 sub(b"EDID", b"OwnedWeap\0"),
+                sub(b"MOD2", b"Mint/Authored.nif\0"),
+                sub(b"INAM", &0x0F00u32.to_le_bytes()),
                 sub(b"SNAM", &0x0000_0E00u32.to_le_bytes()),
                 sub(b"SNAM", &0x0000_0E01u32.to_le_bytes()),
                 sub(b"XNAM", &0x0000_0E02u32.to_le_bytes()),
@@ -2125,13 +2349,79 @@ mod tests {
     }
 
     #[test]
+    fn sync_script_weapon_shell_casing() {
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+
+        let id = FormId(0x3456);
+        let (data, forms, refs, plugins) = weapon_sound_game_with_id(id.0);
+        let fresh = || fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let mut game = fresh();
+        let schema = fnv_esm::Schema::load_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/fnv")).unwrap();
+        let lo = fnv_esm::LoadOrder::new(&plugins).unwrap();
+        let mut sfx = Sfx::new(fnv_combat::fx::FxForms::build(&lo, &schema));
+        let weapons = &mut sfx.forms.weapons;
+        let authored = weapons[&id].clone();
+        assert_eq!(authored.shell_casing_model.as_deref(), Some("Mint/Authored.nif"));
+        assert_eq!(authored.impact_dataset, Some(FormId(0x0F00)));
+        let mut state = WeaponFxSync::default();
+        sync_script_weapon_fx(&game, weapons, &mut state);
+        let set = |g: &mut fnv_game::Game, f: FormId, path: &str| {
+            fnv_extender::nvse::call(g, &RunCtx::default(), "setweaponshellcasingmodel", None, &[XVal::Ref(f.0), XVal::Str(path.into())]).unwrap().unwrap();
+        };
+        set(&mut game, id, "  Mint/Spiral.nif ");
+        assert!(sync_script_weapon_fx(&game, weapons, &mut state));
+        assert_eq!(weapons[&id].shell_casing_model.as_deref(), Some("Mint/Spiral.nif"));
+        assert_eq!(weapons[&id].shoot_3d, authored.shoot_3d);
+        assert_eq!(weapons[&id].impact_dataset, authored.impact_dataset);
+        set(&mut game, id, "  Mint/Spiral.nif ");
+        assert!(!sync_script_weapon_fx(&game, weapons, &mut state));
+
+        game.field_overrides.remove(&(id, "MOD2/".into()));
+        assert!(sync_script_weapon_fx(&game, weapons, &mut state));
+        assert_eq!(weapons[&id].shell_casing_model, authored.shell_casing_model);
+        set(&mut game, id, "Mint/Spiral.nif");
+        let XVal::Ref(raw) = fnv_extender::nvse::call(&mut game, &RunCtx::default(), "tempcloneform", None, &[XVal::Ref(id.0)]).unwrap().unwrap() else {
+            panic!("expected weapon clone");
+        };
+        let clone = FormId(raw);
+        sync_script_weapon_fx(&game, weapons, &mut state);
+        assert_eq!(weapons[&clone].shell_casing_model, weapons[&id].shell_casing_model);
+        set(&mut game, id, "Mint/Ring.nif");
+        sync_script_weapon_fx(&game, weapons, &mut state);
+        assert_eq!(weapons[&clone].shell_casing_model.as_deref(), Some("Mint/Ring.nif"));
+        set(&mut game, clone, "Mint/Leaf.nif");
+        game.run_query("Begin Function {}\nSetWeaponSound OwnedWeap 0 NewS0\nEnd", RunCtx::default()).unwrap();
+        sync_script_weapon_fx(&game, weapons, &mut state);
+        assert_eq!(weapons[&id].shoot_3d, Some(FormId(0x0E20)));
+        assert_eq!(weapons[&id].equip, authored.equip);
+        assert_eq!(weapons[&id].impact_dataset, authored.impact_dataset);
+        assert_eq!(weapons[&id].shell_casing_model.as_deref(), Some("Mint/Ring.nif"));
+        let events = crate::combat::test_casing_events(clone, &weapons[&clone]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(weapons[&events[0].weapon].shell_casing_model.as_deref(), Some("Mint/Leaf.nif"));
+
+        set(&mut game, id, "");
+        set(&mut game, FormId(0x0E51), "Mint/Ignored.nif");
+        sync_script_weapon_fx(&game, weapons, &mut state);
+        assert!(!weapons.contains_key(&FormId(0x0E51)));
+        assert!(weapons[&id].shell_casing_model.is_none());
+        assert!(crate::combat::test_casing_events(id, &weapons[&id]).is_empty());
+        assert_eq!(weapons[&clone].shell_casing_model.as_deref(), Some("Mint/Leaf.nif"));
+        sync_script_weapon_fx(&fresh(), weapons, &mut state);
+        assert!(!weapons.contains_key(&clone));
+        assert_eq!(weapons[&id].shell_casing_model, authored.shell_casing_model);
+        assert_eq!(weapons[&id].shoot_3d, authored.shoot_3d);
+    }
+
+    #[test]
     fn sync_script_weapon_sounds_covers_all_slots_clones_clears_and_session_reset() {
         use fnv_combat::fx::{Sound, WeaponFx};
         use fnv_game::game::RunCtx;
         use fnv_script::vm::XVal;
 
         let (data, forms, refs, _) = test_weapon_sound_game();
-        let mut game = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let mut game = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
         let weap = FormId(0x0000_0E50);
         let non_weap = FormId(0x0000_0E51);
         let generic_up = FormId(0x0000_0E2E);
@@ -2164,11 +2454,11 @@ mod tests {
         let mut sync = WeaponSoundSync::default();
 
         // Clone BEFORE mutating `weap` + clone a non-WEAP (STAT).
-        let XVal::Ref(c_before_raw) = fnv_game::nvse::call(&mut game, &RunCtx::default(), "tempcloneform", None, &[XVal::Ref(weap.0), XVal::Num(1.0)]).unwrap().unwrap() else {
+        let XVal::Ref(c_before_raw) = fnv_extender::nvse::call(&mut game, &RunCtx::default(), "tempcloneform", None, &[XVal::Ref(weap.0), XVal::Num(1.0)]).unwrap().unwrap() else {
             panic!("expected weapon clone");
         };
         let c_before = FormId(c_before_raw);
-        let XVal::Ref(stat_clone_raw) = fnv_game::nvse::call(&mut game, &RunCtx::default(), "tempcloneform", None, &[XVal::Ref(non_weap.0), XVal::Num(1.0)]).unwrap().unwrap() else {
+        let XVal::Ref(stat_clone_raw) = fnv_extender::nvse::call(&mut game, &RunCtx::default(), "tempcloneform", None, &[XVal::Ref(non_weap.0), XVal::Num(1.0)]).unwrap().unwrap() else {
             panic!("expected stat clone");
         };
         let stat_clone = FormId(stat_clone_raw);
@@ -2197,7 +2487,7 @@ mod tests {
         .unwrap();
 
         // Clone AFTER mutating `weap` snapshots the active overrides onto `c_after`.
-        let XVal::Ref(c_after_raw) = fnv_game::nvse::call(&mut game, &RunCtx::default(), "tempcloneform", None, &[XVal::Ref(weap.0), XVal::Num(1.0)]).unwrap().unwrap() else {
+        let XVal::Ref(c_after_raw) = fnv_extender::nvse::call(&mut game, &RunCtx::default(), "tempcloneform", None, &[XVal::Ref(weap.0), XVal::Num(1.0)]).unwrap().unwrap() else {
             panic!("expected post-edit weapon clone");
         };
         let c_after = FormId(c_after_raw);
@@ -2259,8 +2549,8 @@ mod tests {
 
         // Fresh session (new game / load): clones are pruned (even if FormID is reused by a STAT)
         // and authored WEAP sounds are restored in full.
-        let mut fresh = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
-        let XVal::Ref(reused_raw) = fnv_game::nvse::call(&mut fresh, &RunCtx::default(), "tempcloneform", None, &[XVal::Ref(non_weap.0), XVal::Num(1.0)]).unwrap().unwrap() else {
+        let mut fresh = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let XVal::Ref(reused_raw) = fnv_extender::nvse::call(&mut fresh, &RunCtx::default(), "tempcloneform", None, &[XVal::Ref(non_weap.0), XVal::Num(1.0)]).unwrap().unwrap() else {
             panic!("expected reused clone id");
         };
         assert_eq!(FormId(reused_raw), c_before, "fresh session deterministically reuses first clone FormId");
@@ -2595,13 +2885,13 @@ mod tests {
 
         // Sounds (#9315): after every kind of change the kept sync equals one from nothing.
         let (data, forms, refs) = test_sound_game();
-        let mut game = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let mut game = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
         let orig = FormId(0x0000_0D60);
         let non_sound = FormId(0x0000_0D61);
         let base: HashMap<FormId, Sound> = HashMap::from([(orig, Sound { edid: Some("OwnedMenuFocus".into()), file: Some("fx\\ui\\owned_focus.wav".into()), min_distance: 100.0, ..Sound::default() })]);
         let mut sounds = base.clone();
         let mut sync = ScriptSoundSync::default();
-        let call = |g: &mut fnv_game::Game, f: &str, args: &[XVal]| fnv_game::nvse::call(g, &Default::default(), f, None, args).unwrap().unwrap();
+        let call = |g: &mut fnv_game::Game, f: &str, args: &[XVal]| fnv_extender::nvse::call(g, &Default::default(), f, None, args).unwrap().unwrap();
         let mut last_clone = orig;
         for step in 0..6 {
             match step {
@@ -2636,7 +2926,7 @@ mod tests {
 
         // Weapons: the same for both weapon tables.
         let (data, forms, refs, _) = test_weapon_sound_game();
-        let mut game = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let mut game = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
         let weap = FormId(0x0000_0E50);
         let non_weap = FormId(0x0000_0E51);
         let base_fx: HashMap<FormId, WeaponFx> = HashMap::from([(weap, WeaponFx { shoot_3d: Some(FormId(0x0E00)), idle: Some(FormId(0x0E06)), ..WeaponFx::default() })]);
@@ -2680,10 +2970,10 @@ mod tests {
         use fnv_combat::fx::Sound;
         use fnv_script::vm::XVal;
         let (data, forms, refs) = test_sound_game();
-        let mut game = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let mut game = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
         let orig = FormId(0x0000_0D60);
         for _ in 0..5000 {
-            fnv_game::nvse::call(&mut game, &Default::default(), "tempcloneform", None, &[XVal::Ref(orig.0), XVal::Num(1.0)]).unwrap().unwrap();
+            fnv_extender::nvse::call(&mut game, &Default::default(), "tempcloneform", None, &[XVal::Ref(orig.0), XVal::Num(1.0)]).unwrap().unwrap();
         }
         let mut sounds: HashMap<FormId, Sound> = HashMap::from([(orig, Sound { file: Some("fx\\a.wav".into()), ..Sound::default() })]);
         let (mut fx, mut items) = (HashMap::new(), HashMap::new());

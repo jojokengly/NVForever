@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=NVForever
+GenericName=Game engine
+Comment=Open-source engine for Fallout: New Vegas (needs your own copy of the game)
+Exec=nvforever-launcher
+Icon=io.github.lootjunkieazza.NVForever
+Categories=Game;RolePlaying;
+Keywords=Fallout;New Vegas;engine;launcher;
+StartupWMClass=io.github.lootjunkieazza.NVForever
+Terminal=false

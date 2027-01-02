@@ -116,7 +116,13 @@ point].
 
 ### 1.4 Camera
 
-- First person: at the first-person rig's `Camera1st` node, looking along the view.
+- First person: at the first-person rig's `Camera1st` node, looking along the view, turned
+  by what the playing clips turn that node (`clip_turn`: a shot's nod, a reload's; until
+  2026-12-29 only an idle's turn was taken). The aim, and so every shot, stays the heading
+  and pitch's (combat-rules.md §3). The log says each nod once it is over, that is
+  once the view has been level for 0.2 s of game time (`NOD_OVER`), since a clip can pass
+  through level between its rise and its dip: "first person: the clips turned the view …
+  deg up, … deg down, … deg aside, and back".
 - Third person: behind the player at the wheel's distance (60–450, 170 to start), offset
   by `fOverShoulderPosX` (40, right) and `fOverShoulderPosZ` (−10, up) from a pivot above
   the feet at the third-person head's eye height; pulled in front of collision.
@@ -218,11 +224,11 @@ clips and `_1stperson\skeleton.nif`, animation.md §9.5]. Yet in the original ev
 bobs, one dip per footstep: the Varmint Rifle, raised fists (on the `mt` clips) and a
 pistol with a crippled leg (whose `hurt\1hp*` clips move nothing) [observed: videos of
 the original, 2026-11-28, animation.md §9.5]. So the bob is made by code as well
-[hypothesis]. With Weapon Inertia off, ours bobs only from the clips, so a rifle, fists
-and a limping pistol stay still (#4682, #4940). The executable names
-`fFirstPersonHandFollowMult`, `fFirstPersonHandChaseSeconds` and
-`fFirstPersonHandChaseSecondsAttack` [observed: its strings], so the hands chase the
-view by code [hypothesis; the values are not known]. NVForever's sway
+[hypothesis]. With Weapon Inertia off, ours bobs from the clips where they move the arms
+and by code where they do not (**the plain bob**, below; #9603; until then a rifle and
+fists stood still, #4682, #4940). How the original's code moves the hands
+is not known; no setting for it is in the masters or `Fallout_default.ini` [observed].
+NVForever's sway
 (`engine/nvforever/src/view_sway.rs`) [design, constants tuned by eye]:
 
 Since the movement-inertia work (owner, 2026-11-13: the gun "moves with the direction
@@ -267,6 +273,21 @@ itself turns exactly as the mouse says.
   50 ms apart held still (aimed, Pip-Boy up; with and without DLSS, at Goodsprings'
   x = -71680 and indoors near the origin) moved at most 0.02 px: the drawing itself does
   not shake.
+- The arms are placed near the eye (#8388). f32 steps by 0.004 units at Primm's coordinates,
+  and the arms are some 15 units from the eye. The lens nodes the rig hangs from
+  (`player_body::lens_nodes`) take the rig's place from the eye in the rig's own space and
+  the rotations alone; made by inverting the eye's world matrix, that place jumped by up to
+  0.02 units in a frame as the player moved. The glance's screen is measured in the lens's
+  frame too (`pipboy_arm::face_eye`), not from world places, whose rounding it fed back into
+  the arm's turn. What is left is the rounding of the bones' global transforms, which are
+  still world places: none while the pose holds, and with a pose that breathes about 0.005
+  units (root mean square; 0.013 at most) at the end of a made-up chain of 14 bones, about
+  0.3 px at 1080 lines [design: a stand-alone f32 copy of the chain against f64, no game
+  run]. Since #5055 the vertex shaders of the arms, the weapon and the Pip-Boy take each place
+  from the eye before anything is multiplied or weighted (engine/vendor/README.md "Eye-relative
+  vertices"); through world coordinates the raised Pip-Boy jumped by 0.3 to 0.9 px across at 1080
+  lines, west of Goodsprings (x = -82233), while the eye settled by 0.03 units after a walk
+  [observed: NVForever, 24 screenshots over 2.4 s]. The bones' own rounding is left.
 - Bob: a dip at each footfall and one sideways swing a stride, at the phase of the
   movement clips (the footstep keys), growing with the ground speed to a run's
   (300 units/s): 0.9 units down, 0.6 across, 1.2° of tilt. Sneaking 60 %, down the sights
@@ -349,6 +370,17 @@ itself turns exactly as the mouse says.
   (`nvf_play::aim_zoom`) move over exactly those times on the same curve, so going down
   the sights and back is one motion each, fast at first and slow to its end; the aim
   adds no lag of its own any more. The clips are not changed.
+- The left hand while the aim clips cross over (#8389, first person, `gun_hold.rs`): the
+  hold and the sights clip hold the arms far apart (`2hraim.kf` and `2hraimis.kf`: the right
+  upper arm 62°, the left forearm 37°) [observed: `kf_pose_compare` on 2hraim.kf and 2hraimis.kf, #8389], and
+  the blend turns each bone by itself, so half way the left hand was not where the right arm
+  had the gun: it left the Varmint Rifle's barrel and closed on it again [observed: a
+  player's clip]. Its place and turn in the `Weapon` node's frame now run straight from one
+  clip's to the other's by their shares, the left arm solved to them; the poses at both ends
+  are the clips' own [design]. Only for a hand that holds the gun in both clips: their two
+  places on it within 6 units of each other, fading out by 12 [design: a hand hanging at the
+  side goes some 25 units in the gun's frame as the gun comes up]. What the original's hand
+  does: observer check 8389-left-hand-raising-the-sights.
 - Weapon switching: drawing and putting away (6 units, smoothed by a spring settling in
   0.25 s) push a spring (8/s): the gun trails and settles (shown at most 1.5 units); with
   Weapon Handling the draw and holster clips take 1.5 (light) to 2.4 (heavy) times the
@@ -438,7 +470,8 @@ itself turns exactly as the mouse says.
   ending") moving that peak at 1.2 units back, 1.6° up
   and up to 0.5° aside, for strength 0.7 (light) to 1.3 (20 lb and over); rapid fire
   builds to a plateau (shown at most 3 units, 5°); 60 % down the sights. The view's own
-  kick is the game's size, but with soft recoil it comes in over 0.16 s (0.1 s in the
+  kick (only with Camera Recoil on, off by default: combat-rules.md §3) is
+  `CombatTuning`'s size, but with soft recoil it comes in over 0.16 s (0.1 s in the
   eighth build;
   `inertia::KICK_EASE_SECONDS`, `combat::ease_kick`): an exponential,
   most of it the first frames, the rest softly, so the view no longer jumps to each
@@ -448,7 +481,7 @@ itself turns exactly as the mouse says.
   `combat::ease_back`): it starts gently while the kick still rises and ends slowly, so the
   gun rises and comes back down a little (ninth playtest: "make the gun smoothly return
   down a bit so the recoil does not just force the whole camera up"); with movement
-  inertia the climb is 60 % of the original's. The fire clip starts again
+  inertia the climb is 60 % of that kick. The fire clip starts again
   at once at each shot and the arms ease across the step back to its start
   (`Animator::smooth_jump`, the loop seams' inertialization below): its kick shows whole,
   with no snap between shots. At such a jump the offsets take no rate: every node's dies
@@ -502,6 +535,44 @@ itself turns exactly as the mouse says.
 - A switch, on by default since 2026-11-30 (off from 2026-11-16; `--weapon-sway` / `--no-weapon-sway`), Weapon Inertia on the settings page (key
   `weapon-inertia`, "Weapon sway" and `weapon-sway` until 2026-11-15). The exit summary gives the most turn lag, the deepest bob and the
   deepest jump or landing dip.
+- **The plain bob, with Weapon Inertia off** (`view_sway::PlainBob`, #9603) [design: the
+  owner, 2026-12-22: two-handed guns still bob while walking with the row off; before,
+  2026-11-30, nothing bobbed by code with it off]. Where the movement clips the arms rig
+  plays leave `Bip01 Translate` still (`Clip::moves`: the `mt` clips of two-handed weapons
+  and raised fists), the arms dip at each footfall and swing to each side once a stride, at
+  the phase the row's bob follows (`StridePhase`). A clip that moves the arms itself (`1hp`,
+  `1hm`, and a mod's own two-handed ones) keeps it out, so nothing bobs twice; a pistol on a
+  crippled leg plays its own walk (#5117) and bobs from it. It has none of the row's lag,
+  dips, tilt, breathing, recoil springs or weight.
+  - Size: the pistol's, 0.90 units from side to side and 0.43 from top to bottom walking,
+    0.58 and 0.80 running [observed: motion traces of the 9mm Pistol's own clips, the hand
+    against `Camera1st`, #4682], smaller below a walk's 85 units/s, over to the run's by 300
+    [design]. How far the original moves a rifle is not measured: observer check
+    9603-rifle-bob-size. The pistol's own bob is about half the original's on screen
+    (#5011), so a change of size there applies here too.
+  - Down the sights 20 %, sneaking 60 %, as the row's bob; none standing, in the air or
+    swimming; off where the sway is off (the full Pip-Boy, idles, third person) [design]. A
+    sneaking pistol gets it too: the `sneakmt` clips move only the view.
+  - It comes and goes over 0.2 s, about the movement clips' own fade, and ends at exactly
+    the clips' pose. The Global Toggle does not reach it, as it does not reach the row (#9744). The exit summary gives its
+    deepest dip and widest swing (`plain bob (Weapon Inertia off), deepest …`); "the arms
+    last moved by Weapon Inertia" does not count it.
+
+- **Still under the pause menu (#10249)** [design]. The menu stops the clock, and the view, the
+  arms and the aim's zoom stay as the frame before it left them; after it they go on as if it
+  had not opened. Three things did not:
+  - The bob read the arms rig's stride phase before that frame's clips had gone on, so it ran a
+    frame behind, and the pause's first frame showed one more frame of it: a small jump of the
+    arms while the player moved, with Weapon Inertia on or off. `StridePhase` now holds through
+    a frame of no time.
+  - The sway forgot how fast the gun was being drawn, and jolted it as the menu closed.
+  - The aim's zoom runs on the real clock and the menu lets go of the aim: the view widened
+    behind the menu from its first frame, and a scope went down. Both are held until the menu
+    has closed (`aim_zoom::zoom`); with Block let go by then they go out after it.
+
+  Standing still, on foot or sneaking, the tests found nothing that moved. As the menu closes
+  the log says how far the view, the arms and the field of view moved under it (`PauseHeld`,
+  "the pause menu moved the view by …"); smoke `pause-menu-view-still`.
 
 ### 1.4a.2 Movement inertia and the eased crouch (owner, 2026-11-13)
 
@@ -533,6 +604,11 @@ off by default since 2026-11-16) [design]:
   0.15 s into the air lifted it 9 units ("sometimes still", the tenth playtest; trace
   `movement-inertia-trace-crouch-jump`). A drop off a ledge still eases the view down
   over it (physics' step lift, `nvf_play::phys::step_lift`), up to about 10 units behind.
+  The body drawn in first person (§1.5) keeps the crouch with the arms (#9768): its jump
+  clips stood it up while the view stayed at the crouched eye, which put the body in front
+  of the camera. In third person it still jumps with its own clips. Smoke test:
+  `first-person-body-crouch-jump`, which reads how far the body's eyes stood over the
+  view's from the exit summary.
 - The Pip-Boy with movement inertia on: its clip is played into its hold at the `Hit` key
   (0.33 s) and out of it along a cubic that keeps the clip's own speed at the far ends and
   has none at the hold (`player_body::pipboy_clip_time`), in the clip's own time. Held at
@@ -566,23 +642,24 @@ settings-page.md) [design]:
 
 | Heading | Key | Switch | What it covers |
 |---|---|---|---|
-| Advanced Movement | `advanced-movement` | Global Toggle | Over every switch below (`--no-advanced-movement`, `MovementInertia::advanced`): off, none acts, as in the original; each keeps its own choice |
+| Advanced Movement | `advanced-movement` | Global Toggle | Over every switch below but Advanced Recoil and Weapon Inertia, which go by their own alone [owner 2026-12-23, #9744] (`--no-advanced-movement`, `MovementInertia::advanced`): off, none acts, as in the original; each keeps its own choice. It switched those two off as well until then: an INI saved with it off reads as both off (`settings_layout::freed_rows_off`) until the game saves the rows with the line `recoil-and-inertia-apart=1` |
 | | `movement-weight` | Movement Weight | A dropdown, 25 % / 50 % / 75 % / 100 % (`MovementInertia::weight`, 100 % by default): Movement Inertia's times (start, stop, crouch, the landing's stand-up and lost speed) at that share, so 25 % is four times as quick; of Weapon Handling's draw, holster, aim and hand-back only the time over the original's is cut, so a weapon is never quicker than the original's at the same attributes (owner, 2026-11-15) |
 | *(an empty line)* | | | |
 | Gameplay | `movement-inertia` | Movement Inertia | The ground speed's springs (starting, gliding to a stop, braking before turning back; the movement clips following a glide); the first-person stance cross-over (1.0 s / 1.1 s) and crouched jumps staying crouched; the view's take-off and landing dip, deeper for a higher fall (`hard_landing`), the longer landing clip (`land_stretch`) and the speed a hard landing takes (`MovementInertia::land`) (`--no-movement-inertia`) |
 | | `weapon-handling` | Weapon Handling | The slower draw and holster (`draw_weight`: 1.5 to 2.4 times the original's) and aim (0.6 s / 0.55 s for a pistol, `aim_weight`), heavier weapons slower still, Agility and Strength by the weapon's class (`attribute_rate`, `aim_rate`); off, the game's own timing with its Agility rate (`--no-weapon-handling`, `MovementInertia::handles`, `equip_rate`, `aim_seconds`) |
-| | `advanced-recoil` | Advanced Recoil | The view's kick eased in and 40 % settling back (`nvf_play::combat`), the view's nudge back from a shot (head bob's springs, so shown only with Camera Motion on too) |
+| | `advanced-recoil` | Advanced Recoil | With Camera Recoil on (Gameplay › Camera, `camera-recoil`, off by default; this row is greyed without it): the view's kick eased in and 40 % settling back (`nvf_play::combat`), the view's nudge back from a shot (head bob's springs, so shown only with Camera Motion on too) |
 | | `sprint` | Sprint | Off by default (`--sprint`, `MovementInertia::sprint_on`): the Sprint control held runs faster for AP, a stop low on AP leaves the player winded; it has no key until the player binds one (Controls › Movement) and Run keeps Left Shift [design, #3000: the maintainer's decision on #3002]; the shared state and input are `nvf_play::stance`'s (#3000) |
 | *(an empty line)* | | | |
 | Visual Only | `weapon-inertia` | Weapon Inertia | The arms' lag, steps, bob, jump and landing dip, the muzzle tip in the air, the breathing drift, the gun's recoil springs, the weapon's weight in all of it (§1.4a); `--no-weapon-sway`, a saved `weapon-sway` read as it |
-| | `animation-smoothing` | Animation Smoothing | Every first-person clip fade on the settling curve, the draw and holster played by their motion along it, eased starts and slow returns of attacks, reloads and jams, the aim's cross-over, the true iron sights' and the zoom's curve, the loop seams, the Pip-Boy's ease; at Weapon Handling's pace, else at the game's own (the aim at the true iron sights' 0.35 s / 0.3 s), so it changes the look only |
+| | `animation-smoothing` | Animation Smoothing | Every first-person clip fade on the settling curve, the draw and holster played by their motion along it, eased starts and slow returns of attacks, reloads and jams (from round to round of a reload that loads them one by one nothing eases, at the first round the arms only: animation.md §9.8), the aim's cross-over, the true iron sights' and the zoom's curve, the loop seams, the Pip-Boy's ease; at Weapon Handling's pace, else at the game's own (the aim at the true iron sights' 0.35 s / 0.3 s), so it changes the look only |
 | | `camera-motion` | Camera Motion | The head bob and the head's lag from the body's acceleration (§1.4a.1), the breathing camera, out of breath (the view's and the gun's breath faster and deeper after running), a blow's jolt of the view and the gun; `--no-head-bob`, a saved `head-bob` read as it |
 | | `third-person-motion` | Third-person body motion | Off by default (`--third-person-motion`, owner 2026-12-07, #6536): in third person the body leans, trails, turns into a diagonal run and sways on quick turns, and the camera trails, bobs and sits lower indoors; the rows under it tune each part (§1.4a.5) |
 
 The empty lines are `settings_layout::Section::gap` (`ViewEntry::Gap`), used only here, so
 the other tabs' lines are as they were. Smoke: `advanced-movement-menu` (the tab's lines in
 this order), `advanced-movement-switches` (every switch off part-way through a draw and on
-again while aimed), `advanced-movement-parts` (Camera Motion off: Movement Inertia's glide
+again while aimed), `advanced-movement-off-keeps-weapon-inertia` (the Global Toggle off,
+Weapon Inertia still moving the arms), `advanced-movement-parts` (Camera Motion off: Movement Inertia's glide
 and eased crouch stay, the view no longer bobs), `advanced-movement-off` (the Global Toggle
 off), `movement-inertia-off`, `weapon-handling-attributes`, `weapon-handling-off-agility`.
 
@@ -591,11 +668,13 @@ brutal ... im at agility 10", "movement speed seems lower"; `MovementInertia::eq
 `aim_seconds`, kept from the player's current Agility and Strength by `combat::perk_speed`):
 
 - Draws and holsters play at the original's Agility rate, 0.5 + 0.1 × Agility (1 at 5,
-  1.5 at 10, 0.6 at 1) [documented: Fallout Wiki, Agility (Fallout: New Vegas), the draw
-  and holster times 10 / (Agility + 5), as the reload's; special-skills-audit-2026-10-23
-  §2], times the Equip Speed perks; with Advanced Movement off too. Logged `weapon
+  1.5 at 10, 0.6 at 1) [observed 2026-12-26: as the reload's, and as
+  it was when the weapon was equipped: combat-rules.md §2 "Reload speed"], but for 0.3 s of
+  each that take the same time at every Agility (`inertia::EQUIP_FIXED_SECONDS`,
+  `equip_rate_over`, #10123), times the Equip Speed perks; with Advanced Movement off too. Logged `weapon
   handling: draws at x<rate>, aims in <s>s (<lb> lb, Agility <a>, Strength <s>, ...)`.
-- With Weapon Handling each point of Agility or Strength from 5 adds or takes the
+- With Weapon Handling the attributes count as they are now, over the whole clip [design]:
+  each point of Agility or Strength from 5 adds or takes the
   original's tenth times its share for the weapon's class (`weight_class`: light to 3 lb,
   medium 8 to 10 lb, heavy from 18 lb, blended between): Agility 1 / 0.6 / 0.3 for light /
   medium / heavy, Strength 0.3 / 0.6 / 1 (`attribute_rate`, never under 0.6, the original's Agility 1 rate, so two low attributes cost no more than one). A light
@@ -672,6 +751,7 @@ fade (at most about a second) is over [design]:
 | What moves | Where | Owner |
 |---|---|---|
 | The arms and the weapon against the view (`Bip01 Translate`): turn lag, bob, steps, jump and landing dip, muzzle tips, breathing drift, the gun's recoil springs, the trail of a draw or an aim | `view_sway.rs` | Weapon Inertia (a blow's jolt of the gun and its breath out of breath: Camera Motion's, shown only with Weapon Inertia on too) |
+| The arms' bob with the footsteps where the movement clips leave them still (the plain bob, §1.4a): the original bobs there too [observed: animation.md §9.5] | `view_sway.rs` | None: shown only with Weapon Inertia off (#9603, the owner, 2026-12-22) |
 | The whole arms rig with the camera node (the view): bob, head lag, breathing camera, a blow's jolt | `head_bob.rs` | Camera Motion |
 | The view's nudge back from a shot | `head_bob.rs`, on the head's springs | Advanced Recoil, shown only with Camera Motion on (it rides the head's springs) |
 | The view's take-off and landing dip | `head_bob.rs` | Movement Inertia |
@@ -681,8 +761,8 @@ fade (at most about a second) is over [design]:
 | The stance cross-over | `pose_rig` | Movement Inertia |
 
 Not Advanced Movement, each on its own row: the weapon lowered at a wall or a friend
-(`weapon_lower.rs`, "Lower weapon near walls"), true iron sights and a 3D scope
-(`iron_sights.rs`, `scope_view.rs`), the viewmodel field of view. `Layer::aligned` (the
+(`weapon_lower.rs`, "Lower weapon near walls"), true iron sights
+(`iron_sights.rs`), the viewmodel field of view. `Layer::aligned` (the
 blend keeping a rotation on its side of the sphere) is a fix of the shared blend, not an
 effect, and the turn clips (`_1stperson\mtturnleft.kf`, `Blend: 9`) are the original's:
 they key `Bip01 Translate` and `Bip01 Rotate` where the hold clips do (0, 0, −118 and
@@ -710,7 +790,8 @@ start):
 The exit summary says when the sway last moved the arms and the head's springs the view
 off the clips' pose (`player body summary: off the clips' pose, the arms last moved by
 Weapon Inertia at <s> s, the view by the head's springs ... at <s> s`, or `never`). Smoke
-`advanced-movement-off-exact-weapon-inertia`, `-global` and `-defaults` reach the owner's
+`advanced-movement-off-exact-weapon-inertia`, `-global` (the Global Toggle and, since #9744,
+Weapon Inertia too) and `-defaults` reach the owner's
 three states on the settings page from every part on, then walk, aim, fire, jump and
 crouch: the last times must be within the fades after the switch (about 6 s), not during
 the motion after it.
@@ -721,9 +802,9 @@ switch, `--movement-inertia`, `--weapon-handling`, `--animation-smoothing`, `--h
 on the page; Weapon Inertia off by `--no-weapon-sway`) [design: the owner, 2026-11-16, "make
 sure all advanced movement features are off by default except the improved/advanced recoil";
 Weapon Inertia on by default again by the owner's decision of 2026-11-30 on #4682 and #4940:
-the first-person clips stay as they are, nothing bobs by code with the row off, and the
-row's bob is the one shown where the clips leave the arms still (a two-handed weapon on the
-`mt` clips, a crippled leg's root-only `hurt\` clips, animation.md §9.5)]. A saved choice in
+the first-person clips stay as they are, and the row's bob is the one shown where the clips leave the arms still (a two-handed weapon on the
+`mt` clips, a crippled leg's root-only `hurt\` clips, animation.md §9.5); with the row off
+a plain bob is shown there since the owner's decision of 2026-12-22 on #9603, §1.4a]. A saved choice in
 the INI stays. At the start and at each change the log says which of the switches kept in
 `MovementInertia` are on (`advanced movement: Global Toggle on, ...`; smoke
 `advanced-movement-defaults`), and the exit summary whether Weapon Inertia was (`player body
@@ -732,6 +813,13 @@ summary: weapon sway on`). Until 2026-11-16 all were on by default. Third-person
 2026-12-07, #6536].
 
 ### 1.4a.4 Advanced Movement: Sprint (#3000)
+
+[design] These are the defaults. `sprint-speed`, `sprint-speed-scale` (70%-100% slider
+in Tweaks > Gameplay > Movement and Jumping), and `sprint-agility-bonus` tune speed.
+`sprint-ap-cost` sets AP per second and `sprint-min-ap` gates starting when spending AP.
+With `sprint-ap-combat-only`, exploration costs nothing and allows regeneration.
+Guests use the host's fighting or searching state. `sprint-while-reloading` and
+`sprint-while-swapping` independently allow sprinting through those actions.
 
 NVF Features › Advanced Movement › Gameplay › Sprint (`sprint`, off by default; the shared
 state and input: `nvf_play::stance`). Holding Sprint (a key the player sets in Controls › Movement; none by default, and Run
@@ -757,7 +845,7 @@ by eye; the speed and the AP rate the request's in #3000].
 - **Action Points**: 10 AP a second (`sprint::SPRINT_AP_PER_SECOND`), a fixed amount, so more
   AP sprints longer (100 AP ten seconds, 60 six). Spent as the game's other AP costs (damage
   on the Action Points actor value, as VATS and the tweaks' run cost), never below 0 (issue
-  #2601). AP does not come back while sprinting (`vats_mode`'s regeneration waits). At 0 the
+  #2601). AP does not come back while sprinting costs AP (`vats_mode`'s regeneration waits). At 0 the
   sprint ends and starts again only after Sprint is let go and AP came back. God mode spends
   none.
 - **What stops it**: Sprint let go, aiming or blocking, the trigger, a reload (#3000;
@@ -960,7 +1048,10 @@ by eye]), the wiring `player_body.rs` [design throughout]:
   `nif_mirror::ScriptHeldNode`, on a node for as long as its hold lives) on `Bip01 Spine`,
   `Spine1`, `Spine2`, `Neck`, `Neck1` or `Head` or on a node of the rig above them (the
   spine- and head-tracking nodes some skeletons carry). Only the nodes from those bones up
-  are looked at.
+  are looked at. A script's own node standing at its rest (no turn, no place) moves nothing and
+  does not count, held or not (`script_node_rests`): a mod that tilts the body leaves its node
+  level in between, and above the spine that kept the head from following the camera for the
+  rest of the session [observed 2027-01-01, InsertNode above `Bip01 Spine`].
 - **Placements.** The game putting the player somewhere (a door, a load, a script's move: a
   new `Player::placed`, or a step over 500 units in a frame) starts the motion from rest,
   and that frame's step and turn are not counted in the body's ground speed, velocity and
@@ -1033,6 +1124,17 @@ and "Body in first person" on the settings page (key `first-person-body`).
   (3–6), even where a named `Arms…` shape already draws that arm, and of an outfit with no
   `Arms…` shape every arm partition (`first_person::hidden_arm_partitions`, #5863); and
   its weapon while it is in the hand. With
+  a one-handed gun (the `1hp` animations) the body's **left** arm is the exception (owner
+  2027-01-01, #8581): at the hip the arms rig shows the right hand alone [observed in
+  NVForever, 2026-12-30: 9mm Pistol], so with both hidden the left arm was missing looking
+  down. It stays drawn and is hidden as soon as the arms rig's left hand is in use or in the
+  picture, so that no second pair shows (#5863): while aiming or going to or from the sights,
+  reloading, with the Pip-Boy up, and whenever a bone of that hand or the middle of its forearm
+  is within 3 units of the picture's edge (`in_picture`), whatever clip brought it there. It comes back 0.25 s after
+  (`LEFT_ARM_BACK`). Every other weapon hides both arms as before. For it the body's arm
+  shapes of both sides are split by their triangles' weights on the left and right bones
+  (`split_left_arms`), only with the switch on. Log: `player body: first person, a weapon up:
+  the body's left arm is drawn` / `hidden`. With
   the weapon away the body's arms hang at its sides and its weapon is in its holster.
 - On furniture the seated body is drawn without its head and the view is its eye, as
   before, and (owner decision 2026-10-10: "limited to a real person's head movement")

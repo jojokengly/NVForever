@@ -403,7 +403,7 @@ fn runtime(
         .init_resource::<nvf_play::terminal::TerminalScreen>()
         .init_resource::<nvf_play::lockpick::LockpickScreen>()
         .init_resource::<nvf_play::console::Console>()
-        .init_resource::<nvf_play::poker::PokerScreen>()
+        .init_resource::<nvf_minigames::poker::PokerScreen>()
         .init_resource::<nvf_play::credits::Credits>()
         .init_resource::<Assets<Image>>()
         .add_message::<bevy::input::mouse::MouseWheel>()
@@ -468,6 +468,7 @@ pub(crate) fn test_streamer(interior: Option<u32>) -> Streamer {
         centre: None,
         waiting: default(),
         model_overrides: default(),
+        base_models: Default::default(),
         coop_areas: Vec::new(),
         travels: 0,
     }
@@ -1245,7 +1246,7 @@ fn lockstep_play_app(rows: bool) -> App {
         .init_resource::<Assets<StandardMaterial>>()
         .init_resource::<Assets<Image>>()
         .init_resource::<crate::codemod_weather::CodemodWeather>()
-        .insert_resource(nvf_play::codemod_p2a::Phase2aBridge::default())
+        .insert_resource(nvf_codemods::codemod_p2a::Phase2aBridge::default())
         .add_systems(Update, crate::codemod_weather::sync_and_fold);
     crate::add_play_sky_chain(&mut a);
     // The same clock in every app, whatever its script bootstrap took.
@@ -1267,7 +1268,7 @@ fn lockstep_play_app(rows: bool) -> App {
 /// too), the Code Mods' snapshot (transition, outgoing, fog, wind) and their visual API's wind,
 /// the tumbleweeds' and the grass fires' wind and the save hook's JSON.
 fn script_view(a: &App) -> String {
-    use nvf_play::codemod_p2a::fnv_codemod::phase2a::Phase2aHost;
+    use nvf_codemods::codemod_p2a::fnv_codemod::phase2a::Phase2aHost;
     let sky = a.world().resource::<SkyState>();
     let game = &a.world().resource::<ScriptState>().rt.as_ref().unwrap().game;
     format!(
@@ -1276,7 +1277,7 @@ fn script_view(a: &App) -> String {
         sky.prev.as_ref().map(|p| p.form_id),
         sky.fade.to_bits(),
         sky.all_color_bytes(),
-        a.world().resource::<nvf_play::codemod_p2a::Phase2aBridge>().weather_state(),
+        a.world().resource::<nvf_codemods::codemod_p2a::Phase2aBridge>().weather_state(),
         crate::wind_dust::game_wind_velocity(sky),
         crate::tumble::wind_velocity(sky),
         // The grass fires' wind (grass_fire_fx.rs, which steers the spread).
@@ -1305,8 +1306,8 @@ fn script_answers(a: &mut App) -> Vec<XVal> {
 /// (`Override` at weight 0.5), so the fold blends with its base (`VanillaWeatherBase`, the game's
 /// fade) and the snapshot gives the folded fog and wind back.
 fn install_half_layer(a: &mut App) {
-    use nvf_play::codemod_p2a::fnv_codemod::modifiers::{BlendMode, InstanceGeneration, LayerName, OwnerScope, SessionEpoch, TierKind};
-    use nvf_play::codemod_p2a::fnv_codemod::phase2a::{LayerMeta, Phase2aAction, Phase2aCommand, Phase2aHost, Rgb, WeatherLayerPatch};
+    use nvf_codemods::codemod_p2a::fnv_codemod::modifiers::{BlendMode, InstanceGeneration, LayerName, OwnerScope, SessionEpoch, TierKind};
+    use nvf_codemods::codemod_p2a::fnv_codemod::phase2a::{LayerMeta, Phase2aAction, Phase2aCommand, Phase2aHost, Rgb, WeatherLayerPatch};
     let owner = OwnerScope::new(SessionEpoch::FIRST, "half-mod", InstanceGeneration(1), TierKind::Gameplay);
     let spec = LayerMeta { name: LayerName::new("half").unwrap(), priority: 1, weight: 0.5, mode: BlendMode::Override };
     let patch = WeatherLayerPatch {
@@ -1317,7 +1318,7 @@ fn install_half_layer(a: &mut App) {
         wind_vector: Some([300.0, 50.0, 0.0]),
         ..Default::default()
     };
-    a.world().resource::<nvf_play::codemod_p2a::Phase2aBridge>().apply_action(Phase2aAction::Command(Phase2aCommand::SetWeatherLayer {
+    a.world().resource::<nvf_codemods::codemod_p2a::Phase2aBridge>().apply_action(Phase2aAction::Command(Phase2aCommand::SetWeatherLayer {
         owner,
         load_ordinal: 0,
         spec,
@@ -1364,10 +1365,10 @@ fn a_graphics_setting_changes_nothing_scripts_or_code_mods_see() {
             let off_sky = off.world().resource::<SkyState>();
             assert!(off_sky.look.prev == off_sky.prev && off_sky.look.fade.to_bits() == off_sky.fade.to_bits(), "{what}, {t:.1} s in: rows off, the drawn fade is the game's");
             {
-                use nvf_play::codemod_p2a::fnv_codemod::phase2a::Phase2aHost;
+                use nvf_codemods::codemod_p2a::fnv_codemod::phase2a::Phase2aHost;
                 let w = &off.world().resource::<ScriptState>().rt.as_ref().unwrap().game.weather;
                 outgoing |= w.outgoing.is_some();
-                let snapshot = off.world().resource::<nvf_play::codemod_p2a::Phase2aBridge>().weather_state();
+                let snapshot = off.world().resource::<nvf_codemods::codemod_p2a::Phase2aBridge>().weather_state();
                 folded |= snapshot.effective_fog_end < 30_000.0;
             }
             if frames.is_multiple_of(10) {

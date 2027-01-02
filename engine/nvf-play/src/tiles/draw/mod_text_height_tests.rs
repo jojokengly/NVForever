@@ -157,6 +157,31 @@ fn injected_heading_inherits_clipping_through_a_wrapper() {
 }
 
 #[test]
+fn direct_child_text_of_clipped_mod_container_publishes_height() {
+    let source = MemSource::default()
+        .with("hud.xml", r#"<menu name="HUDMainMenu"><include src="mod_panel.xml"/></menu>"#)
+        .with_loose(
+            "menus/prefabs/mod_panel.xml",
+            r#"<rect name="Panel"><clips>&true;</clips>
+                <_offset><copy>4</copy><add src="child(Weight)" trait="height"/></_offset>
+                <text name="Weight"><string>51/175</string><font>1</font></text>
+                <rect name="Wrapper"><text name="Heading"><string>Box</string><font>1</font>
+                    <y><copy src="me()" trait="height"/><div>-2</div></y>
+                </text></rect>
+            </rect>"#,
+        );
+    let mut ui = Ui::new();
+    ui.load_menu(&source, "hud.xml").unwrap();
+    ui.update();
+    with_fonts(|kit| kit.write_widths(&mut ui));
+    ui.update();
+    assert_eq!(dimension(&ui, "Panel/Weight", "height"), Some(20.0));
+    assert_eq!(dimension(&ui, "Panel", "_offset"), Some(24.0));
+    assert_eq!(dimension(&ui, "Panel/Wrapper/Heading", "height"), None);
+    assert_eq!(dimension(&ui, "Panel/Wrapper/Heading", "y"), Some(0.0));
+}
+
+#[test]
 fn post_script_settle_reconciles_injected_heading_before_draw() {
     let (mut ui, source) = hud();
     assert!(ui.inject_text(&source, HUD_MENU, r#"

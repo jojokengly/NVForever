@@ -3,6 +3,7 @@
 //! from their REFR data, hotkeys, the INI writers, ingestible flags, form counts by type
 //! and the plugins that hold a form.
 
+use fnv_extender::traits::*;
 use crate::common;
 
 use common::*;
@@ -136,7 +137,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
+    fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
 }
 
 fn q(g: &mut Game, body: &str) -> XVal {
@@ -260,7 +261,11 @@ fn map_markers_and_radio_stations_from_their_data() {
     assert_eq!(n(&mut g, "TestMarkerRef.GetMapMarkerVisible"), 0.0, "skipHidden respects SetMapMarkerHidden");
     q(&mut g, "ShowAllMapMarkers 0");
     // Name and reputation accessors reflect SetMapMarkerName / SetMapMarkerRep.
+    // Original probe w6d10_37 reads the authored name, a session rename and an unnamed non-marker.
+    assert_eq!(q(&mut g, "SetFunctionValue (TestMarkerRef.GetMapMarkerName)"), XVal::Str("Test Place".into()));
+    assert_eq!(q(&mut g, "SetFunctionValue (TestRadioRef.GetMapMarkerName)"), XVal::Str(String::new()));
     q(&mut g, "TestMarkerRef.SetMapMarkerName \"Owned Outpost\"");
+    assert_eq!(q(&mut g, "SetFunctionValue (TestMarkerRef.GetMapMarkerName)"), XVal::Str("Owned Outpost".into()));
     assert_eq!(g.map_marker_name_override(FormId(MARKER)), Some("Owned Outpost"));
     // Passing 0 leaves the reputation untouched; omitting the arg clears it [observed: w6d10_37].
     q(&mut g, "TestMarkerRef.SetMapMarkerRep 0");
@@ -304,8 +309,29 @@ fn hotkeys_ini_writers_and_forms() {
     q(&mut g, r#"RemoveINIKey "Main:fB" "NVFTestLU2""#);
     assert_eq!(n(&mut g, r#"GetINIFloat "Main:fB" "NVFTestLU2""#), 0.0);
     assert_eq!(n(&mut g, r#"GetINIFloat "Main:fA" "NVFTestLU2""#), 1.5);
-    q(&mut g, r#"RemoveINISection "Main" "NVFTestLU2""#);
+    // Live FNV (`remove_ini_section`): 1 when file exists (absent or present section), 0 when absent.
+    assert_eq!(n(&mut g, r#"RemoveINISection "AbsentSec" "NVFTestLU2""#), 1.0);
+    assert_eq!(n(&mut g, r#"RemoveINISection "Main" "NVFTestLU2Absent""#), 0.0);
+    assert_eq!(n(&mut g, r#"FileExists "Config\NVFTestLU2Absent.ini""#), 0.0);
+    assert_eq!(n(&mut g, r#"RemoveINISection "main" "NVFTestLU2""#), 1.0);
     assert_eq!(n(&mut g, r#"GetINIFloat "Main:fA" "NVFTestLU2""#), 0.0);
+    // Exact-byte survival via public ModFiles::read_folder_inis: removing a section slices
+    // out only that section's byte span, preserving retained bytes verbatim, and removing
+    // the sole section empties the file to "".
+    q(&mut g, r#"SetINISection "KeepSec" (ar_Map "keepKey"::1) "NVFTestKeep""#);
+    let keep_only = g.mod_files.read_folder_inis("Config").into_iter().find(|(n, _)| n == "nvftestkeep.ini").map(|(_, t)| t).unwrap();
+    q(&mut g, r#"SetINISection "TargetSec" (ar_Map "foo"::2) "NVFTestKeep""#);
+    let before = g.mod_files.read_folder_inis("Config").into_iter().find(|(n, _)| n == "nvftestkeep.ini").map(|(_, t)| t).unwrap();
+    assert_eq!(n(&mut g, r#"RemoveINISection "AbsentSec" "NVFTestKeep""#), 1.0);
+    let after_abs = g.mod_files.read_folder_inis("Config").into_iter().find(|(n, _)| n == "nvftestkeep.ini").map(|(_, t)| t).unwrap();
+    assert_eq!(after_abs, before, "absent section leaves file bytes untouched");
+    assert_eq!(n(&mut g, r#"RemoveINISection "targetsec" "NVFTestKeep""#), 1.0);
+    let after_hit = g.mod_files.read_folder_inis("Config").into_iter().find(|(n, _)| n == "nvftestkeep.ini").map(|(_, t)| t).unwrap();
+    assert_eq!(after_hit, keep_only, "retained section bytes preserved verbatim");
+    // Sole-section removal returns 1 and leaves an empty file ("").
+    assert_eq!(n(&mut g, r#"RemoveINISection "keepsec" "NVFTestKeep""#), 1.0);
+    let after_sole = g.mod_files.read_folder_inis("Config").into_iter().find(|(n, _)| n == "nvftestkeep.ini").map(|(_, t)| t).unwrap();
+    assert_eq!(after_sole, "");
     // The food flag off, as the page's example [documented], and Medicine (4) + bitmask tests
     // [observed: w6d2p2_25_ingestible_flag_and_skill_magazine].
     assert_eq!(n(&mut g, "GetIngestibleFlag TestFood 2"), 1.0, "Food");

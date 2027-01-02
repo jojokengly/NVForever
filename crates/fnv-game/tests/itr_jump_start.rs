@@ -1,3 +1,4 @@
+use fnv_extender::traits::*;
 use crate::common::{record, sub, tes4, top, z};
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::{Game, GameData};
@@ -16,7 +17,7 @@ fn with_game(test: impl FnOnce(Game<'_>)) {
     let forms = FormStore::build(&load, &schema);
     let refs = RefTable::build(&load, &schema);
     let data = GameData::build(&load, &schema, FunctionTable::load(&functions).unwrap(), &catalog, &refs);
-    test(Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default()));
+    test(fnv_extender::new_game(&data, World::new(&forms, &refs, Default::default()), Default::default()));
 }
 
 const HANDLER: &str = r#"SetEventHandler "ITR:OnJumpStart" (Begin Function {ref actor}
@@ -41,11 +42,35 @@ fn itr_jump_start_dispatches_actor_and_does_not_replay_on_restore() {
 
         let snapshot = game.snapshot();
         let world = World::restore(game.world.forms, game.world.placed, &snapshot.sim).unwrap();
-        let mut restored = Game::restore(game.data, world, game.cfg, &snapshot).unwrap();
+        let mut restored = fnv_extender::restore(game.data, world, game.cfg, &snapshot).unwrap();
         restored.put_session(game.take_session());
         restored.run_source(HANDLER, Default::default()).unwrap();
         assert!(restored.console_out.is_empty());
         restored.itr_jump_start(actor);
         assert_eq!(restored.console_out, ["00000014|00000014"]);
+    });
+}
+
+#[test]
+fn showoff_player_jump_drops_inline_listener_on_restore() {
+    with_game(|mut game| {
+        let handler = r#"SetEventHandler "ShowOff:OnPlayerJump" (Begin Function {}
+ref caller
+let caller := GetSelfAlt
+PrintC "%i" caller
+End)"#;
+        assert!(!game.has_showoff_player_jump_handlers());
+        game.run_source(handler, Default::default()).unwrap();
+        assert!(game.has_showoff_player_jump_handlers());
+        game.showoff_player_jump();
+        assert_eq!(game.console_out, ["00000014"]);
+
+        let snapshot = game.snapshot();
+        let world = World::restore(game.world.forms, game.world.placed, &snapshot.sim).unwrap();
+        let mut restored = fnv_extender::restore(game.data, world, game.cfg, &snapshot).unwrap();
+        restored.put_session(game.take_session());
+        assert!(!restored.has_showoff_player_jump_handlers());
+        restored.showoff_player_jump();
+        assert!(restored.console_out.is_empty());
     });
 }

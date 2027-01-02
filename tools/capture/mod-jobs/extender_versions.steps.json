@@ -1,0 +1,33 @@
+{
+  "format": "fnv.capture.steps/1",
+  "name": "extender_versions",
+  "title": "Original-game query-only extender plugin presence and version probes",
+  "start": "Original Fallout: New Vegas 1.4.0.525 with xNVSE and installed extender plugins in GSDocMitchellHouse; query-only, no saves modified",
+  "steps": [
+    { "label": "xnvse", "field": "version", "query": "GetNVSEVersion" },
+    { "label": "xnvse", "field": "revision", "query": "GetNVSERevision" },
+    { "label": "xnvse", "field": "beta", "query": "GetNVSEBeta" },
+    { "label": "jip", "field": "installed", "query": "IsPluginInstalled \"JIP NVSE Plugin\"" },
+    { "label": "jip", "field": "version", "query": "GetPluginVersion \"JIP NVSE Plugin\"" },
+    { "label": "johnnyguitar", "field": "installed", "query": "IsPluginInstalled \"JohnnyGuitarNVSE\"" },
+    { "label": "johnnyguitar", "field": "version", "query": "GetPluginVersion \"JohnnyGuitarNVSE\"" },
+    { "label": "showoff", "field": "installed", "query": "IsPluginInstalled \"ShowOffNVSE Plugin\"" },
+    { "label": "showoff", "field": "version", "query": "GetPluginVersion \"ShowOffNVSE Plugin\"" },
+    { "label": "knvse", "field": "installed", "query": "IsPluginInstalled \"kNVSE\"" },
+    { "label": "knvse", "field": "version", "query": "GetPluginVersion \"kNVSE\"" },
+    { "label": "sup", "field": "installed", "query": "IsPluginInstalled \"SUP NVSE Plugin\"" },
+    { "label": "sup", "field": "version", "query": "GetPluginVersion \"SUP NVSE Plugin\"" },
+    { "label": "stewie", "field": "installed", "query": "IsPluginInstalled \"lStewieAl's Tweaks\"" },
+    { "label": "stewie", "field": "version", "query": "GetPluginVersion \"lStewieAl's Tweaks\"" },
+    { "label": "uio", "field": "installed", "query": "IsPluginInstalled \"UI Organizer Plugin\"" },
+    { "label": "uio", "field": "version", "query": "GetPluginVersion \"UI Organizer Plugin\"" },
+    { "label": "yui", "field": "installed", "query": "IsPluginInstalled \"yUI\"" },
+    { "label": "yui", "field": "version", "query": "GetPluginVersion \"yUI\"" },
+    { "label": "climate_control", "field": "installed", "query": "IsPluginInstalled \"ClimateControl\"" },
+    { "label": "climate_control", "field": "version", "query": "GetPluginVersion \"ClimateControl\"" },
+    { "label": "improved_console", "field": "installed", "query": "IsPluginInstalled \"Improved Console\"" },
+    { "label": "improved_console", "field": "version", "query": "GetPluginVersion \"Improved Console\"" },
+    { "label": "itr", "field": "installed", "query": "IsPluginInstalled \"itr-nvse\"" },
+    { "label": "itr", "field": "version", "query": "GetPluginVersion \"itr-nvse\"" }
+  ]
+}

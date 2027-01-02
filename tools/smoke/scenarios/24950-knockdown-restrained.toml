@@ -1,0 +1,14 @@
+[[scenario]]
+name = "knockdown-restrained"
+source = "#11282: an actor held with SetRestrained that is knocked down and thrown gets up elsewhere, and GetPos gives that place"
+note = "knockdown-push's place: in Goodsprings, Easy Pete is brought 300 units north of the player (y about 5100) at 14 s and restrained at 15 s; at 16 s the console pushes him away from the player with force 40; at 30 s, long after he got up, GetPos y is read. The force and the distances are a first guess made without the game"
+areas = ["combat", "knockouts", "scripts"]
+paths = ["engine/nvforever/src/knockouts.rs", "engine/nvforever/src/residents/brought_tests.rs", "crates/fnv-ai/tests/carry/thrown.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "14:moveto:EasyPeteRef:player:0:300:0", NVF_PLAY_TEST_CONSOLE = "15:EasyPeteRef.setrestrained 1;16:player.pushactoraway EasyPeteRef 40;16.5:close;30:EasyPeteRef.getpos y;30.5:close" }
+args = ["--play", "--cell", "Goodsprings", "--pos=-68375,4800,8700", "--heading", "0", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 45
+expect = [
+  { re = 'knockout: [0-9A-F]{8} laid over its ragdoll: turned -?\d+°, moved (?P<n>\d+) units', range = [40, 3000], label = "he gets up somewhere else" },
+  { re = 'knockout: [0-9A-F]{8} is up: it may move again', label = "his get-up clip ends" },
+  { re = 'console: GetPos on EasyPeteRef >> (?P<n>-?[\d.]+)', range = [5140, 8100], label = "scripts have him where he got up, north of where he was held" },
+]

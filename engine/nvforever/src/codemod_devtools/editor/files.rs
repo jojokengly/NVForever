@@ -5,7 +5,7 @@ use super::{
     *,
 };
 use fnv_vfs::anchored::AnchoredDir;
-use nvf_play::codemod_p2a::fnv_codemod::phase2c::validate_optional_model_path;
+use nvf_codemods::codemod_p2a::fnv_codemod::phase2c::validate_optional_model_path;
 use std::path::Path;
 
 #[derive(Default)]
@@ -145,7 +145,7 @@ impl Browser {
         } else if let Some((_, root)) = scene
             .script
             .as_deref()
-            .map(nvf_play::codemods::watched_mod_dirs)
+            .map(nvf_codemods::codemods::watched_mod_dirs)
             .unwrap_or_default()
             .into_iter()
             .find(|(id, _)| id == owner)
@@ -272,7 +272,7 @@ impl Browser {
                 return Err("Invalid package path".into());
             }
             let root =
-                nvf_play::codemods::watched_mod_dirs(scene.script.as_deref().ok_or("No package")?)
+                nvf_codemods::codemods::watched_mod_dirs(scene.script.as_deref().ok_or("No package")?)
                     .into_iter()
                     .find(|(id, _)| id == owner)
                     .ok_or("Package unloaded")?

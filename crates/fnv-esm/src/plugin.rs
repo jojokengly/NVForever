@@ -3,7 +3,8 @@
 use crate::raw::{self, EsmError, Node, Record};
 use bytes::Bytes;
 use fnv_util::Cursor;
-use std::path::Path;
+use rayon::prelude::*;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MasterRef {
@@ -49,8 +50,18 @@ impl Plugin {
     /// Memory-map the file; records reference the mapping without copying.
     pub fn open(path: impl AsRef<Path>) -> Result<Plugin, EsmError> {
         let p = path.as_ref();
-        let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        Plugin::parse_bytes(map_file(p)?, name)
+        Plugin::parse_bytes(map_file(p)?, file_name(p))
+    }
+
+    /// [`Plugin::open`] for each of `paths`, in their order. They are parsed side by side while
+    /// the system is asked to read all of them: one by one, each waits for the disk at every
+    /// 64 KB the first time after a start of the PC.
+    pub fn open_all(paths: &[PathBuf]) -> Vec<Result<Plugin, EsmError>> {
+        let files: Vec<Result<Bytes, EsmError>> = paths.par_iter().map(|p| map_file(p)).collect();
+        let ahead: Vec<Bytes> = files.iter().flatten().cloned().collect();
+        // Not waited for: with the files in memory already, parsing is done before it is.
+        rayon::spawn(move || prefetch(&ahead));
+        files.into_par_iter().zip(paths).map(|(f, p)| Plugin::parse_bytes(f?, file_name(p))).collect()
     }
 
     /// Parse a copy of `data`.
@@ -91,6 +102,10 @@ impl Plugin {
     }
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
 /// Read-only shared mapping of a plugin file.
 pub fn map_file(path: &Path) -> Result<Bytes, EsmError> {
     let file = std::fs::File::open(path)?;
@@ -104,6 +119,33 @@ pub fn map_file(path: &Path) -> Result<Bytes, EsmError> {
     let map = unsafe { memmap2::Mmap::map(&file)? };
     Ok(Bytes::from_owner(map))
 }
+
+/// Ask the system to read `files` (whole mappings, [`map_file`]) in large pieces, in their order,
+/// before they are needed. Only a hint: when it fails, and on other systems than Windows, the
+/// pages come as they are touched.
+#[cfg(windows)]
+fn prefetch(files: &[Bytes]) {
+    /// `WIN32_MEMORY_RANGE_ENTRY` [documented: Microsoft Learn, PrefetchVirtualMemory].
+    #[repr(C)]
+    struct Range {
+        start: *const u8,
+        bytes: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn PrefetchVirtualMemory(process: *mut std::ffi::c_void, count: usize, ranges: *const Range, flags: u32) -> i32;
+    }
+    let ranges: Vec<Range> = files.iter().filter(|f| !f.is_empty()).map(|f| Range { start: f.as_ptr(), bytes: f.len() }).collect();
+    if !ranges.is_empty() {
+        // SAFETY: `files` keeps every range mapped during the call, which reads the list and
+        // writes to none of the memory.
+        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), ranges.len(), ranges.as_ptr(), 0) };
+    }
+}
+
+#[cfg(not(windows))]
+fn prefetch(_: &[Bytes]) {}
 
 fn parse_header(r: &Record) -> Result<PluginHeader, EsmError> {
     let subs = r.subrecords()?;

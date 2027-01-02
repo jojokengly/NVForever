@@ -1,0 +1,18 @@
+[[scenario]]
+name = "ttw-autumn-stays-on-arrival"
+source = "issue #9505 (player reports R-4VJ3KLF2, R-ME75EUE2, Tale of Two Wastelands): coming into Project Purity at MQ05 stage 75, Colonel Autumn (MQ05ColonelAutumnRef 0x0A0A24F9), on his fallback ColonelAutumnBaseWander until his script runs, was put at a wander spot 214 units from where the data places him and then interrogated Dad across the room. A wander's walk inside its own area is not skipped on arrival (docs/spec-notes/packages.md §8.2)"
+note = "[hypothesis] written without TTW's data at hand. Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). coc is no arrival, so the player is put in the gift shop (PPurity02), MQ05 is set to stage 75 there (its script enables Autumn and the troops in the rotunda), and the player goes through the gift shop's load door into the rotunda (test aid door-to:PPurity01, the nearest door that leads there): the trip behind a loading screen, seconds after Autumn was enabled. If the gift shop has no door into the rotunda, the aid says so in the log"
+areas = ["ai", "residents", "loading", "ttw"]
+paths = ["crates/fnv-ai/src/arrive.rs", "crates/fnv-game/src/runner.rs", "engine/nvforever/src/residents.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "6:coc PPurity02;6.4:close;12:setstage MQ05 75;12.4:close", NVF_PLAY_TEST_SCRIPT = "16:activate:door-to:PPurity01" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "Wasteland", "--pos", "54000,-65000,11000", "--hour", "12", "--play", "--no-voice", "--no-messages", "--npc-packages", "all,MQ05ColonelAutumnRef"]
+run_seconds = 70
+timeout = 900
+order = [[
+  "trip behind a loading screen",
+  { re = 'MQ05ColonelAutumnRef: (package|takes up) MQ05AutumnInterrogateDad', label = "Autumn takes up the interrogation of Dad" },
+]]
+forbid = [
+  { re = 'MQ05ColonelAutumnRef: put at its package.s place on arrival \(ColonelAutumnBaseWander\)', label = "Autumn is not put at a spot of his fallback wander on arrival" },
+]

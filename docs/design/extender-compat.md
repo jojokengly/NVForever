@@ -132,7 +132,7 @@ Not clean-room issues, but rules all the same:
 | Piece | Crate | Notes |
 |---|---|---|
 | Compiler, extended syntax, new value types in the VM | `fnv-script` | §5.2, §5.3 |
-| xNVSE functions | `fnv-ext-nvse` (new) | registers into fnv-game's function table |
+| xNVSE functions | `fnv-extender` | fills fnv-game's table of extender calls (`ext_calls.rs`) |
 | JIP LN functions | `fnv-ext-jip` (new) | depends on fnv-ext-nvse's runtime types |
 | JohnnyGuitar functions | `fnv-ext-jg` (new) | same |
 | Event dispatch, co-save section | `fnv-game` | §5.4, §5.5 |
@@ -150,7 +150,7 @@ opcode keys come from the opcode table if one is available (§5.2). The same `Ki
 unchanged.
 
 As built, the extender functions are dispatched by name through the script VM,
-`Game::ext_call` and the ordered dispatchers of `fnv_game::nvse` (`NVSE_DISPATCHERS`, each
+`Game::ext_call` and the ordered dispatchers of `fnv_extender::nvse` (`NVSE_DISPATCHERS`, each
 named by its module). The checked-in registry
 `crates/fnv-game/data/extender_registry.tsv` (#7895) lists each reachable extender name
 and alias with its owner (a dispatcher, `call` or `script`). `nvse::call` uses the owner
@@ -170,6 +170,47 @@ its owner, an unlisted one starts, or two dispatchers answer one name. Update th
 list in the same change as the handler. The test's header gives the command to
 regenerate it.
 
+#### Implementation status
+
+The four tab-separated fields are lowercase name, owner, status and note.
+Search by the exact spelling a script uses. Aliases have their own rows because
+direct calls and compiled source can take different paths. For example, `GetMDT`
+has a direct handler, but a source script evaluates it as text.
+
+| Status | Meaning for a mod author |
+| --- | --- |
+| `unreviewed` | A handler exists. Its behavior has yet to be assessed. |
+| `implemented` | Review of the handler and relevant spec notes supports the stated behavior for NVForever’s target version. This status alone does not imply test coverage. |
+| `partial` | Part of the command works. The note identifies the missing argument, effect or persistence. |
+| `stub` | The requested feature has a placeholder result or no effect. |
+| `intentional` | NVForever deliberately limits the operation, for example by disabling network requests. |
+| `review` | The behavior has been examined, but more evidence is needed to judge compatibility. |
+| `source-text` | A direct handler exists, but the source compiler treats this spelling as literal text. |
+
+For example, `GetStringHash` returns zero for every input. `GetLocalGravity` selects
+a default by axis even after a script changes the gravity vector.
+`GetNVSEVersion` returns 6 by design for the
+[documented xNVSE 6.4.9 target](../spec-notes/ext-version.md#1-the-extenders-own-version-nvse).
+A fixed return value alone cannot determine the status.
+
+For tools, `fnv_extender::nvse::extender_entry(name)` looks up a spelling without regard
+to ASCII case. It returns `None` for a name outside the registry.
+`extender_entries()` lists the typed entries in name order. The existing
+`extender_registry()` continues to expose name and owner pairs.
+
+**Updating a review.** Edit the status and note together. Write a short description
+of the behavior a script can rely on or the limitation it encounters. Use a single
+dash for the note only with `unreviewed`. Check aliases when their shared handler
+changes. For `implemented`, verify the behavior against the relevant spec note and
+name a behavior test where one exists. Record any known gaps in the note. A successful discovery probe alone cannot
+establish that a command works. See the [modlist review](../handoff/extender-registry-review.md)
+for the selection method and behavior tests for frequently used commands.
+
+Regeneration retains both fields by spelling, even after an owner change. It gives
+new names and aliases `unreviewed` status and removes rows that no longer dispatch.
+Review moved and removed rows before committing. Status never gates dispatch or
+changes the version an extender reports.
+
 ### 5.2 Getting the scripts: compile from source
 
 Mods ship both `SCDA` (compiled bytes) and, usually, `SCTX` (source text)
@@ -186,9 +227,11 @@ Two routes:
 2. **Compile `SCTX` ourselves.** Needs the script compiler that owner-review.md item 3
    deferred. The compiler also serves the console, test aids and source-only mods.
 
-**Decision: route 2 first**, with route 1 as the fallback for units without source. *Owner, 2026-10-26:* route 1 is not built; the only source-less extender units in the owner's lists (3, AMFAmata.esp) do not matter. Phase 0
-measures how many extender-using units in real mods lack `SCTX`. That number decides
-whether route 1 is ever needed.
+**Decision: route 2 first**, with route 1 as the fallback for units without source.
+On 2026-12-29 the maintainer approved decoding extender commands in compiled scripts,
+superseding the 2026-10-26 decision. The clean-room rule in §4.1 item 3 still applies.
+Use only documented opcodes and argument encodings or those observed in compiled
+output. Never consult extender source or disassemble binaries.
 
 The compiler accepts the vanilla grammar plus xNVSE's (docs/spec-notes/script-language.md
 already lists most of it, lines 255–321): `Let` and `:=`, compound assignment, `eval` and

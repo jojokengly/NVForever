@@ -1,21 +1,22 @@
 [[scenario]]
 name = "screen-splatter-hurt"
-source = "Blood on the screen when the player is hurt (docs/spec-notes/screen-splatter.md §4, all a hypothesis): a hit that takes Health from the player adds ceil(lost / max x iBloodSplatterMaxCount) splats, at least one, up to 25 on the screen; DamageActorValue adds none (the original's capture). The hit aid hurts the player twice; the console's DamageAV must not add blood. Then ClearScreenSplatter takes the hurt blood away too, and TriggerScreenSplatter 10 20 2 2 brings flares (the flare texture is read)"
+source = "Blood on the screen when the player is hurt (docs/spec-notes/screen-splatter.md §6, measured in the original): a hit that takes Health from the player adds a tenth of the loss plus a random 1 to 3 splats, the fraction dropped, whatever the maximum Health, up to 25 on the screen; DamageActorValue adds none. The hit aid hurts the player twice; the console's DamageAV must not add blood. TriggerScreenSplatter 10 20 2 2 comes on top; ClearScreenSplatter takes those and leaves the hurt blood (the original's too), ClearScreenBlood takes the rest"
 areas = ["imagespace", "combat"]
 paths = ["engine/nvf-play/src/screen_splatter.rs", "engine/nvf-play/src/combat.rs"]
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_HIT = "10:player:30,12:player:8", NVF_PLAY_TEST_CONSOLE = "14:player.DamageAV Health 5;14.2:clearscreensplatter;14.4:triggerscreensplatter 10 20 2 2;14.6:close", NVF_PLAY_TEST_SHOTS = "10.5:hurt_splatter.png,15:hurt_flares.png" }
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_HIT = "10:player:30,12:player:8", NVF_PLAY_TEST_CONSOLE = "14:player.DamageAV Health 5;14.2:triggerscreensplatter 10 20 2 2;14.4:close;16:clearscreensplatter;16.2:clearscreenblood;16.4:close", NVF_PLAY_TEST_SHOTS = "10.5:hurt_splatter.png,15:hurt_script.png" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages", "--hour", "12"]
 run_seconds = 18
 order = [[
   { re = 'combat: \S.* hits the player for 30\.0, health \d+/\d+', label = "the first hit hurts the player for 30" },
-  { re = 'screen splatter: ([4-9]|1\d|2[0-5]) splats on the screen \(hurt: 30\.0 of \d+ health\)$', label = "the 30-point hurt puts blood on the screen (ceil(30 / max x 25) splats)" },
-  { re = 'screen splatter: ([5-9]|1\d|2[0-5]) splats on the screen \(hurt: 8\.0 of \d+ health\)$', label = "the 8-point hurt adds more" },
+  { re = 'screen splatter: [45] splats on the screen \(hurt: 30\.0 of \d+ health\)$', label = "the 30-point hurt puts blood on the screen (3 + 1 to 3 splats, 6 never)" },
+  { re = 'screen splatter: [5-8] splats on the screen \(hurt: 8\.0 of \d+ health\)$', label = "the 8-point hurt adds 1 to 3 more" },
   "console: > player.DamageAV Health 5",
-  "screen splatter: cleared",
-  "screen splatter: 10 splats on the screen (TriggerScreenSplatter 10 20 2 2)",
+  { re = 'screen splatter: 1[5-8] splats on the screen \(TriggerScreenSplatter 10 20 2 2\)$', label = "the script's ten come on top" },
+  { re = 'screen splatter: cleared, [5-8] splats left$', label = "ClearScreenSplatter leaves the hurt blood" },
+  { re = 'screen splatter: cleared, 0 splats left$', label = "ClearScreenBlood takes it too" },
 ]]
 expect = [
-  { re = 'screen splatter: \S+: ', count = 0, label = "the gore textures and the flare dot are read" },
+  { re = 'screen splatter: \S+: ', count = 0, label = "the gore textures are read" },
   { re = 'splats on the screen \(hurt: ', count = 2, label = "only the two hits add blood, not DamageAV" },
 ]
-manual = "hurt_splatter.png: a few dark soft blobs with red cores over Doc Mitchell's house, no glints (opacity factor 1); hurt_flares.png: larger, darker blobs with small red glints near their cores (the flare)"
+manual = "hurt_splatter.png: four or five dark soft blobs, about a third of the screen's height across, no glints; the ones over the dark door frame are hard to see (opacity factor 1); hurt_script.png: larger, darker blobs; toward the bottom right their cores keep the red of what is behind them, but nothing glows"

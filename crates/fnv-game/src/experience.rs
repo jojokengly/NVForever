@@ -84,8 +84,16 @@ impl Source {
 /// mods' XP hook sees gains only (its output is nonnegative). The experience added.
 /// Logged `xp: <+n|-n> XP from <source>[ (<amount> before <perk>, ...)]`.
 pub fn award(g: &mut Game, source: Source, amount: f64) -> f64 {
+    award_part(g, source, amount, 0.0).0
+}
+
+/// [`award`] for one part of an amount paid in parts: `carry` is the fraction an earlier
+/// part dropped, added before this one drops its own, so the parts sum to the whole
+/// [design: a co-op reward's early part, `crate::coop_rewards`]. The experience added, and
+/// the fraction dropped.
+pub fn award_part(g: &mut Game, source: Source, amount: f64, carry: f64) -> (f64, f64) {
     if amount == 0.0 {
-        return 0.0;
+        return (0.0, carry);
     }
     let (v, by) = g.entry_point(FormId::PLAYER_REF, crate::perks::ADJUST_EXPERIENCE_POINTS, amount);
     // The player's XP tweak, after the perks [design: docs/design/tweaks.md].
@@ -98,7 +106,10 @@ pub fn award(g: &mut Game, source: Source, amount: f64) -> f64 {
     };
     // The factors are 32-bit (1.3 is 1.2999999523): to thousandths first, so that
     // 100 × 1.3 is 130, not 129; the fraction is dropped towards 0 either way.
-    let gained = ((v * 1000.0).round() / 1000.0).trunc();
+    // Carry the exact remainder, including a small negative correction
+    // if rounding this part brought it up to the next whole point.
+    let part = v + carry;
+    let gained = ((part * 1000.0).round() / 1000.0).trunc();
     g.player.xp += gained;
     if by.is_empty() {
         tracing::info!("xp: {gained:+} XP from {}", source.name());
@@ -106,7 +117,7 @@ pub fn award(g: &mut Game, source: Source, amount: f64) -> f64 {
         let perks: Vec<String> = by.iter().map(|a| g.data.name(a.perk)).collect();
         tracing::info!("xp: {gained:+} XP from {} ({amount} before {})", source.name(), perks.join(", "));
     }
-    gained
+    (gained, part - gained)
 }
 
 /// `iMineDisarmExperience` when the load order lacks it [observed: 5 in FalloutNV.esm;
@@ -238,11 +249,13 @@ pub fn level_up_due(g: &Game) -> bool {
 /// (Combat) or searching for them (Alert, Lost: the sneak word's [CAUTION]) with the
 /// player among their targets or an alarm the player raised [owner, 2026-10-16: "the
 /// level up screen should not show up until the player is out of combat and not in a
-/// cautious state (enemies are looking for the player)"]. Who counts is the sneak word's
-/// rule ([`Game::hunts_player`]): not a disabled actor, one with its AI off, nor one
-/// searching for a player it would not attack (#3139).
+/// cautious state (enemies are looking for the player)"]. Who counts is
+/// [`Game::in_players_fight`]: the sneak word's rule ([`Game::hunts_player`]: not a
+/// disabled actor, one with its AI off, nor one searching for a player it would not
+/// attack, #3139), and the hostile ones near in a fight with the player's companions or
+/// called to it by an ally (#9444).
 pub fn hunters(g: &Game) -> usize {
-    g.awareness.actors.keys().filter(|&&id| g.hunts_player(id)).count()
+    g.awareness.actors.keys().filter(|&&id| g.in_players_fight(id)).count()
 }
 
 /// The player takes the level earned: the level goes up by one and the level-up menu

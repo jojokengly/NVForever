@@ -1,6 +1,6 @@
 //! Slot machines in 3D: the reels turn on the placed machine in
 //! the world, not on a flat screen nor on a second model in a view. Every machine in use
-//! (`nvf_play::slots::machines::SlotMachines`) is drawn so, so a passer-by sees the same
+//! (`nvf_minigames::slots::machines::SlotMachines`) is drawn so, so a passer-by sees the same
 //! spin and result from any angle.
 //!
 //! - **The machine's own reels.** The placed models `clutter\casino\Slot_Machine01*.nif`
@@ -60,8 +60,8 @@ use fnv_sim::FormId;
 use nvf_assets::model::ModelCtx;
 use nvf_assets::nif_material::NifMaterial;
 use nvf_play::pause::AidTime;
-use nvf_play::slots::machines::{MachineSpin, SlotMachines};
-use nvf_play::slots::{SlotsReels3d, SlotsScreen, SlotsSpin, SpinPhase};
+use nvf_minigames::slots::machines::{MachineSpin, SlotMachines};
+use nvf_minigames::slots::{SlotsReels3d, SlotsScreen, SlotsSpin, SpinPhase};
 use std::collections::HashMap;
 
 /// The payline's angle above the machine's front, round the reels' axis [observed: the
@@ -98,10 +98,10 @@ const THIRD_FOV: f32 = 55.0;
 /// (0.25 to 0.8 s) were "a little fast/jarring"]: the pan in from the player's
 /// view, the zoom out for a win and the way back in.
 const OPEN_PAN: f32 = 1.6;
-/// The win's two moves are the game's (`nvf_play::slots::win_hold` holds the next spin
+/// The win's two moves are the game's (`nvf_minigames::slots::win_hold` holds the next spin
 /// until they are over).
-const ZOOM_OUT: f32 = nvf_play::slots::WIN_CAMERA_OUT;
-const BACK_IN: f32 = nvf_play::slots::WIN_CAMERA_BACK;
+const ZOOM_OUT: f32 = nvf_minigames::slots::WIN_CAMERA_OUT;
+const BACK_IN: f32 = nvf_minigames::slots::WIN_CAMERA_BACK;
 
 pub struct SlotsViewPlugin;
 
@@ -114,6 +114,8 @@ impl Plugin for SlotsViewPlugin {
 
 /// A machine's drums as drawn.
 struct Drawn {
+    /// The casino supplies the pictures and the spacing of the reel faces.
+    casino: FormId,
     /// Despawned when the machine is no longer in use.
     holder: Entity,
     drums: [Entity; REELS],
@@ -515,8 +517,11 @@ fn drums(
     mut reels3d: ResMut<SlotsReels3d>,
 ) {
     let now = time.elapsed_secs();
-    // Take away the drums of machines no longer in use.
-    let gone: Vec<FormId> = views.drawn.keys().filter(|m| !machines.0.contains_key(m)).copied().collect();
+    // A script can reuse the cabinet with a different casino in the same frame.
+    let gone: Vec<FormId> = views.drawn.iter()
+        .filter(|(m, d)| machines.0.get(*m).is_none_or(|spin| spin.casino != d.casino))
+        .map(|(&m, _)| m)
+        .collect();
     for m in gone {
         if let Some(mut d) = views.drawn.remove(&m) {
             commands.entity(d.holder).despawn();
@@ -569,7 +574,7 @@ fn drums(
                     );
                     BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let holder = if fit.how.starts_with("the cabinet") { fit.parent } else { holder };
-                    views.drawn.insert(m, Drawn { holder, drums, hidden, arm: fit.arm, spin: spin.spin, pulled_at: None });
+                    views.drawn.insert(m, Drawn { casino: spin.casino, holder, drums, hidden, arm: fit.arm, spin: spin.spin, pulled_at: None });
                 }
                 None => {
                     info!("slots view: {:08X} has no reels to drive (the menu's flat reels show)", m.0);
@@ -592,7 +597,7 @@ fn drums(
             }
         }
         if let (Some((e, stored)), Some(t0)) = (d.arm, d.pulled_at) {
-            let t = now - t0;
+            let t = spin.speed.clock(now - t0);
             if let Ok(mut tr) = transforms.get_mut(e) {
                 *tr = Transform { rotation: stored.rotation * Quat::from_rotation_x(arm_angle(t)), ..stored };
             }
@@ -683,8 +688,11 @@ fn camera(
     }
     // The shot wanted now, and how slowly to get there: in on the reels, out to third
     // person only while a win is celebrated.
-    let celebrating = cam.won.is_some_and(|(at, c)| now >= at && now < at + ZOOM_OUT + c);
-    let (want, length) = if celebrating { (Shot::Third, ZOOM_OUT) } else if cam.shot == Some(Shot::Third) { (Shot::Reels, BACK_IN) } else { (Shot::Reels, OPEN_PAN) };
+    // (`celebrate` and the camera's two moves are in this player's Casino Speed.)
+    let speed = screen.0.as_ref().map_or_else(Default::default, |s| s.speed);
+    let (zoom_out, back_in) = (speed.scale(ZOOM_OUT), speed.scale(BACK_IN));
+    let celebrating = cam.won.is_some_and(|(at, c)| now >= at && now < at + zoom_out + c);
+    let (want, length) = if celebrating { (Shot::Third, zoom_out) } else if cam.shot == Some(Shot::Third) { (Shot::Reels, back_in) } else { (Shot::Reels, OPEN_PAN) };
     if cam.shot != Some(want) {
         cam.from = cam.last;
         cam.shot = Some(want);

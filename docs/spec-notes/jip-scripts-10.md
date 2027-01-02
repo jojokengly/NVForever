@@ -3,7 +3,7 @@
 Quest objectives and their targets, the quest lists, SetStageAlt, perks and factions,
 script variables added at run time, scripts and event blocks switched off,
 FakeScriptEvent, linked and enable children, the references' extra data, script map
-markers and the text-file functions, in `crates/fnv-game/src/nvse_jip10.rs`. Sources:
+markers and the text-file functions, in `crates/fnv-extender/src/nvse_jip10.rs`. Sources:
 the GECK wiki export, each function's page [documented: the page named]. Probed once (§7):
 the probe set `jip10` (`tools/capture/jip_probes.py`, lab `L5.ext.jip10`) asks the
 original what the [hypothesis] values below leave open.
@@ -18,10 +18,10 @@ original what the [hypothesis] values below leave open.
 | SetObjectiveNthTarget `quest index n ref` | the n-th target (from 0) becomes the reference; past the end nothing [hypothesis] |
 | GetObjectiveTargets, GetObjectiveHasTarget `quest index [ref]` | the list: the scripts' changes, else the record's QSTA targets in record order, only while the objective is displayed and not completed — even if `AddObjectiveTarget`/`SetObjectiveNthTarget`/`RemoveObjectiveTarget` mutated it beforehand; otherwise `ar_Null` / `0` [observed: VMS01's done objective 10 gave none; 2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated clean-room staging (read-only PrintToConsole; zero writes to game install or Saves), committed catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`, `w6d9_06_objective_targets_add_remove_set_nth`: `PROBE|w6d9_06_objective_targets_add_remove_set_nth|un(-1->-1)|disp=2|add2=2,hasD=1|oob=2|set0HasDr=1|rmHasD=0|doneN=-1`; no DLL, PDB, or third-party source consulted] |
 | SetObjectiveText `quest index "text" vars…` | the formatted text [documented: the example's `%g`, `%n`]; the Pip-Boy, the corner messages and GetObjectiveText read it (`Game::objective_text`) |
-| GetActiveObjectives | the active quest's objectives shown and not done, by index [hypothesis: the page says only "active quest objectives"; indices, as objectives are no forms] |
-| GetQuestObjectives `quest [completed]` | the objectives shown and not done, or (completed) the done ones, by index (or no array when empty) [documented: the examples; observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30 with the 10 official base masters, clean-room script probe jip_28_quest_objectives_indices (GetQuestObjectives/GetActiveObjectives/GetQuests): -1,empty,-1,-1; no DLL or source consulted] |
-| GetQuests `[completed]` | the quests in the Pip-Boy's list running and not done, or the done ones [documented; hypothesis: the list is the Pip-Boy's, a named quest with an objective shown or done] |
-| ClearActiveQuest | no active quest; its targets leave the map and compass [documented] |
+| GetActiveObjectives | the active quest's objectives shown and not done, by index (`act=2:10` — 2 entries with first element `10` after displaying `30` then `10` on `0x000E37E7`; general ordering remains [hypothesis]) [observed: Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 + JIP LN 57.30 + JohnnyGuitarNVSE 528 + ShowOffNVSE 184, 2026-12-28, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy (`tools/capture/nvse/catalogs/review_grad_jg_jip_showoff_20261228.json`, `rg26_04_jip_quest_obj_perks_flag`): `PROBE\|rg26_04_jip_quest_obj_perks_flag\|f5=0,0,1,1\|f7=1,0\|act=2:10\|qo=1/1\|qs=1/1`, no DLL, PDB, or third-party source consulted] |
+| GetQuestObjectives `quest [completed]` | the objectives shown and not done, or (completed) the done ones, by index (or no array when empty; populated `0x000E37E7` observed cardinality `qo=1/1` for open/completed arrays; exact returned indices and ordering remain [hypothesis]) [documented: the examples; observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30 with the 10 official base masters, clean-room script probe `jip_28_quest_objectives_indices` (GetQuestObjectives/GetActiveObjectives/GetQuests): `-1,empty,-1,-1`; 2026-12-28 `review_grad_jg_jip_showoff_20261228.json`, `rg26_04_jip_quest_obj_perks_flag`: `qo=1/1`; no DLL, PDB, or third-party source consulted] |
+| GetQuests `[completed]` | the quests in the Pip-Boy's list running and not done, or the done ones (positive membership observed for `0x000E37E7` in `GetQuests 0` while running with a displayed objective and in `GetQuests 1` after `CompleteQuest`, `qs=1/1`; the named-quest and displayed/completed-objective filtering predicate lacks unnamed/undisplayed/wrong-list negative controls and remains [hypothesis]) [documented; observed: 2026-12-28 `rg26_04_jip_quest_obj_perks_flag`: `PROBE\|rg26_04_jip_quest_obj_perks_flag\|f5=0,0,1,1\|f7=1,0\|act=2:10\|qo=1/1\|qs=1/1`] |
+| ClearActiveQuest | no active quest; its targets leave the map and compass [documented]; the Pip-Boy picks none by itself until a quest shows an objective (pipboy.md §5.3, #10773) [observed: `p58e_no_active_quest_loaded_9935`] |
 | SetStageAlt `quest stage` | SetStage, then GetStage is that stage even when a higher one was done, without clearing GetStageDone for higher completed stages [documented: the summary; observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30 with the 10 official base masters, clean-room script probe jip_29_setstagealt_clears_higher (SetStageAlt): 1,10,1; no DLL or source consulted] |
 
 The quest markers read the changed target lists (`Game::check_quest_targets`); a target a
@@ -31,7 +31,7 @@ script added has no conditions, and one from the record keeps its record's [hypo
 
 | Function | NVForever |
 |---|---|
-| GetAllPerks `[forTeammates] [includeHidden]` | the player's own perks, or those for teammates; another actor's own perks (NVForever gives NPCs their perks, as JIP's uNPCPerks), with the teammate perks for a teammate when asked; hidden perks (PERK DATA hidden) only when asked [documented] |
+| GetAllPerks `[forTeammates] [includeHidden]` | the player's own perks, or those for teammates; another actor's own perks (NVForever gives NPCs their perks, as JIP's uNPCPerks), with the teammate perks for a teammate when asked; hidden perks (PERK DATA hidden) only when asked [documented]; empty player/NPC return `ar_Null` (`-1`) and `Player.AddPerk` raises count to `1` [observed: 2026-12-28 `review_grad_jg_jip_showoff_20261228.json`, `rg26_04_jip_quest_obj_perks_flag`: `PROBE\|rg26_04b_jip_all_perks\|p0=-1,ph=-1,p1=1,doc=-1`, no DLL, PDB, or third-party source consulted]; non-player base/teammate perk parity remains [hypothesis] |
 | RemoveAllPerks `[forTeammates]` | the player's perks (each leaves as RemovePerk's does), or those for teammates; another actor's own [documented] |
 | GetFactions `[baseActor]` | the reference's factions now (`functions::actor::factions_of`) in the base record's order, then any added [observed: Doc Mitchell], or the base's own (its template's when it takes its factions from one) [documented] |
 
@@ -60,7 +60,9 @@ script added has no conditions, and one from the record keeps its record's [hypo
 ## 5. Text files
 
 Under the game's folder for the original; NVForever's layer for NVForever
-(`crate::mod_files`; never the game folder: CLAUDE.md, install-layout.md).
+(`crate::mod_files`; never the game folder: CLAUDE.md, install-layout.md). A read of a
+`Data\...` path finds a Mod Organizer 2 mod folder's file too
+(file-enumeration-data-roots.md, "Reads of `Data\...` paths").
 
 | Function | NVForever |
 |---|---|
@@ -94,3 +96,7 @@ show the elements are quest forms and objective indices as numbers, which NVFore
 ## Wave 6D-9 Live Observation (2026-11-25)
 
 - **Quest script variables fractional storage & case-insensitivity (`HasVariable` / `SetVariable`)** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_09_quest_script_variables_and_hasvariable`: `PROBE|w6d9_09_quest_script_variables_and_hasvariable|has(1,1,no=0,bad=0)|orig=0.00,set275=2.75,rest=0.00|missRef=0`]: confirms `HasVariable` is case-insensitive (`has(1,1,no=0,bad=0)`) and `SetVariable` stores fractional `2.75` verbatim even on a `short` quest variable.
+
+## Top-15 Real-Mod Review Note (2026-12-28)
+
+- **`ModLogPrint`** is excluded from committed read-only `tools/capture/nvse/catalogs/` probes by `harness.py`'s file-writer guard (`FORBIDDEN_WRITER_COMMANDS`); tab-indent formatting and no-plugin behavior therefore remain [hypothesis] / `review` pending a committed isolated reproducer.

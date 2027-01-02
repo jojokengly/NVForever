@@ -5,15 +5,11 @@
 //! docs/spec-notes/refraction.md §5): while the player's Chameleon actor value is 1 or
 //! more (`fnv_game::aid`, the Stealth Boy's "Stealth Field" effect), the player's body
 //! and arms rig are drawn refracting: each mesh shows what lies behind it, bent by its own
-//! normals and normal map, with the normal map scrolling so the bend shimmers
-//! (`nvf_assets::nif_material`, "Refraction" and "Fire refraction").
-//!
-//! [hypothesis: the Stealth Field's MGEF names no effect shader (archetype and actor value
-//! Chameleon only) [observed], so the look is the engine's; strength [`STRENGTH`] and
-//! period [`PERIOD`] are chosen near the game's own refracting shapes (0.04 for Mister
-//! Handy's jet, 0.056 for the Incinerator's burst; docs/spec-notes/refraction.md).] Every
-//! mesh gets a refracting copy of its material; the copies are dropped and the materials
-//! put back when the effect ends. Detection does not read this: it reads the Chameleon
+//! normals and stationary normal map. The local player also darkens the
+//! background. Other actors only bend it. Magnitude controls the displacement
+//! independently of the actor's role (docs/spec-notes/refraction.md §5).
+//! Every mesh gets a refracting copy of its material. Copies are dropped and
+//! originals restored when the effect ends. Detection does not read this: it reads the Chameleon
 //! value itself (`fnv_game::detection`).
 //!
 //! The Pip-Boy's screen and its glare are the one exception: while the menus are on it
@@ -26,8 +22,16 @@
 //! get their own materials back from `pipboy_arm.rs`, which swaps them for the menus'; the
 //! glows, which nothing else swaps, get theirs back here.
 //!
+//! In co-op a guest's game runs neither the host's actors' scripts nor the spells they add,
+//! so the guest draws the host's actors with the Chameleon the host's game holds
+//! ([`HostFields`], sent by `coop::stealth` on the optional lane of #9147): every actor but
+//! the players' (the player and the puppets, `nvf_play::coop_downed::is_player_actor`),
+//! 0 for one the host did not list. Without a snapshot from the host (single player, the
+//! host, an older host) the game's own values are drawn [design]. Another player is drawn with
+//! the Chameleon their own game tells ([`PlayerCloaks`], `coop::cloak`, #10905).
+//!
 //! Log lines: `stealth field: on (Chameleon 75): <n> meshes see-through (refracting,
-//! strength 0.030)`, `stealth field: <n> Pip-Boy button glows drawn plain while the menus
+//! strength 0.036)`, `stealth field: <n> Pip-Boy button glows drawn plain while the menus
 //! are up` and `stealth field: off`; for an NPC, `stealth field: <name> <ref> on
 //! (Chameleon 95: from <magic item> <id> (<effect>, ability) 95)`, naming each source
 //! ([`chameleon_sources`], #9140).
@@ -47,23 +51,78 @@ use std::collections::{HashMap, HashSet};
 /// The Chameleon actor value [documented: xEdit ActorValue, `schemas/fnv/common.json`].
 const CHAMELEON: u16 = 49;
 
-/// The screen shift of the field: screen UV per unit of view-space normal [hypothesis,
-/// docs/spec-notes/refraction.md §5]; the material's strength is this over
-/// `nif_material::REFRACTION_SCREEN`.
-pub const STRENGTH: f32 = 0.03;
+/// Reference shift at Chameleon 75 and stationary relief [hypothesis, refraction.md §5].
+pub const STRENGTH: f32 = 0.036;
+pub const PERIOD: f32 = 0.0;
 
-/// Seconds for the normal maps to scroll once, the shimmer [hypothesis].
-pub const PERIOD: f32 = 2.0;
+/// A display-space fit, independent of detection. Preserve the reference
+/// through 75. At higher magnitudes keep enough bend to see the contour
+/// against textured backgrounds, without darkening the actor [hypothesis].
+fn field_strength(chameleon: f64) -> f32 {
+    let remaining = ((100.0 - chameleon.clamp(0.0, 100.0)) / 25.0) as f32;
+    if remaining >= 1.0 {
+        return STRENGTH * remaining;
+    }
+    let high = 1.0 - remaining;
+    STRENGTH * (remaining + high * (0.125 + 0.5 * remaining))
+}
+
+type FieldMaterials = HashMap<Entity, (Handle<NifMaterial>, Handle<NifMaterial>)>;
+
+/// A magnitude change alone does not dirty the rig. Update only the owned
+/// copies, keeping the screen flag and restoration handles intact.
+fn retune(copies: &FieldMaterials, materials: &mut Assets<NifMaterial>, strength: f32) {
+    for (_, copy) in copies.values() {
+        if let Some(mut m) = materials.get_mut(copy) {
+            m.extension.refraction = strength / nvf_assets::nif_material::REFRACTION_SCREEN;
+        }
+    }
+}
 
 /// The cut of a blended part (hair, eyelashes) drawn refracting [hypothesis].
 const BLEND_CUT: f32 = 0.5;
+
+/// A co-op guest's: the host's actors' Chameleon from the host's newest snapshot (#9147),
+/// by reference. `None` everywhere else: the game's own values are drawn.
+#[derive(Resource, Default)]
+pub struct HostFields(pub Option<HashMap<u32, f64>>);
+
+/// In co-op, the other players' Chameleon as their own games have it (#10905, `coop::cloak`),
+/// by the reference each is drawn under: a puppet or a stand-in holds no effects of its own.
+#[derive(Resource, Default)]
+pub struct PlayerCloaks(pub HashMap<u32, f64>);
+
+/// The Chameleon an actor's field is drawn with: another player's own game's, the host's when this is a guest that has
+/// the host's snapshot (0 for an actor not in it), else this game's own. The players'
+/// actors never draw the host's list [design, #9147].
+fn chameleon_of(own: impl FnOnce() -> f64, host: Option<&HashMap<u32, f64>>, players: Option<&HashMap<u32, f64>>, reference: u32) -> f64 {
+    if let Some(c) = players.and_then(|p| p.get(&reference)) {
+        return *c;
+    }
+    match host {
+        Some(h) if !nvf_play::coop_downed::is_player_actor(reference, false) => h.get(&reference).copied().unwrap_or(0.0),
+        _ => own(),
+    }
+}
+
+/// Unconditional player abilities use the permanent modifier pool (fnv-game
+/// aid.rs). Timed effects and NPC abilities use the temporary pool. Read each
+/// modifier once without evaluating or changing the simulation from rendering.
+fn cloak_magnitude(game: &fnv_game::Game, actor: FormId) -> f64 {
+    let permanent = game.extra.get(&actor).and_then(|e| e.av_permanent.get(&CHAMELEON)).copied().unwrap_or_default();
+    permanent + fnv_game::functions::actor_value_temporary(game, actor, CHAMELEON)
+}
 
 /// The meshes made see-through and their own materials.
 #[derive(Resource, Default)]
 pub struct StealthField {
     pub on: bool,
-    originals: HashMap<Entity, (Handle<NifMaterial>, Handle<NifMaterial>)>,
+    originals: FieldMaterials,
+    menu_layer: bool,
+    strength: f32,
 }
+
+mod composite;
 
 pub struct StealthFieldPlugin;
 
@@ -71,16 +130,33 @@ impl Plugin for StealthFieldPlugin {
     fn build(&self, app: &mut App) {
         // After the Pip-Boy has put the menus on its screen or taken them off, so the
         // screen is skipped exactly while the menus are on it.
+        composite::install(app);
         app.init_resource::<StealthField>()
             .init_resource::<ActorFields>()
+            .init_resource::<HostFields>()
+            .init_resource::<PlayerCloaks>()
             .add_systems(Update, apply.after(nvf_play::player::BodySet).after(crate::pipboy_arm::show_screen))
             .add_systems(PostUpdate, apply_actors);
     }
 }
 
 impl StealthField {
+    /// Only a menu transition changes the pipeline. New and replaced copies
+    /// inherit the current layer without revisiting the rig as the arm moves.
+    pub(crate) fn set_menu_layer(&mut self, raised: bool, materials: &mut Assets<NifMaterial>) {
+        if self.menu_layer == raised { return; }
+        self.menu_layer = raised;
+        for (_, copy) in self.originals.values() {
+            if materials.get(copy).is_some_and(|m| m.extension.first_person) {
+                if let Some(mut m) = materials.get_mut(copy) {
+                    m.extension.pipboy_a.y = if raised { 1.0 } else { 0.0 };
+                }
+            }
+        }
+    }
+
     pub(crate) fn wrap(&mut self, e: Entity, handle: &mut Handle<NifMaterial>, materials: &mut Assets<NifMaterial>) -> bool {
-        let Some(copy) = materials.get(&*handle).map(see_through) else { return false };
+        let Some(copy) = materials.get(&*handle).map(|m| player_copy(m, self.strength, self.menu_layer)) else { return false };
         let copy = materials.add(copy);
         self.originals.insert(e, (std::mem::replace(handle, copy.clone()), copy));
         true
@@ -108,7 +184,7 @@ impl StealthField {
     pub(crate) fn replace_source(&mut self, e: Entity, expected: &Handle<NifMaterial>, source: &Handle<NifMaterial>, materials: &mut Assets<NifMaterial>) {
         if let Some((original, copy)) = self.originals.get_mut(&e) {
             if original == expected {
-                if let Some(replacement) = materials.get(source).map(see_through) {
+                if let Some(replacement) = materials.get(source).map(|m| player_copy(m, self.strength, self.menu_layer)) {
                     if let Some(mut field_copy) = materials.get_mut(&*copy) { *field_copy = replacement; }
                 }
                 *original = source.clone();
@@ -123,16 +199,33 @@ impl StealthField {
     }
 }
 
-/// The see-through copy of a material: refracting, keeping the outline of its cut.
+#[cfg(test)]
 pub fn see_through(m: &NifMaterial) -> NifMaterial {
+    field_material(m, STRENGTH, 0.46)
+}
+
+fn player_copy(m: &NifMaterial, strength: f32, raised: bool) -> NifMaterial {
+    let mut copy = field_material(m, strength, 0.46);
+    if raised && copy.extension.first_person {
+        copy.extension.pipboy_a.y = 1.0;
+    }
+    copy
+}
+
+/// Retain the source cut. Transmission is relative to the local viewer.
+fn field_material(m: &NifMaterial, strength: f32, transmission: f32) -> NifMaterial {
     let mut m = m.clone();
     let cut = match m.base.alpha_mode {
         AlphaMode::Mask(cut) => cut,
         AlphaMode::Opaque => m.extension.alpha_cut,
         _ => m.extension.alpha_cut.max(BLEND_CUT),
     };
-    nvf_assets::nif_spawn::refraction_material(&mut m, STRENGTH / nvf_assets::nif_material::REFRACTION_SCREEN, PERIOD);
+    nvf_assets::nif_spawn::refraction_material(&mut m, strength / nvf_assets::nif_material::REFRACTION_SCREEN, PERIOD);
     m.extension.alpha_cut = cut;
+    // REFRACT returns before screen composition. Reuse its otherwise idle
+    // payload for the marker, menu flag and light transmission.
+    m.extension.pipboy_a = Vec4::new(-1.0, 0.0, transmission, 0.0);
+    m.extension.pipboy_b = Vec4::ZERO;
     m
 }
 
@@ -147,7 +240,7 @@ pub(crate) fn apply(
     mut meshes: Query<&mut MeshMaterial3d<NifMaterial>>,
     mut materials: ResMut<Assets<NifMaterial>>,
 ) {
-    let chameleon = script.as_ref().and_then(|s| s.rt.as_ref()).map_or(0.0, |rt| fnv_game::functions::actor_value_temporary(&rt.game, FormId::PLAYER_REF, CHAMELEON));
+    let chameleon = script.as_ref().and_then(|s| s.rt.as_ref()).map_or(0.0, |rt| cloak_magnitude(&rt.game, FormId::PLAYER_REF));
     // The player's tweak drops the shimmer while the Pip-Boy is up [design: docs/design/tweaks.md].
     let in_pipboy = pip_screen.as_ref().is_some_and(|s| s.on_model) && script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.no_stealth_shimmer_in_pipboy);
     let want = chameleon >= 1.0 && !in_pipboy;
@@ -158,7 +251,7 @@ pub(crate) fn apply(
 /// Whether a Pip-Boy part stays plain under the field: the screen, the glare and the tab
 /// buttons' glows, while the menus are on the screen (owner 2026-10-23; #7151) [design].
 fn kept_plain(part: Option<&PipBoyPart>, menus_on_screen: bool) -> bool {
-    menus_on_screen && matches!(part, Some(PipBoyPart::Screen | PipBoyPart::Glare | PipBoyPart::Glow(_)))
+    menus_on_screen && matches!(part, Some(PipBoyPart::Screen | PipBoyPart::Glare | PipBoyPart::Glow(_) | PipBoyPart::GlowLayer(_)))
 }
 
 /// The field on the player's meshes under `roots` for this frame: `chameleon` the
@@ -174,6 +267,11 @@ fn wear(
     materials: &mut Assets<NifMaterial>,
 ) {
     if want {
+        let strength = field_strength(chameleon);
+        if field.strength != strength {
+            retune(&field.originals, materials, strength);
+            field.strength = strength;
+        }
         // Every frame: a weapon drawn or an outfit changed brings new meshes.
         let mut fresh = 0;
         let mut glows_back = 0;
@@ -183,7 +281,7 @@ fn wear(
                 if kept_plain(part, menus_on_screen) {
                     // A glow made see-through before the Pip-Boy came up gets its own
                     // material back here; the screen and glare get theirs in pipboy_arm.rs.
-                    if matches!(part, Some(PipBoyPart::Glow(_))) {
+                    if matches!(part, Some(PipBoyPart::Glow(_) | PipBoyPart::GlowLayer(_))) {
                         if let Ok(mut handle) = meshes.get_mut(e) {
                             let current = handle.0.clone();
                             if let Some(original) = field.take_original(e, &current, materials) {
@@ -202,7 +300,7 @@ fn wear(
             }
         }
         if !field.on {
-            info!("stealth field: on (Chameleon {chameleon:.0}): {fresh} meshes see-through (refracting, strength {STRENGTH:.3})");
+            info!("stealth field: on (Chameleon {chameleon:.0}): {fresh} meshes see-through (refracting, strength {strength:.3})");
             field.on = true;
         }
         if glows_back > 0 {
@@ -229,7 +327,8 @@ pub(crate) struct ActorFields(HashMap<Entity, ActorField>);
 struct ActorField {
     reference: u32,
     name: String,
-    originals: HashMap<Entity, (Handle<NifMaterial>, Handle<NifMaterial>)>,
+    originals: FieldMaterials,
+    strength: f32,
     pending: bool,
 }
 
@@ -295,14 +394,14 @@ impl ActorDrawing<'_, '_> {
             for _ in self.removed_children.read() {}
             for target in active_targets {
                 let ActorTarget { root, reference, name, chameleon, from, .. } = target;
-                let mut field = ActorField { reference, name, originals: HashMap::new(), pending: false };
+                let mut field = ActorField { reference, name, originals: HashMap::new(), strength: field_strength(chameleon), pending: false };
                 let descendants: HashSet<_> = std::iter::once(root).chain(self.children.iter_descendants(root)).collect();
                 for e in descendants {
                     let mut meshes = self.meshes.p1();
                     let Ok(mut current) = meshes.get_mut(e) else {
                         continue;
                     };
-                    let Some(copy) = self.materials.get(&current.0).map(see_through) else {
+                    let Some(copy) = self.materials.get(&current.0).map(|m| field_material(m, field.strength, 1.0)) else {
                         field.pending = true;
                         continue;
                     };
@@ -371,10 +470,17 @@ impl ActorDrawing<'_, '_> {
                 continue;
             }
             let fresh = !self.fields.0.contains_key(&root);
+            if let Some(field) = self.fields.0.get_mut(&root) {
+                let strength = field_strength(chameleon);
+                if field.strength != strength {
+                    retune(&field.originals, &mut self.materials, strength);
+                    field.strength = strength;
+                }
+            }
             if !fresh && !dirty.contains(&root) && !self.fields.0[&root].pending {
                 continue;
             }
-            let mut field = self.fields.0.remove(&root).unwrap_or_else(|| ActorField { reference, name, originals: HashMap::new(), pending: false });
+            let mut field = self.fields.0.remove(&root).unwrap_or_else(|| ActorField { reference, name, originals: HashMap::new(), strength: field_strength(chameleon), pending: false });
             let descendants: HashSet<_> = std::iter::once(root).chain(self.children.iter_descendants(root)).collect();
             field.pending = false;
             for e in descendants {
@@ -387,7 +493,7 @@ impl ActorDrawing<'_, '_> {
                 };
                 if let Some((source, copy)) = field.originals.get(&e).filter(|(source, copy)| current.0 == *copy || current.0 == *source) {
                     if current.0 == *source || self.fading.get(e).is_ok_and(|(_, f)| f.copy() == source) {
-                        if let Some(material) = self.materials.get(source).map(see_through) {
+                        if let Some(material) = self.materials.get(source).map(|m| field_material(m, field.strength, 1.0)) {
                             if let Some(mut drawn) = self.materials.get_mut(copy) {
                                 *drawn = material;
                             }
@@ -401,7 +507,7 @@ impl ActorDrawing<'_, '_> {
                 if let Some((_, copy)) = field.originals.remove(&e) {
                     self.materials.remove(&copy);
                 }
-                let Some(copy) = self.materials.get(&current.0).map(see_through) else {
+                let Some(copy) = self.materials.get(&current.0).map(|m| field_material(m, field.strength, 1.0)) else {
                     field.pending = true;
                     continue;
                 };
@@ -420,15 +526,23 @@ impl ActorDrawing<'_, '_> {
 
 /// [design, #2557; actors.rs] ActorRig + RefVisual identifies loaded actor visual roots,
 /// including bind-pose actors. PostUpdate sees scripts and newly attached outfits/weapons.
-fn apply_actors(script: Option<Res<ScriptState>>, actors: Query<(Entity, &ActorRig), With<RefVisual>>, mut drawing: ActorDrawing) {
+fn apply_actors(script: Option<Res<ScriptState>>, host: Option<Res<HostFields>>, players: Option<Res<PlayerCloaks>>, actors: Query<(Entity, &ActorRig), With<RefVisual>>, mut drawing: ActorDrawing) {
     let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+    let host = host.as_deref().and_then(|h| h.0.as_ref());
+    let players = players.as_deref().map(|p| &p.0);
     drawing.sync(actors.iter().filter(|(_, rig)| rig.reference != FormId::PLAYER_REF.0).map(|(root, rig)| {
         let reference = FormId(rig.reference);
         let dead = game.is_some_and(|g| g.is_dead(reference));
-        let chameleon = if dead { 0.0 } else { game.map_or(0.0, |g| fnv_game::functions::actor_value_temporary(g, reference, CHAMELEON)) };
+        let own = || game.map_or(0.0, |g| cloak_magnitude(g, reference));
+        let chameleon = if dead { 0.0 } else { chameleon_of(own, host, players, rig.reference) };
         let (name, from) = if !dead && chameleon >= 1.0 {
             let name = game.map_or_else(|| format!("0x{:08X}", rig.base), |g| g.data.name(FormId(rig.base)));
-            (name, game.map(|g| chameleon_sources(g, reference, chameleon)).unwrap_or_default())
+            // A guest drawing the host's value has no sources of its own to name (#9147).
+            let from_host = host.is_some() && !nvf_play::coop_downed::is_player_actor(rig.reference, false);
+            let from = if players.is_some_and(|p| p.contains_key(&rig.reference)) {
+                ": another player".to_string()
+            } else if from_host { ": from the host's game".to_string() } else { game.map(|g| chameleon_sources(g, reference, chameleon)).unwrap_or_default() };
+            (name, from)
         } else {
             (String::new(), String::new())
         };
@@ -436,7 +550,7 @@ fn apply_actors(script: Option<Res<ScriptState>>, actors: Query<(Entity, &ActorR
     }));
 }
 
-/// Where `actor`'s Chameleon (`total`, its temporary modifier) comes from, for the log
+/// Where `actor`'s Chameleon (`total`, its summed modifiers) comes from, for the log
 /// line of its stealth field (#9140: a player saw ordinary super mutants cloaked, and
 /// nothing said why): `: from <magic item> 0x… (<base effect>[, ability][, worn …]) <n>,
 /// …`, each active effect that raises it, and what is left over (a script's ModAV, a
@@ -532,6 +646,29 @@ mod tests {
     }
 
     #[test]
+    fn new_and_replaced_arm_copies_inherit_the_menu_layer() {
+        use nvf_assets::nif_material::NifSurfaceKey;
+
+        let mut field = StealthField::default();
+        let mut materials = Assets::<NifMaterial>::default();
+        let mut arm = nvf_assets::nif_material::nif_material(StandardMaterial::default());
+        arm.extension.first_person = true;
+        let original = materials.add(arm.clone());
+        let replacement = materials.add(arm);
+        let mut handle = original.clone();
+        let entity = Entity::PLACEHOLDER;
+        field.set_menu_layer(true, &mut materials);
+        assert!(field.wrap(entity, &mut handle, &mut materials));
+        let key = |assets: &Assets<NifMaterial>| NifSurfaceKey::from(&assets.get(&handle).unwrap().extension);
+        assert!(key(&materials).field_layer);
+        field.replace_source(entity, &original, &replacement, &mut materials);
+        assert!(key(&materials).field_layer);
+        field.set_menu_layer(false, &mut materials);
+        assert!(!key(&materials).field_layer);
+        assert!(key(&materials).first_person_cloak);
+    }
+
+    #[test]
     fn actors_cloak_independently_at_one_and_restore_on_drop_death_and_recloak() {
         let mut app = app();
         let a = actor(&mut app, 95.0);
@@ -561,6 +698,82 @@ mod tests {
         app.world_mut().resource_mut::<Targets>().0[0].dead = false;
         app.update();
         assert!(refracts(&app, body));
+    }
+
+    /// #9147: on a co-op guest the host's actors cloak and uncloak with the host's
+    /// snapshot, whatever the guest's own game holds; the player keeps its own; without a
+    /// snapshot the game's own values are drawn again.
+    #[test]
+    fn a_guest_draws_the_hosts_fields_on_and_off_with_the_host() {
+        const NIGHTKIN: u32 = 0x000B_9A2D;
+        let mut app = App::new();
+        app.init_resource::<ActorFields>().init_resource::<Assets<NifMaterial>>().init_resource::<HostFields>().add_systems(PostUpdate, apply_actors);
+        let rig = |reference: u32| ActorRig { reference, base: 1, body: 1, skeleton: String::new(), skel: std::sync::Arc::new(nvf_assets::actor::PreparedSkeleton::default()), nodes: Vec::new(), base_scale: 1.0 };
+        let nightkin = app.world_mut().spawn((rig(NIGHTKIN), RefVisual(NIGHTKIN))).id();
+        let puppet = nvf_play::coop_downed::PUPPET_BASE;
+        let player = app.world_mut().spawn((rig(puppet), RefVisual(puppet))).id();
+        let (body, original) = mesh(&mut app, nightkin);
+        let (puppet_body, puppet_original) = mesh(&mut app, player);
+        let host = |app: &mut App, fields: Option<&[(u32, f64)]>| app.world_mut().resource_mut::<HostFields>().0 = fields.map(|f| f.iter().copied().collect());
+
+        app.update();
+        assert_eq!(worn(&app, body), original, "single player, no own Chameleon: plain");
+        host(&mut app, Some(&[(NIGHTKIN, 75.0), (puppet, 75.0)]));
+        app.update();
+        assert!(refracts(&app, body), "the host cloaks it: the guest draws it cloaked");
+        assert_eq!(worn(&app, puppet_body), puppet_original, "a player's puppet keeps its own");
+        host(&mut app, Some(&[]));
+        app.update();
+        assert_eq!(worn(&app, body), original, "the host uncloaks it in combat");
+        host(&mut app, Some(&[(NIGHTKIN, 100.0)]));
+        app.update();
+        assert!(refracts(&app, body), "and cloaks it again");
+        host(&mut app, None);
+        app.update();
+        assert_eq!(worn(&app, body), original, "no snapshot: the guest's own game (none here)");
+    }
+
+    #[test]
+    fn the_hosts_value_stands_for_every_actor_but_the_players() {
+        let host: HashMap<u32, f64> = [(0x10, 75.0)].into();
+        assert_eq!(chameleon_of(|| 5.0, None, None, 0x10), 5.0);
+        assert_eq!(chameleon_of(|| 5.0, Some(&host), None, 0x10), 75.0);
+        assert_eq!(chameleon_of(|| 5.0, Some(&host), None, 0x11), 0.0, "not listed: not cloaked on the host");
+        assert_eq!(chameleon_of(|| 5.0, Some(&host), None, FormId::PLAYER_REF.0), 5.0);
+        assert_eq!(chameleon_of(|| 5.0, Some(&host), None, nvf_play::coop_downed::PUPPET_BASE + 1), 5.0);
+        let players = HashMap::from([(nvf_play::coop_downed::PUPPET_BASE + 1, 75.0)]);
+        assert_eq!(chameleon_of(|| 0.0, Some(&host), Some(&players), nvf_play::coop_downed::PUPPET_BASE + 1), 75.0, "a cloaked player (#10905)");
+        assert_eq!(chameleon_of(|| 0.0, Some(&host), Some(&players), nvf_play::coop_downed::PUPPET_BASE), 0.0, "another who is not");
+    }
+
+    #[test]
+    fn magnitude_changes_update_the_worn_actor_copy_without_player_darkening() {
+        let mut app = app();
+        let a = actor(&mut app, 75.0);
+        let (body, source) = mesh(&mut app, a);
+        app.update();
+        let copy = worn(&app, body);
+        let mats = app.world().resource::<Assets<NifMaterial>>();
+        let player = see_through(mats.get(&source).unwrap());
+        let npc = &mats.get(&copy).unwrap().extension;
+        assert_eq!(npc.pipboy_a.z, 1.0);
+        assert_eq!(player.extension.pipboy_a.z, 0.46);
+        assert_eq!(npc.refraction, player.extension.refraction);
+        let mut previous = npc.refraction;
+        for level in [95.0, 100.0] {
+            app.world_mut().resource_mut::<Targets>().0[0].chameleon = level;
+            app.update();
+            assert_eq!(worn(&app, body), copy);
+            let mats = app.world().resource::<Assets<NifMaterial>>();
+            let next = &mats.get(&copy).unwrap().extension;
+            assert!(next.refraction < previous && next.refraction > 0.0);
+            assert_eq!(next.pipboy_a.z, 1.0);
+            assert!(!mats.get(&source).unwrap().extension.refract);
+            previous = next.refraction;
+        }
+        app.world_mut().resource_mut::<Targets>().0[0].chameleon = 0.0;
+        app.update();
+        assert_eq!(worn(&app, body), source);
     }
 
     #[test]
@@ -1106,6 +1319,7 @@ mod tests {
     fn player_app() -> (App, Entity) {
         let mut app = App::new();
         let root = app.world_mut().spawn_empty().id();
+        composite::install(&mut app);
         app.init_resource::<StealthField>().init_resource::<Assets<NifMaterial>>().insert_resource(PlayerNow(0.0, false, root)).add_systems(
             Update,
             |now: Res<PlayerNow>, parts: Query<&PipBoyPart>, mut field: ResMut<StealthField>, children: Query<&Children>, mut meshes: Query<&mut MeshMaterial3d<NifMaterial>>, mut materials: ResMut<Assets<NifMaterial>>| {
@@ -1125,18 +1339,21 @@ mod tests {
         let (arm, _) = mesh(&mut app, root);
         let (glow, glow_original) = mesh(&mut app, root);
         let (other_glow, other_original) = mesh(&mut app, root);
+        let (layer, layer_original) = mesh(&mut app, root);
+        app.world_mut().entity_mut(layer).insert(PipBoyPart::GlowLayer(Page::Items));
         app.world_mut().entity_mut(glow).insert(PipBoyPart::Glow(Page::Items));
         app.world_mut().entity_mut(other_glow).insert(PipBoyPart::Glow(Page::Data));
         // A Stealth Boy with the Pip-Boy down: everything refracts.
         app.world_mut().resource_mut::<PlayerNow>().0 = 75.0;
         app.update();
-        assert!(refracts(&app, arm) && refracts(&app, glow) && refracts(&app, other_glow));
+        assert!(refracts(&app, arm) && refracts(&app, glow) && refracts(&app, other_glow) && refracts(&app, layer));
         let copy = worn(&app, glow);
         // The Pip-Boy up: the glows wear their own materials, the copies are dropped.
         app.world_mut().resource_mut::<PlayerNow>().1 = true;
         app.update();
         assert_eq!(worn(&app, glow), glow_original);
         assert_eq!(worn(&app, other_glow), other_original);
+        assert_eq!(worn(&app, layer), layer_original);
         assert!(!app.world().resource::<Assets<NifMaterial>>().contains(copy.id()));
         assert!(refracts(&app, arm));
         // And stay plain while it is up.
@@ -1145,7 +1362,7 @@ mod tests {
         // The Pip-Boy down: they refract again.
         app.world_mut().resource_mut::<PlayerNow>().1 = false;
         app.update();
-        assert!(refracts(&app, glow) && refracts(&app, other_glow));
+        assert!(refracts(&app, glow) && refracts(&app, other_glow) && refracts(&app, layer));
         // The field off: every mesh has its own material back.
         app.world_mut().resource_mut::<PlayerNow>().0 = 0.0;
         app.update();
@@ -1156,7 +1373,7 @@ mod tests {
     #[test]
     fn only_the_screen_glare_and_glows_stay_plain_and_only_with_the_menus_up() {
         use nvf_play::pipboy::Page;
-        for part in [PipBoyPart::Screen, PipBoyPart::Glare, PipBoyPart::Glow(Page::Stats)] {
+        for part in [PipBoyPart::Screen, PipBoyPart::Glare, PipBoyPart::Glow(Page::Stats), PipBoyPart::GlowLayer(Page::Stats)] {
             assert!(kept_plain(Some(&part), true));
             assert!(!kept_plain(Some(&part), false));
         }

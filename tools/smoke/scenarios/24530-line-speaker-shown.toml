@@ -1,0 +1,26 @@
+[[scenario]]
+name = "line-speaker-shown"
+source = "[design] docs/spec-notes/dialogue.md §4.1: with Show Who Is Speaking on, a line said through Dr. Klein for another member of the Think Tank turns the view to that member, who says it"
+note = "Klein is made to say a topic whose lines are, in this order, Dala's (two), Borous's, 8's, O's, Borous's, Dala's, his own and Borous's [observed: the records]; nobody skips them, about 65 s. The name on the menu has no log line: look at it by hand, or in the unit tests"
+areas = ["dialogue", "settings"]
+paths = ["crates/fnv-game/src/line_speaker.rs", "engine/nvf-play/src/dialogue.rs", "engine/nvf-play/src/dialogue_look.rs", "engine/nvf-play/src/dialogue_zoom.rs", "engine/nvf-play/src/voice.rs"]
+env = { NVF_PLAY_TEST_TILE_MENUS = "DialogMenu", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "3:5", NVF_PLAY_TEST_SETTINGS = "4:tweak-show-line-speaker=On", NVF_PLAY_TEST_CONSOLE = "7:NVDLC03DoctorKleinREF.StartConversation player NVDLC03DialogueKleinNVDLC03DoctorDalaLVLTopic015;7.3:close", NVF_PLAY_TEST_TALK = "6:*=leave" }
+args = ["--cell", "NVDLC03ThinkTank", "--play", "--no-messages", "--size", "1280x720"]
+run_seconds = 110
+order = [[
+  "settings: tweak-show-line-speaker",
+  { re = 'dialogue look: the view turns to NVDLC03DoctorDalaREF ', label = "the view turns to Dala" },
+  { re = 'dialogue look: the view turns to NVDLC03DoctorBorousREF ', label = "to Borous" },
+  { re = 'dialogue look: the view turns to NVDLC03Doctor8REF ', label = "to 8" },
+  { re = 'dialogue look: the view turns to NVDLC03DoctorOREF ', label = "to O" },
+  { re = 'dialogue look: the view turns to NVDLC03DoctorBorousREF ', label = "to Borous again" },
+  { re = 'dialogue look: the view turns to NVDLC03DoctorDalaREF ', label = "to Dala again" },
+  { re = 'dialogue look: the view turns to NVDLC03DoctorKleinREF ', label = "to Klein for his own line" },
+  { re = 'dialogue look: the view turns to NVDLC03DoctorBorousREF ', label = "and to Borous, who asks" },
+  { re = 'dialogue: NVDLC03DoctorKleinREF offers 3 choices', label = "the choices are still Klein's conversation's" },
+]]
+expect = [
+  { re = 'dialogue: NVDLC03DoctorKleinREF says .*0x[0-9A-F]{2}01131E ', label = "her line starts, still Klein's in the conversation" },
+  { re = 'voice: playing .* NVDLC03DoctorDalaREF line ', label = "her recording comes from her" },
+  { re = 'voice: playing .* NVDLC03Doctor8REF line ', label = "and his from 8" },
+]

@@ -11,7 +11,10 @@ use fnv_game::{
 };
 use fnv_script::{FunctionTable, vm::XVal};
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
-use std::cell::RefCell;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex,
+};
 
 struct Fixture {
     data: GameData,
@@ -88,7 +91,7 @@ fn fixture() -> Fixture {
     Fixture { data, forms, refs }
 }
 fn game(f: &Fixture) -> Game<'_> {
-    let mut g = Game::new(
+    let mut g = fnv_extender::new_game(
         &f.data,
         World::new(&f.forms, &f.refs, SimConfig::default()),
         GameConfig {
@@ -138,11 +141,11 @@ fn ordinary_queries_use_the_current_caster_without_overwriting_cpth_or_world() {
     });
     let before = serde_json::to_value(g.world.snapshot()).unwrap();
     let room = g.vats.room;
-    let casts = RefCell::new(Vec::new());
+    let casts = Mutex::new(Vec::new());
     let caster = |from: [f32; 3], to: [f32; 3], kind: CastKind| {
         assert_eq!(kind, CastKind::CameraClearance);
         assert_eq!(from, [10.0, 20.0, 94.0]);
-        casts.borrow_mut().push((from, to));
+        casts.lock().unwrap().push((from, to));
         Some(hit(if to[0] > from[0] { 30.0 } else { 120.0 }, from, to))
     };
     ray::with_caster(&caster, || {
@@ -165,7 +168,7 @@ fn ordinary_queries_use_the_current_caster_without_overwriting_cpth_or_world() {
             XVal::Num(120.0)
         );
     });
-    assert_eq!(casts.borrow().len(), 2);
+    assert_eq!(casts.lock().unwrap().len(), 2);
     assert_eq!(g.vats.room, room);
     assert_eq!(vats::area_value(&g, vats::RIGHT_AREA_FREE), 7.0);
     assert_eq!(
@@ -259,9 +262,9 @@ fn unavailable_and_invalid_contexts_do_not_cast_or_mutate_and_unused_calls_are_f
         ),
         XVal::Num(0.0)
     );
-    let calls = RefCell::new(0);
+    let calls = AtomicUsize::new(0);
     let caster = |from, to, _kind| {
-        *calls.borrow_mut() += 1;
+        calls.fetch_add(1, Ordering::Relaxed);
         Some(hit(22.0, from, to))
     };
     ray::with_caster(&caster, || {
@@ -269,7 +272,7 @@ fn unavailable_and_invalid_contexts_do_not_cast_or_mutate_and_unused_calls_are_f
             query(&mut g, "", "SetFunctionValue 19", Default::default()),
             XVal::Num(19.0)
         );
-        assert_eq!(*calls.borrow(), 0, "no unused per-frame producer/casts");
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "no unused per-frame producer/casts");
         assert_eq!(
             query(
                 &mut g,
@@ -295,7 +298,7 @@ fn unavailable_and_invalid_contexts_do_not_cast_or_mutate_and_unused_calls_are_f
             "existing VM receiver boundary: {e}"
         );
         assert_eq!(serde_json::to_value(g.world.snapshot()).unwrap(), before);
-        assert_eq!(*calls.borrow(), 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert_eq!(
             query(
                 &mut g,
@@ -305,7 +308,7 @@ fn unavailable_and_invalid_contexts_do_not_cast_or_mutate_and_unused_calls_are_f
             ),
             XVal::Num(22.0)
         );
-        assert_eq!(*calls.borrow(), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(
             query(
                 &mut g,
@@ -319,7 +322,7 @@ fn unavailable_and_invalid_contexts_do_not_cast_or_mutate_and_unused_calls_are_f
             XVal::Num(22.0),
             "an omitted receiver retains its calling actor"
         );
-        assert_eq!(*calls.borrow(), 2);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert_eq!(
             query(
                 &mut g,
@@ -330,7 +333,7 @@ fn unavailable_and_invalid_contexts_do_not_cast_or_mutate_and_unused_calls_are_f
             XVal::Num(0.0)
         );
         assert_eq!(
-            *calls.borrow(),
+            calls.load(Ordering::Relaxed),
             2,
             "a missing caller must not invent a player cast"
         );
@@ -345,4 +348,40 @@ fn unavailable_and_invalid_contexts_do_not_cast_or_mutate_and_unused_calls_are_f
         XVal::Num(0.0),
         "physical context must not survive its lifetime"
     );
+}
+
+#[test]
+fn front_clearance_tracks_heading() {
+    let f = fixture();
+    let mut g = game(&f);
+    let caster = |from: [f32; 3], to: [f32; 3], kind: CastKind| {
+        assert_eq!(kind, CastKind::CameraClearance);
+        assert_eq!(from[2], to[2]);
+        assert!((to[0] - from[0] - vats::AREA_REACH).abs() < 0.001);
+        assert!((to[1] - from[1]).abs() < 0.001);
+        Some(hit(73.0, from, to))
+    };
+    g.world.get(FormId::PLAYER_REF).unwrap().rot[2] = std::f32::consts::FRAC_PI_2;
+    ray::with_caster(&caster, || {
+        let value = query(&mut g, "", "SetFunctionValue (Player.GetVATSFrontAreaFree)", Default::default());
+        assert_eq!(value, XVal::Num(73.0));
+    });
+}
+
+#[test]
+fn back_clearance_tracks_heading() {
+    let f = fixture();
+    let mut g = game(&f);
+    let caster = |from: [f32; 3], to: [f32; 3], kind: CastKind| {
+        assert_eq!(kind, CastKind::CameraClearance);
+        assert_eq!(from[2], to[2]);
+        assert!((to[0] - from[0] - -vats::AREA_REACH).abs() < 0.001);
+        assert!((to[1] - from[1]).abs() < 0.001);
+        Some(hit(73.0, from, to))
+    };
+    g.world.get(FormId::PLAYER_REF).unwrap().rot[2] = std::f32::consts::FRAC_PI_2;
+    ray::with_caster(&caster, || {
+        let value = query(&mut g, "", "SetFunctionValue (Player.GetVATSBackAreaFree)", Default::default());
+        assert_eq!(value, XVal::Num(73.0));
+    });
 }

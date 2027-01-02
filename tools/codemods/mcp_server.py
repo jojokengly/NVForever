@@ -80,12 +80,14 @@ CAPABILITIES_BY_API: dict[str, set[str]] = {
         "net.http",
         "dialogue.scene",
     },
+    # 0.4.1 adds no capability tokens: it inherits the 0.4 set.
+    "0.4.1": set(),
     "0.5": set(),
 }
 
 API_VERSIONS = tuple(CAPABILITIES_BY_API)
-WIT_V03_APIS = ("0.3", "0.3.1", "0.4", "0.5")
-WIT_V04_APIS = ("0.4", "0.5")
+WIT_V03_APIS = ("0.3", "0.3.1", "0.4", "0.4.1", "0.5")
+WIT_V04_APIS = ("0.4", "0.4.1", "0.5")
 WIT_V05_APIS = ("0.5",)
 RESERVED_CAPABILITIES = set()
 KNOWN_CAPABILITIES = set().union(*CAPABILITIES_BY_API.values(), RESERVED_CAPABILITIES)
@@ -201,6 +203,7 @@ def tool_list_wit_interfaces(
         "0.3": ["schemas/codemod/wit-v03/world.wit"],
         "0.3.1": ["schemas/codemod/wit-v03/world.wit"],
         "0.4": ["schemas/codemod/wit-v04/world.wit"],
+        "0.4.1": ["schemas/codemod/wit-v04/world.wit"],
         "0.5": ["schemas/codemod/wit-v04/world.wit", "schemas/codemod/wit-v05/world.wit"],
     }
     if version_filter is not None:
@@ -569,7 +572,7 @@ def tool_scaffold_codemod(args: dict[str, Any]) -> dict[str, Any]:
 TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "list_wit_interfaces",
-        "description": "List and summarize NVForever Code Mods WIT interfaces under schemas/codemod/ (0.1, 0.2, 0.3, 0.3.1, 0.4, 0.5).",
+        "description": "List and summarize NVForever Code Mods WIT interfaces under schemas/codemod/ (0.1, 0.2, 0.3, 0.3.1, 0.4, 0.4.1, 0.5).",
         "inputSchema": {
             "type": "object",
             "properties": {

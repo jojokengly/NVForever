@@ -13,9 +13,13 @@
 //! sledgehammer) also reaches the actors around the one hit ([`spread`],
 //! `fnv_game::area_effects`); a blast's does not (the blast's radius picks its targets).
 //!
+//! An object effect is the one a script gave the weapon or the explosion
+//! (`SetObjectEffect`) when it did, else the record's ([`object_effect`], #9747).
+//!
 //! The effects are applied before the hit's damage, so a killing hit leaves only those
-//! that outlast a death ("No Death Dispel": a corpse burns on) (§4). The player in god
-//! mode takes none.
+//! that outlast a death ("No Death Dispel": a corpse burns on) (§4). Their scripts read
+//! this hit all the same (`fnv_game::Game::hit_to_come`). The player in god mode takes
+//! none.
 //!
 //! Log: `hit effect: <item> on <target> by <attacker>: <effects>` when one starts (a
 //! repeat that only starts the time again is counted, not logged), `hit effect: <item>
@@ -42,12 +46,19 @@ pub struct HitEffects {
     told: Vec<FormId>,
 }
 
+/// The object effect of `weapon` now: the one a script gave it (`SetObjectEffect`), else
+/// its record's (#9747).
+pub(super) fn object_effect(forms: &CombatForms, game: Option<&Game>, weapon: FormId) -> Option<FormId> {
+    let record = forms.weapons.get(&weapon).and_then(|w| w.enchantment);
+    game.map_or(record, |g| g.object_effect_or(weapon, record))
+}
+
 /// What a hit applies: the weapon's object effect, or with no weapon (fists, a
 /// creature's own attack) the attacker's unarmed attack effect; `anim`: the blow's power
 /// attack group ("AttackForwardPower"), `None` for an ordinary blow.
 pub fn hit_items(forms: &CombatForms, game: &Game, attacker: Option<FormId>, weapon: Option<FormId>, unarmed: bool, anim: Option<&str>, fx: &mut HitEffects) -> Vec<FormId> {
     let mut out = Vec::new();
-    if let Some(e) = weapon.and_then(|w| forms.weapons.get(&w)).and_then(|w| w.enchantment) {
+    if let Some(e) = weapon.and_then(|w| object_effect(forms, Some(game), w)) {
         out.push(e);
     }
     if unarmed {

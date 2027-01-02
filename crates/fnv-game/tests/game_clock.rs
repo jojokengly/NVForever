@@ -49,7 +49,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
+    fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
 }
 
 fn q(g: &mut Game, body: &str) -> XVal {
@@ -134,6 +134,14 @@ fn script_writes_between_two_looks_are_one_jump() {
     q(&mut g, "Set GameHour to 2");
     q(&mut g, "Set GameHour to 20.5");
     assert_eq!(g.take_hour_jump(), None);
+}
+
+#[test]
+fn game_days_passed_counts_fractional_days_from_the_requested_date() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(q(&mut g, "SetFunctionValue (GetGameDaysPassed)"), XVal::Num(5.5));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetGameDaysPassed 2281 10 19)"), XVal::Num(-0.5));
 }
 
 /// JIP's SetGameHour moves the clock as a wait does: a jump too.

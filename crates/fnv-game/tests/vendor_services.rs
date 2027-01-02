@@ -184,7 +184,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(CELL));
     g.player_entered(Some(FormId(CELL)));
     g
@@ -332,6 +332,50 @@ End
     assert_eq!(g.services(FormId(R_TRADER)), services::WEAPONS | services::MISC, "Autocalc Service keeps the class's");
     assert!(g.sells(FormId(R_TRADER), FormId(PISTOL)));
     assert_eq!(g.services(FormId(R_BARKEEP)), services::ALCOHOL | services::FOOD | services::REPAIR, "the AI data's gain the flag");
+}
+
+/// An NPC a code mod defined (`content.define_npc`) is in no plugin. Its services are its
+/// definition's, copied from the NPC it was cloned from, until `register-vendor` sets them
+/// on its base (#10305), which counts over a class's too; SetServiceFlag and GetServiceFlag
+/// read and change the same.
+#[test]
+fn a_code_mods_own_npc_has_its_services() {
+    let f = fixture();
+    let clone_of = |id: u32, source: u32| {
+        // The range `content.define_npc` gives out, clear of the references placed below.
+        let id = FormId(0xFE7F_8000 + id);
+        f.data.upsert_runtime_form_meta(id, *b"NPC_", Some(format!("ModNpc{id}")), None, Some(f.data.actors[&FormId(source)].clone()));
+        f.forms.upsert_runtime_base(fnv_sim::forms::BaseForm { id, edid: None, ..f.forms.bases[&FormId(source)].clone() });
+        id
+    };
+    let (plain, templated, autocalc) = (clone_of(1, N_BARKEEP), clone_of(2, N_SPAWN), clone_of(3, N_TRADER));
+    let mut g = game(&f);
+    let mut place = |base| g.create_at(base, Some(FormId(CELL)), [0.0; 3], [0.0; 3]).unwrap();
+    let (r_plain, r_templated, r_autocalc) = (place(plain), place(templated), place(autocalc));
+    let own = services::ALCOHOL | services::FOOD;
+    assert_eq!(g.services(r_plain), own, "no template: its own definition's");
+    assert_eq!(g.services(r_templated), own, "Use AI Data: the plugin template's");
+    assert_eq!(g.services(r_autocalc), services::WEAPONS | services::MISC, "Autocalc Service: the class's");
+    assert_eq!(g.refused_category(r_plain, FormId(PISTOL)), Some(services::WEAPONS));
+    // What `register-vendor` writes.
+    for (r, base) in [(r_plain, plain), (r_templated, templated), (r_autocalc, autocalc), (FormId(R_TRADER), FormId(N_TRADER))] {
+        g.other.lutana.services.insert(base, 0xFFFF);
+        g.codemod_vendors.insert(r);
+        assert!([BEER, COLA, JET, STIMPAK, PISTOL, BULLETS, JUNK].iter().all(|&i| g.sells(r, FormId(i))), "{r}");
+    }
+    let other_trader = g.create_at(FormId(N_TRADER), Some(FormId(CELL)), [0.0; 3], [0.0; 3]).unwrap();
+    assert_eq!(g.services(other_trader), services::WEAPONS | services::MISC, "one of the same base, not registered, keeps its class's");
+    g.other.lutana.services.clear();
+    g.codemod_vendors.clear();
+    // The script functions, on the base.
+    let mut run = |body: String| g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), RunCtx::default()).unwrap();
+    let mut flag = |edid: &str, bit: u32| run(format!("SetFunctionValue (GetServiceFlag {edid} {bit})")).num().unwrap();
+    for id in [plain, templated] {
+        let edid = format!("ModNpc{id}");
+        assert_eq!((flag(&edid, services::FOOD), flag(&edid, services::REPAIR)), (1.0, 0.0), "{edid}");
+    }
+    run(format!("SetServiceFlag ModNpc{plain} {} 1", services::REPAIR));
+    assert_eq!(g.services(r_plain), own | services::REPAIR, "the flag is added to its own");
 }
 
 #[test]

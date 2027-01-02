@@ -120,6 +120,8 @@ pub enum EncodingSource {
     /// Derived from the xEdit condition parameter types by the rule in encodings.json
     /// (`xedit_types`), for functions shipped scripts never call [hypothesis].
     XeditType,
+    /// Inferred from a related command, pending a compiled example.
+    Hypothesis,
     /// Every parameter a tagged value (the rule for all other functions).
     Default,
 }
@@ -201,6 +203,31 @@ pub struct FunctionTable {
     pub ext_names: HashMap<u16, String>,
     classic_ext_params: HashMap<u16, Vec<ParamEnc>>,
     by_name: HashMap<String, u16>,
+    id: TableId,
+}
+
+/// A number no other table of the process has, a copy included, so that what a decoded call
+/// keeps from one table ([`crate::ir::CallCache`]) is never used with another.
+struct TableId(u64);
+
+impl Default for TableId {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        TableId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Clone for TableId {
+    fn clone(&self) -> Self {
+        TableId::default()
+    }
+}
+
+/// The same text for every table: two tables of one catalogue print alike.
+impl std::fmt::Debug for TableId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TableId")
+    }
 }
 
 /// [`FunctionTable::ext_names`] from [`OPCODES_JSON`]: names in sorted order, so of two
@@ -354,7 +381,7 @@ impl FunctionTable {
             let mut ops: Vec<u16> = strings(func.get("opcodes")).iter().filter_map(|s| parse_hex16(s)).collect();
             ops.extend(console_ops.get(&i));
             let name = func.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-            let params: Vec<Param> = func
+            let mut params: Vec<Param> = func
                 .get("params")
                 .and_then(Value::as_array)
                 .into_iter()
@@ -366,6 +393,18 @@ impl FunctionTable {
                     optional: p.get("optional").and_then(Value::as_bool).unwrap_or(false),
                 })
                 .collect();
+            // The wiki lists Idle and flags but describes a count. Use PlayGroup's
+            // group encoding and insert the count before flags [hypothesis:
+            // activators.md §5]. command_opcodes.json numbers LoopGroup as 4116.
+            let loop_group = name == "LoopGroup" && ops.is_empty();
+            if loop_group {
+                ops.push(0x1014);
+                params = vec![
+                    Param { name: "AnimGroup".into(), wiki_type: None, kind: "string".into(), optional: false },
+                    Param { name: "Count".into(), wiki_type: None, kind: "int".into(), optional: false },
+                    Param { name: "Flags".into(), wiki_type: None, kind: "int".into(), optional: true },
+                ];
+            }
             // The registration identifies the command. A native argument layout
             // needs capture evidence. Compile source by name meanwhile (#5737).
             ops.retain(|&op| op != 0x40DE);
@@ -392,6 +431,8 @@ impl FunctionTable {
             for &op in &ops {
                 let (encodings, trailer, source) = if let Some((p, tr)) = observed.get(&op) {
                     (p.clone(), tr.clone(), EncodingSource::Observed)
+                } else if loop_group {
+                    (vec![ParamEnc::Enum("anim_group".into()), ParamEnc::Value, ParamEnc::Value], Vec::new(), EncodingSource::Hypothesis)
                 } else if n("script_calls") > 0 {
                     // Called by shipped scripts and not listed: every call decodes with
                     // tagged values only.
@@ -499,6 +540,12 @@ impl FunctionTable {
         self.ext_names.get(&opcode).map(String::as_str)
     }
 
+    /// This table's own number ([`TableId`]). `unnumbered` must not change once scripts
+    /// have run with the table.
+    pub(crate) fn id(&self) -> u64 {
+        self.id.0
+    }
+
     pub fn get(&self, opcode: u16) -> Option<&Function> {
         self.functions.get(&opcode)
     }
@@ -511,11 +558,19 @@ impl FunctionTable {
     /// Encoding of parameter `position` (0-based) of `opcode`; unknown opcodes and
     /// positions beyond the list are tagged values.
     pub fn param_enc(&self, opcode: u16, position: usize) -> ParamEnc {
-        let Some(function) = self.get(opcode) else { return ParamEnc::Value };
+        self.param_enc_ref(opcode, position).clone()
+    }
+
+    /// [`Self::param_enc`] without a copy of an enumeration's name: the VM asks for every
+    /// argument of every call in an extended expression.
+    pub(crate) fn param_enc_ref(&self, opcode: u16, position: usize) -> &ParamEnc {
+        static VALUE: ParamEnc = ParamEnc::Value;
+        static STRING: ParamEnc = ParamEnc::String;
+        let Some(function) = self.get(opcode) else { return &VALUE };
         if function.native_decode_deferred && function.params.get(position).is_some_and(|param| param.kind == "string") {
-            return ParamEnc::String;
+            return &STRING;
         }
-        function.encodings.get(position).cloned().unwrap_or(ParamEnc::Value)
+        function.encodings.get(position).unwrap_or(&VALUE)
     }
 
     /// Catalogue name of an extender with a classic parameter layout we can decode.
@@ -606,6 +661,18 @@ pub const AV_NAMES: [&str; 77] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_group_decodes_a_bare_group_and_tagged_count_and_flag() {
+        let t = FunctionTable::builtin().unwrap();
+        assert_eq!(t.by_name("LoopGroup"), Some(0x1014));
+        let bytes = [0x14, 0x10, 14, 0, 3, 0, 3, 0, b'n', 4, 0, 0, 0, b'n', 2, 0, 0, 0];
+        let decoded = crate::decode(&bytes, &t);
+        assert_eq!(decoded.report.raw_total(), 0);
+        let [crate::Stmt::Call { call }] = decoded.program.top.as_slice() else { panic!("expected one call") };
+        assert_eq!(call.opcode, 0x1014);
+        assert_eq!(call.args, [crate::Arg::Enum(3), crate::Arg::Int(4), crate::Arg::Int(2)]);
+    }
 
     #[test]
     fn enum_code_takes_every_actor_value_name_the_compiler_takes() {

@@ -374,11 +374,14 @@ impl RenderAsset for GpuShaderBuffer {
                 // remaining bytes stay zero-initialized; if it's longer, the tail
                 // is truncated.
                 let upload_len = (buffer_size as usize).min(data.len());
-                buffer
-                    .get_mapped_range_mut(..upload_len as u64)
-                    .unwrap()
-                    .copy_from_slice(&data[..upload_len]);
-                buffer.unmap();
+                // NVForever (#10017): not filled when the device is lost.
+                if let Some(mut mapped) =
+                    crate::renderer::nvf_mapped_at_creation(&buffer, upload_len as u64)
+                {
+                    mapped.copy_from_slice(&data[..upload_len]);
+                    drop(mapped);
+                    buffer.unmap();
+                }
             }
             buffer
         } else {

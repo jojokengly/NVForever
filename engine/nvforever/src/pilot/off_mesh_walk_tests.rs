@@ -144,3 +144,32 @@ fn valid_ground_snap_resumes_the_walk_on_the_next_frame() {
         assert!(route.follower.is_some());
     });
 }
+
+/// A fast travel put the player on top of the Villa's fountain, a scrap of navmesh of its
+/// own (#5175): it is put down where the goal can be reached from, and nowhere else.
+#[test]
+fn a_scrap_is_left_for_ground_that_leads_to_the_goal() {
+    let tri = |id: u32, v: [[f32; 3]; 3]| NavMeshRecord {
+        form_id: id,
+        vertices: v.to_vec(),
+        triangles: vec![Triangle { v: [0, 1, 2], edges: [-1; 3], flags: 0, cover: 0 }],
+        ..Default::default()
+    };
+    let top = tri(2, [[-40.0, -40.0, 100.0], [40.0, -40.0, 100.0], [0.0, 40.0, 100.0]]);
+    let floor = tri(3, [[60.0, -600.0, 0.0], [900.0, 0.0, 0.0], [60.0, 600.0, 0.0]]);
+    let other = tri(4, [[-60.0, -600.0, 0.0], [-900.0, 0.0, 0.0], [-60.0, 600.0, 0.0]]);
+    let graph = |m: &[&NavMeshRecord]| fnv_nav::NavGraph::assemble(&m.iter().map(|m| (*m, Some(CELL.0), Some(SPACE))).collect::<Vec<_>>());
+    let here = Place { space: SPACE, pos: [0.0, 0.0, 100.0] };
+    let params = fnv_nav::PathParams::default();
+    let at = |x: f32| Place { space: SPACE, pos: [x, 0.0, 0.0] };
+    let all = graph(&[&top, &floor, &other]);
+    for x in [500.0, -500.0] {
+        let down = beside_scrap(&all, here, at(x), &params).expect("the ground on the goal's side");
+        assert!(down.pos[0] * x > 0.0 && down.pos[2].abs() < 1.0, "{:?}", down.pos);
+    }
+    // Nothing leads there: the player stays.
+    assert!(beside_scrap(&graph(&[&top, &other]), here, at(500.0), &params).is_none());
+    // Ground far below is no step down.
+    let deep = tri(3, [[60.0, -600.0, -400.0], [900.0, 0.0, -400.0], [60.0, 600.0, -400.0]]);
+    assert!(beside_scrap(&graph(&[&top, &deep]), here, Place { space: SPACE, pos: [500.0, 0.0, -400.0] }, &params).is_none());
+}

@@ -31,7 +31,8 @@
 //!
 //! **In menus** (#7873, `menu_pace.rs`) the limiter also keeps the menu's cap, the lower of the
 //! two: while a menu holds the game, frames come no faster than play's did just before it (at
-//! least 30 fps, at most the refresh rate; left to vsync at or above it).
+//! least 30 fps, at most the refresh rate; left to vsync at or above it). Conversations are
+//! not held (#10478).
 //!
 //! The cap waits once a frame until a frame's time (1/cap s) has passed since the last one,
 //! sleeping and then spinning the last millisecond (a sleep alone can wake a millisecond
@@ -867,7 +868,7 @@ mod tests {
     fn the_window_follows_the_dlssg_request_with_variable_refresh() {
         let mut app = App::new();
         app.insert_resource(FramePace { sync: DisplaySync::Variable, cap: 0 })
-            .insert_resource(crate::frame_gen::DlssgRequest { on: false, frames: 1 })
+            .insert_resource(crate::frame_gen::DlssgRequest { on: false, held: false, frames: 1 })
             .add_systems(Update, apply_vsync);
         let window = app.world_mut().spawn((Window::default(), PrimaryWindow)).id();
         let mode = |app: &App| app.world().get::<Window>(window).unwrap().present_mode;

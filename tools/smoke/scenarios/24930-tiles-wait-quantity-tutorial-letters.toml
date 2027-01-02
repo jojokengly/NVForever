@@ -1,0 +1,27 @@
+[[scenario]]
+name = "tiles-wait-quantity-tutorial-letters"
+source = "[design] issue #11277 (left over from #11231, scenario tiles-pipboy-letters-device): on the Wait, quantity and tutorial menus drawn from the menu files the key beside a button's words is the device's in use, over several changes of the device, with a controller connected and without. On the keyboard Wait names E and Cancel X, as the original shows them (docs/spec-notes/wait-menu.md section 2) and as they work here, not the file's W and E"
+note = "Each change is one press from NVF_PLAY_TEST_KEYS, which the switch takes, so the menu does nothing else with it. Two tutorials, so Next and Previous show; the first page's text names the V.A.T.S. control. Shots: the letter stands beside each line once, no button picture, and the tutorial's text names the device's button too"
+areas = ["ui", "menus", "wait", "controller"]
+paths = ["engine/nvf-play/src/tiles/key_hints.rs", "engine/nvf-play/src/tiles/wait_menu.rs", "engine/nvf-play/src/tiles/tutorial_menu.rs", "engine/nvf-play/src/tiles/menus.rs", "engine/nvf-play/src/tiles/mod.rs", "engine/nvf-play/src/pad/device.rs"]
+env = { NVFOREVER_HOME = "tiles-wait-quantity-tutorial-letters-home", NVF_PLAY_TEST_TILE_MENUS = "SleepWaitMenu,QuantityMenu,TutorialMenu", NVF_PLAY_TEST_SCRIPT_MENUS = "off", NVF_PLAY_TEST_SCRIPT = "10:call:-:ShowTutorialMenu:0x000B5ED1,10.2:call:-:ShowTutorialMenu:0x00072358", NVF_PLAY_TEST_WAIT = "21:open", NVF_PLAY_TEST_GIVE = "0008ED03:20", NVF_PLAY_TEST_DROP = "32:0008ED03:ask", NVF_PLAY_TEST_KEYS = "12.5:pad-B:0.05,14:k:0.05,15.5:pad-B:0.05,17:k:0.05,18.5:e,23:pad-B:0.05,24.5:k:0.05,26:pad-B:0.05,27.5:k:0.05,29:x,34:pad-B:0.05,35.5:k:0.05,37:pad-B:0.05,38.5:k:0.05,40:e", NVF_PLAY_TEST_TILE_KEYS = "12,13.5,15,16.5,18,22.5,24,25.5,27,28.5,33.5,35,36.5,38,39.5", NVF_PLAY_TEST_SHOTS = "12.2:letters_tutorial_keys.png,13.7:letters_tutorial_pad.png,15.2:letters_tutorial_keys_again.png,22.7:letters_wait_keys.png,24.2:letters_wait_pad.png,25.7:letters_wait_keys_again.png,33.7:letters_quantity_keys.png,35.2:letters_quantity_pad.png,36.7:letters_quantity_keys_again.png" }
+args = ["--cell", "GSGasStation", "--play", "--no-voice", "--no-messages", "--hour", "12", "--size", "1280x720"]
+run_seconds = 43
+expect = [
+  { re = 'tiles: keys shown: TutorialMenu [^,]*A\), [^,]*S\), [^,]*E\)$', count = 3, label = "the tutorial on the keyboard: before any controller, and twice after one" },
+  { re = 'tiles: keys shown: TutorialMenu [^,]*RT\), [^,]*LT\), [^,]*B\)$', count = 2, label = "the tutorial on a controller, twice" },
+  { re = 'tiles: keys shown: SleepWaitMenu [^,]*E\), [^,]*X\)$', count = 3, label = "the Wait menu on the keyboard: the keys that work" },
+  { re = 'tiles: keys shown: SleepWaitMenu [^,]*A\), [^,]*B\)$', count = 2, label = "the Wait menu on a controller" },
+  { re = 'tiles: keys shown: QuantityMenu [^,]*A\), [^,]*E\)$', count = 3, label = "the prompt on the keyboard" },
+  { re = 'tiles: keys shown: QuantityMenu [^,]*A\), [^,]*B\)$', count = 2, label = "the prompt on a controller" },
+  { re = '(SleepWaitMenu|QuantityMenu|TutorialMenu) drawn by hand', count = 0, label = "every menu from its file" },
+  { text = "tutorial menu: closed (key)", count = 1, label = "E closes the tutorial, and no press that changes the device does" },
+]
+order = [[
+  { re = 'tiles: keys shown: TutorialMenu ' },
+  "tutorial menu: closed (key)",
+  { re = 'tiles: keys shown: SleepWaitMenu ' },
+  { re = 'ui: dropped SleepWaitMenu' },
+  { re = 'tiles: keys shown: QuantityMenu ' },
+  { re = 'ui: dropped QuantityMenu' },
+]]

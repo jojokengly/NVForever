@@ -1,0 +1,15 @@
+[[scenario]]
+name = "ttw-harkness-told"
+kind = "tool"
+source = "issue #9336: The Replicated Man up to Pinkerton, then Harkness is told what he is and goes to face Zimmer: the quest completes and the confrontation (MS08Fin) starts. The confrontation itself is the scene ttw-harkness-confronts-zimmer"
+areas = ["dialogue", "quests", "mods"]
+paths = ["crates/fnv-game/walkthrough/ttw/ttw-ms08-the-replicated-man-harkness.actions.json", "crates/fnv-game/src/dialogue.rs"]
+requires = ["NVF_TTW_DATA"]
+note = "NVF_TTW_DATA: a Data folder holding Tale of Two Wastelands 3.4 (its masters and The Mod Configuration Menu.esp) beside the New Vegas ones (the owner's merged folder)"
+commands = [["script", "run", "{env:NVF_TTW_DATA}", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "The Mod Configuration Menu.esp", "--schema", "schemas/fnv", "--actions", "crates/fnv-game/walkthrough/ttw/ttw-ms08-the-replicated-man-harkness.actions.json"]]
+expect = [
+  { json = "observations.?label=harkness: face Zimmer.info", equals = "0x0A0257BE", label = "Harkness says that he will face Zimmer" },
+  { json = "observations.?label=final: MS08 completed.completed", equals = true, label = "telling Harkness completes the quest" },
+  { json = "observations.?label=the confrontation starts.var.endSceneType", equals = 2, label = "his confrontation is the end scene" },
+  { json = "observations.?label=the confrontation starts.var.endSceneStage", equals = 1, label = "and it has started" },
+]

@@ -54,6 +54,8 @@ pub use cursor_position::CursorPositionTestBackend;
 #[forbid(unsafe_code)]
 pub mod hardware_input;
 #[forbid(unsafe_code)]
+pub mod lost_redraw;
+#[forbid(unsafe_code)]
 pub mod window_system;
 #[forbid(unsafe_code)]
 mod state;

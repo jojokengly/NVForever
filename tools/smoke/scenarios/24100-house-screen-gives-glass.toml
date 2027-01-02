@@ -1,0 +1,14 @@
+[[scenario]]
+name = "house-screen-gives-glass"
+source = "#10555 (the owner, 2026-12-28): Mr. House's monitor bled when hit. A fixture that never turns counts as glass where a hit picks its impact (crates/fnv-game/src/awareness.rs is_screen_base, engine/nvf-play/src/combat.rs shown_material)"
+note = "Lucky38MrHouseREF 0x001264C5 in the penthouse, the player 450 units in front of it as in house-screen-never-hostile, shooting it four times with a 10mm pistol. It passes with the change (2026-12-29)"
+areas = ["combat", "creatures", "sound"]
+paths = ["engine/nvf-play/src/combat.rs", "crates/fnv-game/src/awareness.rs", "crates/fnv-combat/src/fx.rs"]
+env = { RUST_LOG = "info,nvf_play::world_sounds=debug", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_NO_SPREAD = "1", NVF_PLAY_TEST_EQUIP = "0000434F", NVF_PLAY_TEST_GIVE = "00004241:50", NVF_PLAY_TEST_GOTO = "5:-1357:5653:19100", NVF_PLAY_TEST_LOOK = "7:135:15", NVF_PLAY_TEST_CONTROL = "8:weapon,11:aimref=001264C5,11.5:fire,12.2:fire,12.9:fire,13.6:fire" }
+args = ["--play", "--world", "Lucky38World", "--pos=-2376,6057,19200", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 18
+expect = [
+  { re = 'impact: actor 001264C5: .*impact material glass, IPCT BallisticGlassImpact', min = 1, label = "the shots break glass, with its sound" },
+  { re = 'impact: actor 001264C5: .*impact material organic', count = 0, label = "and draw no blood" },
+  { re = 'combat summary: blood on the world behind 001264C5', count = 0, label = "nor any behind it" },
+]

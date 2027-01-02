@@ -30,7 +30,7 @@ pub(super) fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
-type Objects = Arc<Vec<CollisionObject>>;
+pub(super) type Objects = Arc<Vec<CollisionObject>>;
 
 /// What a model contributes: its solid collision objects, its water volumes (phantoms
 /// on the Water layer, physics.md §6.6), its animation when its sequences move a node
@@ -183,7 +183,7 @@ fn read_model_unguarded(data: &GameData, path: &str, times: &mut LoadTimes) -> M
     let anim = (sequenced && solid.iter().any(|o| o.motion != fnv_collide::Motion::Dynamic)).then(|| ModelAnim::new(&file, &dec));
     let anim = anim.filter(|a| a.door().is_some() || solid.iter().any(|o| moved_by(a, o))).map(Arc::new);
     // Only what can be stood on needs its drawn floors.
-    let drawn = if solid.is_empty() { None } else { DrawnFloors::from_nif(&file, &dec).map(Arc::new) };
+    let drawn = if solid.is_empty() { None } else { DrawnFloors::from_nif(&file, &dec, path).map(Arc::new) };
     let tree = (!solid.is_empty()).then(|| Arc::new(NodeTree::new(&file, &dec)));
     times.convert += ms_since(t);
     Ok((Arc::new(solid), Arc::new(water), anim, drawn, tree, Arc::new(triggers)))
@@ -424,6 +424,9 @@ pub fn cell(src: &Source, job: &Job) -> Prepared {
     out
 }
 
+/// (The clutter skeletons are held here too, until nvforever `loose_skeletons.rs` lays
+/// their joined bodies down in place of these, #9288.)
+///
 /// A placed reference with more than one dynamic collision object (a hanging lamp and its
 /// chain, a globe on its stand, a bucket and its handle: the parts the model's constraints
 /// join) keeps them keyframed where it was placed (physics.md §4.3.1): the constraints are

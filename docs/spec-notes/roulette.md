@@ -3,7 +3,7 @@
 The original's roulette minigame: a roulette table of the Strip's casinos opens a menu
 where the player bets the casino's chips on a double-zero wheel. Rules:
 `fnv_game::roulette`; what the casino games share (the casino record, earnings, levels,
-the ban): `fnv_game::casino`; the menu: nvf-play `roulette.rs`; the table, the wheel and
+the ban): `fnv_game::casino`; the menu: nvf-minigames `roulette.rs`; the table, the wheel and
 the chips: nvforever `roulette_view.rs`.
 
 Sources: FalloutNV.esm (the CSNO records, the tables' scripts, the SOUN and MESG records),
@@ -55,10 +55,8 @@ As blackjack.md §2, and [observed: all five casinos]:
   22 5 17 32 20 7 11 30 26 9 28 0 2 14 [observed: the picture]: the American wheel's
   order. Red: 1 3 5 7 9 12 14 16 18 19 21 23 25 27 30 32 34 36 [observed: the strip and
   the felt].
-- **Each pocket as likely** [hypothesis], but for the player's Luck: away from 5 a losing
-  (or, at low Luck, a winning) spin may be spun once more ([casino-luck.md](casino-luck.md)
-  §4; the Luck loading screen gives Luck a small effect on gambling [observed:
-  `fnvtool esm decode --edid LuckLoadScreen09`, LSCR 0x0002B39D]).
+- **Each pocket as likely** [hypothesis], whatever the player's Luck
+  ([casino-luck.md](casino-luck.md) §4 [observed: a split bet at Luck 1 to 10]).
 - **The bet points**: `nv_roulette-points.nif` has 144 nodes `A01`–`F24` in a grid
   (columns 2 apart along X from −24 to 22, rows 2.67 apart along Y from −2.67 to 10.67)
   and 15 nodes `S01`–`S15` around it [observed: the file's nodes]. Read against the
@@ -118,9 +116,13 @@ As blackjack.md §2, and [observed: all five casinos]:
   [observed: on the betting screenshot, with nothing after them]. NVForever fills them
   for the point under the marker ("Bet: Split 17-20", "Payout: 17 to 1"), and puts a
   refusal or the spin's result there [hypothesis].
-- The help message `HelpRoulette` (0x00172095, Message Box, Auto Display) comes up the
-  first time the menu opens, as lockpicking's [observed: the flags; hypothesis: once per
-  game].
+- No help comes up over the menu, the first time it opens either, though the data has `HelpRoulette`
+  (0x00172095, Message Box, Auto Display) [observed: 1.4.0.525 with its add-ons, 2027-01-01, the
+  Atomic Wrangler: opened twice in each of three starts, one of them a new game, and left
+  alone for 12 to 30 s; the help box's menu, code 1059, never became active and its tiles did
+  not exist, while the first lockpicking a minute earlier in the new game did bring up its
+  own] (#11272). The flags alone do not show a message. Not covered: other casinos, a
+  controller, the table opened by the player's own key instead of a script.
 - Keys besides the file's: the arrow keys move the marker to the next bet point that way,
   the mouse moves it to the point under the pointer, a left click places a bet there and
   a right click removes it, Esc and Tab leave [design].
@@ -163,9 +165,9 @@ As blackjack.md §2, and [observed: all five casinos]:
 - `fnv_game::roulette` and `fnv_game::casino` unit tests: the strip, every bet point, the
   payouts, placing, limits and paying.
 - Smoke `roulette` (tools/smoke/scenarios/): The Tops' table activated with 500
-  chips, the help the first time, 25 on 17 and 10 on red, the ball made to stop in 17;
-  screenshots of the help, the bets, the wheel turning and the result.
-- Test aid `NVF_PLAY_TEST_ROULETTE` (nvf-play `roulette.rs`).
+  chips, no help, 25 on 17 and 10 on red, the ball made to stop in 17;
+  screenshots of the menu just opened, the bets, the wheel turning and the result.
+- Test aid `NVF_PLAY_TEST_ROULETTE` (nvf-minigames `roulette.rs`).
 
 ## 8. Open questions for the owner
 
@@ -174,3 +176,9 @@ As blackjack.md §2, and [observed: all five casinos]:
 - The payouts, the per-spot or per-table limit, and whether the chips are taken as bets go
   down or as the wheel turns.
 - Where the winnings levels 1–3 lie (shared with blackjack).
+
+## Co-op
+
+[design: NVForever's own co-op addition.] In a co-op session players at the same wheel bet their own chips on
+the one felt, Finish Bet waits for everyone with bets down, and the host throws the ball for the spin everyone
+plays. See [coop-shared-tables](coop-shared-tables.md) §9.

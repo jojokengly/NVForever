@@ -1,0 +1,44 @@
+== red.py on w-hurtblood-flare (the light of the cases with opacity and size factors)
+case 1: 11 splats counted, 0.10 darker
+case 6: 12 splats counted, 0.10 darker
+case 20: 19 splats counted, 0.21 darker
+case 21: 260 splats counted, 0.85 darker
+case 22: 38 splats counted, 0.32 darker
+case 23: 300 splats counted, 0.89 darker
+most any pixel rose: 2 of 255
+25 splats alone, 14 fitted; F 16 to 69, mean 32.9, spread 14.2
+the same everywhere  factor 32.861, rms left 14.15
+S                    factor  0.575, rms left  7.90
+S (x + y)            factor  0.560, rms left  5.10
+S x                  factor  0.776, rms left 14.66
+S y                  factor  1.142, rms left 17.04
+S max(x, y)          factor  0.741, rms left  8.30
+S hypot(x, y)        factor  0.699, rms left  6.64
+S (0.2 + x + y)      factor  0.473, rms left  4.48
+0.58 S (x + y), fixed: rms left 5.25, mean of F / rule 1.11, its correlation with the opacity -0.11
+
+== red.py on w-hurtblood-amount
+most any pixel rose: 2 of 255
+60 splats alone, 23 fitted; F 21 to 83, mean 46.7, spread 18.1
+the same everywhere  factor 46.742, rms left 18.08
+S                    factor  0.788, rms left 11.22
+S (x + y)            factor  0.584, rms left  3.25
+S x                  factor  1.116, rms left 10.59
+S y                  factor  1.125, rms left 10.49
+S max(x, y)          factor  1.004, rms left  7.10
+S hypot(x, y)        factor  0.808, rms left  3.57
+S (0.2 + x + y)      factor  0.511, rms left  3.25
+0.58 S (x + y), fixed: rms left 3.26, mean of F / rule 1.04, its correlation with the opacity 0.34
+
+== red.py on both starts of w-hurtblood-fresh2, the test (0.58 and the limits fixed before)
+most any pixel rose: 2 of 255
+148 splats alone, 105 fitted; F 4 to 82, mean 36.1, spread 17.1
+the same everywhere  factor 36.121, rms left 17.06
+S                    factor  0.651, rms left 10.92
+S (x + y)            factor  0.572, rms left  4.25
+S x                  factor  0.908, rms left 12.66
+S y                  factor  1.187, rms left 14.17
+S max(x, y)          factor  0.858, rms left  9.39
+S hypot(x, y)        factor  0.756, rms left  5.76
+S (0.2 + x + y)      factor  0.492, rms left  4.05
+0.58 S (x + y), fixed: rms left 4.28, mean of F / rule 1.09, its correlation with the opacity 0.04

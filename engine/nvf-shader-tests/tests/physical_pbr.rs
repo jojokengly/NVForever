@@ -4,7 +4,7 @@
 //! `ENVIRONMENT_MAP` IBL and Frostbite specular AO, and `fog.wesl` with linear
 //! Beer-Lambert extinction/inscattering, validated by Naga across all world shaders.
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 /// Whether the composed module declares group 0, binding `binding`.
@@ -136,6 +136,8 @@ fn every_world_material_compiles_with_physical_pbr() {
 fn sky_shader_validates_with_and_without_premultiply_alpha() {
     let mut compiler = Compiler::with_physical_pbr();
     for defs in [&[][..], &["PREMULTIPLY_ALPHA", "BLEND_PREMULTIPLIED_ALPHA"][..]] {
+        // The game's builds have the view's shadow linear samplers; the sky reads its textures with one.
+        let defs = &[defs as &[&str], &["PCSS_SAMPLERS_AVAILABLE"]].concat();
         let compiled = compiler.compile("nvforever/sky.wesl", defs);
         assert!(
             has_fn(&compiled, "curve_inverse_rgb"),

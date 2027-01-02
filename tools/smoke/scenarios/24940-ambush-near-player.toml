@@ -1,0 +1,15 @@
+[[scenario]]
+name = "ambush-near-player"
+source = "#6960: ambushers waited on with the player beside them, when the player did not come through their trigger [observed: the original, docs/spec-notes/packages.md §3.1, Ambush]"
+note = "the Jackals at the Ivanpah pit stop, whose trigger is round a marker on the road about 2,300 units off. The player (GOD) starts 2,500 units north of them; 0x00168A3B, who has no ambush package and attacks at once, is disabled at 8 s so that he calls nobody; at 12 s the player is put 700 units from the boss: the boss and 0x00168A3A attack"
+areas = ["ai", "packages", "combat"]
+paths = ["crates/fnv-ai/src/errand.rs", "crates/fnv-game/src/awareness.rs", "crates/fnv-game/src/combat_group.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT = "8:call:0x00168A3B:Disable,12:moveto:player:0x00168A39:0:700:60" }
+args = ["--cell", "000E1A5A", "--play", "--pos=-50700,-90650,6200", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 24
+expect = [
+  "VERT1JackalIvanpahAmbushBoss01REF: lies in wait (VERT2IvanpahJackalAmbush)",
+  "VERT1JackalIvanpahAmbush01REF: lies in wait (VERT2IvanpahJackalAmbush)",
+  { re = 'VERT1JackalIvanpahAmbushBoss01REF: springs its ambush on the player from [5-7]\d\d units', label = "the boss attacks the player near him, far from the trigger" },
+  { re = 'VERT1JackalIvanpahAmbush0[34]REF: lies in wait', count = 0, label = "the last two get no ambush package" },
+]

@@ -2,6 +2,9 @@
   "format": "fnv.script.actions/1",
   "plugins": ["FalloutNV.esm", "GunRunnersArsenal.esm"],
   "title": "Headless chain: Gun Runners' Arsenal's set-up quest (NVDLC05MQ00, no stages: nDLCSetup 0 -> 2 -> 3 -> 4 -> 5, then StopQuest), its vendor lines and its challenges' reward scripts; docs/handoff/mq-walkthrough-2026-10-27.md",
+  "given": [
+    {"kind": "item_count", "of": "player", "item": "0x00119875", "count": 1}
+  ],
   "actions": [
     {"op": "note", "text": "Gun Runners' Arsenal has one quest, NVDLC05MQ00, start-game enabled with no stages: its GameMode adds the add-on's weapons to the base game's form lists, protects the Gun Runners' Vendortron, moves the add-on's vendor containers beside their owners, waits until the player is out of Doc Mitchell's house, shows its two load messages and stops itself. The rest of the add-on is data (weapons, ammo, recipes, a perk), ten vendor lines that cap the vendors' caps, and 21 challenges whose reward scripts count stars on the quest's variables. A new game: the player starts in Doc Mitchell's house."},
     {"op": "get_quest", "quest": "NVDLC05MQ00", "fields": ["running", "var.ndlcsetup", "var.nenabledlc"], "label": "set-up quest at the new game"},
@@ -31,7 +34,7 @@
     {"op": "advance_seconds", "seconds": 0.5},
     {"op": "get_item_count", "of": "VFSVanGraffVendorContainerREF", "item": "Caps001", "label": "milestone: Gloria's caps capped at 7000 through EnterTrigger"},
     {"op": "close_menus"},
-    {"op": "note", "text": "The challenges: each reward script gives XP and counts one, two or three stars on NVDLC05MQ00's variables; three of a kind set the achievement flag. Stand-ins: the fights are kill with the player as killer, the player holding the weapon each challenge asks for (Talk About Owned: Benny with Maria; Sic Semper Tyrannis: Kimball with a one-handed pistol; Historical Propriety: Caesar with a combat knife; A Slave Obeys: Mr. House with the 5 Iron). These kills fail main quests on the way; the chain only reads the challenges."},
+    {"op": "note", "text": "The challenges: each reward script gives XP and counts one, two or three stars on NVDLC05MQ00's variables; three of a kind set the achievement flag. Stand-ins: the fights are kill with the player as killer, the player holding the weapon each challenge asks for (Talk About Owned: Benny with Maria; Sic Semper Tyrannis: Kimball with a one-handed pistol; Historical Propriety: Caesar with a combat knife; A Slave Obeys: Mr. House with the 5 Iron). These kills fail main quests on the way; the chain only reads the challenges. Benny is inside the Tops: the player holds the Vegas Gate Key (given) that the Securitron at the north gate gives a player who passes its credit check (the tops chain plays that check), else the Freeside gate to the Strip (0x00116425) stays locked and no way leads to him (#5177)."},
     {"op": "add_item", "to": "player", "item": "WeapNV9mmPistolUnique", "count": 1},
     {"op": "call", "line": "player.EquipItem WeapNV9mmPistolUnique"},
     {"op": "kill", "actor": "placed:VHDKimball", "killer": "player"},

@@ -6,7 +6,9 @@
 //!   every [`AGAIN`] seconds while it lasts; what is not heard for [`STALE`] seconds is
 //!   forgotten (a player that left).
 //! - Every game gives its scripts' game the whole set each frame
-//!   (`fnv_game::Game::coop_talking`): its own player's and the others'. The actors in it
+//!   (`fnv_game::Game::coop_talking`): its own player's and the others' (these also by
+//!   themselves, `coop_talking_others`: its own talk's actor leaves the set the moment that
+//!   talk ends, unless another player talks to it too). The actors in it
 //!   hold their place (nvforever `residents`), and only the players' hits hurt them
 //!   (`fnv_game::combat::talk_guard`): not another NPC's, a creature's, a trap's or an
 //!   explosion nobody owns. Hostiles still pick them as targets; the damage is what is
@@ -75,12 +77,14 @@ pub struct TalkGuard {
     /// This player's conversation: its actor, how far apart the two were when it began
     /// (the walked-away measure starts there) and where the actor stood then.
     began: Option<(FormId, f32, Option<[f32; 3]>)>,
+    /// The set last logged.
+    shown: BTreeSet<FormId>,
 }
 
 impl Default for TalkGuard {
     fn default() -> Self {
         // `NVF_COOP_KILL_IN_TALK=0` starts with the setting off (the two-window check).
-        TalkGuard { players_may_kill: std::env::var("NVF_COOP_KILL_IN_TALK").map_or(true, |v| v != "0"), heard: HashMap::new(), told: (0, 0.0), talkers: HashMap::new(), began: None }
+        TalkGuard { players_may_kill: std::env::var("NVF_COOP_KILL_IN_TALK").map_or(true, |v| v != "0"), heard: HashMap::new(), told: (0, 0.0), talkers: HashMap::new(), began: None, shown: BTreeSet::new() }
     }
 }
 
@@ -89,6 +93,25 @@ pub struct CoopTalkPlugin;
 impl Plugin for CoopTalkPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<TalkGuard>().add_systems(Update, share.in_set(PlaySet::Ui));
+    }
+}
+
+impl TalkGuard {
+    /// The actor player `player` talks to now, if any (`crate::coop_listen`).
+    pub fn talk_of(&self, player: u8) -> Option<u32> {
+        self.heard.get(&player).map(|(a, _)| *a).filter(|a| *a != 0)
+    }
+
+    /// The player talking to `actor` now, if any (`crate::coop_listen`).
+    pub fn talker_of(&self, actor: u32) -> Option<u8> {
+        self.heard.iter().find(|(_, (a, _))| *a == actor).map(|(p, _)| *p)
+    }
+
+    /// The other players in a conversation now, lowest id first (the listen test aid).
+    pub fn talking_players(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = self.heard.iter().filter(|(_, (a, _))| *a != 0).map(|(p, _)| *p).collect();
+        out.sort_unstable();
+        out
     }
 }
 
@@ -161,6 +184,8 @@ pub(crate) fn share(
         if !g.coop_talking.is_empty() {
             g.coop_talking.clear();
         }
+        g.coop_talking_others.clear();
+        st.shown.clear();
         st.heard.clear();
         st.talkers.clear();
         st.told = (0, 0.0);
@@ -203,8 +228,14 @@ pub(crate) fn share(
     st.heard.retain(|p, (_, at)| now - *at < STALE && tables.names.contains_key(p));
     st.talkers = st.heard.iter().map(|(p, (a, _))| (*a, tables.name(*p))).collect();
     let set = talking(own, &st.heard, now);
-    if set != g.coop_talking {
+    g.coop_talking_others = talking(0, &st.heard, now);
+    // Against what was last logged: the game takes its own talk's actor out itself when that
+    // talk ends (`Game::end_dialogue_as`).
+    if set != st.shown {
         info!("co-op talk: in conversation now: {:?}", set.iter().map(|r| r.to_string()).collect::<Vec<_>>());
+        st.shown.clone_from(&set);
+    }
+    if set != g.coop_talking {
         g.coop_talking = set;
     }
 }
@@ -220,6 +251,8 @@ mod tests {
         heard.insert(2u8, (0x0010_4C79, 5.0));
         // Player 2's was last heard 5.5 s ago: forgotten.
         assert_eq!(talking(0x0010_4C80, &heard, 10.5), [FormId(0x0010_4C80), FormId(0x0010_4E85)].into_iter().collect());
+        // The others' alone, without this player's.
+        assert_eq!(talking(0, &heard, 10.5), [FormId(0x0010_4E85)].into_iter().collect());
         assert!(talking(0, &HashMap::new(), 1.0).is_empty());
     }
 
@@ -275,7 +308,7 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&functions).unwrap()).unwrap();
         let (forms, refs) = (FormStore::build(&lo, &schema), RefTable::build(&lo, &schema));
         let data = GameData::build(&lo, &schema, fnv_script::FunctionTable::load(&functions).unwrap(), &json, &refs);
-        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        let mut g = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
         let actor = FormId(0x0010_4E85);
         g.dialogue = Some(Conversation { actor, through: None, line: None, choices: Vec::new(), topic_list: false, lines: 0, then: None, ending: false });
         g.awareness.actors.entry(actor).or_default().state = fnv_game::awareness::State::Combat;

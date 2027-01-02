@@ -12,9 +12,11 @@ import bevy_pbr::{
     render::pbr_functions::{alpha_discard, premultiply_alpha},
     render::forward_io::{VertexOutput, FragmentOutput},
     render::pbr_types::{STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS, STANDARD_MATERIAL_FLAGS_ALPHA_MODE_ADD},
-    render::mesh_view_bindings::{view, globals},
+    render::mesh_view_bindings::{view, globals, directional_shadow_textures_linear_sampler as sky_sampler},
     render::mesh_functions::get_world_from_local,
 };
+@if(DISTANCE_FOG) import bevy_pbr::render::mesh_view_bindings::fog;
+@if(DISTANCE_FOG) import bevy_pbr::render::mesh_view_types::FOG_MODE_LINEAR;
 import nvf_assets::tone_input::to_tonemap_input;
 import nvf_assets::tone_input::is_tone_clipped;
 
@@ -53,13 +55,12 @@ struct SkyLight {
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> sky: SkyLight;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var sun_texture: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(102) var sun_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(103) var glare_texture: texture_2d<f32>;
-// The glare is read with `sun_sampler` (102), and one fewer keeps the sky's pipelines within
-// 16 fragment samplers. On the cloud layers, which carry no sun texture, 102 is the fallback
-// image's sampler (repeat): only the outermost bilinear taps differ (sky.rs `SkyDisplay`).
+// No samplers of the sky's own: the three textures are read at level 0 with the view's directional
+// shadow linear sampler (view binding 7: linear, clamp to edge, as the sun texture's and the
+// atmosphere table's were). StandardMaterial's 8 and the view's (7 with the reflection cube of
+// Reflections on authored materials) then stay within the 16 a stage may have on Metal (#7096).
 @group(constants::MATERIAL_BIND_GROUP) @binding(105) var atmo_lut_texture: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(106) var atmo_lut_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(107) var<storage, read> smooth_sun: vec4<f32>;
 
 fn live_sun_dir() -> vec3<f32> {
@@ -144,7 +145,7 @@ fn atmo_sample_transmittance(r_in: f32, mu_s_in: f32) -> vec3<f32> {
         (0.5 + u * (ATMO_LUT_W - 1.0)) / ATMO_LUT_W,
         (0.5 + v * (ATMO_TRANS_H - 1.0)) / ATMO_LUT_H,
     );
-    return textureSampleLevel(atmo_lut_texture, atmo_lut_sampler, uv, 0.0).rgb * earth_vis;
+    return textureSampleLevel(atmo_lut_texture, sky_sampler, uv, 0.0).rgb * earth_vis;
 }
 
 fn atmo_sample_multiscatter(h: f32, mu_s: f32) -> vec3<f32> {
@@ -154,7 +155,7 @@ fn atmo_sample_multiscatter(h: f32, mu_s: f32) -> vec3<f32> {
         (0.5 + u * (ATMO_MS_N - 1.0)) / ATMO_LUT_W,
         (ATMO_TRANS_H + 0.5 + v * (ATMO_MS_N - 1.0)) / ATMO_LUT_H,
     );
-    return textureSampleLevel(atmo_lut_texture, atmo_lut_sampler, uv, 0.0).rgb;
+    return textureSampleLevel(atmo_lut_texture, sky_sampler, uv, 0.0).rgb;
 }
 
 fn eval_physical_sky(dir: vec3<f32>, sun_dir: vec3<f32>, clearness: f32) -> vec3<f32> {
@@ -384,6 +385,22 @@ fn night_star_factor(instance_index: u32, world_position: vec3<f32>, added: vec3
     return 1.0;
 }
 
+// The sky seen from under water (#2916) [hypothesis, world.md §6 "Under-water colour"]: the
+// camera's under-water fog takes the dome as it takes any surface at that distance. Only that
+// fog is linear (underwater.rs; a weather's and a cell's are packed as atmospheric, fog.rs
+// `falloff`), so above water this returns `colour` itself. The clouds, the stars and the moon
+// (params.w under 1.5) take none of it: with the eye at Lake Mead's surface the original draws
+// the clouds at their full brightness over a sky that is the water's colour alone [observed];
+// the surface over them veils them (water.wesl `seen_from_below`).
+fn under_water(colour: vec4<f32>, world_position: vec3<f32>) -> vec4<f32> {
+    @if(DISTANCE_FOG) if fog.mode == FOG_MODE_LINEAR && sky.params.w > 1.5 {
+        let away = distance(world_position, view.world_position.xyz);
+        let share = clamp((away - fog.be.x) / max(fog.be.y - fog.be.x, 1.0), 0.0, 1.0) * fog.base_color.a;
+        return vec4<f32>(mix(colour.rgb, fog.base_color.rgb, share), colour.a);
+    }
+    return colour;
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr_input = pbr_input_from_standard_material(in, is_front);
@@ -454,8 +471,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let scaled_base = select(base_rgb, base_rgb * sky.params.x, sky.params.z > 0.5);
             let weather_sky = scaled_base * mix(0.45, 1.35, day_vis);
             var sky_rad = mix(weather_sky, phys_sky, phys_weight) + sky.glow.rgb;
-            let sun_tex = sun_texel(sun_texture, sun_sampler, dir, sky.sun.w, sky.disc.xyz);
-            let glare_tex = sun_texel(glare_texture, sun_sampler, dir, sky.glare.w, vec3(0.0));
+            let sun_tex = sun_texel(sun_texture, sky_sampler, dir, sky.sun.w, sky.disc.xyz);
+            let glare_tex = sun_texel(glare_texture, sky_sampler, dir, sky.glare.w, vec3(0.0));
             let disc_core = smoothstep(0.99978, 0.99993, dot(dir, sd)) * 18.0;
             sky_rad += sky.sun.rgb * (sun_tex * 2.4 + vec3<f32>(disc_core)) + sky.glare.rgb * glare_tex * 1.1;
             // Night sky detail: the moon's glow, drawn with the sun's disc and glare as in the
@@ -470,7 +487,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let density_gain = mix(0.65, 2.30, shaped_a);
             let cloud_gain = mix(1.0, density_gain, clear_day) * mix(1.0, 1.55, day_vis * (1.0 - phys_weight));
             let silver = 1.0 + 0.50 * pow(max(dot(dir, sd), 0.0), 8.0) * day_vis;
-            let glare_tex = sun_texel(glare_texture, sun_sampler, dir, sky.glare.w, vec3(0.0));
+            let glare_tex = sun_texel(glare_texture, sky_sampler, dir, sky.glare.w, vec3(0.0));
             var cloud_rad = c.rgb * (cloud_gain * silver) + sky.glare.rgb * glare_tex * 1.1;
             // Night sky detail: moonlight on the clouds, in their own colour (the blend weighs it
             // by the cloud's alpha), as in the display-value path.
@@ -479,14 +496,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         } else {
             out.color = c;
         }
+        out.color = under_water(out.color, in.world_position.xyz);
         @if(PREMULTIPLY_ALPHA) out.color = premultiply_alpha(pbr_input.material.flags, out.color);
         return out;
     }
     if sky.params.w > 0.5 {
         // The sky is centred on the camera: the view ray is the fragment's direction.
-        var add = sky.glare.rgb * sun_texel(glare_texture, sun_sampler, dir, sky.glare.w, vec3(0.0));
+        var add = sky.glare.rgb * sun_texel(glare_texture, sky_sampler, dir, sky.glare.w, vec3(0.0));
         if sky.params.w > 1.5 {
-            add += sky.sun.rgb * sun_texel(sun_texture, sun_sampler, dir, sky.sun.w, sky.disc.xyz);
+            add += sky.sun.rgb * sun_texel(sun_texture, sky_sampler, dir, sky.sun.w, sky.disc.xyz);
         }
         // Night sky detail: the moon's glow on the dome (behind the clouds), moonlight on the
         // clouds (their colour; the blend weighs it by the texture's alpha).
@@ -517,6 +535,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     } else {
         out.color = vec4(to_tonemap_input(c.rgb, sky.glow.w), c.a);
     }
+    out.color = under_water(out.color, in.world_position.xyz);
     @if(PREMULTIPLY_ALPHA) out.color = premultiply_alpha(pbr_input.material.flags, out.color);
     return out;
 }

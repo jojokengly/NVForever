@@ -93,7 +93,7 @@ fn follow(
         }
         let (main_proxy, mesh, _) = main_proxy?;
         let size = images.get(&reflection.as_ref()?.image)?.size();
-        Some(Target { plane: gate.plane?, size: trace_size(size), main_proxy, mesh: mesh.id(), sky_cuts: request.sky_cuts, epoch: medium.epoch })
+        Some(Target { plane: gate.plane?, size: trace_size(size), main_proxy, mesh: mesh.id(), sky_cuts: request.sky_cuts, epoch: medium.handover_epoch() })
     })();
     if state.target != target {
         state.release(&mut commands, &mut images, &mut materials);
@@ -160,7 +160,7 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<Assets<Image>>().init_resource::<Assets<CloudVolumeMaterial>>()
             .init_resource::<ReflectedClouds>().init_resource::<MediumOutput>()
-            .init_resource::<CloudVolumeShown>().insert_resource(ReflectionGate { plane: Some((7, 100.0)), last_in_view: None })
+            .init_resource::<CloudVolumeShown>().insert_resource(ReflectionGate { plane: Some((7, 100.0)), last_in_view: None, ..default() })
             .insert_resource(MediumRequest { trace: Some(SourceFrame {
                 clouds: default(), composer: None, composer_entity: None, distance_scale: 1.0, noise: None, weather: None,
             }), ..default() })

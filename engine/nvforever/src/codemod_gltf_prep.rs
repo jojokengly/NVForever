@@ -9,15 +9,15 @@
 
 use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
 use bevy::prelude::*;
-use nvf_play::codemod_p2a::{decode_asset_bytes, Phase2aBridge, MAX_MOD_ASSET_BYTES};
-use nvf_play::codemod_p3_1_assets::{
+use nvf_codemods::codemod_p2a::{decode_asset_bytes, Phase2aBridge, MAX_MOD_ASSET_BYTES};
+use nvf_codemods::codemod_p3_1_assets::{
     AssetKind, AssetPrepJob, ExtensionEvent, FailureReason, Phase3_1AssetsBridge,
     Phase3_1AssetsHost,
 };
-use nvf_play::codemod_p3b::{
+use nvf_codemods::codemod_p3b::{
     Phase3bBridge, PreparedShellCollision, WorldShellPrepBackend,
 };
-use nvf_play::codemods::host_api::phase3b::Phase3bHost;
+use nvf_codemods::codemods::host_api::phase3b::Phase3bHost;
 use nvf_play::script::ScriptState;
 use nvf_play::sim::SimState;
 use nvf_play::PlaySet;
@@ -634,7 +634,7 @@ fn drive_asset_prep_pool(
             if let (Some(script), Some(sim)) = (script.as_deref_mut(), sim.as_deref_mut()) {
                 if let Some(rt) = script.rt.as_mut() {
                     for ev in events {
-                        nvf_play::codemods::dispatch_event_v031(rt, sim, ev);
+                        nvf_codemods::codemods::dispatch_event_v031(rt, sim, ev);
                     }
                 }
             }
@@ -645,7 +645,7 @@ fn drive_asset_prep_pool(
             if let (Some(script), Some(sim)) = (script.as_deref_mut(), sim.as_deref_mut()) {
                 if let Some(rt) = script.rt.as_mut() {
                     for ev in events {
-                        nvf_play::codemods::dispatch_event_v031(rt, sim, ev);
+                        nvf_codemods::codemods::dispatch_event_v031(rt, sim, ev);
                     }
                 }
             }
@@ -659,8 +659,8 @@ mod tests {
 
     #[test]
     fn large_preload_uses_an_empty_frame_and_defers_the_next_upload() {
-        use nvf_play::codemod_p3_1_assets::{AssetRequest, AssetState};
-        use nvf_play::codemods::host_api::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+        use nvf_codemods::codemod_p3_1_assets::{AssetRequest, AssetState};
+        use nvf_codemods::codemods::host_api::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
 
         let owner = OwnerScope::new(SessionEpoch(1), "scene", InstanceGeneration(1), TierKind::Gameplay);
         let bridge = Phase3_1AssetsBridge::new();
@@ -774,7 +774,7 @@ mod tests {
     fn hot_reload_ui_evicts_handles_and_shells_before_same_frame_consumer() {
         use crate::codemod_devtools::{evict_reloaded_assets, CodemodHotReloadEvictSet};
         use crate::codemod_gltf_pbr::CachedGltfEntry;
-        use nvf_play::codemod_p3g::Phase3gBridge;
+        use nvf_codemods::codemod_p3g::Phase3gBridge;
 
         let mut app = App::new();
         let bridge = Phase3gBridge::default();

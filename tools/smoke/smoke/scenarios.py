@@ -45,7 +45,7 @@ GAME, TOOL = "game", "tool"
 PLATFORMS = ("linux", "windows", "macos")  # what a scenario's `platforms` may name
 SCENARIO_KEYS = {
     "name", "kind", "source", "areas", "paths", "args", "run_seconds", "env", "launch", "offset",
-    "expect", "expect_file", "order", "forbid", "manual", "requires", "data_files", "platforms", "commands", "exit", "note",
+    "expect", "expect_file", "order", "forbid", "manual", "requires", "data_files", "plain_data", "platforms", "commands", "exit", "note",
     "timeout", "ends", "front", "serve", "messages", "exit_known_failing", "known_exit", "xpass_note",
 }
 SUITE_FILE = "suite.toml"  # beside the scenario folder: timed, check, untimed, masters
@@ -91,6 +91,9 @@ class Scenario:
     manual: str = ""  # what a person must still compare by hand (printed, not checked)
     requires: list[str] = field(default_factory=list)  # env vars needed, or with "!" needed unset (else skipped)
     data_files: list[str] = field(default_factory=list)  # files the Data folder must hold (else skipped)
+    # Game scenarios: run on a Data without the install's loose files (smoke/dataview.py):
+    # the game's masters and archives, and what `data_files` names.
+    plain_data: bool = False
     platforms: list[str] = field(default_factory=list)  # systems it runs on (empty: any)
     commands: list[list[str]] = field(default_factory=list)  # tool scenarios: fnvtool arguments
     exit: int = 0
@@ -210,6 +213,10 @@ def parse_scenario(d: dict, base: Path | None = None) -> Scenario:
     if not isinstance(front, bool):
         raise ScenarioError(f"{name}: front must be true or false")
     s.front = front
+    plain = d.get("plain_data", False)
+    if not isinstance(plain, bool):
+        raise ScenarioError(f"{name}: plain_data must be true or false")
+    s.plain_data = plain
     messages = d.get("messages", False)
     if not isinstance(messages, bool):
         raise ScenarioError(f"{name}: messages must be true or false")
@@ -227,8 +234,17 @@ def parse_scenario(d: dict, base: Path | None = None) -> Scenario:
     if s.kind == GAME:
         if s.run_seconds <= 0:
             raise ScenarioError(f"{name}: a game scenario needs run_seconds")
-        if any(a.startswith("--run-seconds") or a == "--data" for a in s.args):
+        if any(a.startswith("--run-seconds") for a in s.args):
             raise ScenarioError(f"{name}: give run_seconds as its own key and leave --data to the runner")
+        # A data folder of its own (TTW's, #5841): only `--data {env:NAME}` with NAME in
+        # `requires`, so it is skipped where the folder is not set; the runner then passes
+        # it in place of the run's.
+        for i, a in enumerate(s.args):
+            if a == "--data" or a.startswith("--data="):
+                value = s.args[i + 1] if a == "--data" and i + 1 < len(s.args) else a.removeprefix("--data=")
+                var = value[5:-1] if value.startswith("{env:") and value.endswith("}") else None
+                if a != "--data" or not var or var not in s.requires:
+                    raise ScenarioError(f"{name}: leave --data to the runner, or name a folder of your own as --data {{env:NAME}} with NAME in requires")
         if "--play" in s.args and not s.messages and NO_MESSAGES not in s.args:
             s.args.append(NO_MESSAGES)
         if s.messages and NO_MESSAGES in s.args:
@@ -238,6 +254,10 @@ def parse_scenario(d: dict, base: Path | None = None) -> Scenario:
         s.expect.insert(0, Expect.parse(s.ends))
     elif not s.commands:
         raise ScenarioError(f"{name}: a tool scenario needs commands")
+    if s.plain_data and s.kind != GAME:
+        raise ScenarioError(f"{name}: plain_data applies to game scenarios only")
+    if s.plain_data and "--data" in s.args:
+        raise ScenarioError(f"{name}: plain_data is a view of the run's Data; drop --data from args")
     if s.front and s.kind != GAME:
         raise ScenarioError(f"{name}: front applies to game scenarios only")
     if s.messages and (s.kind != GAME or "--play" not in s.args):

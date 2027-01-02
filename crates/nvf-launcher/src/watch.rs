@@ -7,7 +7,9 @@
 //!
 //! - **the reader** reads the game's stderr to its end (EOF), in fixed-size pieces, so the
 //!   game never blocks on a full pipe and a line without an end cannot grow without bound.
-//!   It looks for the engine's own words for a lost device ([`DEVICE_LOST_MARKERS`]).
+//!   It looks for the engine's own words for a lost device ([`DEVICE_LOST_MARKERS`]) and
+//!   for a crash inside an overlay another program put into the game ([`OVERLAY_MARKER`]),
+//!   or inside a graphics driver it names ([`DRIVER_MARKER`]).
 //! - **the waiter** waits for the process to end (`Child::wait`), then gives the reader up
 //!   to the drain grace to reach the pipe's end: a program the game started may hold the
 //!   pipe open after the game has gone, and the game's end is told without waiting for it.
@@ -23,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 /// How long the waiter waits for the game's stderr to end after the game has: its last lines
@@ -32,13 +34,51 @@ pub const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Lines the engine logs to its console (stderr) when the graphics device is lost: Bevy's
 /// own line, which the engine's crash handling notes, and the engine's two lines that end
-/// the run for it [our engine's words: `engine/nvforever/src/crash.rs` `LOST_LINE`,
+/// the run for it [our engine's words: `engine/nvf-platform/src/crash.rs` `LOST_LINE`,
 /// `set_hook` and `render_error`].
 pub const DEVICE_LOST_MARKERS: [&str; 3] = ["Caught DeviceLost error:", "render: the graphics device was lost", "render: DeviceLost GPU error"];
 
+/// Bevy's line for a failed GPU allocation (`engine/nvf-platform/src/crash.rs` `OOM_LINE`). A
+/// device lost after it was lost to the memory, not to the driver (#9620).
+pub const OUT_OF_MEMORY_MARKER: &str = "Caught rendering error: Out of Memory";
+
 /// The message line of the engine's crash report for a lost device [our engine's words:
-/// `engine/nvforever/src/crash.rs` `lost_message`].
+/// `engine/nvf-platform/src/crash.rs` `lost_message`].
 pub const CRASH_REPORT_MARKER: &str = "message: graphics device lost:";
+
+/// The start of the engine's line for a native crash inside an overlay another program put
+/// into the game (ReShade, RivaTuner); which one and what to do follow it [our engine's
+/// words: `engine/nvf-platform/src/crash.rs` `OVERLAY_CRASH`, whose tests hold the two alike;
+/// #9767].
+pub const OVERLAY_MARKER: &str = "native crash inside an overlay another program puts into the game: ";
+
+/// The start of the engine's line for a native crash inside a graphics driver it knows by its
+/// module (Qualcomm's, on Windows on Arm); which one and what to do follow it [our engine's
+/// words: `engine/nvf-platform/src/crash.rs` `DRIVER_CRASH`, whose tests hold the two alike;
+/// #10017].
+pub const DRIVER_MARKER: &str = "native crash inside the graphics driver: ";
+
+/// Whose code the game said it crashed inside, with what it says after the marker: which one,
+/// and what to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Inside {
+    /// [`OVERLAY_MARKER`].
+    Overlay(String),
+    /// [`DRIVER_MARKER`].
+    Driver(String),
+}
+
+impl Inside {
+    /// What `line` says, when it has one of the markers.
+    fn of(line: &str) -> Option<Inside> {
+        let after = |marker: &str| line.split_once(marker).map(|(_, what)| what.trim().to_string());
+        after(OVERLAY_MARKER).map(Inside::Overlay).or_else(|| after(DRIVER_MARKER).map(Inside::Driver))
+    }
+}
+
+/// A line longer than this is not looked at past it: those lines are a few hundred
+/// bytes [our choice].
+const LINE_AT_MOST: usize = 4096;
 
 /// How the game ended.
 #[derive(Debug)]
@@ -47,16 +87,29 @@ pub struct Ended {
     pub status: Result<ExitStatus, String>,
     /// The game said the graphics device was lost (on stderr or in a crash report).
     pub device_lost: bool,
+    /// The overlay or graphics driver the game said it crashed inside, and the advice.
+    pub inside: Option<Inside>,
+    /// Before any loss, the game said a GPU allocation failed (on stderr).
+    pub out_of_memory: bool,
     /// The game's stderr reached its end within the drain grace (else a program the game
     /// started still holds it; the reader goes on reading until it ends).
     pub output_ended: bool,
 }
 
 impl Ended {
-    /// What the launcher says: nothing for a clean exit; a lost device in its own words;
+    /// What the launcher says: nothing for a clean exit; a crash inside an overlay or a graphics
+    /// driver (before a
+    /// lost device, which can be its consequence: #4958), the graphics memory running out and a
+    /// lost device in their own words;
     /// else the exit code ([`crate::launch::exit_message`]). `logs` is where the game's
     /// logs are.
     pub fn message(&self, logs: Option<&Path>) -> Option<String> {
+        if let Some(inside) = &self.inside {
+            return Some(inside_message(inside, logs));
+        }
+        if self.out_of_memory {
+            return Some(out_of_memory_message(logs));
+        }
         if self.device_lost {
             return Some(device_lost_message(logs));
         }
@@ -64,6 +117,28 @@ impl Ended {
             Ok(s) => crate::launch::exit_message(s.code(), s.success(), logs),
             Err(e) => Some(format!("The launcher lost track of the game ({e}).")),
         }
+    }
+}
+
+/// What the launcher says after the game crashed inside an overlay or a graphics driver.
+pub fn inside_message(inside: &Inside, logs: Option<&Path>) -> String {
+    let (whose, said) = match inside {
+        Inside::Overlay(said) => ("another program's overlay", said),
+        Inside::Driver(said) => ("the graphics driver", said),
+    };
+    let first = format!("The game crashed inside {whose}: {}.", said.trim_end_matches('.'));
+    match logs {
+        Some(l) => format!("{first} The game's logs are in {}.", l.display()),
+        None => first,
+    }
+}
+
+/// What the launcher says after the game closed because the graphics memory ran out.
+pub fn out_of_memory_message(logs: Option<&Path>) -> String {
+    let first = "The game closed because the graphics card ran out of memory. Lower the graphics settings (resolution, shadows, draw distances) and close other programs that use the graphics card.";
+    match logs {
+        Some(l) => format!("{first} The game's logs are in {}.", l.display()),
+        None => first.to_string(),
     }
 }
 
@@ -96,11 +171,14 @@ impl Watch {
     pub fn start(mut child: Child, logs: Option<PathBuf>, grace: Duration, on_end: impl FnOnce() + Send + 'static) -> std::io::Result<Watch> {
         let started = SystemTime::now();
         let lost = Arc::new(AtomicBool::new(false));
+        let inside = Arc::new(Mutex::new(None));
+        let memory = Arc::new(AtomicBool::new(false));
         let (done_tx, done_rx) = channel::<()>();
         if let Some(err) = child.stderr.take() {
-            let lost = lost.clone();
+            let (lost, memory) = (lost.clone(), memory.clone());
+            let err = InsideSaid::new(err, inside.clone());
             std::thread::Builder::new().name("nvf-launcher-game-stderr".into()).spawn(move || {
-                read_to_end(err, &lost);
+                read_to_end(err, &lost, &memory);
                 let _ = done_tx.send(());
             })?;
         } else {
@@ -114,7 +192,8 @@ impl Watch {
             let output_ended = !matches!(done_rx.recv_timeout(grace), Err(RecvTimeoutError::Timeout));
             let device_lost = lost.load(Ordering::SeqCst) || logs.as_deref().is_some_and(|l| crash_report_says_lost(l, started));
             // The window gone (the launcher closing): nobody to tell.
-            let _ = tx.send(Ended { status, device_lost, output_ended });
+            let inside = inside.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let _ = tx.send(Ended { status, device_lost, inside, out_of_memory: memory.load(Ordering::SeqCst), output_ended });
             on_end();
         })?;
         Ok(Watch { rx })
@@ -127,15 +206,57 @@ impl Watch {
             Err(TryRecvError::Empty) => Poll::Running,
             // The waiter stopped without a word (it panicked): the game is not watched any
             // more, so it counts as ended rather than holding the launcher's starts forever.
-            Err(TryRecvError::Disconnected) => Poll::Ended(Ended { status: Err("the watch stopped".into()), device_lost: false, output_ended: false }),
+            Err(TryRecvError::Disconnected) => Poll::Ended(Ended { status: Err("the watch stopped".into()), device_lost: false, inside: None, out_of_memory: false, output_ended: false }),
         }
     }
 }
 
-/// Read `from` to its end in fixed-size pieces, setting `lost` once a lost device is said.
+/// A reader that passes `from` through and notes what the first line with [`OVERLAY_MARKER`]
+/// or [`DRIVER_MARKER`] says after it.
+struct InsideSaid<R> {
+    from: R,
+    /// The line being read, up to [`LINE_AT_MOST`] bytes.
+    line: Vec<u8>,
+    said: Arc<Mutex<Option<Inside>>>,
+}
+
+impl<R: Read> InsideSaid<R> {
+    fn new(from: R, said: Arc<Mutex<Option<Inside>>>) -> Self {
+        InsideSaid { from, line: Vec::new(), said }
+    }
+
+    /// The line read so far has ended.
+    fn end_line(&mut self) {
+        let line = String::from_utf8_lossy(&self.line);
+        if let Some(inside) = Inside::of(&line) {
+            self.said.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(inside);
+        }
+        self.line.clear();
+    }
+}
+
+impl<R: Read> Read for InsideSaid<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.from.read(buf)?;
+        for piece in buf[..n].split_inclusive(|b| *b == b'\n') {
+            let room = LINE_AT_MOST.saturating_sub(self.line.len());
+            self.line.extend_from_slice(&piece[..piece.len().min(room)]);
+            if piece.ends_with(b"\n") {
+                self.end_line();
+            }
+        }
+        if n == 0 {
+            self.end_line();
+        }
+        Ok(n)
+    }
+}
+
+/// Read `from` to its end in fixed-size pieces, setting `lost` once a lost device is said,
+/// and `memory` when a failed GPU allocation was said before it.
 /// Returns the bytes read. A read error ends the reading as the end would.
-pub fn read_to_end(mut from: impl Read, lost: &AtomicBool) -> u64 {
-    let keep = DEVICE_LOST_MARKERS.iter().map(|m| m.len()).max().unwrap_or(0).saturating_sub(1);
+pub fn read_to_end(mut from: impl Read, lost: &AtomicBool, memory: &AtomicBool) -> u64 {
+    let keep = DEVICE_LOST_MARKERS.iter().chain([&OUT_OF_MEMORY_MARKER]).map(|m| m.len()).max().unwrap_or(0).saturating_sub(1);
     let mut buf = [0u8; 8192];
     // The end of the last piece, for a marker split between two reads.
     let mut window: Vec<u8> = Vec::with_capacity(keep + buf.len());
@@ -150,7 +271,11 @@ pub fn read_to_end(mut from: impl Read, lost: &AtomicBool) -> u64 {
         total += n as u64;
         if !lost.load(Ordering::Relaxed) {
             window.extend_from_slice(&buf[..n]);
-            if says_device_lost(&window) {
+            let gone = device_lost_at(&window);
+            if first_at(&window, OUT_OF_MEMORY_MARKER).is_some_and(|m| gone.is_none_or(|l| m < l)) {
+                memory.store(true, Ordering::SeqCst);
+            }
+            if gone.is_some() {
                 lost.store(true, Ordering::SeqCst);
             }
             let cut = window.len().saturating_sub(keep);
@@ -162,7 +287,16 @@ pub fn read_to_end(mut from: impl Read, lost: &AtomicBool) -> u64 {
 
 /// Whether `bytes` hold one of the engine's lost-device lines ([`DEVICE_LOST_MARKERS`]).
 pub fn says_device_lost(bytes: &[u8]) -> bool {
-    DEVICE_LOST_MARKERS.iter().any(|m| bytes.windows(m.len()).any(|w| w == m.as_bytes()))
+    device_lost_at(bytes).is_some()
+}
+
+/// Where the first of the engine's lost-device lines starts in `bytes`.
+fn device_lost_at(bytes: &[u8]) -> Option<usize> {
+    DEVICE_LOST_MARKERS.iter().filter_map(|m| first_at(bytes, m)).min()
+}
+
+fn first_at(bytes: &[u8], marker: &str) -> Option<usize> {
+    bytes.windows(marker.len()).position(|w| w == marker.as_bytes())
 }
 
 /// Whether a crash report in `logs` written since `since` is a lost device's
@@ -304,13 +438,56 @@ mod tests {
                 Ok(p.len())
             }
         }
-        let lost = AtomicBool::new(false);
-        assert_eq!(read_to_end(Pieces(vec![b"ERROR x: Caught Devi", b"ceLost error: Lost\n"]), &lost), 39);
+        let (lost, memory) = (AtomicBool::new(false), AtomicBool::new(false));
+        assert_eq!(read_to_end(Pieces(vec![b"ERROR x: Caught Devi", b"ceLost error: Lost\n"]), &lost, &memory), 39);
+        assert!(!memory.load(Ordering::SeqCst));
         assert!(lost.load(Ordering::SeqCst));
         let lost = AtomicBool::new(false);
-        read_to_end(Pieces(vec![b"INFO the device was found\n", b"WARN DeviceLost? no\n"]), &lost);
+        read_to_end(Pieces(vec![b"INFO the device was found\n", b"WARN DeviceLost? no\n"]), &lost, &memory);
         assert!(!lost.load(Ordering::SeqCst));
+        // #9620: the memory ran out first, and the loss followed; the other way round the
+        // failed allocation is the loss's consequence.
+        read_to_end(Pieces(vec![b"ERROR x: Caught rendering error: Out of", b" Memory\nERROR x: Caught DeviceLost error: Unknown\n"]), &lost, &memory);
+        assert!(memory.load(Ordering::SeqCst) && lost.load(Ordering::SeqCst));
+        let (lost, memory) = (AtomicBool::new(false), AtomicBool::new(false));
+        read_to_end(Pieces(vec![b"Caught DeviceLost error: Unknown\nCaught rendering error: Out of Memory\n"]), &lost, &memory);
+        assert!(!memory.load(Ordering::SeqCst) && lost.load(Ordering::SeqCst));
+        let e = Ended { status: Err("x".into()), device_lost: true, inside: None, out_of_memory: true, output_ended: true };
+        assert!(e.message(None).unwrap().contains("ran out of memory"));
         assert!(says_device_lost(b"ERROR render: DeviceLost GPU error, the game stops: x"));
+    }
+
+    /// #9767: a crash inside an overlay is told in the engine's words, also when the line comes
+    /// in pieces and the device was lost after it; any other output names none.
+    #[test]
+    fn a_crash_inside_an_overlay_is_named() {
+        struct Bytes(Vec<u8>);
+        impl Read for Bytes {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.len().min(7).min(buf.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0.drain(..n);
+                Ok(n)
+            }
+        }
+        let read = |text: &str| {
+            let (said, lost, memory) = (Arc::new(Mutex::new(None)), AtomicBool::new(false), AtomicBool::new(false));
+            assert_eq!(read_to_end(InsideSaid::new(Bytes(text.as_bytes().to_vec()), said.clone()), &lost, &memory), text.len() as u64);
+            let inside = said.lock().unwrap().take();
+            Ended { status: Err("x".into()), device_lost: lost.load(Ordering::SeqCst), inside, out_of_memory: memory.load(Ordering::SeqCst), output_ended: true }
+        };
+        let line = format!("{OVERLAY_MARKER}ReShade, in reshade64.dll. NVForever does not support ReShade");
+        let e = read(&format!("INFO a\nnative crash, exception 0xC0000005\n{line}\r\nERROR x: Caught DeviceLost error: Unknown\n"));
+        assert!(e.device_lost);
+        assert_eq!(e.message(None).unwrap(), "The game crashed inside another program's overlay: ReShade, in reshade64.dll. NVForever does not support ReShade.");
+        // The last line, without its end.
+        assert!(read(&line).message(Some(Path::new("logs"))).unwrap().ends_with("ReShade. The game's logs are in logs."));
+        assert_eq!(read("INFO overlay loaded in the game: ReShade, in reshade64.dll\n").inside, None);
+        assert_eq!(read(&format!("{}\n", "x".repeat(3 * LINE_AT_MOST))).inside, None);
+        // #10017: the same for a graphics driver the engine knows.
+        let e = read(&format!("{DRIVER_MARKER}Qualcomm's driver for Adreno graphics, in qcvkarm64xum.dll. Update the graphics driver\n"));
+        assert_eq!(e.message(None).unwrap(), "The game crashed inside the graphics driver: Qualcomm's driver for Adreno graphics, in qcvkarm64xum.dll. Update the graphics driver.");
+        assert_eq!(read("WARN run log: the previous run crashed inside the graphics driver: x\n").inside, None);
     }
 
     /// The crash report fallback: a lost device's report written since the start counts; an

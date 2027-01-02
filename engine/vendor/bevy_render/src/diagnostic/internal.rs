@@ -601,7 +601,8 @@ impl FrameData {
             }
 
             for (buffer, diagnostic_path, is_f32) in self.value_buffers.drain(..) {
-                let buffer = buffer.get_mapped_range(..).unwrap();
+                // NVForever (#10017): left out when the device is lost.
+                let Ok(buffer) = buffer.get_mapped_range(..) else { continue };
                 diagnostics.push(RenderDiagnostic {
                     path: DiagnosticPath::from_components(
                         core::iter::once("render")
@@ -786,7 +787,8 @@ impl FrameData {
         }
 
         for (buffer, diagnostic_path, is_f32) in self.value_buffers.drain(..) {
-            let buffer = buffer.get_mapped_range(..).unwrap();
+            // NVForever (#10017): left out when the device is lost.
+                let Ok(buffer) = buffer.get_mapped_range(..) else { continue };
             diagnostics.push(RenderDiagnostic {
                 path: DiagnosticPath::from_components(
                     core::iter::once("render").chain(core::iter::once(diagnostic_path.as_ref())),

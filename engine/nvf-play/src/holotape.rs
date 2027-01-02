@@ -26,6 +26,7 @@
 //! counted as a holotape stop in `sfx declicks: …`); the tape no longer holds it, so its
 //! pause leaves it alone while the fade plays out.
 
+use fnv_extender::traits::*;
 use crate::audio_out::{stop_sound, Retiring, SoundCategory, StopReason};
 use crate::script::ScriptState;
 use crate::sfx::PlaySound;
@@ -90,7 +91,7 @@ impl Holotape {
 }
 
 fn is_codemod_note(form: u32) -> bool {
-    (fnv_codemod::phase2c1::CODEMOD_NOTE_FORM_BASE..fnv_codemod::phase2c1::CODEMOD_NOTE_FORM_END).contains(&form)
+    (crate::codemod_hooks::consts::CODEMOD_NOTE_FORM_BASE..crate::codemod_hooks::consts::CODEMOD_NOTE_FORM_END).contains(&form)
 }
 
 fn wav_duration_secs(bytes: &[u8]) -> Option<f64> {
@@ -132,38 +133,37 @@ fn play(
     mut sounds: Option<ResMut<Assets<AudioSource>>>,
     sinks: Query<&AudioSink, (With<HolotapeSound>, Without<Retiring>)>,
     mut effects: MessageWriter<PlaySound>,
-    p2c1: Option<Res<crate::codemod_p2c1::Phase2c1Bridge>>,
-    p2a: Option<Res<crate::codemod_p2a::Phase2aBridge>>,
+    world_hooks: Option<Res<crate::codemod_hooks::CodemodWorldHooks>>,
 ) {
     let st = &mut *tape_state;
     // If a codemod note was retired or unloaded while playing, stop its sound immediately.
     if st.codemod_playing {
         let still_live = st
             .playing
-            .is_some_and(|n| p2c1.as_deref().and_then(|b| b.note_by_form(n.0)).is_some());
+            .is_some_and(|n| world_hooks.as_deref().and_then(|b| b.0.note_by_form(n.0)).is_some());
         if !still_live {
             info!("holotape: stopping retired codemod audio note");
             st.stop(&mut commands);
         }
     }
     let Some(rt) = script.rt.as_mut() else { return };
-    // PlayHolotape and StopHolotape (`fnv_game::nvse_jg9`): a note is played as one
+    // PlayHolotape and StopHolotape (`fnv_extender::nvse_jg9`): a note is played as one
     // picked, but picking the one playing goes on with it rather than pausing it; a stop
     // ends the tape as its end does, without its end script [hypothesis: the page says
     // only that it stops].
     for r in rt.game.take_holotape_requests() {
         match r {
-            fnv_game::nvse_jg9::HolotapeRequest::Play(note) if st.playing == Some(note) => {
+            fnv_extender::nvse_jg9::HolotapeRequest::Play(note) if st.playing == Some(note) => {
                 if st.paused {
                     st.paused = false;
                     info!("holotape: a script goes on with {}", rt.game.data.name(note));
                 }
             }
-            fnv_game::nvse_jg9::HolotapeRequest::Play(note) => {
+            fnv_extender::nvse_jg9::HolotapeRequest::Play(note) => {
                 info!("holotape: a script plays {}", rt.game.data.name(note));
                 st.picks.push(note);
             }
-            fnv_game::nvse_jg9::HolotapeRequest::Stop => {
+            fnv_extender::nvse_jg9::HolotapeRequest::Stop => {
                 st.picks.clear();
                 if let Some(note) = st.playing {
                     info!("holotape: a script stops {}", rt.game.data.name(note));
@@ -186,22 +186,22 @@ fn play(
             continue;
         }
         if is_codemod_note(note.0) {
-            let Some(cm_note) = p2c1.as_deref().and_then(|b| b.note_by_form(note.0)) else {
+            let Some(cm_note) = world_hooks.as_deref().and_then(|b| b.0.note_by_form(note.0)) else {
                 info!("holotape: codemod note {} is no longer registered", FormId(note.0));
                 continue;
             };
-            let Some(audio_path) = cm_note.spec.audio_asset.as_deref() else {
-                info!("holotape: codemod note {} has no audio asset", cm_note.spec.title);
+            let Some(audio_path) = cm_note.audio_asset.as_deref() else {
+                info!("holotape: codemod note {} has no audio asset", cm_note.title);
                 continue;
             };
-            let raw = match p2a
+            let raw = match world_hooks
                 .as_deref()
-                .ok_or_else(|| "Phase2aBridge unavailable".to_string())
-                .and_then(|b| b.read_mod_asset(&cm_note.owner.mod_id, audio_path, &[".wav", ".ogg"], 16 * 1024 * 1024))
+                .ok_or_else(|| "CodemodWorldHooks unavailable".to_string())
+                .and_then(|b| b.0.read_mod_asset(&cm_note.owner_mod_id, audio_path, &[".wav", ".ogg"], 16 * 1024 * 1024))
             {
                 Ok(b) => b,
                 Err(e) => {
-                    warn!("holotape: failed to load codemod audio {} for {}: {e}", audio_path, cm_note.spec.title);
+                    warn!("holotape: failed to load codemod audio {} for {}: {e}", audio_path, cm_note.title);
                     continue;
                 }
             };
@@ -225,7 +225,7 @@ fn play(
             st.elapsed = 0.0;
             st.ends_at = now + seconds;
             st.started += 1;
-            info!("holotape: codemod note {} plays {} ({seconds:.2} s)", cm_note.spec.title, audio_path);
+            info!("holotape: codemod note {} plays {} ({seconds:.2} s)", cm_note.title, audio_path);
             continue;
         }
         match g.note_tape(*note) {

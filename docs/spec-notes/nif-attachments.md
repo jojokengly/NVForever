@@ -6,6 +6,20 @@ AttachModel specifications but `nvforever::nif_mirror` does not draw them. Modes
 and runtime lists are documented in [ext-jippp.md](ext-jippp.md); this change
 implements the reference attachment consumer, not a native plugin ABI.
 
+## Initially hidden attachment geometry
+
+[documented: nif.xml, NiAVObject flags, as catalogued in nif-engine-gap-audit.md]
+Bit 0 marks an object hidden. A hidden ancestor can hide a visible child.
+
+[design] A script can clear that bit after attaching a model without a
+visibility controller. Keep the mesh and material for eligible attachment
+shapes, including those below hidden nodes. Retain the original flags and
+parent relationships so visibility still starts hidden. Revealing a parent
+does not clear a child's own flag. Continue excluding editor markers, particle
+emitter meshes and helper geometry. Ordinary static preparation keeps its
+existing pruning and cache entry. The synthetic read_again fixture loads both
+variants of the same file and checks block identity and visibility flags.
+
 ## Consumer and ownership
 
 [hypothesis: engineering policy] A reference attachment is a registered structural
@@ -20,6 +34,16 @@ first-person and third-person models, `AttachModel` (which takes no `pcModel`
 selector) registers and detaches on both models (matching `InsertNode`), drawing
 first-person attachments on `ARMS_LAYER` with `arms_material` depth/shadow flags
 and keeping third-person attachments on `SHADOW_LAYER` while in first person.
+
+[design] Rigged and static first-person attachments apply `keep_display_glow`
+to the arms material copy. Non-refractive additive cards skip near-eye soft
+fade there. World attachments retain the source material's fade.
+
+[design] When `SetMaterialPropertyValue` edits emissive colour or multiplier,
+unlit additive shapes use `unlit_additive_emission` regardless of grouping.
+For ungrouped equipped shapes, the mirror starts from the colour and
+multiplier in the shape's stored look. The drawn emission already includes
+the display conversion. Alpha and specular edits leave it untouched.
 
 [hypothesis: engineering policy] A first available model pins a cold request.
 An observed or synchronous removal of its Transform, or of a captured parent,

@@ -1,0 +1,18 @@
+[[scenario]]
+name = "ttw-big-town-raid-marches"
+source = "issue #9505 (player report R-GV8EPM2N, Tale of Two Wastelands; in our game): on a fast travel to Big Town, MS01's super mutants (MS01BigTownSuperMutant1Ref, 3Ref, 4Ref) on MS01SuperMutantTravelToBigTown were put in the town, 6,167 to 8,201 units from where they stood: the arrival skipped their whole march. A walk is skipped on arrival only when the actor could have walked it in play since its package began, the trip's hours left out (docs/spec-notes/packages.md §8.2)"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). The coordinator's staging (#10625): set MS01.trained to 1 starts the raid, then a real fast travel from the Pip-Boy's map to Big Town's marker 0x0A0032F3 (2 game hours since #10673, 10.33 before). A trip's hours carry nobody along its path (the original, docs/spec-notes/fast-travel.md §4, captures p193c, p193b, p194a, p195a, p185d, p185e), so the mutants walk their march from where they stood"
+areas = ["ai", "residents", "loading", "ttw"]
+paths = ["crates/fnv-ai/src/arrive.rs", "crates/fnv-game/src/ai.rs", "engine/nvforever/src/residents.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "5:set MS01.trained to 1;5.4:close", NVF_PLAY_TEST_SCRIPT = "6:call:-:ShowMap:0x0A0032F3:1", NVF_PLAY_TEST_PIPBOY = "12:open,14:page=data,15:tab=1,16:travel=0A0032F3,17:key=use" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "Wasteland", "--pos", "54000,-65000,11000", "--hour", "12", "--play", "--no-voice", "--no-messages", "--npc-packages", "all,MS01BigTownSuperMutant1Ref,MS01BigTownSuperMutant3Ref,MS01BigTownSuperMutant4Ref"]
+run_seconds = 70
+timeout = 900
+order = [[
+  "trip behind a loading screen",
+  { re = 'MS01BigTownSuperMutant\dRef: walks it on arrival \(MS01SuperMutantTravelToBigTown\): \d+ units, more than the \d+ it could have walked', label = "a mutant walks its march from where it stood" },
+]]
+forbid = [
+  { re = 'MS01BigTownSuperMutant\dRef: put at its package.s place on arrival \(MS01SuperMutantTravelToBigTown\)', label = "no mutant is put in the town on arrival" },
+]
