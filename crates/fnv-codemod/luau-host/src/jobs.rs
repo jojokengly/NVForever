@@ -269,7 +269,7 @@ fn parse_job_id(v: f64) -> Result<NonZeroU64> {
 fn opt_i32_field(t: &Table, key: &str) -> Result<Option<i32>> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(None),
-        Value::Integer(n) => Ok(Some(n)),
+        #[cfg(target_arch = "wasm32")] Value::Integer(n) => Ok(Some(n)), #[cfg(not(target_arch = "wasm32"))] Value::Integer(n) => crate::lua_integer_to_i32(n).map(Some).map_err(|_| Error::runtime(format!("expected integer for {key}"))),
         Value::Number(n) if n.is_finite() && n.fract() == 0.0 && n >= f64::from(i32::MIN) && n <= f64::from(i32::MAX) => {
             Ok(Some(n as i32))
         }
@@ -302,7 +302,7 @@ fn parse_work_units(val: &Value) -> std::result::Result<u32, String> {
             if *n < 1 {
                 Ok(1)
             } else {
-                Ok((*n).min(MAX_WORK_QUOTA_PER_TICK as i32) as u32)
+                Ok((*n).min(MAX_WORK_QUOTA_PER_TICK as mlua::Integer) as u32)
             }
         }
         Value::Number(n) => {
