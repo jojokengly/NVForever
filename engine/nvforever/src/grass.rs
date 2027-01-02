@@ -495,7 +495,7 @@ impl GrassCache {
     }
 
     /// Drop cached grass model meshes & instanced pools so subsequent cell loads rebuild
-    /// cleanly from active codemod overrides and grass mow/exclusion zones.
+    /// cleanly from active codemod grass overrides.
     pub fn clear_model_overrides(&mut self) {
         self.models.clear();
         self.instanced.clear();
@@ -888,12 +888,7 @@ impl GrassCtx<'_> {
             return None;
         }
         let grass_models: HashMap<usize, Arc<GrassModel>> = kinds.into_iter().filter_map(|k| Some((k, self.model(k, models)?))).collect();
-        let foliage = self
-            .foliage
-            .as_deref()
-            .filter(|f| f.has_grass_exclusions())
-            .cloned();
-        Some(GrassSeed { types: self.cache.types.clone(), texture_types, models: grass_models, settings: self.config.generate, patches: self.fires.is_some(), foliage })
+        Some(GrassSeed { types: self.cache.types.clone(), texture_types, models: grass_models, settings: self.config.generate, patches: self.fires.is_some() })
     }
 
     /// Put a cell's grown grass under `cell`: its meshes (on the instanced path, the plants'
@@ -988,8 +983,6 @@ struct GrassSeed {
     settings: GrassSettings,
     /// The grass fires want the patches the plants stand on.
     patches: bool,
-    /// Present only when active grass mow/exclusion zones exist (zero overhead in vanilla).
-    foliage: Option<nvf_codemods::codemod_foliage::FoliageBridge>,
 }
 
 /// One grass mesh of a cell, grown: merged, or (instanced) its plants' records, for the
@@ -1030,17 +1023,12 @@ impl GrassSeed {
     /// Place the plants on `land` (drawn on `surface`, grid square `grid`) and make their
     /// meshes or records. Reads nothing but its arguments.
     fn grow(&self, land: &Land, surface: &Surface, grid: (i32, i32), water: Option<f32>) -> Grown {
-        let mut plants = place_on(land, surface, grid, water, &self.types, &self.texture_types, &self.settings);
-        let origin = Vec3::new(grid.0 as f32 * CELL_SIZE, grid.1 as f32 * CELL_SIZE, 0.0);
-        if let Some(foliage) = self.foliage.as_ref().filter(|f| f.has_grass_exclusions()) {
-            if foliage.has_grass_exclusions_in_cell(grid.0, grid.1, CELL_SIZE) {
-                plants.retain(|p| !foliage.is_grass_excluded_at([origin.x + p.position[0], origin.y + p.position[1]]));
-            }
-        }
+        let plants = place_on(land, surface, grid, water, &self.types, &self.texture_types, &self.settings);
         let mut grown = Grown { plants: plants.len(), patches: HashMap::new(), chunks: Vec::new() };
         if plants.is_empty() {
             return grown;
         }
+        let origin = Vec3::new(grid.0 as f32 * CELL_SIZE, grid.1 as f32 * CELL_SIZE, 0.0);
         if self.patches {
             for p in &plants {
                 let at = origin + Vec3::from_array(p.position);

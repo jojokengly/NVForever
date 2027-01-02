@@ -113,7 +113,9 @@ pub fn carry_base_models(world: &mut World, models: EditedModels) {
 }
 
 /// The entities `drawn` lists (entity, reference, parent) of each reference in `ids` whose
-/// parent `keep` takes, in one pass and in the order listed.
+/// parent `keep` takes, in one pass and in the order listed. Duplicate `(entity, parent)`
+/// pairs (e.g. multiple child shapes sharing a `FoliageWrapper` resolved to the wrapper)
+/// are deduplicated while preserving insertion order.
 fn drawn_by_reference(ids: &BTreeSet<u32>, drawn: impl Iterator<Item = (Entity, u32, Entity)>, keep: impl Fn(Entity) -> bool) -> HashMap<u32, Vec<(Entity, Entity)>> {
     let mut out: HashMap<u32, Vec<(Entity, Entity)>> = HashMap::new();
     if ids.is_empty() {
@@ -121,10 +123,26 @@ fn drawn_by_reference(ids: &BTreeSet<u32>, drawn: impl Iterator<Item = (Entity, 
     }
     for (e, r, parent) in drawn.filter(|(_, r, _)| ids.contains(r)) {
         if keep(parent) {
-            out.entry(r).or_default().push((e, parent));
+            let list = out.entry(r).or_default();
+            if !list.contains(&(e, parent)) {
+                list.push((e, parent));
+            }
         }
     }
     out
+}
+
+/// If `parent` is a `FoliageWrapper`, walk through it to its owning cell and mark the
+/// wrapper itself as the entity to retire on model replacement; otherwise keep `(e, parent)`.
+fn unwrap_foliage_parent(
+    e: Entity,
+    parent: Entity,
+    wrappers: &Query<&ChildOf, With<nvf_play::FoliageWrapper>>,
+) -> (Entity, Entity) {
+    match wrappers.get(parent) {
+        Ok(wrap_parent) => (parent, wrap_parent.parent()),
+        Err(_) => (e, parent),
+    }
 }
 
 /// Show and hide staged shapes as their references' model damage stages change.
@@ -179,6 +197,7 @@ fn swap_models(
     mut models: ModelCtx,
     mut emittance: ResMut<crate::emittance::EmittanceState>,
     drawn: Query<(Entity, &RefVisual, &ChildOf), crate::lights::NotLightSource>,
+    wrappers: Query<&ChildOf, With<nvf_play::FoliageWrapper>>,
     cells: Query<&Transform, With<CellEntity>>,
     (ring_cells, mut ring): (Query<(&Transform, &crate::full_detail::RingCell)>, Option<ResMut<crate::full_detail::FullDetailRing>>),
     seamless: Option<Res<nvf_play::seamless::SeamlessSettings>>,
@@ -209,8 +228,15 @@ fn swap_models(
     }
     let ajar_doors = crate::doors::ajar_drawn(seamless.as_deref());
     let due: BTreeSet<u32> = changed.union(&requests).copied().collect();
-    // Their entities directly under a cell (a static model's shapes, a rig's root).
-    let mut in_cells = drawn_by_reference(&due, drawn.iter().map(|(e, v, c)| (e, v.0, c.parent())), |p| cells.contains(p));
+    // Their entities directly under a cell (or under a FoliageWrapper directly under a cell).
+    let mut in_cells = drawn_by_reference(
+        &due,
+        drawn.iter().map(|(e, v, c)| {
+            let (retire, cell_p) = unwrap_foliage_parent(e, c.parent(), &wrappers);
+            (retire, v.0, cell_p)
+        }),
+        |p| cells.contains(p),
+    );
     for &r in &due {
         // The full-detail ring's copies are redrawn below, once their model is prepared.
         if let Some(ring) = ring.as_deref_mut().filter(|ring| ring.radius > 0 || !ring.cells.is_empty()) {
@@ -254,7 +280,14 @@ fn swap_models(
     let Some(ring) = ring.as_deref_mut().filter(|r| !r.pending_swaps.is_empty()) else { return };
     let started = std::time::Instant::now();
     let swaps = std::mem::take(&mut ring.pending_swaps);
-    let mut in_ring = drawn_by_reference(&swaps, drawn.iter().map(|(e, v, c)| (e, v.0, c.parent())), |p| ring_cells.contains(p) && ring.owns(p));
+    let mut in_ring = drawn_by_reference(
+        &swaps,
+        drawn.iter().map(|(e, v, c)| {
+            let (retire, cell_p) = unwrap_foliage_parent(e, c.parent(), &wrappers);
+            (retire, v.0, cell_p)
+        }),
+        |p| ring_cells.contains(p) && ring.owns(p),
+    );
     for r in swaps {
         let Some(p) = world.index.placement(world.lo, world.schema, r) else { continue };
         // A ring swap may span frames: the base's model is the one scripts set by now.
@@ -484,5 +517,87 @@ pub(crate) mod tests {
             assert_eq!(world.query::<&RefVisual>().iter(&world).count(), usize::from(!changed || particles));
             assert_eq!(world.query::<&crate::particles::ModelEmitter>().iter(&world).count(), usize::from(particles));
         }
+    }
+
+    /// A model swap (`SetModelPath` + `Update3DAlt` or destruction replacement) on a
+    /// `FLOR` reference traverses a `FoliageWrapper` between the cell and the `RefVisual`
+    /// shapes, despawning the wrapper and spawning the replacement model under the owning
+    /// cell.
+    #[test]
+    fn swap_models_finds_and_replaces_foliage_wrapped_flor_visual() {
+        const FLOR_BASE: u32 = 0x110;
+        const FLOR_REF: u32 = 0x310;
+        const CELL: u32 = 0x200;
+        let group = |label: [u8; 4], kind: i32, body: &[u8]| {
+            [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), &label, &kind.to_le_bytes(), &[0; 8], body].concat()
+        };
+        let refr = record(
+            b"REFR",
+            0,
+            FLOR_REF,
+            &[sub(b"NAME", FLOR_BASE.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])],
+        );
+        let label = CELL.to_le_bytes();
+        let refs = group(label, 6, &group(label, 9, &refr));
+        let cells = [record(b"CELL", 0, CELL, &[sub(b"EDID", b"TestFlorCell\0".to_vec())]), refs].concat();
+        let play = play_over(&[
+            top(
+                b"FLOR",
+                &record(
+                    b"FLOR",
+                    0,
+                    FLOR_BASE,
+                    &[sub(b"EDID", b"TestFlora\0".to_vec()), sub(b"MODL", b"bare.nif\0".to_vec())],
+                ),
+            ),
+            top(b"CELL", &group([0; 4], 2, &group([0; 4], 3, &cells))),
+        ]);
+        let (lo, schema) = (play.0.lo, play.0.schema);
+        let forms: &'static FormStore = Box::leak(Box::new(FormStore::build(lo, schema)));
+        let refs_tbl: &'static RefTable = Box::leak(Box::new(RefTable::build(lo, schema)));
+        let (mut app, _files) = asset_fixture();
+        app.insert_resource(WorldData { lo, schema, ..empty_world_data() })
+            .insert_resource(SimState { forms, refs: refs_tbl, world: fnv_sim::World::new(forms, refs_tbl, SimConfig::default()) })
+            .insert_resource(ScriptState::over_plugins(lo.plugins))
+            .insert_resource(crate::distant_objects::tests::test_streamer())
+            .insert_resource(StagedStreamer(crate::distant_objects::tests::test_streamer()))
+            .register_required_components::<Mesh3d, Visibility>()
+            .init_resource::<Time>()
+            .init_resource::<ModelRefresh>()
+            .init_resource::<crate::emittance::EmittanceState>()
+            .init_resource::<crate::tree::TreeCache>()
+            .init_resource::<Assets<crate::tree::LeafMaterial>>()
+            .init_resource::<Assets<crate::tree::BarkMaterial>>()
+            .init_resource::<WaterCache>()
+            .init_resource::<Assets<WaterMaterial>>()
+            .init_resource::<Assets<ShaderBuffer>>()
+            .add_systems(PreUpdate, (collect_refreshes, sync_base_models))
+            .add_systems(Update, swap_models);
+
+        let cell = app
+            .world_mut()
+            .spawn((CellEntity, Transform::IDENTITY, Visibility::Inherited))
+            .id();
+        let wrapper = app
+            .world_mut()
+            .spawn((nvf_play::FoliageWrapper, Transform::IDENTITY, Visibility::Inherited, ChildOf(cell)))
+            .id();
+        // Two wrapped child parts of the FLOR reference sharing one FoliageWrapper.
+        app.world_mut().spawn((RefVisual(FLOR_REF), ChildOf(wrapper)));
+        app.world_mut().spawn((RefVisual(FLOR_REF), ChildOf(wrapper)));
+        app.update();
+
+        run(&mut app, FLOR_REF, "SetModelPath \"pack.nif\" TestFlora\nUpdate3DAlt 1");
+        app.update();
+
+        assert!(
+            app.world().get_entity(wrapper).is_err(),
+            "FoliageWrapper and its old wrapped FLOR children must be despawned on model swap"
+        );
+        assert_eq!(
+            models_drawn(&mut app, cell, FLOR_REF),
+            ["pack"],
+            "replacement FLOR model must be spawned directly under the owning cell"
+        );
     }
 }

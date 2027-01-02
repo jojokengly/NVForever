@@ -1207,6 +1207,7 @@ impl Runtime {
         // same interval when they start).
         let cfg = GameConfig { frame_seconds: 1.0 / 60.0, package_interval: packages.then_some(fnv_game::ai::PACKAGE_INTERVAL), resolve_scripted_dismemberment: true, native_mcm, ..GameConfig::default() };
         let mut game = fnv_extender::new_game(data, World::new(sim.forms, sim.refs, sim.world.config()), cfg);
+        game.hud.mark_corner_queue_synced();
         if let Some(tweaks) = tweaks {
             game.bind_stewie_stat_settings(tweaks);
         }
@@ -1374,6 +1375,7 @@ impl Runtime {
         restored.input.key_words = self.game.input.key_words.clone();
         restored.set_plugin_version_overrides(self.game.plugin_version_overrides.clone());
         self.game = restored;
+        self.game.hud.mark_corner_queue_synced();
         self.pause_message_input = false;
         // Saves an earlier build left where the game's scripts would hold the player for
         // good get their one repair (`fnv_game::save_repairs`, #6059).
@@ -4028,6 +4030,8 @@ pub fn run_scripts(
     }
     if rt.game.events.is_empty() {
         rt.game.hud.sync_corner_queue(corner.total());
+    } else {
+        rt.game.hud.mark_corner_queue_synced();
     }
     let p2b_data = rt.codemods.as_ref().is_some_and(|s| s.is_host_active()).then_some(rt.game.data);
     with_world(rt, &mut sim, |rt| {
@@ -4765,7 +4769,8 @@ impl ScriptState {
         let mut data = GameData::build(&lo, &schema, FunctionTable::load(&functions).unwrap(), &json, refs);
         tweak(&mut data);
         let data: &'static GameData = Box::leak(Box::new(data));
-        let game = fnv_extender::new_game(data, World::new(forms, refs, fnv_sim::SimConfig::default()), GameConfig::default());
+        let mut game = fnv_extender::new_game(data, World::new(forms, refs, fnv_sim::SimConfig::default()), GameConfig::default());
+        game.hud.mark_corner_queue_synced();
         let rt = Runtime {
             game,
             runtime_id: next_runtime_id(),

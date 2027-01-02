@@ -494,30 +494,37 @@ impl FullDetailRing {
         self.spawning.is_empty() && self.dying.is_empty() && !self.ahead.busy() && self.cells.values().all(RingCellState::full) && centre.is_none_or(|c| self.idle(c, loaded))
     }
 
-    /// Drop all spawned/spawning ring cells so they rebuild on the next tick (e.g. after
-    /// a live codemod foliage override change).
-    pub fn reload_cells(&mut self, commands: &mut Commands) {
-        let to_retire: Vec<Entity> = self
-            .cells
-            .drain()
-            .map(|(_, s)| s.entity)
-            .chain(self.spawning.drain().map(|(_, sp)| sp.entity))
-            .collect();
-        for e in to_retire {
-            self.retire(commands, e);
-        }
-        self.tree_waits.clear();
-        self.faded_quiet = None;
+    /// Active spawned and spawning ring cell coordinates.
+    pub fn active_grids(&self) -> Vec<Grid> {
+        self.cells
+            .keys()
+            .chain(self.spawning.keys())
+            .copied()
+            .collect()
     }
 
-    /// Force `fade_ring` to re-stamp visibility ranges and shadow flags onto ring cell
-    /// descendants after an in-place live mesh replacement on a ring `WorldFoliageRef`.
-    pub fn reapply_fades(&mut self) {
-        self.faded_quiet = None;
-        self.last_casts = None;
-        for s in self.cells.values_mut() {
-            s.applied = None;
-            s.shadow = None;
+    /// Drop only the specified spawned/spawning ring cells so they rebuild on the next
+    /// tick without blanking unaffected ring cells (e.g. after a scoped codemod foliage
+    /// tree rule change).
+    pub fn reload_cells_subset(&mut self, commands: &mut Commands, cells: &HashSet<Grid>) {
+        if cells.is_empty() {
+            return;
+        }
+        let mut to_retire = Vec::new();
+        for &g in cells {
+            if let Some(s) = self.cells.remove(&g) {
+                to_retire.push(s.entity);
+            }
+            if let Some(sp) = self.spawning.remove(&g) {
+                to_retire.push(sp.entity);
+            }
+        }
+        if !to_retire.is_empty() {
+            for e in to_retire {
+                self.retire(commands, e);
+            }
+            self.tree_waits.clear();
+            self.faded_quiet = None;
         }
     }
 
@@ -1003,10 +1010,10 @@ pub fn drawn_for_enable_state(enabled: bool, deleted: bool, simulated: bool) -> 
 
 /// Result of spawning one SpeedTree reference into a full-detail ring cell.
 ///
-/// `Suppressed` distinguishes intentional hiding (`InstanceOverrideSpec::hidden`) or
-/// explicit empty-variant codemod suppression (`TreeVisual::suppressed`) from a genuine
-/// missing-asset failure (`Failed`), so suppressed trees keep ring tree coverage intact
-/// and do not activate distant billboard fallback.
+/// `Suppressed` distinguishes explicit empty-variant codemod suppression
+/// (`TreeVisual::suppressed`) from a genuine missing-asset failure (`Failed`), so
+/// suppressed trees keep ring tree coverage intact and do not activate distant billboard
+/// fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RingTreeOutcome {
     Drawn,
@@ -1016,9 +1023,9 @@ enum RingTreeOutcome {
 }
 
 /// A SpeedTree of a ring cell: its generated geometry (tree.rs), else its billboard, as
-/// the loaded cells draw it; drawn only. Wrapped in `WorldFoliageRef` + `DrawOnly` so
-/// live single-instance overrides update or restore ring trees in-place without reloading
-/// cells.
+/// the loaded cells draw it; drawn only. Zero wrapper entity or editor-ID copy on the
+/// no-mod path (or for untouched trees); wraps in `FoliageWrapper` only when an active
+/// `world.foliage` replacement rule overrides the tree.
 #[allow(clippy::too_many_arguments)]
 fn spawn_ring_tree(commands: &mut Commands, ctx: &RefCtx, sp: Target, r: u32, p: &Placement, base: &BaseObject, models: &mut ModelCtx, trees: &mut crate::tree::TreeCtx, ring: &mut FullDetailRing) -> RingTreeOutcome {
     if !trees.built(base.form_id) {
@@ -1030,100 +1037,41 @@ fn spawn_ring_tree(commands: &mut Commands, ctx: &RefCtx, sp: Target, r: u32, p:
     }
     ring.tree_waits.remove(&base.form_id);
     let tag = (nvf_play::RefVisual(r), nvf_play::DrawOnly);
-    let origin_pos = Vec3::from_array(p.position);
-    let rot_mat = Mat3::from_cols_array(&fnv_world::transform::ref_rotation(p.rotation)).transpose();
-    let vanilla_rot = Quat::from_mat3(&rot_mat);
-    let (orig_yaw, orig_pitch, orig_roll) = vanilla_rot.to_euler(EulerRot::ZXY);
-    let origin_rot = Vec3::new(orig_yaw, orig_pitch, orig_roll);
-    let inst_ov = trees
-        .foliage_bridge()
-        .and_then(|f| f.instance_override(ctx.world.world, r));
-    let hidden = inst_ov.as_ref().is_some_and(|o| o.hidden);
-    let eff_pos = inst_ov
-        .as_ref()
-        .and_then(|o| o.position_override)
-        .map(Vec3::from_array)
-        .unwrap_or(origin_pos);
-    let eff_rot = inst_ov
-        .as_ref()
-        .and_then(|o| o.rotation_override)
-        .map(|e| Quat::from_euler(EulerRot::ZXY, e[0], e[1], e[2]))
-        .unwrap_or(vanilla_rot);
-    let eff_scale = inst_ov
-        .as_ref()
-        .and_then(|o| o.scale_override)
-        .unwrap_or(p.scale);
-    let eff_vis = if hidden {
-        Visibility::Hidden
-    } else {
-        Visibility::Inherited
-    };
-
-    let custom_repl = inst_ov.as_ref().and_then(|o| {
-        let spec = o.replacement.as_ref()?;
-        let mod_id = o
-            .replacement_mod_id
-            .as_deref()
-            .unwrap_or(crate::foliage_live_link::LIVE_LINK_MOD_ID);
-        let vis = trees.build_instance_replacement(ctx.world, base.form_id, r, mod_id, spec, models)?;
-        Some((vis, mod_id.to_string(), spec.clone()))
-    });
-    let (visual, applied_repl) = match custom_repl {
-        Some((v, mod_id, spec)) => (Some(v), Some((mod_id, spec))),
-        None => (trees.visual_for_ref_at(ctx.world, base.form_id, r, p.position, models), None),
-    };
-
-    let edid = base.edid.clone().unwrap_or_default();
-    let scale_abs = p.scale.abs().max(0.1);
     ring.models.refs_speedtree += 1;
 
-    if let Some(v) = visual {
-        let (base_r, base_h) = crate::codemod_foliage::tree_visual_approx_bounds(&v);
-        let root_tf = Transform {
-            translation: eff_pos - sp.origin,
-            rotation: eff_rot,
-            scale: Vec3::splat(eff_scale),
-        };
-        let foliage_root = commands
-            .spawn((
-                root_tf,
-                eff_vis,
-                crate::codemod_foliage::WorldFoliageRef {
-                    worldspace_id: ctx.world.world,
-                    ref_id: r,
-                    base_id: base.form_id,
-                    editor_id: edid,
-                    kind: nvf_codemods::codemod_p2a::fnv_codemod::foliage::FoliageKind::Tree,
-                    origin_pos,
-                    origin_rot,
-                    origin_scale: p.scale,
-                    approx_radius: base_r * scale_abs,
-                    approx_height: base_h * scale_abs,
-                },
-                crate::codemod_foliage::WorldFoliageOrigin {
-                    cell_origin: sp.origin,
-                    vanilla_rot,
-                },
-                nvf_play::DrawOnly,
-                ChildOf(sp.entity),
-            ))
-            .id();
-        if let Some((mod_id, spec)) = applied_repl {
-            commands
-                .entity(foliage_root)
-                .insert(crate::codemod_foliage::AppliedInstanceReplacement { mod_id, spec });
-        }
-        let shapes = crate::tree::spawn_with_seed(
-            commands,
-            foliage_root,
-            &v,
-            Mat4::IDENTITY,
-            origin_pos,
-            tag,
-        );
-        if v.suppressed || hidden {
+    if let Some(v) = trees.visual_for_ref(ctx.world, base.form_id, r, models) {
+        if v.suppressed {
             return RingTreeOutcome::Suppressed;
         }
+        let shapes = if v.is_override {
+            let origin_pos = Vec3::from_array(p.position);
+            let rot_mat = Mat3::from_cols_array(&fnv_world::transform::ref_rotation(p.rotation)).transpose();
+            let root_tf = Transform {
+                translation: origin_pos - sp.origin,
+                rotation: Quat::from_mat3(&rot_mat),
+                scale: Vec3::splat(p.scale),
+            };
+            let foliage_root = commands
+                .spawn((
+                    root_tf,
+                    Visibility::Inherited,
+                    nvf_play::FoliageWrapper,
+                    nvf_play::DrawOnly,
+                    ChildOf(sp.entity),
+                ))
+                .id();
+            crate::tree::spawn_with_seed(
+                commands,
+                foliage_root,
+                &v,
+                Mat4::IDENTITY,
+                origin_pos,
+                tag,
+            )
+        } else {
+            let rt = Mat4::from(Affine3A::from_translation(-sp.origin) * world::ref_affine(p));
+            crate::tree::spawn(commands, sp.entity, &v, rt, tag)
+        };
         ring.models.shapes += shapes;
         ring.models.refs_drawn += usize::from(shapes > 0);
         return if shapes > 0 {
@@ -1134,52 +1082,15 @@ fn spawn_ring_tree(commands: &mut Commands, ctx: &RefCtx, sp: Target, r: u32, p:
     }
 
     if let Some((mesh, mat)) = world::billboard(ctx.world, base.form_id, models) {
-        let (bw, bh) = fnv_world::placed::tree_billboard(ctx.world.lo, ctx.world.schema, base.form_id)
-            .map(|(sz, _)| (sz[0], sz[1]))
-            .unwrap_or((240.0, 480.0));
-        let root_tf = Transform {
-            translation: eff_pos - sp.origin,
-            rotation: Quat::IDENTITY,
-            scale: Vec3::splat(eff_scale),
-        };
-        let foliage_root = commands
-            .spawn((
-                root_tf,
-                eff_vis,
-                crate::codemod_foliage::WorldFoliageRef {
-                    worldspace_id: ctx.world.world,
-                    ref_id: r,
-                    base_id: base.form_id,
-                    editor_id: edid,
-                    kind: nvf_codemods::codemod_p2a::fnv_codemod::foliage::FoliageKind::Tree,
-                    origin_pos,
-                    origin_rot,
-                    origin_scale: p.scale,
-                    approx_radius: (bw * 0.5 * scale_abs).clamp(24.0, 4096.0),
-                    approx_height: (bh * scale_abs).clamp(24.0, 8192.0),
-                },
-                crate::codemod_foliage::WorldFoliageOrigin {
-                    cell_origin: sp.origin,
-                    vanilla_rot,
-                },
-                nvf_play::DrawOnly,
-                ChildOf(sp.entity),
-            ))
-            .id();
+        let t = Transform::from_translation(Vec3::from_array(p.position) - sp.origin).with_scale(Vec3::splat(p.scale));
         commands
-            .entity(foliage_root)
-            .with_child((Mesh3d(mesh), MeshMaterial3d(mat), Transform::IDENTITY, world::TreeBillboard, tag));
-        if hidden {
-            return RingTreeOutcome::Suppressed;
-        }
+            .entity(sp.entity)
+            .with_child((Mesh3d(mesh), MeshMaterial3d(mat), t, world::TreeBillboard, tag));
         ring.models.shapes += 1;
         ring.models.refs_drawn += 1;
         return RingTreeOutcome::Drawn;
     }
 
-    if hidden {
-        return RingTreeOutcome::Suppressed;
-    }
     RingTreeOutcome::Failed
 }
 
@@ -2173,8 +2084,8 @@ mod tests {
     /// Build a synthetic ESM worldspace (`WORLD_ID`) + Bevy App with exterior cells,
     /// three SpeedTree bases (`TREE_BASE`, `MISSING_BASE`, `GLOBAL_SUPP_BASE`), and a
     /// sandboxed mod asset root holding a valid `.glb` and `.png` for exercising
-    /// `spawn_ring_ref`, `treelod::board`, `treelod::update_distant_trees`,
-    /// `codemod_foliage::sync_instance_overrides`, and `fade_ring` end-to-end.
+    /// `spawn_ring_ref`, `treelod::board`, `treelod::update_distant_trees`, and
+    /// `fade_ring` end-to-end.
     fn ring_tree_test_app(
         cell_placements: &[RingCellTreePlacements<'_>],
     ) -> (
@@ -2317,12 +2228,11 @@ mod tests {
             }],
             scale: 1.0,
             variation: None,
-            site: None,
+            is_override: false,
             suppressed: false,
         });
         let mut cache = crate::tree::TreeCache::default();
         cache.insert_test_visual(TREE_BASE, visual.clone());
-        cache.insert_test_visual(GLOBAL_SUPP_BASE, visual);
         cache.insert_test_missing(MISSING_BASE);
 
         let lod = crate::lod::LodState::new(&data, crate::lod::LodSettings::default(), true, None);
@@ -2339,7 +2249,6 @@ mod tests {
             .init_resource::<crate::codemod_foliage::FoliageLiveMaterialRegistry>()
             .init_resource::<EmittanceState>()
             .init_resource::<nvf_codemods::codemod_foliage::FoliageBridge>()
-            .init_resource::<crate::codemod_foliage::InstanceSwapRuntime>()
             .init_resource::<FullDetailRing>();
 
         app.world_mut().spawn((WorldRoot, Transform::IDENTITY, GlobalTransform::IDENTITY));
@@ -2387,15 +2296,14 @@ mod tests {
     }
 
     /// Mixed-cell ring suppression and distant billboard fallback:
-    /// - A single cell `(3, 0)` holds an area-suppressed tree, an individually hidden tree,
-    ///   a globally suppressed tree, an ordinary drawn tree, and a genuinely missing-visual
-    ///   tree together.
-    /// - Beyond the ring, `treelod::update_distant_trees` omits all three suppressed/hidden
-    ///   references and `treelod::board` returns `None` for the globally suppressed species.
+    /// - A single cell `(3, 0)` holds a globally suppressed tree, an ordinary drawn tree,
+    ///   and a genuinely missing-visual tree together.
+    /// - Beyond the ring, `treelod::update_distant_trees` omits the suppressed reference
+    ///   and `treelod::board` returns `None` for the globally suppressed species.
     /// - Once the mixed ring cell spawns, `failed_trees` records ONLY the genuinely missing
     ///   reference, and `treelod::update_distant_trees` rebuilds cell `(3, 0)` so ONLY that
     ///   missing tree retains a fallback card (zero double-draw with the drawn ring tree and
-    ///   zero resurrection of suppressed or hidden cards).
+    ///   zero resurrection of suppressed cards).
     /// - A suppression-only cell `(4, 0)` with no missing tree leaves `kept.trees == false`
     ///   and `tree_level == 1.0`, culling its distant billboards via `fade::complement`.
     #[test]
@@ -2403,8 +2311,8 @@ mod tests {
         use bevy::ecs::system::RunSystemOnce;
         use nvf_codemods::codemod_p2a::fnv_codemod::{
             foliage::{
-                AreaBoundsSpec, FoliageCommand, FoliageHost, FoliageTarget, InstanceOverrideSpec,
-                TreeLodReplacementSpec, TreeReplacementSpec,
+                FoliageCommand, FoliageHost, FoliageTarget, TreeLodReplacementSpec,
+                TreeReplacementSpec,
             },
             modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind},
             owned_handles::HandleToken,
@@ -2415,8 +2323,6 @@ mod tests {
         const CELL_MIXED_ID: u32 = 0x00AA_0200;
         const CELL_SUPP_ID: u32 = 0x00AA_0201;
 
-        const REF_SUPPRESSED: u32 = 0x00AA_0301;
-        const REF_HIDDEN: u32 = 0x00AA_0302;
         const REF_GLOBAL_SUPP: u32 = 0x00AA_0303;
         const REF_DRAWN: u32 = 0x00AA_0304;
         const REF_MISSING: u32 = 0x00AA_0305;
@@ -2425,8 +2331,6 @@ mod tests {
         const REF_CELL4_DRAWN: u32 = 0x00AA_0312;
 
         // Cell (3, 0) spans X=[12288, 16384), Y=[0, 4096).
-        let pos_suppressed = [12_500.0, 400.0, 0.0];
-        let pos_hidden = [13_200.0, 400.0, 0.0];
         let pos_global = [13_800.0, 400.0, 0.0];
         let pos_drawn = [14_600.0, 400.0, 0.0];
         let pos_missing = [15_400.0, 400.0, 0.0];
@@ -2440,8 +2344,6 @@ mod tests {
                 (3, 0),
                 CELL_MIXED_ID,
                 &[
-                    (REF_SUPPRESSED, TREE_BASE, pos_suppressed),
-                    (REF_HIDDEN, TREE_BASE, pos_hidden),
                     (REF_GLOBAL_SUPP, GLOBAL_SUPP_BASE, pos_global),
                     (REF_DRAWN, TREE_BASE, pos_drawn),
                     (REF_MISSING, MISSING_BASE, pos_missing),
@@ -2457,33 +2359,8 @@ mod tests {
             ),
         ]);
 
-        let empty_tree_spec = |area: Option<AreaBoundsSpec>| TreeReplacementSpec {
-            variants: vec![],
-            lod1_variants: vec![],
-            lod1_distance: 3400.0,
-            lod2_variants: vec![],
-            lod2_distance: 6800.0,
-            billboard_texture: None,
-            billboard_size: None,
-            impostor: None,
-            scale: 1.0,
-            fit_to_vanilla_height: true,
-            z_offset: 0.0,
-            wind_sway: 1.0,
-            wind: None,
-            variation: None,
-            shader: None,
-            site: None,
-            alpha_cutoff: 0.42,
-            priority: 10,
-            area,
-        };
-
         {
-            let world_id = app.world().resource::<WorldData>().world;
             let bridge = app.world().resource::<nvf_codemods::codemod_foliage::FoliageBridge>();
-            // Supply a real billboard texture override for all species so treelod::board
-            // produces real BillboardMaterial cards for non-suppressed species.
             let owner = OwnerScope::new(
                 SessionEpoch::FIRST,
                 "test-mod",
@@ -2492,7 +2369,7 @@ mod tests {
             );
             bridge
                 .execute(FoliageCommand::ReplaceTreeLod {
-                    owner,
+                    owner: owner.clone(),
                     token: HandleToken::new(1).unwrap(),
                     target: FoliageTarget::All,
                     spec: TreeLodReplacementSpec {
@@ -2505,29 +2382,32 @@ mod tests {
                     },
                 })
                 .unwrap();
-            // Area suppression around REF_SUPPRESSED only (TREE_BASE stays visible elsewhere).
-            bridge.studio_replace_tree(
-                "test-mod".into(),
-                FoliageTarget::FormId(TREE_BASE),
-                empty_tree_spec(Some(AreaBoundsSpec::Circle {
-                    center_x: pos_suppressed[0],
-                    center_y: pos_suppressed[1],
-                    radius: 250.0,
-                })),
-            );
-            // Global suppression for GLOBAL_SUPP_BASE.
-            bridge.studio_replace_tree(
-                "test-mod".into(),
-                FoliageTarget::FormId(GLOBAL_SUPP_BASE),
-                empty_tree_spec(None),
-            );
-            // Single-instance hide on REF_HIDDEN.
-            bridge.studio_set_instance_override(InstanceOverrideSpec {
-                worldspace_id: world_id,
-                ref_id: REF_HIDDEN,
-                hidden: true,
-                ..Default::default()
-            });
+            bridge
+                .execute(FoliageCommand::ReplaceTree {
+                    owner,
+                    token: HandleToken::new(2).unwrap(),
+                    target: FoliageTarget::FormId(GLOBAL_SUPP_BASE),
+                    spec: TreeReplacementSpec {
+                        variants: vec![],
+                        lod1_variants: vec![],
+                        lod1_distance: 3400.0,
+                        lod2_variants: vec![],
+                        lod2_distance: 6800.0,
+                        billboard_texture: None,
+                        billboard_size: None,
+                        impostor: None,
+                        scale: 1.0,
+                        fit_to_vanilla_height: true,
+                        z_offset: 0.0,
+                        wind_sway: 1.0,
+                        wind: None,
+                        variation: None,
+                        shader: None,
+                        alpha_cutoff: 0.42,
+                        priority: 10,
+                    },
+                })
+                .unwrap();
         }
 
         // 1. Exercise real treelod::board directly: globally suppressed base yields None,
@@ -2564,8 +2444,7 @@ mod tests {
             })
             .unwrap();
 
-        // 2. Beyond the ring (no ring cells active yet): run real treelod::update_distant_trees.
-        // Suppressed, hidden, and globally-suppressed trees must already be absent from cards!
+        // 2. Beyond the ring: globally-suppressed trees are absent from cards.
         app.world_mut().run_system_once(crate::treelod::update_distant_trees).unwrap();
         let full_visible = fade::complement(fade::step(0.0));
         let before_ord = distant_billboard_cards(&mut app, "Distant trees 3,0", 3, 0);
@@ -2579,7 +2458,7 @@ mod tests {
         assert!(before_ord.iter().any(|(p, r)| (Vec3::from_array(*p) - Vec3::from_array(pos_drawn)).length() < 1e-2 && *r == full_visible));
         assert!(before_ord.iter().any(|(p, r)| (Vec3::from_array(*p) - Vec3::from_array(pos_missing)).length() < 1e-2 && *r == full_visible));
 
-        // 3. Spawn ALL FIVE refs into the SAME mixed ring cell (3, 0).
+        // 3. Spawn all refs into mixed ring cell (3, 0).
         let cell_mixed = app.world_mut().spawn((Transform::IDENTITY, Visibility::Inherited)).id();
         let (trees_kept_mixed, failed_mixed, shapes_mixed) = app
             .world_mut()
@@ -2602,7 +2481,8 @@ mod tests {
                     let mut kept = Kept { refs: &mut refs, trees: &mut no_trees, failed_trees: &mut failed };
                     let target = Target { entity: cell_mixed, origin: cell_origin((3, 0)), outer: false };
                     let mut ring = FullDetailRing::default();
-                    for r in [REF_SUPPRESSED, REF_HIDDEN, REF_GLOBAL_SUPP, REF_DRAWN, REF_MISSING] {
+                    ring.tree_waits.insert(GLOBAL_SUPP_BASE, 0.0);
+                    for r in [REF_GLOBAL_SUPP, REF_DRAWN, REF_MISSING] {
                         assert_eq!(
                             spawn_ring_ref(&mut commands, &ctx, target, &mut kept, r, &mut models, &mut emittance, &mut trees, &mut ring),
                             Spawned::Done
@@ -2620,8 +2500,6 @@ mod tests {
         );
         assert_eq!(shapes_mixed, 1, "only REF_DRAWN contributes visible 3D ring shapes");
 
-        // Publish mixed ring cell (3, 0) entering with fading enabled (initial level = 0.0),
-        // then walk through entering (0.0 -> 0.5 -> 1.0) and leaving (0.5 -> 0.0 -> retired).
         app.world_mut().resource_mut::<FullDetailRing>().cells.insert(
             (3, 0),
             finished_state_with_failed_trees(
@@ -2654,59 +2532,36 @@ mod tests {
             let ord_cards = distant_billboard_cards(&mut app, "Distant trees 3,0", 3, 0);
             let fb_cards = distant_billboard_cards(&mut app, "Distant trees fallback 3,0", 3, 0);
 
-            assert_eq!(
-                ord_cards.len(),
-                1,
-                "{label}: ordinary batch must contain ONLY REF_DRAWN (never suppressed/hidden/missing)"
-            );
+            assert_eq!(ord_cards.len(), 1, "{label}: ordinary batch holds only REF_DRAWN");
             assert!(
                 (Vec3::from_array(ord_cards[0].0) - Vec3::from_array(pos_drawn)).length() < 1e-2,
                 "{label}: ordinary batch foot must match REF_DRAWN"
             );
             let expected_ord_range = fade::complement(fade::step(level));
-            assert!(
-                ord_cards[0].1 == expected_ord_range,
-                "{label}: ordinary billboard must use complementary ring VisibilityRange"
-            );
-            // Verify exact 1-for-1 dither complement between 3D ring mesh and ordinary billboard!
+            assert!(ord_cards[0].1 == expected_ord_range);
             let ring_vr = ring_range(level, None).range();
             for thresh in 0..16i32 {
                 let draws = usize::from(kept(&ring_vr, d_check, thresh))
                     + usize::from(kept(&ord_cards[0].1, d_check, thresh));
-                assert_eq!(
-                    draws, 1,
-                    "{label}: dither threshold {thresh} must be covered exactly once across 3D ring + ordinary billboard"
-                );
+                assert_eq!(draws, 1, "{label}: dither threshold {thresh}");
             }
 
-            assert_eq!(
-                fb_cards.len(),
-                1,
-                "{label}: fallback batch must contain ONLY REF_MISSING"
-            );
+            assert_eq!(fb_cards.len(), 1, "{label}: fallback batch holds only REF_MISSING");
             assert!(
-                (Vec3::from_array(fb_cards[0].0) - Vec3::from_array(pos_missing)).length() < 1e-2,
-                "{label}: fallback batch foot must match REF_MISSING"
+                (Vec3::from_array(fb_cards[0].0) - Vec3::from_array(pos_missing)).length() < 1e-2
             );
-            assert!(
-                fb_cards[0].1 == full_visible,
-                "{label}: failed tree fallback billboard must remain 100% visible throughout ring transitions"
-            );
+            assert!(fb_cards[0].1 == full_visible);
         }
 
-        // Retire mixed ring cell (3, 0): fallback batch disappears and ordinary batch reunifies
-        // [REF_DRAWN, REF_MISSING] while keeping all suppressed/hidden references excluded!
+        // Retire mixed ring cell (3, 0): fallback disappears and ordinary reunifies.
         app.world_mut().resource_mut::<FullDetailRing>().cells.remove(&(3, 0));
         app.world_mut().run_system_once(crate::treelod::update_distant_trees).unwrap();
         let after_ord = distant_billboard_cards(&mut app, "Distant trees 3,0", 3, 0);
         let after_fb = distant_billboard_cards(&mut app, "Distant trees fallback 3,0", 3, 0);
-        assert!(after_fb.is_empty(), "after ring retirement, fallback split is removed");
-        assert_eq!(after_ord.len(), 2, "after ring retirement, REF_DRAWN and REF_MISSING reunify while suppressed/hidden stay excluded");
-        assert!(after_ord.iter().any(|(p, r)| (Vec3::from_array(*p) - Vec3::from_array(pos_drawn)).length() < 1e-2 && *r == full_visible));
-        assert!(after_ord.iter().any(|(p, r)| (Vec3::from_array(*p) - Vec3::from_array(pos_missing)).length() < 1e-2 && *r == full_visible));
+        assert!(after_fb.is_empty());
+        assert_eq!(after_ord.len(), 2);
 
-        // 4. Suppression-only cell (4, 0) with NO missing tree keeps full ring tree coverage
-        // (`trees_kept == false`, `tree_level == 1.0`, distant card culled by fade complement).
+        // 4. Suppression-only cell (4, 0) with NO missing tree keeps full ring tree coverage.
         let cell_supp = app.world_mut().spawn((Transform::IDENTITY, Visibility::Inherited)).id();
         let (trees_kept_supp, failed_supp) = app
             .world_mut()
@@ -2769,44 +2624,27 @@ mod tests {
         assert!(c4_ranges[0] == culled_range, "suppression-only ring cell culls distant billboards");
     }
 
-    /// Live single-instance overrides on a populated ring cell execute the full production
-    /// child-mesh replacement, restoration, and `fade_ring` path in-place:
-    /// - Updates transform/scale and swaps child geometry to a real sandboxed `.glb` mesh
-    ///   while preserving `WorldFoliageRef` + `DrawOnly` on both root and child meshes.
-    /// - Triggers `FullDetailRing::reapply_fades()` so `fade_ring` stamps the cell's exact
-    ///   `VisibilityRange` and `(NotShadowCaster, RingNoShadow)` onto the replacement child.
-    /// - Restores original transform, visibility, original child mesh, `DrawOnly`, and
-    ///   `fade_ring` range/shadow flags on `studio_clear_instance_override`.
+    /// No-mod ring trees spawn directly under the ring cell with zero `FoliageWrapper`
+    /// overhead; only trees matched by an active `world.foliage` replacement rule wrap
+    /// their glTF child meshes in a `FoliageWrapper`.
     #[test]
-    fn ring_tree_live_instance_override_replaces_restores_and_fades_in_place() {
+    fn ring_tree_no_mod_spawns_unwrapped_and_override_wraps_with_foliage_wrapper() {
         use bevy::ecs::system::RunSystemOnce;
-        use nvf_codemods::codemod_p2a::fnv_codemod::foliage::{
-            InstanceOverrideSpec, TreeReplacementSpec,
+        use nvf_codemods::codemod_p2a::fnv_codemod::{
+            foliage::{FoliageCommand, FoliageHost, FoliageTarget, TreeReplacementSpec},
+            modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind},
+            owned_handles::HandleToken,
         };
-        type ChildMeshInfo = (
-            bevy::asset::AssetId<Mesh>,
-            bool,
-            bool,
-            Option<VisibilityRange>,
-            bool,
-            bool,
-        );
         const TREE_BASE: u32 = 0x00AA_0100;
         const CELL_ID: u32 = 0x00AA_0200;
         const REF_TREE: u32 = 0x00AA_0401;
         let orig_pos = [12_600.0, 600.0, 50.0];
         let origin = cell_origin((3, 0));
 
+        // 1. No-mod path: direct child of ring cell, zero FoliageWrapper entities.
         let (mut app, _files, orig_mesh) =
             ring_tree_test_app(&[((3, 0), CELL_ID, &[(REF_TREE, TREE_BASE, orig_pos)])]);
-        app.world_mut().resource_mut::<Streamer>().fade_secs = 0.35;
-        app.world_mut().resource_mut::<crate::sky::SkyState>().shadows = false;
-        app.add_systems(
-            Update,
-            (crate::codemod_foliage::sync_instance_overrides, fade_ring).chain(),
-        );
-
-        let cell_e = app.world_mut().spawn((Transform::IDENTITY, Visibility::Inherited)).id();
+        let cell_unwrapped = app.world_mut().spawn((Transform::IDENTITY, Visibility::Inherited)).id();
         app.world_mut()
             .run_system_once(
                 move |mut commands: Commands,
@@ -2825,7 +2663,7 @@ mod tests {
                     };
                     let (mut refs, mut no_trees, mut failed) = (KeptRefs::default(), false, BTreeSet::new());
                     let mut kept = Kept { refs: &mut refs, trees: &mut no_trees, failed_trees: &mut failed };
-                    let target = Target { entity: cell_e, origin, outer: false };
+                    let target = Target { entity: cell_unwrapped, origin, outer: false };
                     let mut ring = FullDetailRing::default();
                     assert_eq!(
                         spawn_ring_ref(&mut commands, &ctx, target, &mut kept, REF_TREE, &mut models, &mut emittance, &mut trees, &mut ring),
@@ -2834,67 +2672,33 @@ mod tests {
                 },
             )
             .unwrap();
-
-        let mut cell_state = finished_state_with_failed_trees(
-            cell_e,
-            true,
-            None,
-            KeptRefs::default(),
-            false,
-            BTreeSet::new(),
-            Vec::new(),
+        assert_eq!(
+            app.world_mut().query::<&nvf_play::FoliageWrapper>().iter(app.world()).count(),
+            0,
+            "no-mod path must spawn zero FoliageWrapper entities"
         );
-        cell_state.level = 0.5;
-        let expected_range = ring_range(0.5, None).range();
-        app.world_mut().resource_mut::<FullDetailRing>().cells.insert((3, 0), cell_state);
-        app.update();
+        let direct_children: Vec<Entity> = app
+            .world()
+            .get::<Children>(cell_unwrapped)
+            .map(|c| c.iter().collect())
+            .unwrap_or_default();
+        assert_eq!(direct_children.len(), 1);
+        assert_eq!(app.world().get::<Mesh3d>(direct_children[0]).unwrap().0.id(), orig_mesh.id());
 
-        let child_mesh_info = |app: &mut App, root_ent: Entity| -> Vec<ChildMeshInfo> {
-            let children: Vec<Entity> = app
-                .world()
-                .get::<Children>(root_ent)
-                .map(|c| c.iter().collect())
-                .unwrap_or_default();
-            children
-                .into_iter()
-                .filter_map(|e| {
-                    let m = app.world().get::<Mesh3d>(e)?;
-                    let draw_only = app.world().get::<nvf_play::DrawOnly>(e).is_some();
-                    let ref_vis = app.world().get::<nvf_play::RefVisual>(e).is_some_and(|rv| rv.0 == REF_TREE);
-                    let vr = app.world().get::<VisibilityRange>(e).cloned();
-                    let no_shadow = app.world().get::<NotShadowCaster>(e).is_some();
-                    let ring_no_shadow = app.world().get::<RingNoShadow>(e).is_some();
-                    Some((m.0.id(), draw_only, ref_vis, vr, no_shadow, ring_no_shadow))
-                })
-                .collect()
-        };
-
-        let (ring_ent, tf0, vis0) = {
-            let mut q = app.world_mut().query_filtered::<(Entity, &Transform, &Visibility), (With<crate::codemod_foliage::WorldFoliageRef>, With<nvf_play::DrawOnly>)>();
-            let (e, tf, vis) = q.iter(app.world()).next().expect("ring tree tagged with WorldFoliageRef + DrawOnly");
-            (e, *tf, *vis)
-        };
-        assert!((tf0.translation - (Vec3::from_array(orig_pos) - origin)).length() < 1e-3);
-        assert_eq!(vis0, Visibility::Inherited);
-        let init_children = child_mesh_info(&mut app, ring_ent);
-        assert_eq!(init_children.len(), 1);
-        assert_eq!(init_children[0].0, orig_mesh.id());
-        assert!(init_children[0].1 && init_children[0].2, "initial child has DrawOnly + RefVisual");
-        assert!(init_children[0].3.as_ref() == Some(&expected_range), "initial fade_ring VisibilityRange");
-        assert!(init_children[0].4 && init_children[0].5, "initial fade_ring NotShadowCaster + RingNoShadow");
-
-        // Apply live override with transform + real sandboxed .glb mesh replacement!
-        let world_id = app.world().resource::<WorldData>().world;
+        // 2. Active replacement rule: wraps overridden tree in FoliageWrapper + DrawOnly.
+        let owner = OwnerScope::new(
+            SessionEpoch::FIRST,
+            "test-mod",
+            InstanceGeneration(0),
+            TierKind::Gameplay,
+        );
         app.world()
             .resource::<nvf_codemods::codemod_foliage::FoliageBridge>()
-            .studio_set_instance_override(InstanceOverrideSpec {
-                worldspace_id: world_id,
-                ref_id: REF_TREE,
-                hidden: false,
-                position_override: Some([12_750.0, 750.0, 90.0]),
-                scale_override: Some(1.75),
-                replacement_mod_id: Some("test-mod".into()),
-                replacement: Some(TreeReplacementSpec {
+            .execute(FoliageCommand::ReplaceTree {
+                owner,
+                token: HandleToken::new(1).unwrap(),
+                target: FoliageTarget::FormId(TREE_BASE),
+                spec: TreeReplacementSpec {
                     variants: vec!["assets/trees/custom_ring_oak.glb".into()],
                     lod1_variants: vec![],
                     lod1_distance: 3400.0,
@@ -2910,74 +2714,53 @@ mod tests {
                     wind: None,
                     variation: None,
                     shader: None,
-                    site: None,
                     alpha_cutoff: 0.42,
                     priority: 10,
-                    area: None,
-                }),
-                ..Default::default()
-            });
-        app.update();
-
-        let tf1 = *app.world().get::<Transform>(ring_ent).expect("ring entity kept alive");
-        let vis1 = *app.world().get::<Visibility>(ring_ent).unwrap();
-        assert!((tf1.translation - (Vec3::new(12_750.0, 750.0, 90.0) - origin)).length() < 1e-3);
-        assert!((tf1.scale.x - 1.75).abs() < 1e-4);
-        assert_eq!(vis1, Visibility::Inherited);
-        assert!(app.world().get::<crate::codemod_foliage::AppliedInstanceReplacement>(ring_ent).is_some());
-        assert!(app.world().get::<nvf_play::DrawOnly>(ring_ent).is_some());
-
-        let repl_children = child_mesh_info(&mut app, ring_ent);
-        assert_eq!(repl_children.len(), 1, "replacement spawned exactly one glTF child mesh");
-        assert_ne!(repl_children[0].0, orig_mesh.id(), "child mesh replaced with new glTF asset");
-        assert!(repl_children[0].1 && repl_children[0].2, "replacement child preserves DrawOnly + RefVisual");
-        assert!(
-            repl_children[0].3.as_ref() == Some(&expected_range),
-            "fade_ring stamped VisibilityRange onto replacement child via reapply_fades"
-        );
-        assert!(
-            repl_children[0].4 && repl_children[0].5,
-            "fade_ring stamped NotShadowCaster + RingNoShadow onto replacement child"
-        );
-
-        // Toggle hidden=true => exact same root hides in-place.
-        app.world()
-            .resource::<nvf_codemods::codemod_foliage::FoliageBridge>()
-            .studio_set_instance_override(InstanceOverrideSpec {
-                worldspace_id: world_id,
-                ref_id: REF_TREE,
-                hidden: true,
-                ..Default::default()
-            });
-        app.update();
-        assert_eq!(*app.world().get::<Visibility>(ring_ent).unwrap(), Visibility::Hidden);
-
-        // Clear override => exact same root restores original transform, visibility,
-        // original child mesh, DrawOnly, and fade_ring VisibilityRange + shadow flags!
-        app.world()
-            .resource::<nvf_codemods::codemod_foliage::FoliageBridge>()
-            .studio_clear_instance_override(world_id, REF_TREE);
-        app.update();
-
-        let tf2 = *app.world().get::<Transform>(ring_ent).expect("ring entity still alive");
-        let vis2 = *app.world().get::<Visibility>(ring_ent).unwrap();
-        assert!((tf2.translation - (Vec3::from_array(orig_pos) - origin)).length() < 1e-3);
-        assert!((tf2.scale.x - 1.0).abs() < 1e-4);
-        assert_eq!(vis2, Visibility::Inherited);
-        assert!(app.world().get::<crate::codemod_foliage::AppliedInstanceReplacement>(ring_ent).is_none());
-        assert!(app.world().get::<nvf_play::DrawOnly>(ring_ent).is_some());
-
-        let rest_children = child_mesh_info(&mut app, ring_ent);
-        assert_eq!(rest_children.len(), 1, "restored original child mesh");
-        assert_eq!(rest_children[0].0, orig_mesh.id(), "restored exact original TreeVisual mesh");
-        assert!(rest_children[0].1 && rest_children[0].2, "restored child preserves DrawOnly + RefVisual");
-        assert!(
-            rest_children[0].3.as_ref() == Some(&expected_range),
-            "fade_ring re-stamped VisibilityRange onto restored child via reapply_fades"
-        );
-        assert!(
-            rest_children[0].4 && rest_children[0].5,
-            "fade_ring re-stamped NotShadowCaster + RingNoShadow onto restored child"
-        );
+                },
+            })
+            .unwrap();
+        app.world_mut().resource_mut::<crate::tree::TreeCache>().clear();
+        let cell_wrapped = app.world_mut().spawn((Transform::IDENTITY, Visibility::Inherited)).id();
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      world: Res<WorldData>,
+                      streamer: Res<Streamer>,
+                      mut models: ModelCtx,
+                      mut emittance: ResMut<EmittanceState>,
+                      mut trees: crate::tree::TreeCtx| {
+                    let ctx = RefCtx {
+                        world: &world,
+                        streamer: &streamer,
+                        centre: (0, 0),
+                        sim: None,
+                        now: 10.0,
+                        tree_builds: std::cell::Cell::new(0),
+                    };
+                    let (mut refs, mut no_trees, mut failed) = (KeptRefs::default(), false, BTreeSet::new());
+                    let mut kept = Kept { refs: &mut refs, trees: &mut no_trees, failed_trees: &mut failed };
+                    let target = Target { entity: cell_wrapped, origin, outer: false };
+                    let mut ring = FullDetailRing::default();
+                    ring.tree_waits.insert(TREE_BASE, 0.0);
+                    assert_eq!(
+                        spawn_ring_ref(&mut commands, &ctx, target, &mut kept, REF_TREE, &mut models, &mut emittance, &mut trees, &mut ring),
+                        Spawned::Done
+                    );
+                },
+            )
+            .unwrap();
+        let wrappers: Vec<Entity> = app
+            .world_mut()
+            .query_filtered::<Entity, (With<nvf_play::FoliageWrapper>, With<nvf_play::DrawOnly>)>()
+            .iter(app.world())
+            .collect();
+        assert_eq!(wrappers.len(), 1, "active tree rule wraps overridden tree in FoliageWrapper");
+        let wrapped_children: Vec<Entity> = app
+            .world()
+            .get::<Children>(wrappers[0])
+            .map(|c| c.iter().collect())
+            .unwrap_or_default();
+        assert_eq!(wrapped_children.len(), 1);
+        assert_ne!(app.world().get::<Mesh3d>(wrapped_children[0]).unwrap().0.id(), orig_mesh.id());
     }
 }

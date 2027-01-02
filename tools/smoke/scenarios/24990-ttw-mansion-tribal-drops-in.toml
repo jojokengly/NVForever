@@ -1,0 +1,16 @@
+[[scenario]]
+name = "ttw-mansion-tribal-drops-in"
+source = "issue #5331 (Point Lookout, Tale of Two Wastelands: a tribal breaking through Calvert Mansion's ceiling stayed stuck in it). The player walks into the trigger of the first attack; the ceiling's stand-in collision goes and DLC04MQ02LDSeq01Spawn03Dropin1, who stood on it, falls into the room [observed: our run of 2027-01-02, 283 units in 0.9 s]"
+areas = ["physics", "scripts", "ai", "ttw"]
+paths = ["engine/nvforever/src/residents.rs", "engine/nvf-play/src/activate.rs", "engine/nvf-play/src/script_draw.rs"]
+requires = ["NVF_TTW_DATA"]
+note = "NVF_TTW_DATA: a Data folder holding Tale of Two Wastelands' masters beside the New Vegas ones; the load order is TTW's own. God mode. Desmond's place in the hall is set by hand, as his script does when he gets there"
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "6:set DLC04MQ02LD.desmondisinposition01 to 1;6.3:close", NVF_PLAY_TEST_LOOK = "3:180:0,8:180:20", NVF_PLAY_TEST_MOVE = "7:1:0,8.2:0:0", NVF_PLAY_TEST_SHOTS = "15:ttw_dropin.png" }
+args = ["--play", "--data", "{env:NVF_TTW_DATA}", "--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--cell", "DLC04Mansion01", "--pos=-800,-2380,1060", "--heading", "180", "--no-messages"]
+run_seconds = 24
+manual = "ttw_dropin.png: a hole in the ceiling and the tribal below it in the room, not in the ceiling"
+order = [[
+  { re = 'script: player entered trigger 0x0E0035D4', label = "the player walks into the attack's trigger" },
+  { re = 'DLC04MQ02LDSeq01Spawn03Dropin1 0E0035DF: .*\(what it stood on has gone\): it falls', label = "the ceiling goes and the tribal falls" },
+  { re = 'DLC04MQ02LDSeq01Spawn03Dropin1 0E0035DF: fell 2\d\d units', label = "he lands in the room" },
+]]

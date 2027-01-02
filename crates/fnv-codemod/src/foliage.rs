@@ -1,21 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Generic cross-game foliage replacement, procedural scatter, live painting,
-//! shader-graph FX, and climate-query host types for Code Mods API 0.4 (`world.foliage`).
+//! Generic cross-game global foliage replacement, shader FX, live tuning, and
+//! climate-query host types for Code Mods API 0.4 (`world.foliage`).
 //!
 //! Zero game-specific identifiers live here: mods discover active `TREE`,
 //! `GRAS`, and `FLOR`/`STAT` records from the loaded ESM/ESP order and register
-//! priority-ordered replacement, scatter-zone, painted-instance, and live tuning
-//! rules whose assets resolve inside each mod's sandboxed `assets/` directory.
+//! priority-ordered global replacement and live tuning rules whose assets
+//! resolve inside each mod's sandboxed `assets/` directory.
 
 use crate::modifiers::OwnerScope;
 use crate::owned_handles::{HandleToken, OwnedResource};
 
-/// Maximum replacement/scatter/painted handles one mod may hold simultaneously.
+/// Maximum replacement handles one mod may hold simultaneously.
 pub const MAX_FOLIAGE_OVERRIDES_PER_MOD: usize = 8192;
-/// Maximum mesh variants in a single replacement or scatter rule.
+/// Maximum mesh variants in a single replacement rule.
 pub const MAX_FOLIAGE_VARIANTS: usize = 16;
-/// Maximum procedural scatter instances per exterior cell in one zone.
-pub const MAX_SCATTER_DENSITY_PER_CELL: u32 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FoliageKind {
@@ -73,8 +71,6 @@ impl ShaderPreset {
                 rim_light: 0.0,
                 canopy_ao: 0.15,
                 bark_moss: 0.0,
-                snow_cover: 0.0,
-                frost_amount: 0.0,
                 wetness: 0.0,
                 roughness_bias: 0.0,
                 cel_bands: 0.0,
@@ -90,8 +86,6 @@ impl ShaderPreset {
                 rim_light: 0.08,
                 canopy_ao: 0.28,
                 bark_moss: 0.18,
-                snow_cover: 0.0,
-                frost_amount: 0.0,
                 wetness: 0.0,
                 roughness_bias: 0.0,
                 cel_bands: 0.0,
@@ -107,8 +101,6 @@ impl ShaderPreset {
                 rim_light: 0.55,
                 canopy_ao: 0.2,
                 bark_moss: 0.0,
-                snow_cover: 0.0,
-                frost_amount: 0.0,
                 wetness: 0.0,
                 roughness_bias: 0.1,
                 cel_bands: 3.0,
@@ -124,8 +116,6 @@ impl ShaderPreset {
                 rim_light: 0.45,
                 canopy_ao: 0.12,
                 bark_moss: 0.0,
-                snow_cover: 0.0,
-                frost_amount: 0.0,
                 wetness: 0.0,
                 roughness_bias: 0.05,
                 cel_bands: 4.0,
@@ -141,8 +131,6 @@ impl ShaderPreset {
                 rim_light: 0.35,
                 canopy_ao: 0.4,
                 bark_moss: 0.0,
-                snow_cover: 0.0,
-                frost_amount: 0.0,
                 wetness: 0.0,
                 roughness_bias: 0.2,
                 cel_bands: 2.0,
@@ -158,8 +146,6 @@ impl ShaderPreset {
                 rim_light: 0.85,
                 canopy_ao: 0.18,
                 bark_moss: 0.0,
-                snow_cover: 0.35,
-                frost_amount: 0.55,
                 wetness: 0.15,
                 roughness_bias: -0.15,
                 cel_bands: 0.0,
@@ -175,8 +161,6 @@ impl ShaderPreset {
                 rim_light: 0.9,
                 canopy_ao: 0.35,
                 bark_moss: 0.0,
-                snow_cover: 0.0,
-                frost_amount: 0.0,
                 wetness: 0.0,
                 roughness_bias: 0.0,
                 cel_bands: 0.0,
@@ -192,8 +176,6 @@ impl ShaderPreset {
                 rim_light: 0.65,
                 canopy_ao: 0.3,
                 bark_moss: 0.45,
-                snow_cover: 0.0,
-                frost_amount: 0.0,
                 wetness: 0.35,
                 roughness_bias: -0.35,
                 cel_bands: 0.0,
@@ -209,8 +191,6 @@ impl ShaderPreset {
                 rim_light: 0.75,
                 canopy_ao: 0.2,
                 bark_moss: 0.0,
-                snow_cover: 0.25,
-                frost_amount: 0.3,
                 wetness: 0.55,
                 roughness_bias: -0.45,
                 cel_bands: 4.0,
@@ -226,8 +206,6 @@ impl ShaderPreset {
                 rim_light: 0.5,
                 canopy_ao: 0.32,
                 bark_moss: 0.22,
-                snow_cover: 0.0,
-                frost_amount: 0.12,
                 wetness: 0.45,
                 roughness_bias: -0.2,
                 cel_bands: 0.0,
@@ -265,8 +243,6 @@ pub struct VariationProfileSpec {
     pub scale_max: f32,
     pub tilt_max_deg: f32,
     pub random_yaw: bool,
-    pub hue_jitter: f32,
-    pub value_jitter: f32,
 }
 
 impl Default for VariationProfileSpec {
@@ -276,8 +252,6 @@ impl Default for VariationProfileSpec {
             scale_max: 1.0,
             tilt_max_deg: 0.0,
             random_yaw: false,
-            hue_jitter: 0.0,
-            value_jitter: 0.0,
         }
     }
 }
@@ -292,8 +266,6 @@ pub struct ShaderEffectSpec {
     pub rim_light: f32,
     pub canopy_ao: f32,
     pub bark_moss: f32,
-    pub snow_cover: f32,
-    pub frost_amount: f32,
     pub wetness: f32,
     pub roughness_bias: f32,
     pub cel_bands: f32,
@@ -311,9 +283,7 @@ impl Default for ShaderEffectSpec {
 pub struct ImpostorSettingsSpec {
     pub mode: ImpostorMode,
     pub grid: u32,
-    pub parallax: f32,
     pub cutoff: f32,
-    pub softness: f32,
     pub backlight: f32,
     pub brightness: f32,
     pub saturation: f32,
@@ -324,29 +294,10 @@ impl Default for ImpostorSettingsSpec {
         Self {
             mode: ImpostorMode::Billboard,
             grid: 1,
-            parallax: 0.0,
             cutoff: 0.39,
-            softness: 0.22,
             backlight: 0.15,
             brightness: 1.0,
             saturation: 1.0,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SiteProfileSpec {
-    pub root_depth_sink: f32,
-    pub slope_align: f32,
-    pub collider_radius_scale: f32,
-}
-
-impl Default for SiteProfileSpec {
-    fn default() -> Self {
-        Self {
-            root_depth_sink: 0.0,
-            slope_align: 0.0,
-            collider_radius_scale: 0.0,
         }
     }
 }
@@ -390,8 +341,9 @@ impl FoliageTarget {
             Self::EditorId(edid) => !edid.is_empty() && editor_id.eq_ignore_ascii_case(edid),
             Self::EditorIdPrefix(prefix) => {
                 !prefix.is_empty()
-                    && editor_id.len() >= prefix.len()
-                    && editor_id[..prefix.len()].eq_ignore_ascii_case(prefix)
+                    && editor_id
+                        .get(..prefix.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
             }
             Self::ModelPathContains(sub) => {
                 if sub.is_empty() {
@@ -404,37 +356,6 @@ impl FoliageTarget {
             Self::All => true,
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum AreaBoundsSpec {
-    Circle { center_x: f32, center_y: f32, radius: f32 },
-    Region { name: String },
-}
-
-impl AreaBoundsSpec {
-    pub fn contains(&self, x: f32, y: f32, region_name: &str) -> bool {
-        match self {
-            Self::Circle { center_x, center_y, radius } => {
-                let dx = x - *center_x;
-                let dy = y - *center_y;
-                dx * dx + dy * dy <= (*radius).max(0.0) * (*radius).max(0.0)
-            }
-            Self::Region { name } => !name.is_empty() && region_name.eq_ignore_ascii_case(name),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct InstanceOverrideSpec {
-    pub worldspace_id: u32,
-    pub ref_id: u32,
-    pub hidden: bool,
-    pub position_override: Option<[f32; 3]>,
-    pub rotation_override: Option<[f32; 3]>, // [yaw_rad, pitch_rad, roll_rad]
-    pub scale_override: Option<f32>,
-    pub replacement: Option<TreeReplacementSpec>,
-    pub replacement_mod_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -451,12 +372,10 @@ pub struct TreeReplacementSpec {
     pub wind: Option<WindProfileSpec>,
     pub variation: Option<VariationProfileSpec>,
     pub shader: Option<ShaderEffectSpec>,
-    pub site: Option<SiteProfileSpec>,
     pub alpha_cutoff: f32,
     pub billboard_texture: Option<String>,
     pub billboard_size: Option<(f32, f32)>,
     pub impostor: Option<ImpostorSettingsSpec>,
-    pub area: Option<AreaBoundsSpec>,
     pub priority: i32,
 }
 
@@ -478,8 +397,6 @@ pub struct GrassReplacementSpec {
     pub fit_to_vanilla_height: bool,
     pub sway_scale: f32,
     pub alpha_cutoff: f32,
-    pub density_mult: f32,
-    pub area: Option<AreaBoundsSpec>,
     pub priority: i32,
 }
 
@@ -491,147 +408,26 @@ pub struct FloraReplacementSpec {
     pub fit_to_vanilla_height: bool,
     pub wind_sway: f32,
     pub wind: Option<WindProfileSpec>,
-    pub variation: Option<VariationProfileSpec>,
     pub shader: Option<ShaderEffectSpec>,
-    pub site: Option<SiteProfileSpec>,
-    pub alpha_cutoff: f32,
-    pub area: Option<AreaBoundsSpec>,
-    pub priority: i32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ZoneShapeSpec {
-    WorldWide,
-    Circle { cx: f32, cy: f32, radius: f32 },
-    Rect { min_x: f32, min_y: f32, max_x: f32, max_y: f32 },
-}
-
-impl ZoneShapeSpec {
-    pub fn contains_xy(self, x: f32, y: f32) -> bool {
-        match self {
-            Self::WorldWide => true,
-            Self::Circle { cx, cy, radius } => {
-                let r = radius.max(0.0);
-                let dx = x - cx;
-                let dy = y - cy;
-                dx * dx + dy * dy <= r * r
-            }
-            Self::Rect { min_x, min_y, max_x, max_y } => {
-                x >= min_x && x <= max_x && y >= min_y && y <= max_y
-            }
-        }
-    }
-
-    pub fn intersects_cell(self, cell_x: i32, cell_y: i32, cell_size: f32) -> bool {
-        let min_x = cell_x as f32 * cell_size;
-        let max_x = min_x + cell_size;
-        let min_y = cell_y as f32 * cell_size;
-        let max_y = min_y + cell_size;
-        match self {
-            Self::WorldWide => true,
-            Self::Circle { cx, cy, radius } => {
-                let r = radius.max(0.0);
-                let nx = cx.clamp(min_x, max_x);
-                let ny = cy.clamp(min_y, max_y);
-                let dx = cx - nx;
-                let dy = cy - ny;
-                dx * dx + dy * dy <= r * r
-            }
-            Self::Rect {
-                min_x: rmin_x,
-                min_y: rmin_y,
-                max_x: rmax_x,
-                max_y: rmax_y,
-            } => !(rmax_x < min_x || rmin_x > max_x || rmax_y < min_y || rmin_y > max_y),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ScatterZoneSpec {
-    pub name: String,
-    pub kind: FoliageKind,
-    pub worldspace: Option<String>,
-    pub shape: ZoneShapeSpec,
-    pub exclude: bool,
-    pub elevation_min: f32,
-    pub elevation_max: f32,
-    pub slope_min_deg: f32,
-    pub slope_max_deg: f32,
-    pub density_per_cell: u32,
-    pub min_spacing: f32,
-    pub seed: u32,
-    pub variants: Vec<String>,
-    pub lod1_variants: Vec<String>,
-    pub lod1_distance: f32,
-    pub lod2_variants: Vec<String>,
-    pub lod2_distance: f32,
-    pub base_height: f32,
-    pub scale: f32,
-    pub z_offset: f32,
-    pub wind: Option<WindProfileSpec>,
-    pub variation: Option<VariationProfileSpec>,
-    pub shader: Option<ShaderEffectSpec>,
-    pub site: Option<SiteProfileSpec>,
     pub alpha_cutoff: f32,
     pub priority: i32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct PaintedInstanceSpec {
-    pub asset_path: String,
-    pub lod1_asset: Option<String>,
-    pub lod2_asset: Option<String>,
-    pub kind: FoliageKind,
-    pub worldspace: Option<String>,
-    pub position: [f32; 3],
-    pub yaw_rad: f32,
-    pub pitch_rad: f32,
-    pub roll_rad: f32,
-    pub scale: f32,
-    pub base_height: f32,
-    pub wind: Option<WindProfileSpec>,
-    pub shader: Option<ShaderEffectSpec>,
-    pub alpha_cutoff: f32,
-    pub visible: bool,
-    pub group_id: Option<String>,
-    pub label: Option<String>,
+/// Owner-scoped per-setting tuning patch submitted by a mod via `set_global_tuning`.
+/// `Some(v)` claims/updates that setting for the calling mod; `None` releases the
+/// calling mod's claim on that setting.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FoliageTuningPatch {
+    pub wind_strength_mult: Option<f32>,
+    pub wind_speed_mult: Option<f32>,
+    pub gust_mult: Option<f32>,
+    pub lod_distance_mult: Option<f32>,
+    pub grass_height_mult: Option<f32>,
+    pub wetness_override: Option<f32>,
+    pub shader_override: Option<ShaderEffectSpec>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum WindZoneKind {
-    #[default]
-    Directional,
-    Spherical,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct WindZoneSpec {
-    pub name: String,
-    pub kind: WindZoneKind,
-    pub position: [f32; 3],
-    pub radius: f32,
-    pub direction_deg: f32,
-    pub strength: f32,
-    pub turbulence: f32,
-    pub enabled: bool,
-}
-
-impl Default for WindZoneSpec {
-    fn default() -> Self {
-        Self {
-            name: "Wind Zone".to_string(),
-            kind: WindZoneKind::Directional,
-            position: [0.0, 0.0, 0.0],
-            radius: 2048.0,
-            direction_deg: 0.0,
-            strength: 1.0,
-            turbulence: 0.35,
-            enabled: true,
-        }
-    }
-}
-
+/// Resolved effective global tuning across all active mod owners.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FoliageTuningSpec {
     pub wind_strength_mult: f32,
@@ -639,10 +435,7 @@ pub struct FoliageTuningSpec {
     pub gust_mult: f32,
     pub lod_distance_mult: f32,
     pub grass_height_mult: f32,
-    pub snow_override: f32,
-    pub frost_override: f32,
     pub wetness_override: f32,
-    pub autumn_shift: f32,
     pub shader_override: Option<ShaderEffectSpec>,
 }
 
@@ -654,10 +447,7 @@ impl Default for FoliageTuningSpec {
             gust_mult: 1.0,
             lod_distance_mult: 1.0,
             grass_height_mult: 1.0,
-            snow_override: 0.0,
-            frost_override: 0.0,
             wetness_override: 0.0,
-            autumn_shift: 0.0,
             shader_override: None,
         }
     }
@@ -711,24 +501,9 @@ pub enum FoliageCommand {
         target: FoliageTarget,
         spec: FloraReplacementSpec,
     },
-    AddScatterZone {
-        owner: OwnerScope,
-        token: HandleToken,
-        spec: ScatterZoneSpec,
-    },
-    PaintInstance {
-        owner: OwnerScope,
-        token: HandleToken,
-        spec: PaintedInstanceSpec,
-    },
-    ErasePaintedInRadius {
-        owner: OwnerScope,
-        center: [f32; 3],
-        radius: f32,
-    },
     SetGlobalTuning {
         owner: OwnerScope,
-        tuning: FoliageTuningSpec,
+        tuning: FoliageTuningPatch,
     },
     Release {
         owner: OwnerScope,
@@ -753,9 +528,6 @@ pub trait FoliageHost: Send + Sync {
     fn list_flora(&self) -> Vec<FoliageRecordInfo>;
     fn get_climate_state(&self) -> FoliageClimateState {
         FoliageClimateState::default()
-    }
-    fn erase_painted_in_radius(&self, _owner: &OwnerScope, _center: [f32; 3], _radius: f32) -> u32 {
-        0
     }
     fn execute(&self, command: FoliageCommand) -> Result<(), String>;
 }
@@ -792,11 +564,15 @@ pub fn validate_asset_path(path: &str, allowed_exts: &[&str]) -> Result<String, 
     }
     let norm = trimmed.replace('\\', "/");
     if norm.starts_with('/') || norm.contains(':') || norm.contains('\0') {
-        return Err(format!("asset path `{trimmed}` must be relative to the mod's assets directory"));
+        return Err(format!(
+            "asset path `{trimmed}` must be relative to the mod's assets directory"
+        ));
     }
     for seg in norm.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(format!("asset path `{trimmed}` contains invalid segment `{seg}`"));
+            return Err(format!(
+                "asset path `{trimmed}` contains invalid segment `{seg}`"
+            ));
         }
     }
     let lower = norm.to_ascii_lowercase();
@@ -825,7 +601,9 @@ pub fn validate_target(target: &FoliageTarget) -> Result<(), String> {
 
 pub fn validate_finite_range(name: &str, value: f32, min: f32, max: f32) -> Result<f32, String> {
     if !value.is_finite() || value < min || value > max {
-        return Err(format!("{name} must be finite within [{min}, {max}], got {value}"));
+        return Err(format!(
+            "{name} must be finite within [{min}, {max}], got {value}"
+        ));
     }
     Ok(value)
 }
@@ -848,8 +626,6 @@ pub fn validate_variation(v: VariationProfileSpec) -> Result<VariationProfileSpe
         scale_max,
         tilt_max_deg: validate_finite_range("variation.tilt_max_deg", v.tilt_max_deg, 0.0, 30.0)?,
         random_yaw: v.random_yaw,
-        hue_jitter: validate_finite_range("variation.hue_jitter", v.hue_jitter, 0.0, 0.5)?,
-        value_jitter: validate_finite_range("variation.value_jitter", v.value_jitter, 0.0, 0.5)?,
     })
 }
 
@@ -859,14 +635,22 @@ pub fn validate_shader(s: ShaderEffectSpec) -> Result<ShaderEffectSpec, String> 
         saturation: validate_finite_range("shader.saturation", s.saturation, 0.0, 3.0)?,
         contrast: validate_finite_range("shader.contrast", s.contrast, 0.2, 3.0)?,
         brightness: validate_finite_range("shader.brightness", s.brightness, 0.1, 3.0)?,
-        subsurface_backlight: validate_finite_range("shader.subsurface_backlight", s.subsurface_backlight, 0.0, 3.0)?,
+        subsurface_backlight: validate_finite_range(
+            "shader.subsurface_backlight",
+            s.subsurface_backlight,
+            0.0,
+            3.0,
+        )?,
         rim_light: validate_finite_range("shader.rim_light", s.rim_light, 0.0, 3.0)?,
         canopy_ao: validate_finite_range("shader.canopy_ao", s.canopy_ao, 0.0, 1.0)?,
         bark_moss: validate_finite_range("shader.bark_moss", s.bark_moss, 0.0, 1.0)?,
-        snow_cover: validate_finite_range("shader.snow_cover", s.snow_cover, 0.0, 1.0)?,
-        frost_amount: validate_finite_range("shader.frost_amount", s.frost_amount, 0.0, 1.0)?,
         wetness: validate_finite_range("shader.wetness", s.wetness, 0.0, 1.0)?,
-        roughness_bias: validate_finite_range("shader.roughness_bias", s.roughness_bias, -0.9, 0.9)?,
+        roughness_bias: validate_finite_range(
+            "shader.roughness_bias",
+            s.roughness_bias,
+            -0.9,
+            0.9,
+        )?,
         cel_bands: validate_finite_range("shader.cel_bands", s.cel_bands, 0.0, 12.0)?,
         unlit: s.unlit,
         emissive: [
@@ -884,24 +668,18 @@ pub fn validate_impostor(i: ImpostorSettingsSpec) -> Result<ImpostorSettingsSpec
     Ok(ImpostorSettingsSpec {
         mode: i.mode,
         grid: i.grid,
-        parallax: validate_finite_range("impostor.parallax", i.parallax, 0.0, 3.0)?,
         cutoff: validate_finite_range("impostor.cutoff", i.cutoff, 0.01, 0.99)?,
-        softness: validate_finite_range("impostor.softness", i.softness, 0.0, 1.0)?,
         backlight: validate_finite_range("impostor.backlight", i.backlight, 0.0, 2.0)?,
         brightness: validate_finite_range("impostor.brightness", i.brightness, 0.1, 3.0)?,
         saturation: validate_finite_range("impostor.saturation", i.saturation, 0.0, 3.0)?,
     })
 }
 
-pub fn validate_site(s: SiteProfileSpec) -> Result<SiteProfileSpec, String> {
-    Ok(SiteProfileSpec {
-        root_depth_sink: validate_finite_range("site.root_depth_sink", s.root_depth_sink, -256.0, 256.0)?,
-        slope_align: validate_finite_range("site.slope_align", s.slope_align, 0.0, 1.0)?,
-        collider_radius_scale: validate_finite_range("site.collider_radius_scale", s.collider_radius_scale, 0.0, 4.0)?,
-    })
-}
-
-pub fn validate_mesh_variants(label: &str, list: &[String], required: bool) -> Result<Vec<String>, String> {
+pub fn validate_mesh_variants(
+    label: &str,
+    list: &[String],
+    required: bool,
+) -> Result<Vec<String>, String> {
     if required && list.is_empty() {
         return Err(format!("{label} must contain at least one mesh variant"));
     }
@@ -947,6 +725,19 @@ mod tests {
     }
 
     #[test]
+    fn editor_id_prefix_is_utf8_safe_on_multibyte_boundaries() {
+        // 2-byte 'é' (0xC3 0xA9) starts at byte index 1; a 2-byte ASCII prefix lands mid-char.
+        let by_prefix = FoliageTarget::EditorIdPrefix("ab".into());
+        assert!(!by_prefix.matches(1, "aéTree", ""));
+        // 3-byte '森' starts at byte index 0; 1-byte and 2-byte prefixes land mid-char.
+        assert!(!FoliageTarget::EditorIdPrefix("x".into()).matches(1, "森林Tree", ""));
+        assert!(!FoliageTarget::EditorIdPrefix("xy".into()).matches(1, "森林Tree", ""));
+        // Valid UTF-8 boundary matches cleanly.
+        assert!(FoliageTarget::EditorIdPrefix("森林".into()).matches(1, "森林Tree01", ""));
+        assert!(!FoliageTarget::EditorIdPrefix("森林".into()).matches(1, "森Tree01", ""));
+    }
+
+    #[test]
     fn asset_path_rejects_traversal_and_invalid_extensions() {
         assert!(validate_asset_path("assets/trees/oak_01.glb", &[".glb", ".gltf"]).is_ok());
         assert!(validate_asset_path("../outside.glb", &[".glb"]).is_err());
@@ -957,35 +748,21 @@ mod tests {
 
     #[test]
     fn specificity_orders_exact_above_prefix_substring_and_all() {
-        assert!(FoliageTarget::FormId(1).specificity() > FoliageTarget::EditorId("a".into()).specificity());
-        assert!(FoliageTarget::EditorId("a".into()).specificity() > FoliageTarget::EditorIdPrefix("a".into()).specificity());
-        assert!(FoliageTarget::EditorIdPrefix("a".into()).specificity() > FoliageTarget::ModelPathContains("a".into()).specificity());
-        assert!(FoliageTarget::ModelPathContains("a".into()).specificity() > FoliageTarget::All.specificity());
-    }
-
-    #[test]
-    fn zone_shape_cell_intersection_works() {
-        let z = ZoneShapeSpec::Circle { cx: 2048.0, cy: 2048.0, radius: 500.0 };
-        assert!(z.intersects_cell(0, 0, 4096.0));
-        assert!(!z.intersects_cell(2, 2, 4096.0));
-    }
-
-    #[test]
-    fn area_bounds_circle_and_region_matching() {
-        let circle = AreaBoundsSpec::Circle {
-            center_x: 100.0,
-            center_y: -200.0,
-            radius: 50.0,
-        };
-        assert!(circle.contains(100.0, -200.0, ""));
-        assert!(circle.contains(150.0, -200.0, ""));
-        assert!(!circle.contains(151.0, -200.0, ""));
-
-        let region = AreaBoundsSpec::Region {
-            name: "SampleRegionA".into(),
-        };
-        assert!(region.contains(0.0, 0.0, "sampleregiona"));
-        assert!(!region.contains(0.0, 0.0, "SampleRegionB"));
-        assert!(!region.contains(0.0, 0.0, ""));
+        assert!(
+            FoliageTarget::FormId(1).specificity()
+                > FoliageTarget::EditorId("a".into()).specificity()
+        );
+        assert!(
+            FoliageTarget::EditorId("a".into()).specificity()
+                > FoliageTarget::EditorIdPrefix("a".into()).specificity()
+        );
+        assert!(
+            FoliageTarget::EditorIdPrefix("a".into()).specificity()
+                > FoliageTarget::ModelPathContains("a".into()).specificity()
+        );
+        assert!(
+            FoliageTarget::ModelPathContains("a".into()).specificity()
+                > FoliageTarget::All.specificity()
+        );
     }
 }

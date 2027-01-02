@@ -36,16 +36,18 @@ import bevy_render::globals::Globals;
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::mesh_view_bindings::lights;
 @if(!PREPASS_PIPELINE && VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
 @if(PREPASS_PIPELINE && MOTION_VECTOR_PREPASS) import bevy_pbr::prepass::bindings::previous_view_uniforms;
-// NVForever surface buffer, the general writer's encoding (#8634).
-@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, MARK_NONE, KIND_FOLIAGE};
+// NVForever surface buffer, the general writer's encoding (#8634):
+// bark/trunks (TREE_BARK) are solid; leaf cards and billboards are foliage.
+@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && TREE_BARK) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, MARK_NONE, KIND_SOLID};
+@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !TREE_BARK) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, MARK_NONE, KIND_FOLIAGE};
 // The prepass view bind group holds the globals at binding 1 (the main pass at 11).
 @if(PREPASS_PIPELINE) @group(0) @binding(1) var<uniform> globals: Globals;
 
 struct TreeWind {
     // xyz: wind direction (world, horizontal, unit); w: strength 0-1.
     wind: vec4<f32>,
-    // x: unused; y: rock angular speed; z: rustle angular speed (rad/s); w: tree
-    // height in local units.
+    // x: replacement sway amplitude (TREE_BARK + VERTEX_UVS_B; unused on vanilla SpeedTrees);
+    // y: rock angular speed; z: rustle angular speed (rad/s); w: tree height in local units.
     motion: vec4<f32>,
     previous_wind: vec4<f32>,
     change_frame: vec4<u32>,
@@ -61,7 +63,7 @@ struct TreeWind {
     foliage_fx_1: vec4<f32>,
     // [design] Codemod foliage shader FX 2: (cel_bands, reserved, canopy_ao, reserved).
     foliage_fx_2: vec4<f32>,
-    // [design] Codemod foliage impostor & gust: (impostor_grid, impostor_mode, parallax, gust_strength).
+    // [design] Codemod foliage impostor & gust: (impostor_grid, impostor_mode, reserved, gust_strength).
     // Vertex traveling gusts (`gust_strength > 0.001`) and billboard impostor atlas tiling
     // (`impostor_grid > 1.5`) activate independently of fragment grading (`foliage_fx_0.z`) so
     // live wind/gust tuning can drive vanilla SpeedTrees without enabling fragment grading.
@@ -102,12 +104,57 @@ fn rock(world_from_local: mat4x4<f32>, local: vec3<f32>, wind: vec4<f32>, time: 
     return wind.xyz * (wind.w * ROCK * h * h * height * scale * swing);
 }
 
+// World-space wind offset for codemod replacement tree/flora meshes (TREE_BARK with baked
+// UV_1 sway/tip weights: `sway_uv.x` = stiffness-shaped bend weight, `sway_uv.y` = canopy/tip
+// rustle weight). `tree_wind.motion.x` controls sway amplitude (`0.0` = strictly stationary),
+// `motion.y` drives primary rock speed, `motion.z` drives tip/canopy micro-flutter, and
+// `foliage_fx_3.w` adds traveling gusts.
+fn rock_replacement(
+    world_from_local: mat4x4<f32>,
+    local: vec3<f32>,
+    sway_uv: vec2<f32>,
+    wind: vec4<f32>,
+    time: f32,
+) -> vec3<f32> {
+    let sway_amp = max(tree_wind.motion.x, 0.0);
+    if sway_amp <= 1e-6 || wind.w <= 1e-6 {
+        return vec3<f32>(0.0);
+    }
+    let origin = world_from_local[3].xyz;
+    let scale = length(world_from_local[0].xyz);
+    let height = max(tree_wind.motion.w, 1e-4);
+    let bend = max(sway_uv.x, 0.0);
+    let phase = dot(origin.xz, vec2<f32>(0.0131, 0.0173));
+    let t = time * tree_wind.motion.y;
+    var swing = 0.5 + 0.35 * sin(t + phase) + 0.15 * sin(2.31 * t + 1.7 * phase);
+    let gust_amp = tree_wind.foliage_fx_3.w;
+    if gust_amp > 0.001 {
+        let wave = dot(origin.xz, wind.xz) * 0.0045 - time * (0.45 + 0.35 * wind.w);
+        let gust = 0.5 + 0.5 * sin(wave + 0.4 * sin(wave * 0.37));
+        swing += gust * gust * gust_amp * 0.65;
+    }
+    let primary = wind.xyz * (wind.w * sway_amp * bend * height * scale * swing);
+    let tip = clamp(sway_uv.y, 0.0, 1.0);
+    let v_phase = dot(local, vec3<f32>(0.173, 0.237, 0.311)) + phase;
+    let rustle = sin(time * tree_wind.motion.z + v_phase);
+    let cross_dir = vec3<f32>(-wind.z, 0.0, wind.x);
+    let flutter = (wind.xyz * 0.65 + cross_dir * 0.35 + vec3<f32>(0.0, 0.25, 0.0))
+        * (wind.w * sway_amp * 0.12 * tip * bend * height * scale * rustle);
+    return primary + flutter;
+}
+
 @vertex
 fn vertex(vertex: Vertex) -> VertexOutput {
     var out: VertexOutput;
     let world_from_local = mesh_functions::get_world_from_local(vertex.instance_index);
     let base = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0)).xyz;
-    var world = base + rock(world_from_local, vertex.position, tree_wind.wind, globals.time);
+    var world = base;
+    @if(TREE_BARK && VERTEX_UVS_B) {
+        world += rock_replacement(world_from_local, vertex.position, vertex.uv_b, tree_wind.wind, globals.time);
+    }
+    @if(!TREE_BARK || !VERTEX_UVS_B) {
+        world += rock(world_from_local, vertex.position, tree_wind.wind, globals.time);
+    }
 
     // Bevy space: y is up. Right = up x (towards the camera, flattened).
     @if(TREE_BILLBOARD && VERTEX_UVS_B) let to_cam = view.world_position.xyz - base;
@@ -183,7 +230,13 @@ fn vertex(vertex: Vertex) -> VertexOutput {
         let previous_time_unwrapped = globals.time - globals.delta_time;
         let previous_time = select(previous_time_unwrapped, previous_time_unwrapped + 3600.0, previous_time_unwrapped < 0.0);
         let wind = select(tree_wind.wind, tree_wind.previous_wind, globals.frame_count == tree_wind.change_frame.x);
-        var previous_world = previous_base + rock(previous_model, vertex.position, wind, previous_time);
+        var previous_world = previous_base;
+        @if(TREE_BARK && VERTEX_UVS_B) {
+            previous_world += rock_replacement(previous_model, vertex.position, vertex.uv_b, wind, previous_time);
+        }
+        @if(!TREE_BARK || !VERTEX_UVS_B) {
+            previous_world += rock(previous_model, vertex.position, wind, previous_time);
+        }
         @if((TREE_BILLBOARD || TREE_LEAVES) && VERTEX_UVS_B) {
             let v = previous_view_uniforms.view_from_world;
             let rotation = transpose(mat3x3(v[0].xyz, v[1].xyz, v[2].xyz));
@@ -258,24 +311,6 @@ fn fragment(
             + rock(world_from_local, crown, tree_wind.wind, globals.time);
         pbr_input.nvf_crown = vec4<f32>(centre, tree_wind.crown.w * length(world_from_local[0].xyz));
     }
-    // [design] Real surface-weather wetness integration (#8632/#8633): when a weather
-    // codemod drives globals.surface_weather, darken exposed foliage/bark and lower
-    // roughness cleanly without flat chalk/color-tint overrides. Exact no-op when 0.
-    @if(NVF_SURFACE_WEATHER && !PREPASS_PIPELINE) if globals.surface_weather != 0u {
-        let sw = unpack2x16unorm(globals.surface_weather);
-        let sw_wet = saturate(max(sw.x, sw.y));
-        if sw_wet > 0.001 {
-            let exposed = smoothstep(-0.25, 0.75, pbr_input.N.y);
-            let film = sw_wet * (0.35 + 0.65 * exposed);
-            pbr_input.material.base_color = vec4<f32>(
-                pbr_input.material.base_color.rgb * (1.0 - 0.18 * film),
-                pbr_input.material.base_color.a,
-            );
-            pbr_input.material.perceptual_roughness =
-                mix(pbr_input.material.perceptual_roughness, 0.28, saturate(film * 0.72));
-        }
-    }
-
     // [design] Codemod foliage fragment shader FX (active only when `foliage_fx_0.z > 0.001`,
     // keeping fragment shading bit-identical on vanilla SpeedTree materials where all FX
     // uniforms are zero; vertex gusts & billboard impostor tiling gate independently on
@@ -351,13 +386,15 @@ fn fragment(
             }
             out.color = vec4<f32>(out.color.rgb + tree_wind.foliage_emissive.rgb, out.color.a);
         }
-    }
-    // [design, #8634] NVForever surface buffer, the general writer (nvf_assets
-    // surface_buffer.wesl): the normal and perceptual roughness the call above lit with, mark 0, W
-    // 0; foliage.
-    @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE) {
-        out.nvf_surface_0 = nvf_surface_0(pbr_input.N, pbr_input.material.perceptual_roughness, MARK_NONE);
-        out.nvf_surface_1 = nvf_surface_1(vec3(0.0), KIND_FOLIAGE);
+        // [design, #8634] NVForever surface buffer, the general writer (nvf_assets
+        // surface_buffer.wesl): the normal and perceptual roughness the call above lit
+        // with, mark 0, W 0; solid on bark/trunks (TREE_BARK), foliage on leaf cards
+        // and billboards. Unlit stylized presets leave the buffer cleared (KIND_NONE).
+        @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE) {
+            out.nvf_surface_0 = nvf_surface_0(pbr_input.N, pbr_input.material.perceptual_roughness, MARK_NONE);
+            @if(TREE_BARK) out.nvf_surface_1 = nvf_surface_1(vec3(0.0), KIND_SOLID);
+            @if(!TREE_BARK) out.nvf_surface_1 = nvf_surface_1(vec3(0.0), KIND_FOLIAGE);
+        }
     }
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     @if(!PREPASS_PIPELINE && SOFT_EDGES) out.color.a = edge;

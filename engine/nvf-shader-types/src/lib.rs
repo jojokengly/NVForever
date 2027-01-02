@@ -488,7 +488,7 @@ pub struct WindParams {
     /// Codemod foliage shader FX 2: `(cel_bands, reserved_frost, canopy_ao, reserved_hue)`.
     pub foliage_fx_2: Vec4,
     /// Codemod foliage impostor & gust params:
-    /// `(impostor_grid, impostor_mode, impostor_parallax, gust_strength)`.
+    /// `(impostor_grid, impostor_mode, reserved, gust_strength)`.
     /// `impostor_mode`: 0=billboard, 1=ring, 2=octahedral_hemi, 3=octahedral_sphere.
     pub foliage_fx_3: Vec4,
     /// Codemod foliage emissive & unlit: `(emissive_r, emissive_g, emissive_b, unlit_flag)`.

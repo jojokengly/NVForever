@@ -1388,10 +1388,10 @@ interface crosshair {
 }
 
 // Gated by `world.foliage` (api = "0.4"). Gameplay tier.
-// Generic cross-game foliage replacement for trees (SpeedTree / TREE), distant
-// tree LOD billboards, GPU-instanced grass (GRAS), and placed flora/shrubs
-// (FLOR / STAT). All asset paths resolve inside the calling mod's `assets/`
-// directory.
+// Generic cross-game global foliage replacement rules for trees (SpeedTree / TREE),
+// distant tree LOD billboards, GPU-instanced grass (GRAS), and placed flora/shrubs
+// (FLOR / STAT / ACTI / MSTT). All asset paths resolve inside the calling mod's
+// `assets/` directory. Replacements are visual-only and have no collision of their own.
 interface world-foliage {
     use nvforever:api/types@0.1.0.{error};
 
@@ -1430,8 +1430,6 @@ interface world-foliage {
         scale-max: f32,
         tilt-max-deg: f32,
         random-yaw: bool,
-        hue-jitter: f32,
-        value-jitter: f32,
     }
 
     record shader-effect {
@@ -1443,8 +1441,6 @@ interface world-foliage {
         rim-light: f32,
         canopy-ao: f32,
         bark-moss: f32,
-        snow-cover: f32,
-        frost-amount: f32,
         wetness: f32,
         roughness-bias: f32,
         cel-bands: f32,
@@ -1455,18 +1451,10 @@ interface world-foliage {
     record impostor-settings {
         mode: impostor-mode,
         grid: u32,
-        parallax: f32,
         cutoff: f32,
-        softness: f32,
         backlight: f32,
         brightness: f32,
         saturation: f32,
-    }
-
-    record site-profile {
-        root-depth-sink: f32,
-        slope-align: f32,
-        collider-radius-scale: f32,
     }
 
     record foliage-record {
@@ -1500,7 +1488,6 @@ interface world-foliage {
         wind: option<wind-profile>,
         variation: option<variation-profile>,
         shader: option<shader-effect>,
-        site: option<site-profile>,
         alpha-cutoff: f32,
         billboard-texture: option<string>,
         billboard-size: option<tuple<f32, f32>>,
@@ -1524,7 +1511,6 @@ interface world-foliage {
         fit-to-vanilla-height: bool,
         sway-scale: f32,
         alpha-cutoff: f32,
-        density-mult: f32,
         priority: s32,
     }
 
@@ -1535,75 +1521,21 @@ interface world-foliage {
         fit-to-vanilla-height: bool,
         wind-sway: f32,
         wind: option<wind-profile>,
-        variation: option<variation-profile>,
         shader: option<shader-effect>,
-        site: option<site-profile>,
         alpha-cutoff: f32,
         priority: s32,
     }
 
-    variant zone-shape {
-        world-wide,
-        circle(tuple<f32, f32, f32>),
-        rect(tuple<f32, f32, f32, f32>),
-    }
-
-    record scatter-zone-spec {
-        name: string,
-        kind: foliage-kind,
-        worldspace: option<string>,
-        shape: zone-shape,
-        exclude: bool,
-        elevation-min: f32,
-        elevation-max: f32,
-        slope-min-deg: f32,
-        slope-max-deg: f32,
-        density-per-cell: u32,
-        min-spacing: f32,
-        seed: u32,
-        variants: list<string>,
-        lod1-variants: list<string>,
-        lod1-distance: f32,
-        lod2-variants: list<string>,
-        lod2-distance: f32,
-        base-height: f32,
-        scale: f32,
-        z-offset: f32,
-        wind: option<wind-profile>,
-        variation: option<variation-profile>,
-        shader: option<shader-effect>,
-        site: option<site-profile>,
-        alpha-cutoff: f32,
-        priority: s32,
-    }
-
-    record painted-instance-spec {
-        asset-path: string,
-        lod1-asset: option<string>,
-        lod2-asset: option<string>,
-        kind: foliage-kind,
-        worldspace: option<string>,
-        position: tuple<f32, f32, f32>,
-        yaw-rad: f32,
-        pitch-rad: f32,
-        roll-rad: f32,
-        scale: f32,
-        base-height: f32,
-        wind: option<wind-profile>,
-        shader: option<shader-effect>,
-        alpha-cutoff: f32,
-    }
-
+    // Per-setting owner-scoped live tuning patch: `some(v)` claims/updates that
+    // setting for the calling mod; `none` releases the calling mod's claim on
+    // that setting so lower-order owners or engine defaults take over.
     record foliage-tuning {
-        wind-strength-mult: f32,
-        wind-speed-mult: f32,
-        gust-mult: f32,
-        lod-distance-mult: f32,
-        grass-height-mult: f32,
-        snow-override: f32,
-        frost-override: f32,
-        wetness-override: f32,
-        autumn-shift: f32,
+        wind-strength-mult: option<f32>,
+        wind-speed-mult: option<f32>,
+        gust-mult: option<f32>,
+        lod-distance-mult: option<f32>,
+        grass-height-mult: option<f32>,
+        wetness-override: option<f32>,
         shader-override: option<shader-effect>,
     }
 
@@ -1635,11 +1567,6 @@ interface world-foliage {
     replace-tree-lod: func(target: foliage-target, spec: tree-lod-replacement) -> result<u64, error>;
     replace-grass: func(target: foliage-target, spec: grass-replacement) -> result<u64, error>;
     replace-flora: func(target: foliage-target, spec: flora-replacement) -> result<u64, error>;
-
-    add-scatter-zone: func(spec: scatter-zone-spec) -> result<u64, error>;
-    remove-scatter-zone: func(handle: u64) -> result<bool, error>;
-    paint-instance: func(spec: painted-instance-spec) -> result<u64, error>;
-    erase-painted-in-radius: func(x: f32, y: f32, z: f32, radius: f32) -> result<u32, error>;
 
     set-global-tuning: func(tuning: foliage-tuning) -> result<_, error>;
     get-climate-state: func() -> foliage-climate-state;

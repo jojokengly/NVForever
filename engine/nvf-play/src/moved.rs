@@ -19,12 +19,12 @@
 use crate::phys::PhysState;
 use crate::script::ScriptState;
 use crate::sim::SimState;
-use crate::{PlaySet, RefVisual, RenderCell};
+use crate::{FoliageWrapper, PlaySet, RefVisual, RenderCell};
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 use fnv_sim::FormId;
 use fnv_world::transform::ref_rotation;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// The reference pose (game space, scale included) baked into an entity's transform,
 /// when it is not the placement's.
@@ -72,10 +72,13 @@ pub fn drawn_affine(sim: &SimState, phys: &PhysState, id: u32, p: &fnv_sim::refs
     }
 }
 
-type Drawn<'w, 's> = Query<'w, 's, (&'static RefVisual, &'static mut Transform, Option<&'static mut Baked>, &'static ChildOf)>;
+type Drawn<'w, 's> = Query<'w, 's, (&'static RefVisual, &'static mut Transform, Option<&'static mut Baked>, &'static ChildOf), Without<FoliageWrapper>>;
+
+/// Foliage wrapper entities inserted between a cell and a replaced reference's `RefVisual` children.
+type FoliageWrappers<'w, 's> = Query<'w, 's, (&'static mut Transform, Option<&'static mut Baked>, &'static ChildOf), (With<FoliageWrapper>, Without<RefVisual>)>;
 
 /// The cells drawn references hang from: the game's and the full-detail ring's draw-only ones.
-type CellParents = (Or<(With<RenderCell>, With<crate::DrawOnlyCell>)>, Without<RefVisual>);
+type CellParents = (Or<(With<RenderCell>, With<crate::DrawOnlyCell>)>, Without<RefVisual>, Without<FoliageWrapper>);
 
 /// The entities [`follow`] moves for each reference it has moved, so that the references
 /// drawn between physics steps every frame are not looked for among every drawn entity
@@ -93,6 +96,7 @@ fn follow(
     mut repose: MessageReader<crate::RefRepose>,
     added: Query<&RefVisual, Added<RefVisual>>,
     mut drawn: Drawn,
+    mut wrappers: FoliageWrappers,
     all: Query<(Entity, &RefVisual), With<ChildOf>>,
     cells: Query<&Transform, CellParents>,
     mut found: Local<Found>,
@@ -120,6 +124,7 @@ fn follow(
             }
         }
     }
+    let mut moved_wrappers: HashSet<Entity> = HashSet::new();
     for id in ids {
         let Some(p) = sim.refs.get(FormId(id)).filter(|p| &p.sig != b"ACHR" && &p.sig != b"ACRE") else { continue };
         let want = drawn_affine(&sim, &phys, id, p);
@@ -135,16 +140,35 @@ fn follow(
                 gone = true;
                 continue;
             }
-            let Ok(cell) = cells.get(parent.parent()) else { continue };
-            let have = baked.as_ref().map_or(placed, |b| b.0);
-            if want.abs_diff_eq(have, 1e-5) {
-                continue;
-            }
-            *t = rebake(&t, cell.translation, have, want);
-            match baked {
-                Some(mut b) => b.0 = want,
-                None => {
-                    commands.entity(e).insert(Baked(want));
+            let parent_e = parent.parent();
+            if let Ok(cell) = cells.get(parent_e) {
+                let have = baked.as_ref().map_or(placed, |b| b.0);
+                if want.abs_diff_eq(have, 1e-5) {
+                    continue;
+                }
+                *t = rebake(&t, cell.translation, have, want);
+                match baked {
+                    Some(mut b) => b.0 = want,
+                    None => {
+                        commands.entity(e).insert(Baked(want));
+                    }
+                }
+            } else if let Ok((mut wrap_t, wrap_baked, wrap_parent)) = wrappers.get_mut(parent_e) {
+                // Multi-part wrapped foliage shares one FoliageWrapper; rebake it once per tick.
+                if !moved_wrappers.insert(parent_e) {
+                    continue;
+                }
+                let Ok(cell) = cells.get(wrap_parent.parent()) else { continue };
+                let have = wrap_baked.as_ref().map_or(placed, |b| b.0);
+                if want.abs_diff_eq(have, 1e-5) {
+                    continue;
+                }
+                *wrap_t = rebake(&wrap_t, cell.translation, have, want);
+                match wrap_baked {
+                    Some(mut b) => b.0 = want,
+                    None => {
+                        commands.entity(parent_e).insert(Baked(want));
+                    }
                 }
             }
         }
@@ -224,5 +248,118 @@ mod tests {
         app.world_mut().write_message(crate::RefRepose { form_id: BOX });
         app.update();
         assert!((z(&app, again) - 175.0).abs() < 1e-3);
+    }
+
+    /// Moving a `FLOR` reference moves the drawn visual both on the unwrapped no-mod
+    /// path (direct child of `RenderCell`) and when wrapped in a `FoliageWrapper` under
+    /// an active foliage replacement rule (including multi-part meshes, rotation, scale,
+    /// and cell reload).
+    #[test]
+    fn moving_a_flor_reference_moves_both_unwrapped_and_foliage_wrapped_visuals() {
+        use crate::sim::placed_ref;
+        use fnv_sim::refs::PlacedRef;
+
+        const FLOR_UNWRAPPED: u32 = 0x401;
+        const FLOR_WRAPPED: u32 = 0x402;
+        let at = [4100.0, 10.0, 20.0];
+        let origin = Vec3::new(4096.0, 0.0, 0.0);
+        let sim = SimState::over_placed([
+            PlacedRef { sig: *b"FLOR", pos: at, ..placed_ref(FLOR_UNWRAPPED) },
+            PlacedRef { sig: *b"FLOR", pos: at, ..placed_ref(FLOR_WRAPPED) },
+        ]);
+        let mut app = App::new();
+        app.add_message::<crate::RefRepose>()
+            .insert_resource(sim)
+            .insert_resource(PhysState::default())
+            .insert_resource(ScriptState::over_no_plugins())
+            .add_systems(Update, follow);
+        let cell = app
+            .world_mut()
+            .spawn((RenderCell::Exterior { world: 0x3C, x: 1, y: 0 }, Transform::from_translation(origin)))
+            .id();
+
+        let cell_local_placed =
+            Transform::from_matrix(Mat4::from(Affine3A::from_translation(-origin) * ref_affine(at, [0.0; 3], 1.0)));
+
+        // Unwrapped no-mod FLOR directly under the cell.
+        let unwrapped_mesh = app
+            .world_mut()
+            .spawn((RefVisual(FLOR_UNWRAPPED), cell_local_placed, ChildOf(cell)))
+            .id();
+
+        // Wrapped FLOR under a FoliageWrapper with TWO child parts (e.g. stem + blossom).
+        let wrapper = app
+            .world_mut()
+            .spawn((FoliageWrapper, cell_local_placed, ChildOf(cell)))
+            .id();
+        let part_a = app
+            .world_mut()
+            .spawn((RefVisual(FLOR_WRAPPED), Transform::from_translation(Vec3::Z * 4.0), ChildOf(wrapper)))
+            .id();
+        let part_b = app
+            .world_mut()
+            .spawn((RefVisual(FLOR_WRAPPED), Transform::from_translation(Vec3::Z * 8.0), ChildOf(wrapper)))
+            .id();
+
+        app.update();
+
+        // Move both FLOR refs in simulation (`SetPos` + `SetAngle` + `SetScale`).
+        for r in [FLOR_UNWRAPPED, FLOR_WRAPPED] {
+            let mut sim_res = app.world_mut().resource_mut::<SimState>();
+            let st = sim_res.world.get(FormId(r)).unwrap();
+            st.pos = [4150.0, 60.0, 120.0];
+            st.rot = [0.0, 0.0, std::f32::consts::FRAC_PI_2];
+            st.scale = Some(2.0);
+        }
+        app.world_mut().write_message(crate::RefRepose { form_id: FLOR_UNWRAPPED });
+        app.world_mut().write_message(crate::RefRepose { form_id: FLOR_WRAPPED });
+        app.update();
+
+        let expected = Transform::from_matrix(Mat4::from(
+            Affine3A::from_translation(-origin)
+                * ref_affine([4150.0, 60.0, 120.0], [0.0, 0.0, std::f32::consts::FRAC_PI_2], 2.0),
+        ));
+        let tf_unwrapped = *app.world().get::<Transform>(unwrapped_mesh).unwrap();
+        let tf_wrapper = *app.world().get::<Transform>(wrapper).unwrap();
+        assert!(
+            tf_unwrapped.translation.abs_diff_eq(expected.translation, 1e-3)
+                && tf_unwrapped.scale.abs_diff_eq(expected.scale, 1e-3),
+            "unwrapped FLOR moved: {tf_unwrapped:?} vs {expected:?}"
+        );
+        assert!(
+            tf_wrapper.translation.abs_diff_eq(expected.translation, 1e-3)
+                && tf_wrapper.scale.abs_diff_eq(expected.scale, 1e-3),
+            "wrapped FLOR moved exactly once despite 2 child parts: {tf_wrapper:?} vs {expected:?}"
+        );
+        // Child local offsets inside FoliageWrapper stay untouched.
+        assert_eq!(app.world().get::<Transform>(part_a).unwrap().translation, Vec3::Z * 4.0);
+        assert_eq!(app.world().get::<Transform>(part_b).unwrap().translation, Vec3::Z * 8.0);
+
+        // Second move updates cleanly again.
+        app.world_mut().resource_mut::<SimState>().world.get(FormId(FLOR_WRAPPED)).unwrap().pos = [4200.0, 90.0, 200.0];
+        app.world_mut().write_message(crate::RefRepose { form_id: FLOR_WRAPPED });
+        app.update();
+        let tf_wrapper_2 = *app.world().get::<Transform>(wrapper).unwrap();
+        assert!(
+            tf_wrapper_2.translation.abs_diff_eq(Vec3::new(104.0, 90.0, 200.0), 1e-3),
+            "second move on wrapped FLOR: {tf_wrapper_2:?}"
+        );
+
+        // Cell stream-out and stream-in: new wrapped FLOR spawns at placement and catches up via Added<RefVisual>.
+        app.world_mut().despawn(part_a);
+        app.world_mut().despawn(part_b);
+        app.world_mut().despawn(wrapper);
+        let wrapper_new = app
+            .world_mut()
+            .spawn((FoliageWrapper, cell_local_placed, ChildOf(cell)))
+            .id();
+        app.world_mut()
+            .spawn((RefVisual(FLOR_WRAPPED), Transform::IDENTITY, ChildOf(wrapper_new)));
+        app.update();
+        let tf_reloaded = *app.world().get::<Transform>(wrapper_new).unwrap();
+        assert!(
+            tf_reloaded.translation.abs_diff_eq(Vec3::new(104.0, 90.0, 200.0), 1e-3),
+            "reloaded wrapped FLOR caught up to moved pose: {tf_reloaded:?}"
+        );
     }
 }

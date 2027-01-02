@@ -288,6 +288,10 @@ pub struct ContainerView {
 }
 
 pub trait DialogueHooks: Send + Sync {
+    /// Reserve Menu Mode before the dialogue consumes an exit from the last UI pass.
+    fn takes_dialogue_exit(&self) -> bool {
+        false
+    }
     /// None when the base has no live container definition.
     fn container_view(&self, _world_ref: u32, _base: u32) -> Option<ContainerView> {
         None

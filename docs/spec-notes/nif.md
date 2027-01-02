@@ -206,6 +206,19 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
 - **Skinning**: for each bone of a skin instance, the stored bone skin transform equals
   inverse(bone world transform) ∘ (shape world transform) in the file's bind pose
   [observed, same sample]. So it is directly the inverse bind matrix in shape space.
+- **Where the weights are** (#11289): `NiSkinData` lists them per bone unless its "has
+  vertex weights" is off, and `NiSkinPartition`, the block for hardware skinning, holds
+  them per vertex beside indices into each partition's own bone list [documented: nif.xml
+  NiSkinData, NiSkinPartition, SkinPartition]. In the base game's nine head models
+  and `upperbody.nif` the two hold the same weights
+  (15 skins, 13,798 partition vertices, none apart by more than 1e-7 after the top four
+  are normalised) [observed: `fnvtool nif decode`, `Fallout - Meshes.bsa`]. Rule:
+  `NiSkinData`'s weights; when it has none at all, the partition's
+  (`nif_spawn.rs::partition_influences`) [hypothesis: the original draws from the
+  partition, so a mod's file without the first copy works there]. Until 2027-01-02 such a
+  shape lost its skin and was drawn rigid. An empty bone reference that no vertex is
+  weighted to is allowed [design]. A shape whose skin still cannot be used is drawn rigid
+  and named in the log.
 - **Body meshes store bones flat**: in creature and character body meshes (e.g.
   `deathclaw.nif`, `upperbody.nif`) every bone node is a direct child of the root and
   carries its bind-pose world transform; the bone hierarchy lives in the creature's
@@ -847,6 +860,7 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
     at night the Strip's adapter NVTheStripNightIS sets Emissive Mult 4 (the Mojave's
     1.5), and raised to the display gamma for additive shapes it took the beams ×8.7 in
     linear light, on top of their emittance (stripStreetLight (150, 198, 102) × fade 4).
+    The fade no longer counts since 2026-12-30 (world.md §8 "A light as the source").
     The gate lamp's beams (0x0015DB0B, 0x0015DB0E) then added +65 grey levels in the
     gate's box and blew out white, where the original's frames (owner's, 2026-10-25, and
     `fx_strip_b`) show no cone at all [observed]. Rule since 2026-10-25 [hypothesis]:

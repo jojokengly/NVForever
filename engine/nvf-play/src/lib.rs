@@ -377,6 +377,16 @@ pub struct DrawOnly;
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DrawOnlyCell;
 
+/// Marker on a per-reference foliage wrapper entity inserted between a cell
+/// (`RenderCell` / `DrawOnlyCell`) and a reference's `RefVisual` children when an
+/// active `world.foliage` replacement rule wraps that reference.
+///
+/// `moved::follow` rebakes the wrapper transform itself (preserving child local
+/// transforms) and `destroyed::swap_models` traverses through it to locate and replace
+/// wrapped visuals under their owning cell.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FoliageWrapper;
+
 /// The drawn parts of references that a ray or a box can pick ([`console::pick_under`],
 /// the crosshair, the outlines): every [`RefVisual`] but the draw-only ones ([`DrawOnly`]).
 pub type PickVisuals<'w, 's> = Query<'w, 's, (&'static RefVisual, &'static bevy::camera::primitives::Aabb, &'static GlobalTransform, &'static InheritedVisibility), Without<DrawOnly>>;

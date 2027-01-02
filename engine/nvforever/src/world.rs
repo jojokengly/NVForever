@@ -341,21 +341,32 @@ pub struct WaitingActor {
 }
 
 impl Streamer {
-    /// Drop loaded/spawning exterior cells so the next `stream` tick rebuilds them
-    /// (e.g. after a live codemod foliage override change).
-    pub fn reload_exterior_cells(&mut self, commands: &mut Commands) {
-        if self.interior.is_some() {
+    /// Drop only the specified loaded/spawning exterior cells so the next `stream` tick
+    /// rebuilds them without blanking unaffected cells (e.g. after a scoped codemod
+    /// foliage rule change).
+    pub fn reload_exterior_cells_subset(
+        &mut self,
+        commands: &mut Commands,
+        cells: &HashSet<(i32, i32)>,
+    ) {
+        if self.interior.is_some() || cells.is_empty() {
             return;
         }
-        for (_, e) in self.loaded.drain() {
-            commands.entity(e).despawn();
+        let mut dropped = false;
+        for &g in cells {
+            if let Some(e) = self.loaded.remove(&g) {
+                commands.entity(e).despawn();
+                self.fades.remove(&g);
+                dropped = true;
+            }
+            if let Some(sp) = self.spawning.remove(&g) {
+                commands.entity(sp.entity).despawn();
+                dropped = true;
+            }
         }
-        for (_, sp) in self.spawning.drain() {
-            commands.entity(sp.entity).despawn();
+        if dropped {
+            self.settled = false;
         }
-        despawn_all_dying(commands, &mut self.dying);
-        self.fades.clear();
-        self.settled = false;
     }
 
     /// How much of an exterior cell is drawn: 0 not loaded … 1 fully drawn.
@@ -3308,139 +3319,49 @@ fn spawn_ref(
         stats.lights += 1;
     }
     if how == DrawnAs::Tree {
-        let origin_pos = Vec3::from_array(p.position);
-        let rot_mat = Mat3::from_cols_array(&ref_rotation(p.rotation)).transpose();
-        let vanilla_rot = Quat::from_mat3(&rot_mat);
-        let (orig_yaw, orig_pitch, orig_roll) = vanilla_rot.to_euler(EulerRot::ZXY);
-        let origin_rot = Vec3::new(orig_yaw, orig_pitch, orig_roll);
-        let inst_ov = trees
-            .foliage_bridge()
-            .and_then(|f| f.instance_override(world.world, r));
-        let eff_pos = inst_ov
-            .as_ref()
-            .and_then(|o| o.position_override)
-            .map(Vec3::from_array)
-            .unwrap_or(origin_pos);
-        let eff_rot = inst_ov
-            .as_ref()
-            .and_then(|o| o.rotation_override)
-            .map(|e| Quat::from_euler(EulerRot::ZXY, e[0], e[1], e[2]))
-            .unwrap_or(vanilla_rot);
-        let eff_scale = inst_ov
-            .as_ref()
-            .and_then(|o| o.scale_override)
-            .unwrap_or(p.scale);
-        let eff_vis = if inst_ov.as_ref().is_some_and(|o| o.hidden) {
-            Visibility::Hidden
-        } else {
-            Visibility::Inherited
-        };
-
-        // Resolve visual: single-instance replacement > spatial-area/global rule > vanilla SpeedTree.
-        let custom_repl = inst_ov.as_ref().and_then(|o| {
-            let spec = o.replacement.as_ref()?;
-            let mod_id = o
-                .replacement_mod_id
-                .as_deref()
-                .unwrap_or(crate::foliage_live_link::LIVE_LINK_MOD_ID);
-            let vis = trees.build_instance_replacement(world, base.form_id, r, mod_id, spec, models)?;
-            Some((vis, mod_id.to_string(), spec.clone()))
-        });
-        let (visual, applied_repl) = match custom_repl {
-            Some((v, mod_id, spec)) => (Some(v), Some((mod_id, spec))),
-            None => (trees.visual_for_ref_at(world, base.form_id, r, p.position, models), None),
-        };
-
-        let edid = base.edid.clone().unwrap_or_default();
-        let scale_abs = p.scale.abs().max(0.1);
-        // Geometry generated from the .spt parameters (tree.rs); without it, the
-        // tree's billboard as one upright quad turned towards the camera. The
-        // billboard drops the reference's rotation: it has no facing of its own.
-        if let Some(v) = visual {
-            let (base_r, base_h) = crate::codemod_foliage::tree_visual_approx_bounds(&v);
-            let root_tf = Transform {
-                translation: eff_pos - origin,
-                rotation: eff_rot,
-                scale: Vec3::splat(eff_scale),
-            };
-            let foliage_root = commands
-                .spawn((
-                    root_tf,
-                    eff_vis,
-                    crate::codemod_foliage::WorldFoliageRef {
-                        worldspace_id: world.world,
-                        ref_id: r,
-                        base_id: base.form_id,
-                        editor_id: edid,
-                        kind: nvf_codemods::codemod_p2a::fnv_codemod::foliage::FoliageKind::Tree,
-                        origin_pos,
-                        origin_rot,
-                        origin_scale: p.scale,
-                        approx_radius: base_r * scale_abs,
-                        approx_height: base_h * scale_abs,
-                    },
-                    crate::codemod_foliage::WorldFoliageOrigin {
-                        cell_origin: origin,
-                        vanilla_rot,
-                    },
-                    ChildOf(cell_e),
-                ))
-                .id();
-            if let Some((mod_id, spec)) = applied_repl {
-                commands
-                    .entity(foliage_root)
-                    .insert(crate::codemod_foliage::AppliedInstanceReplacement { mod_id, spec });
+        // Geometry generated from the .spt parameters (tree.rs), or an active global
+        // `world.foliage` replacement; without it, the tree's billboard as one upright
+        // quad turned towards the camera. Zero extra wrapper entity or editor-ID copy on
+        // the no-mod path (or for untouched trees).
+        if let Some(v) = trees.visual_for_ref(world, base.form_id, r, models) {
+            if v.suppressed {
+                stats.refs_speedtree += 1;
+                return;
             }
-            stats.shapes += crate::tree::spawn_with_seed(
-                commands,
-                foliage_root,
-                &v,
-                Mat4::IDENTITY,
-                origin_pos,
-                RefVisual(r),
-            );
+            if v.is_override {
+                let origin_pos = Vec3::from_array(p.position);
+                let rot_mat = Mat3::from_cols_array(&ref_rotation(p.rotation)).transpose();
+                let root_tf = Transform {
+                    translation: origin_pos - origin,
+                    rotation: Quat::from_mat3(&rot_mat),
+                    scale: Vec3::splat(p.scale),
+                };
+                let foliage_root = commands
+                    .spawn((
+                        root_tf,
+                        Visibility::Inherited,
+                        nvf_play::FoliageWrapper,
+                        ChildOf(cell_e),
+                    ))
+                    .id();
+                stats.shapes += crate::tree::spawn_with_seed(
+                    commands,
+                    foliage_root,
+                    &v,
+                    Mat4::IDENTITY,
+                    origin_pos,
+                    RefVisual(r),
+                );
+            } else {
+                let rt = Mat4::from(to_cell * ref_affine(&p));
+                stats.shapes += crate::tree::spawn(commands, cell_e, &v, rt, RefVisual(r));
+            }
             stats.refs_speedtree += 1;
             return;
         }
         if let Some((mesh, mat)) = billboard(world, base.form_id, models) {
-            let (bw, bh) = fnv_world::placed::tree_billboard(world.lo, world.schema, base.form_id)
-                .map(|(sz, _)| (sz[0], sz[1]))
-                .unwrap_or((240.0, 480.0));
-            let root_tf = Transform {
-                translation: eff_pos - origin,
-                rotation: Quat::IDENTITY,
-                scale: Vec3::splat(eff_scale),
-            };
-            let foliage_root = commands
-                .spawn((
-                    root_tf,
-                    eff_vis,
-                    crate::codemod_foliage::WorldFoliageRef {
-                        worldspace_id: world.world,
-                        ref_id: r,
-                        base_id: base.form_id,
-                        editor_id: edid,
-                        kind: nvf_codemods::codemod_p2a::fnv_codemod::foliage::FoliageKind::Tree,
-                        origin_pos,
-                        origin_rot,
-                        origin_scale: p.scale,
-                        approx_radius: (bw * 0.5 * scale_abs).clamp(24.0, 4096.0),
-                        approx_height: (bh * scale_abs).clamp(24.0, 8192.0),
-                    },
-                    crate::codemod_foliage::WorldFoliageOrigin {
-                        cell_origin: origin,
-                        vanilla_rot,
-                    },
-                    ChildOf(cell_e),
-                ))
-                .id();
-            commands.entity(foliage_root).with_child((
-                Mesh3d(mesh),
-                MeshMaterial3d(mat),
-                Transform::IDENTITY,
-                TreeBillboard,
-                RefVisual(r),
-            ));
+            let t = Transform::from_translation(Vec3::from_array(p.position) - origin).with_scale(Vec3::splat(p.scale));
+            commands.entity(cell_e).with_child((Mesh3d(mesh), MeshMaterial3d(mat), t, TreeBillboard, RefVisual(r)));
             stats.shapes += 1;
         }
         stats.refs_speedtree += 1;
@@ -3455,209 +3376,26 @@ fn spawn_ref(
         Some(m) => base_object_with_model(base, &m),
         None => base,
     };
-    if &base.sig == b"FLOR" {
-        let origin_pos = Vec3::from_array(p.position);
-        let rot_mat = Mat3::from_cols_array(&ref_rotation(p.rotation)).transpose();
-        let vanilla_rot = Quat::from_mat3(&rot_mat);
-        let (orig_yaw, orig_pitch, orig_roll) = vanilla_rot.to_euler(EulerRot::ZXY);
-        let origin_rot = Vec3::new(orig_yaw, orig_pitch, orig_roll);
-        let inst_ov = trees
-            .foliage_bridge()
-            .and_then(|f| f.instance_override(world.world, r));
-        let eff_pos = inst_ov
-            .as_ref()
-            .and_then(|o| o.position_override)
-            .map(Vec3::from_array)
-            .unwrap_or(origin_pos);
-        let eff_rot = inst_ov
-            .as_ref()
-            .and_then(|o| o.rotation_override)
-            .map(|e| Quat::from_euler(EulerRot::ZXY, e[0], e[1], e[2]))
-            .unwrap_or(vanilla_rot);
-        let eff_scale = inst_ov
-            .as_ref()
-            .and_then(|o| o.scale_override)
-            .unwrap_or(p.scale);
-        let eff_vis = if inst_ov.as_ref().is_some_and(|o| o.hidden) {
-            Visibility::Hidden
-        } else {
-            Visibility::Inherited
-        };
-        let scale_abs = p.scale.abs().max(0.1);
-        let (approx_radius, approx_height) = base
-            .bounds
-            .map(|(lo, hi)| {
-                let ext = (Vec3::from_array(hi) - Vec3::from_array(lo)).abs() * scale_abs;
-                (
-                    (0.5 * ext.x.max(ext.y)).clamp(12.0, 1024.0),
-                    ext.z.clamp(12.0, 2048.0),
-                )
-            })
-            .unwrap_or((36.0 * scale_abs, 64.0 * scale_abs));
-
-        let custom_repl = inst_ov.as_ref().and_then(|o| {
-            let spec = o.replacement.as_ref()?;
-            let mod_id = o
-                .replacement_mod_id
-                .as_deref()
-                .unwrap_or(crate::foliage_live_link::LIVE_LINK_MOD_ID);
-            let vis = trees.build_instance_replacement(world, base.form_id, r, mod_id, spec, models)?;
-            Some((vis, mod_id.to_string(), spec.clone()))
-        });
-        let root_tf = Transform {
-            translation: eff_pos - origin,
-            rotation: eff_rot,
-            scale: Vec3::splat(eff_scale),
-        };
-        let foliage_root = commands
-            .spawn((
-                root_tf,
-                eff_vis,
-                crate::codemod_foliage::WorldFoliageRef {
-                    worldspace_id: world.world,
-                    ref_id: r,
-                    base_id: base.form_id,
-                    editor_id: base.edid.clone().unwrap_or_default(),
-                    kind: nvf_codemods::codemod_p2a::fnv_codemod::foliage::FoliageKind::Flora,
-                    origin_pos,
-                    origin_rot,
-                    origin_scale: p.scale,
-                    approx_radius,
-                    approx_height,
-                },
-                crate::codemod_foliage::WorldFoliageOrigin {
-                    cell_origin: origin,
-                    vanilla_rot,
-                },
-                ChildOf(cell_e),
-            ))
-            .id();
-        if let Some((vis, mod_id, spec)) = custom_repl {
-            commands
-                .entity(foliage_root)
-                .insert(crate::codemod_foliage::AppliedInstanceReplacement { mod_id, spec });
-            stats.shapes += crate::tree::spawn_with_seed(
-                commands,
-                foliage_root,
-                &vis,
-                Mat4::IDENTITY,
-                origin_pos,
-                RefVisual(r),
-            );
-            return;
-        }
-        if trees.try_spawn_flora_override_at(
-            commands,
-            world,
-            foliage_root,
-            r,
-            &base,
-            p.position,
-            Mat4::IDENTITY,
-            RefVisual(r),
-            models,
-        ) {
-            stats.shapes += 1;
-            return;
-        }
-        spawn_model(commands, foliage_root, world, &p, r, &base, Affine3A::IDENTITY, models, emittance, hide, stats, SpawnMode::Full, ajar_doors);
-        return;
-    }
-    if &base.sig == b"TREE" {
-        // Non-SpeedTree (.nif) TREE records get the same WorldFoliageRef tagging,
-        // single-instance override, and 3-scope tree replacement pipeline as SpeedTree records.
-        let origin_pos = Vec3::from_array(p.position);
-        let rot_mat = Mat3::from_cols_array(&ref_rotation(p.rotation)).transpose();
-        let vanilla_rot = Quat::from_mat3(&rot_mat);
-        let (orig_yaw, orig_pitch, orig_roll) = vanilla_rot.to_euler(EulerRot::ZXY);
-        let origin_rot = Vec3::new(orig_yaw, orig_pitch, orig_roll);
-        let inst_ov = trees
-            .foliage_bridge()
-            .and_then(|f| f.instance_override(world.world, r));
-        let eff_pos = inst_ov
-            .as_ref()
-            .and_then(|o| o.position_override)
-            .map(Vec3::from_array)
-            .unwrap_or(origin_pos);
-        let eff_rot = inst_ov
-            .as_ref()
-            .and_then(|o| o.rotation_override)
-            .map(|e| Quat::from_euler(EulerRot::ZXY, e[0], e[1], e[2]))
-            .unwrap_or(vanilla_rot);
-        let eff_scale = inst_ov
-            .as_ref()
-            .and_then(|o| o.scale_override)
-            .unwrap_or(p.scale);
-        let eff_vis = if inst_ov.as_ref().is_some_and(|o| o.hidden) {
-            Visibility::Hidden
-        } else {
-            Visibility::Inherited
-        };
-        let scale_abs = p.scale.abs().max(0.1);
-        let (approx_radius, approx_height) = base
-            .bounds
-            .map(|(lo, hi)| {
-                let ext = (Vec3::from_array(hi) - Vec3::from_array(lo)).abs() * scale_abs;
-                (
-                    (0.5 * ext.x.max(ext.y)).clamp(20.0, 2048.0),
-                    ext.z.clamp(24.0, 4096.0),
-                )
-            })
-            .unwrap_or((90.0 * scale_abs, 280.0 * scale_abs));
-
-        let custom_repl = inst_ov.as_ref().and_then(|o| {
-            let spec = o.replacement.as_ref()?;
-            let mod_id = o
-                .replacement_mod_id
-                .as_deref()
-                .unwrap_or(crate::foliage_live_link::LIVE_LINK_MOD_ID);
-            let vis = trees.build_instance_replacement(world, base.form_id, r, mod_id, spec, models)?;
-            Some((vis, mod_id.to_string(), spec.clone()))
-        });
-        let root_tf = Transform {
-            translation: eff_pos - origin,
-            rotation: eff_rot,
-            scale: Vec3::splat(eff_scale),
-        };
-        let foliage_root = commands
-            .spawn((
-                root_tf,
-                eff_vis,
-                crate::codemod_foliage::WorldFoliageRef {
-                    worldspace_id: world.world,
-                    ref_id: r,
-                    base_id: base.form_id,
-                    editor_id: base.edid.clone().unwrap_or_default(),
-                    kind: nvf_codemods::codemod_p2a::fnv_codemod::foliage::FoliageKind::Tree,
-                    origin_pos,
-                    origin_rot,
-                    origin_scale: p.scale,
-                    approx_radius,
-                    approx_height,
-                },
-                crate::codemod_foliage::WorldFoliageOrigin {
-                    cell_origin: origin,
-                    vanilla_rot,
-                },
-                ChildOf(cell_e),
-            ))
-            .id();
-        if let Some((vis, mod_id, spec)) = custom_repl {
-            commands
-                .entity(foliage_root)
-                .insert(crate::codemod_foliage::AppliedInstanceReplacement { mod_id, spec });
-            stats.shapes += crate::tree::spawn_with_seed(
-                commands,
-                foliage_root,
-                &vis,
-                Mat4::IDENTITY,
-                origin_pos,
-                RefVisual(r),
-            );
-            return;
-        }
-        if trees.foliage_bridge().is_some_and(|f| f.has_tree_rules()) {
-            if let Some(vis) = trees.visual_for_ref_at(world, base.form_id, r, p.position, models) {
+    // Active global `world.foliage` overrides for non-SpeedTree TREE, FLOR, and STAT/ACTI/MSTT.
+    // Zero wrapper entity and zero editor-ID copies when no active rule matches this record.
+    if &base.sig == b"TREE" && trees.foliage_bridge().is_some_and(|f| f.has_tree_rules()) {
+        if let Some(vis) = trees.override_visual_for_ref(world, base.form_id, r, models) {
+            if !vis.suppressed {
+                let origin_pos = Vec3::from_array(p.position);
+                let rot_mat = Mat3::from_cols_array(&ref_rotation(p.rotation)).transpose();
+                let root_tf = Transform {
+                    translation: origin_pos - origin,
+                    rotation: Quat::from_mat3(&rot_mat),
+                    scale: Vec3::splat(p.scale),
+                };
+                let foliage_root = commands
+                    .spawn((
+                        root_tf,
+                        Visibility::Inherited,
+                        nvf_play::FoliageWrapper,
+                        ChildOf(cell_e),
+                    ))
+                    .id();
                 stats.shapes += crate::tree::spawn_with_seed(
                     commands,
                     foliage_root,
@@ -3666,176 +3404,41 @@ fn spawn_ref(
                     origin_pos,
                     RefVisual(r),
                 );
-                return;
             }
+            return;
         }
-        spawn_model(commands, foliage_root, world, &p, r, &base, Affine3A::IDENTITY, models, emittance, hide, stats, SpawnMode::Full, ajar_doors);
-        return;
     }
-
-    if crate::codemod_foliage::is_static_foliage_sig(&base.sig) {
-        let inst_ov = trees
-            .foliage_bridge()
-            .and_then(|f| f.instance_override(world.world, r));
-        let has_flora_rules = trees
-            .foliage_bridge()
-            .is_some_and(|f| f.has_flora_rules());
-        if inst_ov.is_some() || has_flora_rules {
-            let origin_pos = Vec3::from_array(p.position);
-            let rot_mat = Mat3::from_cols_array(&ref_rotation(p.rotation)).transpose();
-            let vanilla_rot = Quat::from_mat3(&rot_mat);
-            let (orig_yaw, orig_pitch, orig_roll) = vanilla_rot.to_euler(EulerRot::ZXY);
-            let origin_rot = Vec3::new(orig_yaw, orig_pitch, orig_roll);
-            let eff_pos = inst_ov
-                .as_ref()
-                .and_then(|o| o.position_override)
-                .map(Vec3::from_array)
-                .unwrap_or(origin_pos);
-            let eff_rot = inst_ov
-                .as_ref()
-                .and_then(|o| o.rotation_override)
-                .map(|e| Quat::from_euler(EulerRot::ZXY, e[0], e[1], e[2]))
-                .unwrap_or(vanilla_rot);
-            let eff_scale = inst_ov
-                .as_ref()
-                .and_then(|o| o.scale_override)
-                .unwrap_or(p.scale);
-            let eff_vis = if inst_ov.as_ref().is_some_and(|o| o.hidden) {
-                Visibility::Hidden
-            } else {
-                Visibility::Inherited
-            };
-            let scale_abs = p.scale.abs().max(0.1);
-            let (approx_radius, approx_height) = base
-                .bounds
-                .map(|(lo, hi)| {
-                    let ext = (Vec3::from_array(hi) - Vec3::from_array(lo)).abs() * scale_abs;
-                    (
-                        (0.5 * ext.x.max(ext.y)).clamp(12.0, 2048.0),
-                        ext.z.clamp(12.0, 4096.0),
-                    )
-                })
-                .unwrap_or((48.0 * scale_abs, 96.0 * scale_abs));
-
-            let custom_repl = inst_ov.as_ref().and_then(|o| {
-                let spec = o.replacement.as_ref()?;
-                let mod_id = o
-                    .replacement_mod_id
-                    .as_deref()
-                    .unwrap_or(crate::foliage_live_link::LIVE_LINK_MOD_ID);
-                let vis = trees.build_instance_replacement(world, base.form_id, r, mod_id, spec, models)?;
-                Some((vis, mod_id.to_string(), spec.clone()))
-            });
-
-            if inst_ov.is_some() {
-                let root_tf = Transform {
-                    translation: eff_pos - origin,
-                    rotation: eff_rot,
-                    scale: Vec3::splat(eff_scale),
-                };
-                let foliage_root = commands
-                    .spawn((
-                        root_tf,
-                        eff_vis,
-                        crate::codemod_foliage::WorldFoliageRef {
-                            worldspace_id: world.world,
-                            ref_id: r,
-                            base_id: base.form_id,
-                            editor_id: base.edid.clone().unwrap_or_default(),
-                            kind: nvf_codemods::codemod_p2a::fnv_codemod::foliage::FoliageKind::StaticFoliage,
-                            origin_pos,
-                            origin_rot,
-                            origin_scale: p.scale,
-                            approx_radius,
-                            approx_height,
-                        },
-                        crate::codemod_foliage::WorldFoliageOrigin {
-                            cell_origin: origin,
-                            vanilla_rot,
-                        },
-                        ChildOf(cell_e),
-                    ))
-                    .id();
-                if let Some((vis, mod_id, spec)) = custom_repl {
-                    commands
-                        .entity(foliage_root)
-                        .insert(crate::codemod_foliage::AppliedInstanceReplacement { mod_id, spec });
-                    stats.shapes += crate::tree::spawn_with_seed(
-                        commands,
-                        foliage_root,
-                        &vis,
-                        Mat4::IDENTITY,
-                        origin_pos,
-                        RefVisual(r),
-                    );
-                    return;
-                }
-                if has_flora_rules
-                    && trees.try_spawn_flora_override_at(
-                        commands,
-                        world,
-                        foliage_root,
-                        r,
-                        &base,
-                        p.position,
-                        Mat4::IDENTITY,
-                        RefVisual(r),
-                        models,
-                    )
-                {
-                    stats.shapes += 1;
-                    return;
-                }
-                spawn_model(commands, foliage_root, world, &p, r, &base, Affine3A::IDENTITY, models, emittance, hide, stats, SpawnMode::Full, ajar_doors);
-                return;
-            }
-
-            // No single-instance override: only spawn a WorldFoliageRef wrapper if a
-            // StaticFoliage codemod rule actually matched this STAT/ACTI/MSTT record!
-            let root_tf = Transform {
-                translation: origin_pos - origin,
-                rotation: vanilla_rot,
-                scale: Vec3::splat(p.scale),
-            };
-            let foliage_root = commands
-                .spawn((
-                    root_tf,
-                    Visibility::Inherited,
-                    crate::codemod_foliage::WorldFoliageRef {
-                        worldspace_id: world.world,
-                        ref_id: r,
-                        base_id: base.form_id,
-                        editor_id: base.edid.clone().unwrap_or_default(),
-                        kind: nvf_codemods::codemod_p2a::fnv_codemod::foliage::FoliageKind::StaticFoliage,
-                        origin_pos,
-                        origin_rot,
-                        origin_scale: p.scale,
-                        approx_radius,
-                        approx_height,
-                    },
-                    crate::codemod_foliage::WorldFoliageOrigin {
-                        cell_origin: origin,
-                        vanilla_rot,
-                    },
-                    ChildOf(cell_e),
-                ))
-                .id();
-            if trees.try_spawn_flora_override_at(
-                commands,
-                world,
-                foliage_root,
-                r,
-                &base,
-                p.position,
-                Mat4::IDENTITY,
-                RefVisual(r),
-                models,
-            ) {
-                stats.shapes += 1;
-                return;
-            }
-            commands.entity(foliage_root).despawn();
+    if (&base.sig == b"FLOR" || crate::codemod_foliage::is_static_foliage_sig(&base.sig))
+        && trees.has_flora_override(&base)
+    {
+        let origin_pos = Vec3::from_array(p.position);
+        let rot_mat = Mat3::from_cols_array(&ref_rotation(p.rotation)).transpose();
+        let root_tf = Transform {
+            translation: origin_pos - origin,
+            rotation: Quat::from_mat3(&rot_mat),
+            scale: Vec3::splat(p.scale),
+        };
+        let foliage_root = commands
+            .spawn((
+                root_tf,
+                Visibility::Inherited,
+                nvf_play::FoliageWrapper,
+                ChildOf(cell_e),
+            ))
+            .id();
+        if trees.try_spawn_flora_override(
+            commands,
+            foliage_root,
+            r,
+            &base,
+            Mat4::IDENTITY,
+            RefVisual(r),
+            models,
+        ) {
+            stats.shapes += 1;
+            return;
         }
+        commands.entity(foliage_root).despawn();
     }
     // The reference transform replaces the model root's own (world.md §4).
     spawn_model(commands, cell_e, world, &p, r, &base, to_cell * ref_affine(&p), models, emittance, hide, stats, SpawnMode::Full, ajar_doors);
@@ -4089,8 +3692,8 @@ pub fn spawn_model(
         // A light whose model's sequences drive it: the reference's light hangs from the
         // node holding it and takes its keys (lights.rs, docs/spec-notes/model-lights.md).
         if let Some(l) = model.light.as_ref().filter(|_| &base.sig == b"LIGH") {
-            let anchor = l.parent.as_ref().and_then(|n| nodes.get(n)).copied().unwrap_or(root);
-            commands.entity(root).insert(crate::lights::LightRig { reference: r, anchor });
+            let anchor = crate::lights::light_anchor(l, &nodes, root);
+            commands.entity(root).insert(crate::lights::LightRig { reference: r, anchor, run_time: false });
         }
         if jointed {
             commands.entity(root).insert(crate::swing_traps::TrapRig { form_id: r, path: path.clone(), nodes: nodes.clone() });

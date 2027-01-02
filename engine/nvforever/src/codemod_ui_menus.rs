@@ -792,15 +792,14 @@ fn spawn_preview_stage(
     mod_id: &str,
     widget_id: &str,
     spec: &UiPreview3dSpec,
-    meshes: &mut Assets<Mesh>,
+    assets: &mut crate::codemod_content::CodemodAssetsCtx<'_>,
     materials: &mut Assets<StandardMaterial>,
     mut pbr_materials: Option<&mut Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>,
-    images: &mut Assets<Image>,
 ) -> Option<LivePreview3d> {
     let slot = state.alloc_preview_slot()?;
     let layer = RenderLayers::layer(PREVIEW_3D_LAYERS[slot]);
     let stage_origin = Vec3::new(0.0, 0.0, -50_000.0 - (slot as f32) * 500.0);
-    let image = create_preview_image(images, spec.width_px, spec.height_px);
+    let image = create_preview_image(assets.images_mut(), spec.width_px, spec.height_px);
     let (base_path, framing) = match split_preview_asset_path(&spec.asset_path) {
         Ok((p, f)) => (p.to_owned(), f),
         Err(err) => {
@@ -815,8 +814,56 @@ fn spawn_preview_stage(
     let mut norm_center = Vec3::ZERO;
     let mut norm_scale = 1.0_f32;
 
-    // Load & normalize `.glb`/`.gltf` model onto the isolated preview layer.
-    let model_root = if let Some(p2a) = p2a {
+    // Load & normalize `.nif` or `.glb`/`.gltf` model onto the isolated preview layer.
+    let model_root = if crate::codemod_content::is_nif_asset_path(&base_path) {
+        match assets.load_nif(&base_path) {
+            Ok(model) => {
+                let (min, max) = match model.bounds {
+                    Some((bmin, bmax)) => {
+                        let b0 = nvf_play::space::to_bevy(bmin.to_array());
+                        let b1 = nvf_play::space::to_bevy(bmax.to_array());
+                        (b0.min(b1), b0.max(b1))
+                    }
+                    None => (Vec3::splat(-0.5), Vec3::splat(0.5)),
+                };
+                let (center, scale) = compute_preview_normalization(min, max);
+                for (idx, node) in model.nodes.iter().enumerate() {
+                    if let Some(name) = &node.name {
+                        let p = nvf_assets::model::node_from_root(&model.nodes, Some(idx)).translation;
+                        node_positions
+                            .entry(name.clone())
+                            .or_insert_with(|| nvf_play::space::to_bevy(p.to_array()));
+                    }
+                }
+                norm_center = center;
+                norm_scale = scale;
+                let root_tf = Transform::from_translation(stage_origin - center * scale)
+                    .with_scale(Vec3::splat(scale));
+                let (root, _) = crate::codemod_content::spawn_prepared_nif(
+                    commands,
+                    root_tf,
+                    Visibility::Visible,
+                    Some(&layer),
+                    &model,
+                );
+                commands
+                    .entity(root)
+                    .insert(Name::new(format!("CodemodUiPreviewModel {mod_id}:{widget_id}")));
+                root
+            }
+            Err(err) => {
+                warn!("ui-menus[{mod_id}]: failed to load preview-3d NIF {:?}: {err}", base_path);
+                commands
+                    .spawn((
+                        Transform::from_translation(stage_origin),
+                        Visibility::Visible,
+                        layer.clone(),
+                    ))
+                    .id()
+            }
+        }
+    } else if let Some(p2a) = p2a {
+        let (meshes, images, _) = assets.split_for_gltf();
         match crate::codemod_gltf::load_mod_gltf(limits, p2a, mod_id, &base_path, None) {
             Ok(asset) => {
                 let (min, max) = compute_gltf_bounds(&asset);
@@ -2020,12 +2067,12 @@ fn apply_phase3f_ops_system(
     mut state: ResMut<CodemodUiMenusState>,
     bridge: Option<Res<Phase3fBridge>>,
     p2a: Option<Res<Phase2aBridge>>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    nif_ctx: crate::codemod_content::CodemodNifCtx,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut pbr_materials: Option<ResMut<Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>>,
-    mut images: ResMut<Assets<Image>>,
 ) {
     let Some(bridge) = bridge else { return };
+    let mut assets = nif_ctx.into_assets();
     let ops = bridge.drain_engine_ops();
     for op in ops {
         match op {
@@ -2035,7 +2082,7 @@ fn apply_phase3f_ops_system(
                     despawn_panel_resources(
                         &mut commands,
                         &mut state.used_preview_slots,
-                        &mut images,
+                        assets.images_mut(),
                         old,
                     );
                 }
@@ -2108,7 +2155,7 @@ fn apply_phase3f_ops_system(
                                     despawn_preview_stage(
                                         &mut commands,
                                         &mut state.used_preview_slots,
-                                        &mut images,
+                                        assets.images_mut(),
                                         old,
                                     );
                                 }
@@ -2121,7 +2168,7 @@ fn apply_phase3f_ops_system(
                             despawn_preview_stage(
                                 &mut commands,
                                 &mut state.used_preview_slots,
-                                &mut images,
+                                assets.images_mut(),
                                 old,
                             );
                         }
@@ -2141,10 +2188,9 @@ fn apply_phase3f_ops_system(
                             &owner.mod_id,
                             &wid,
                             pspec,
-                            &mut meshes,
+                            &mut assets,
                             &mut materials,
                             pbr_materials.as_deref_mut(),
-                            &mut images,
                         )
                     })
                 } else {
@@ -2164,7 +2210,7 @@ fn apply_phase3f_ops_system(
                     despawn_preview_stage(
                         &mut commands,
                         &mut state.used_preview_slots,
-                        &mut images,
+                        assets.images_mut(),
                         prev,
                     );
                 }
@@ -2186,7 +2232,7 @@ fn apply_phase3f_ops_system(
                     despawn_preview_stage(
                         &mut commands,
                         &mut state.used_preview_slots,
-                        &mut images,
+                        assets.images_mut(),
                         prev,
                     );
                 }
@@ -2264,7 +2310,7 @@ fn apply_phase3f_ops_system(
                     despawn_panel_resources(
                         &mut commands,
                         &mut state.used_preview_slots,
-                        &mut images,
+                        assets.images_mut(),
                         panel,
                     );
                 }
@@ -2282,7 +2328,7 @@ fn apply_phase3f_ops_system(
                         despawn_panel_resources(
                             &mut commands,
                             &mut state.used_preview_slots,
-                            &mut images,
+                            assets.images_mut(),
                             panel,
                         );
                     }
@@ -2312,7 +2358,7 @@ fn apply_phase3f_ops_system(
                     grid_drag.as_ref(),
                     &mut state_ref.icon_cache,
                     p2a.as_deref(),
-                    &mut images,
+                    assets.images_mut(),
                 );
             }
         }
@@ -4653,5 +4699,82 @@ mod tests {
             p2c.drain_pending_voice().is_empty(),
             "closed dialogue scene must never deliver queued voice cues to Phase2cBridge"
         );
+    }
+
+    #[test]
+    fn preview_3d_missing_nif_spawns_no_fallback_cuboid() {
+        use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+        use fnv_codemod::phase3f::{Phase3fAction, Phase3fCommand};
+
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "ui-nif-missing",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let tok = HandleToken::new(808).unwrap();
+        let p3f = Phase3fBridge::new();
+        let white = Rgba::new(1.0, 1.0, 1.0, 1.0);
+        p3f.apply_actions(&[
+            Phase3fAction::Command {
+                owner: owner.clone(),
+                command: Phase3fCommand::CreatePanel {
+                    token: tok,
+                    spec: UiPanelSpec {
+                        panel_key: "nif_preview_panel".into(),
+                        title: "Preview".into(),
+                        x: 0.1,
+                        y: 0.1,
+                        w: 0.5,
+                        h: 0.5,
+                        modal: false,
+                        layout: UiLayoutMode::FlexColumn,
+                        grid_columns: 1,
+                        bg_color: white,
+                        border_color: white,
+                        accent_color: white,
+                        visible: true,
+                    },
+                },
+            },
+            Phase3fAction::Command {
+                owner,
+                command: Phase3fCommand::UpsertWidget {
+                    token: tok,
+                    widget: UiWidgetSpec {
+                        widget_id: "view".into(),
+                        kind: UiWidgetKind::Preview3d(UiPreview3dSpec {
+                            asset_path: "game:/meshes/missing_dlc_test.nif".into(),
+                            width_px: 256,
+                            height_px: 256,
+                            yaw_deg: 0.0,
+                            pitch_deg: 0.0,
+                            zoom: 1.0,
+                            auto_spin_deg_per_sec: 0.0,
+                            bg_color: Rgba::new(0.05, 0.05, 0.08, 1.0),
+                        }),
+                        parent_tab: None,
+                        order: 0,
+                        grid_span: 1,
+                    },
+                },
+            },
+        ]);
+
+        let mut app = App::new();
+        app.insert_resource(p3f)
+            .init_resource::<CodemodUiMenusState>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .add_systems(Update, apply_phase3f_ops_system);
+        app.update();
+
+        let mesh_count = app
+            .world_mut()
+            .query::<&Mesh3d>()
+            .iter(app.world())
+            .count();
+        assert_eq!(mesh_count, 0, "missing preview-3d NIF must never spawn fallback Cuboid");
     }
 }

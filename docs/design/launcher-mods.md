@@ -268,6 +268,23 @@ Saving the same name again replaces those six files and leaves any other file
 in the folder. Nothing is copied. The mods folder is not the place a profile is
 written.
 
+Optional `<home>/profiles/<name>/settings.ini` (`[General]` `LocalSaves=true`,
+`LocalSettings=true`) enables opt-in channel-scoped local saves
+(`<profile>/saves[/Nightly|/Profiler]`, created lazily on first save) and
+game/script INI overrides (`Fallout.ini` → `FalloutPrefs.ini` →
+`FalloutCustom.ini` → `initweaks.ini`, with any leading UTF-8 BOM stripped) on
+non-`--mo2` `--profile <name>` runs; `NVForever.ini` stays shared. A refused or
+unreadable `settings.ini` or refused `saves`/`saves/<Channel>` folder when
+`LocalSaves=true` stops startup instead of falling back to shared saves.
+Deleting a profile moves its folder to `<home>/recycle/profiles` directly
+when its `saves` folder exists and is not known to be empty — including saves
+the `.nvfsave` count does not see, such as `.fos` files, backups, or an
+unreadable folder (without asking the Recycle Bin / Trash, so Windows paths
+without a bin cannot silently delete saves permanently), or to the Recycle Bin /
+Trash (falling back to `<home>/recycle/profiles` if the bin refuses) when it
+has no such `saves` folder, and reports any saves in it (`[design]`, see
+[launcher-profile.md](../spec-notes/launcher-profile.md)).
+
 A dropped folder is only for reading an older list. The drop fills the path
 line. The path cannot be typed. **Read** lists profiles in that folder, and
 **Load** puts the chosen lists on the page. A save does not write into the

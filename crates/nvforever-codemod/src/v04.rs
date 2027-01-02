@@ -140,9 +140,8 @@ pub use world_builder_v04::{
 pub use world_destruct::{DebrisSpec, DestructTarget, DestructibleSpec, FractureStage};
 pub use world_foliage::{
     FloraReplacement, FoliageClimateState, FoliageKind, FoliageRecord, FoliageTarget,
-    FoliageTuning, GrassReplacement, ImpostorMode, ImpostorSettings, PaintedInstanceSpec,
-    ScatterZoneSpec, ShaderEffect, ShaderPreset, SiteProfile, TreeLodReplacement, TreeReplacement,
-    VariationProfile, WindProfile, ZoneShape,
+    FoliageTuning, GrassReplacement, ImpostorMode, ImpostorSettings, ShaderEffect, ShaderPreset,
+    TreeLodReplacement, TreeReplacement, VariationProfile, WindProfile,
 };
 pub use motion_debug::Rgba;
 pub use motion_kernels::{FeatureMatrix, IndexKind, RowRange};

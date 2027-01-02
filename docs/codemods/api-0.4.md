@@ -47,24 +47,27 @@ any asset path that takes `assets/...` (textures, icons, `.kf` clips, audio,
 glTF models), a `game:/...` path instead names a file in the player's own game
 data, read from the game archives and loose `Data` files and never copied into
 the mod. The same segment and extension rules validate both prefixes, and there
-is no new permission. Bone-prop meshes (`anim.attach_prop_to_bone`) stay
-package-only (`assets/...`) as in #7980, and so do the asset paths of
-`world-builder-v04`, `vfx-render-v04` and `dialogue-v04`, which refuse `game:/`
-at every API. An older build refuses a `0.4.1` manifest outright, so a mod using
-`game:/` fails at load there rather than mid-play; a `0.4` or older manifest
-that passes a `game:/` path is refused at the call.
+is no new permission. Bone-prop meshes (`anim.attach_prop_to_bone`) stay package-only (`assets/...`)
+as in #7980, and `dialogue-v04` stays package-only at every API. On `api = "0.4.1"`, `world-builder-v04` and `vfx-render-v04` accept `game:/`
+(`.glb`/`.gltf`/`.nif`) on static chunk visuals and static batch assets (other
+asset paths on those two interfaces remain package-only). An older build refuses a `0.4.1` manifest
+outright, so a mod using `game:/` fails at load there rather than mid-play; a
+`0.4` or older manifest that passes a `game:/` path is refused at the call.
 
 - **Full `Data/`-relative paths.** A `game:/` path is the whole path under
   `Data/`: `game:/meshes/...`, `game:/textures/...`, `game:/sound/...`. The host
   does not prepend `meshes\` (or any folder) to it.
-- **`.nif` scope.** `game:/...nif` loads only in `combat.spawn_projectile`
-  today. Content forms (`content`), `vehicles` and `world.destruct` refuse it
-  with an error that points to a glTF asset and to #8779, where runtime `.nif`
-  loading is tracked; `vfx`, `world-builder`, `ui-menus` and `assets.preload`
-  refuse it with an error that lists the extensions they take.
-  `world.destruct` meshes are `.glb`/`.gltf` under `assets/` or `game:/`; any
-  other path is refused at the call, as the loader could not read it.
-  Existing `assets/...nif` and `meshes\...nif` paths are unchanged.
+- **`.nif` scope (#8779).** On `api = "0.4.1"`, `game:/...nif` loads for
+  `combat.spawn_projectile`, content `WorldObject` forms and model swaps,
+  `vehicles`, `world.destruct` (replacement stages and debris `chunk_asset`,
+  which now draws glTF as well as `.nif`), `vfx` mesh instances, `world-builder`
+  interior shells, door portals, static chunk visuals, and static batches, and
+  `ui-menus` 3D previews. Weapons, armor, consumables, and misc items still
+  refuse `game:/...nif` because nothing draws them yet. A static chunk whose
+  visual is a `.nif` has no collision unless `collision_asset` names a glTF
+  file. Package `assets/...nif` is refused from API `0.4.1` on (accepted with
+  a warning on API `< 0.4.1` for `content` and `vehicles`); legacy bare
+  `meshes\...nif` paths are unchanged.
 - **A missing game file.** `assets.preload` reports `AssetState::Failed` for it.
   Commands that are queued and drained later (audio, vfx, hud, content,
   dialogue, vehicles, `anim.play`, projectiles, radio, cutscenes, destructibles)
@@ -115,6 +118,7 @@ checks.
 | `game.write` *(0.1+)* | `container-rules` | Set deposit rules for a container owned by the mod |
 | `game.read` *(0.1+)* | `water` | Read the swimming surface height at a point |
 | `net.sync` *(0.3+)* | `coop-players` | Read the host's friendly fire policy |
+| `world.foliage` | `world-foliage` | Global tree, distant tree LOD, grass, and flora replacement rules & live tuning |
 | `ui.overlay` *(0.2+)* | `crosshair` | Replace the local activation prompt for one frame |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
@@ -730,3 +734,78 @@ for rejected requests. Malformed Luau arguments can raise a script error.
   - `local text, err = vfs_config.read_text("ExampleMod/settings.ini")`
   - `local files, err = vfs_config.list_files("ExampleMod", true)` (`rel_dir` defaults
     to `""`, `recursive` defaults to `false`).
+
+## Goodbye replies
+
+[design] For mods with `dialogue.write` and API 0.4 or later, choosing a
+`goodbye = true` row calls the owner's `on_dialogue_choice` handler once.
+Tab or Escape chooses the first such row, or closes immediately if none is
+offered. Keep actions that need an explicit choice off goodbye rows.
+
+Return nonempty text and a positive duration for a final line. It has no
+further choices and closes on timeout or another Tab or Escape. Without a
+timed reply the dialogue closes immediately.
+
+```luau
+function on_dialogue_choice(ev)
+    if ev.choice_id == "bye" then
+        return { text = "See you at the ridge.", duration_secs = 1.5 }
+    end
+end
+```
+
+## Global foliage replacement (`world.foliage`)
+
+With `world.foliage` (`api = "0.4"`), Wasm (`nvforever:api/world-foliage@0.4.0`)
+and Luau (`nvf.world_foliage`) mods can inspect loaded `TREE`, `GRAS`, and `FLOR`
+records (`list_trees`, `list_grass`, `list_flora`), register global visual
+replacement rules (`replace_tree`, `replace_tree_lod`, `replace_grass`,
+`replace_flora`), adjust live global wind/shader/LOD tuning (`set_global_tuning`),
+and read live weather, region, and real game calendar state (`get_climate_state`).
+
+```luau
+local h, err = nvf.world_foliage.replace_tree(
+    { editor_id_prefix = "TreePine" },
+    {
+        variants = { "assets/trees/pine_a.glb", "assets/trees/pine_b.glb" },
+        lod1_variants = { "assets/trees/pine_a_lod1.glb" },
+        lod1_distance = 3400,
+        billboard_texture = "assets/trees/pine_billboard.png",
+        scale = 1.0,
+        fit_to_vanilla_height = true,
+        priority = 10,
+    }
+)
+-- Claim only wind_strength_mult without clobbering another mod's wetness_override:
+nvf.world_foliage.set_global_tuning({ wind_strength_mult = 1.35 })
+```
+
+- **No collision of their own:** Foliage replacements are strictly visual. They
+  do not generate or alter physics colliders; existing placed references keep
+  their underlying game collision (if any).
+- **Asset sandboxing & limits:** All mesh paths (`.glb` / `.gltf`) and billboard
+  textures (`.png`, decoded up to `2048×2048` and `16 MiB`) resolve strictly
+  inside the calling mod's `assets/` directory (max `260` bytes, no traversal or
+  drive prefixes). Each mod may hold up to `8192` active replacement handles
+  (`HandleKind::FoliageOverride`) and up to `16` mesh variants per rule. Passing
+  an empty `variants` list suppresses matching vanilla tree/flora visuals.
+- **Single deterministic rule precedence:** All rule tables (`replace_tree`,
+  `replace_tree_lod`, `replace_grass`, `replace_flora`) resolve conflicts in one
+  consistent order:
+  1. Higher `priority` (`s32`) wins first.
+  2. Equal `priority`: more specific target wins (`form_id` > `editor_id` >
+     `editor_id_prefix` > `model_path_contains` > `all`). Note: `all` on
+     `replace_flora` matches `FLOR` records only and never wildcards `STAT`/`ACTI`/`MSTT`.
+  3. Equal `priority` and specificity: most recently registered rule wins.
+- **Owner-scoped global tuning & cleanup:** Every field in `set_global_tuning` is
+  optional and tracked per owning mod instance. Setting a field claims it for the
+  calling mod; passing `nil`/`none` releases only that setting. When a mod calls
+  `clear_replacements`, is disabled, or reloads, all of its rules and tuning
+  claims are undone automatically and lower-order owners (or engine defaults)
+  take over.
+- **Batched, scoped updates:** Multiple rule additions or removals in the same
+  frame coalesce into a single update, and cache/cell reloads are scoped to the
+  affected category and loaded/ring cells containing matching targets.
+- **Co-op behaviour:** `world.foliage` is purely client-local visual presentation
+  and is never replicated over the co-op network or written into saves. Each peer
+  renders according to the foliage mods enabled on its own machine.

@@ -11,7 +11,8 @@ use nvforever_codemod::v02::weather_sky::Rgb;
 use nvforever_codemod::v031::BodyVisibility;
 use nvforever_codemod::v04::{
     anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04, events_v04, external_bridge,
-    forms_v04, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04, world_destruct, ActorCue,
+    forms_v04, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04, world_destruct,
+    world_foliage, ActorCue,
     BatchInstance, BlitOp, CameraKeyframe, CanvasOp, CellDefSpec, CircleOp, CutsceneSpec,
     CutsceneState, DebrisSpec, DestructTarget, DestructibleSpec, DialogueChoiceSpec,
     DialogueCloseReason, DialogueLayout, DialogueSceneSpec, DialogueStageSpec, EventV04,
@@ -277,6 +278,7 @@ pub fn install(lua: &Lua) -> Result<()> {
     install_combat_vats(lua, &nvf)?;
     install_camera_cinematic(lua, &nvf)?;
     install_world_destruct(lua, &nvf)?;
+    install_world_foliage(lua, &nvf)?;
     install_procedural_gfx(lua, &nvf)?;
     install_external_bridge(lua, &nvf)?;
     install_world_builder_v04(lua, &nvf)?;
@@ -693,6 +695,622 @@ fn install_world_destruct(lua: &Lua, nvf: &Table) -> Result<()> {
         })?,
     )?;
     nvf.set("world_destruct", m)?;
+    Ok(())
+}
+
+fn opt_i32_v04(t: &Table, key: &str) -> Result<Option<i32>> {
+    match t.get::<Value>(key)? {
+        Value::Nil => Ok(None),
+        Value::Integer(n) => crate::lua_integer_to_i32(n)
+            .map(Some)
+            .map_err(|_| Error::runtime(format!("{key:?} out of i32 range"))),
+        Value::Number(n)
+            if n.is_finite()
+                && n.fract() == 0.0
+                && n >= f64::from(i32::MIN)
+                && n <= f64::from(i32::MAX) =>
+        {
+            Ok(Some(n as i32))
+        }
+        _ => Err(Error::runtime(format!("{key:?} must be an i32"))),
+    }
+}
+
+fn parse_foliage_target(v: Value) -> Result<world_foliage::FoliageTarget> {
+    match v {
+        Value::String(s) => match s.to_str()?.as_ref() {
+            "all" => Ok(world_foliage::FoliageTarget::All),
+            other => Err(Error::runtime(format!(
+                "unknown foliage target string {other:?} (expected \"all\" or a target table)"
+            ))),
+        },
+        Value::Table(t) => {
+            if let Some(kind) = opt_str(&t, "kind")? {
+                match kind.as_str() {
+                    "all" => Ok(world_foliage::FoliageTarget::All),
+                    "form_id" | "form-id" => {
+                        let id = match opt_u32(&t, "value")? {
+                            Some(id) => id,
+                            None => opt_u32(&t, "form_id")?.ok_or_else(|| {
+                                Error::runtime("form_id target needs numeric value")
+                            })?,
+                        };
+                        Ok(world_foliage::FoliageTarget::FormId(id))
+                    }
+                    "editor_id" | "editor-id" => {
+                        let s = match opt_str(&t, "value")? {
+                            Some(s) => s,
+                            None => opt_str(&t, "editor_id")?.ok_or_else(|| {
+                                Error::runtime("editor_id target needs string value")
+                            })?,
+                        };
+                        Ok(world_foliage::FoliageTarget::EditorId(s))
+                    }
+                    "editor_id_prefix" | "editor-id-prefix" => {
+                        let s = match opt_str(&t, "value")? {
+                            Some(s) => s,
+                            None => opt_str(&t, "editor_id_prefix")?.ok_or_else(|| {
+                                Error::runtime("editor_id_prefix target needs string value")
+                            })?,
+                        };
+                        Ok(world_foliage::FoliageTarget::EditorIdPrefix(s))
+                    }
+                    "model_path_contains" | "model-path-contains" => {
+                        let s = match opt_str(&t, "value")? {
+                            Some(s) => s,
+                            None => opt_str(&t, "model_path_contains")?.ok_or_else(|| {
+                                Error::runtime("model_path_contains target needs string value")
+                            })?,
+                        };
+                        Ok(world_foliage::FoliageTarget::ModelPathContains(s))
+                    }
+                    other => Err(Error::runtime(format!(
+                        "unknown foliage target kind {other:?}"
+                    ))),
+                }
+            } else if let Some(id) = opt_u32(&t, "form_id")? {
+                Ok(world_foliage::FoliageTarget::FormId(id))
+            } else if let Some(s) = opt_str(&t, "editor_id")? {
+                Ok(world_foliage::FoliageTarget::EditorId(s))
+            } else if let Some(s) = opt_str(&t, "editor_id_prefix")? {
+                Ok(world_foliage::FoliageTarget::EditorIdPrefix(s))
+            } else if let Some(s) = opt_str(&t, "model_path_contains")? {
+                Ok(world_foliage::FoliageTarget::ModelPathContains(s))
+            } else {
+                Err(Error::runtime(
+                    "foliage target must be \"all\" or specify form_id / editor_id / editor_id_prefix / model_path_contains",
+                ))
+            }
+        }
+        _ => Err(Error::runtime(
+            "foliage target must be \"all\" or a target table",
+        )),
+    }
+}
+
+fn parse_wind_profile(t: &Table) -> Result<world_foliage::WindProfile> {
+    Ok(world_foliage::WindProfile {
+        sway: opt_f32(t, "sway")?.unwrap_or(1.0),
+        rock_speed: opt_f32(t, "rock_speed")?.unwrap_or(1.0),
+        rustle_speed: opt_f32(t, "rustle_speed")?.unwrap_or(1.0),
+        gust_strength: opt_f32(t, "gust_strength")?.unwrap_or(0.35),
+        bend_stiffness: opt_f32(t, "bend_stiffness")?.unwrap_or(1.0),
+    })
+}
+
+fn parse_variation_profile(t: &Table) -> Result<world_foliage::VariationProfile> {
+    Ok(world_foliage::VariationProfile {
+        scale_min: opt_f32(t, "scale_min")?.unwrap_or(1.0),
+        scale_max: opt_f32(t, "scale_max")?.unwrap_or(1.0),
+        tilt_max_deg: opt_f32(t, "tilt_max_deg")?.unwrap_or(0.0),
+        random_yaw: opt_bool(t, "random_yaw")?.unwrap_or(false),
+    })
+}
+
+fn parse_shader_preset(name: &str) -> Result<world_foliage::ShaderPreset> {
+    match name {
+        "standard" => Ok(world_foliage::ShaderPreset::Standard),
+        "realism" => Ok(world_foliage::ShaderPreset::Realism),
+        "anime" => Ok(world_foliage::ShaderPreset::Anime),
+        "sakura" => Ok(world_foliage::ShaderPreset::Sakura),
+        "woodcut" => Ok(world_foliage::ShaderPreset::Woodcut),
+        "aurora" => Ok(world_foliage::ShaderPreset::Aurora),
+        "ember" => Ok(world_foliage::ShaderPreset::Ember),
+        "copper" => Ok(world_foliage::ShaderPreset::Copper),
+        "porcelain" => Ok(world_foliage::ShaderPreset::Porcelain),
+        "gale" => Ok(world_foliage::ShaderPreset::Gale),
+        other => Err(Error::runtime(format!("unknown shader preset {other:?}"))),
+    }
+}
+
+fn default_shader_effect(preset: world_foliage::ShaderPreset) -> world_foliage::ShaderEffect {
+    use world_foliage::ShaderPreset as P;
+    match preset {
+        P::Standard => world_foliage::ShaderEffect {
+            preset,
+            saturation: 1.0,
+            contrast: 1.0,
+            brightness: 1.0,
+            subsurface_backlight: 0.25,
+            rim_light: 0.0,
+            canopy_ao: 0.15,
+            bark_moss: 0.0,
+            wetness: 0.0,
+            roughness_bias: 0.0,
+            cel_bands: 0.0,
+            unlit: false,
+            emissive: (0.0, 0.0, 0.0),
+        },
+        P::Realism => world_foliage::ShaderEffect {
+            preset,
+            saturation: 0.94,
+            contrast: 1.05,
+            brightness: 1.06,
+            subsurface_backlight: 0.45,
+            rim_light: 0.08,
+            canopy_ao: 0.28,
+            bark_moss: 0.18,
+            wetness: 0.0,
+            roughness_bias: 0.0,
+            cel_bands: 0.0,
+            unlit: false,
+            emissive: (0.0, 0.0, 0.0),
+        },
+        P::Anime => world_foliage::ShaderEffect {
+            preset,
+            saturation: 1.28,
+            contrast: 1.12,
+            brightness: 1.18,
+            subsurface_backlight: 0.6,
+            rim_light: 0.55,
+            canopy_ao: 0.2,
+            bark_moss: 0.0,
+            wetness: 0.0,
+            roughness_bias: 0.1,
+            cel_bands: 3.0,
+            unlit: true,
+            emissive: (0.0, 0.0, 0.0),
+        },
+        P::Sakura => world_foliage::ShaderEffect {
+            preset,
+            saturation: 1.18,
+            contrast: 1.04,
+            brightness: 1.24,
+            subsurface_backlight: 0.75,
+            rim_light: 0.45,
+            canopy_ao: 0.12,
+            bark_moss: 0.0,
+            wetness: 0.0,
+            roughness_bias: 0.05,
+            cel_bands: 4.0,
+            unlit: true,
+            emissive: (0.06, 0.02, 0.04),
+        },
+        P::Woodcut => world_foliage::ShaderEffect {
+            preset,
+            saturation: 0.35,
+            contrast: 1.45,
+            brightness: 1.08,
+            subsurface_backlight: 0.0,
+            rim_light: 0.35,
+            canopy_ao: 0.4,
+            bark_moss: 0.0,
+            wetness: 0.0,
+            roughness_bias: 0.2,
+            cel_bands: 2.0,
+            unlit: false,
+            emissive: (0.0, 0.0, 0.0),
+        },
+        P::Aurora => world_foliage::ShaderEffect {
+            preset,
+            saturation: 1.35,
+            contrast: 1.15,
+            brightness: 0.95,
+            subsurface_backlight: 0.65,
+            rim_light: 0.85,
+            canopy_ao: 0.18,
+            bark_moss: 0.0,
+            wetness: 0.15,
+            roughness_bias: -0.15,
+            cel_bands: 0.0,
+            unlit: false,
+            emissive: (0.04, 0.16, 0.14),
+        },
+        P::Ember => world_foliage::ShaderEffect {
+            preset,
+            saturation: 1.4,
+            contrast: 1.25,
+            brightness: 1.1,
+            subsurface_backlight: 0.8,
+            rim_light: 0.9,
+            canopy_ao: 0.35,
+            bark_moss: 0.0,
+            wetness: 0.0,
+            roughness_bias: 0.0,
+            cel_bands: 0.0,
+            unlit: true,
+            emissive: (0.22, 0.06, 0.01),
+        },
+        P::Copper => world_foliage::ShaderEffect {
+            preset,
+            saturation: 0.88,
+            contrast: 1.18,
+            brightness: 1.02,
+            subsurface_backlight: 0.15,
+            rim_light: 0.65,
+            canopy_ao: 0.3,
+            bark_moss: 0.45,
+            wetness: 0.35,
+            roughness_bias: -0.35,
+            cel_bands: 0.0,
+            unlit: false,
+            emissive: (0.0, 0.02, 0.015),
+        },
+        P::Porcelain => world_foliage::ShaderEffect {
+            preset,
+            saturation: 0.85,
+            contrast: 1.22,
+            brightness: 1.2,
+            subsurface_backlight: 0.25,
+            rim_light: 0.75,
+            canopy_ao: 0.2,
+            bark_moss: 0.0,
+            wetness: 0.55,
+            roughness_bias: -0.45,
+            cel_bands: 4.0,
+            unlit: false,
+            emissive: (0.01, 0.02, 0.05),
+        },
+        P::Gale => world_foliage::ShaderEffect {
+            preset,
+            saturation: 0.82,
+            contrast: 1.2,
+            brightness: 0.96,
+            subsurface_backlight: 0.3,
+            rim_light: 0.5,
+            canopy_ao: 0.32,
+            bark_moss: 0.22,
+            wetness: 0.45,
+            roughness_bias: -0.2,
+            cel_bands: 0.0,
+            unlit: false,
+            emissive: (0.0, 0.0, 0.0),
+        },
+    }
+}
+
+fn parse_shader_effect(t: &Table) -> Result<world_foliage::ShaderEffect> {
+    let preset = match opt_str(t, "preset")? {
+        Some(s) => parse_shader_preset(&s)?,
+        None => world_foliage::ShaderPreset::Standard,
+    };
+    let mut out = default_shader_effect(preset);
+    if let Some(v) = opt_f32(t, "saturation")? {
+        out.saturation = v;
+    }
+    if let Some(v) = opt_f32(t, "contrast")? {
+        out.contrast = v;
+    }
+    if let Some(v) = opt_f32(t, "brightness")? {
+        out.brightness = v;
+    }
+    if let Some(v) = opt_f32(t, "subsurface_backlight")? {
+        out.subsurface_backlight = v;
+    }
+    if let Some(v) = opt_f32(t, "rim_light")? {
+        out.rim_light = v;
+    }
+    if let Some(v) = opt_f32(t, "canopy_ao")? {
+        out.canopy_ao = v;
+    }
+    if let Some(v) = opt_f32(t, "bark_moss")? {
+        out.bark_moss = v;
+    }
+    if let Some(v) = opt_f32(t, "wetness")? {
+        out.wetness = v;
+    }
+    if let Some(v) = opt_f32(t, "roughness_bias")? {
+        out.roughness_bias = v;
+    }
+    if let Some(v) = opt_f32(t, "cel_bands")? {
+        out.cel_bands = v;
+    }
+    if let Some(v) = opt_bool(t, "unlit")? {
+        out.unlit = v;
+    }
+    match t.get::<Value>("emissive")? {
+        Value::Nil => {}
+        Value::Table(em) => {
+            if let (Some(r), Some(g), Some(b)) = (
+                opt_f32(&em, "r")?,
+                opt_f32(&em, "g")?,
+                opt_f32(&em, "b")?,
+            ) {
+                out.emissive = (r, g, b);
+            } else {
+                let r = checked_f32(em.get::<f64>(1)?, "emissive[1]")?;
+                let g = checked_f32(em.get::<f64>(2)?, "emissive[2]")?;
+                let b = checked_f32(em.get::<f64>(3)?, "emissive[3]")?;
+                out.emissive = (r, g, b);
+            }
+        }
+        _ => return Err(Error::runtime("shader.emissive must be an {r,g,b} or {r,g,b} array table")),
+    }
+    Ok(out)
+}
+
+fn parse_impostor_settings(t: &Table) -> Result<world_foliage::ImpostorSettings> {
+    let mode = match opt_str(t, "mode")?.as_deref() {
+        None | Some("billboard") => world_foliage::ImpostorMode::Billboard,
+        Some("ring") => world_foliage::ImpostorMode::Ring,
+        Some("octahedral_hemi" | "octahedral-hemi") => {
+            world_foliage::ImpostorMode::OctahedralHemi
+        }
+        Some("octahedral_sphere" | "octahedral-sphere") => {
+            world_foliage::ImpostorMode::OctahedralSphere
+        }
+        Some(other) => return Err(Error::runtime(format!("unknown impostor mode {other:?}"))),
+    };
+    Ok(world_foliage::ImpostorSettings {
+        mode,
+        grid: opt_u32(t, "grid")?.unwrap_or(1),
+        cutoff: opt_f32(t, "cutoff")?.unwrap_or(0.39),
+        backlight: opt_f32(t, "backlight")?.unwrap_or(0.15),
+        brightness: opt_f32(t, "brightness")?.unwrap_or(1.0),
+        saturation: opt_f32(t, "saturation")?.unwrap_or(1.0),
+    })
+}
+
+fn opt_billboard_size(t: &Table, key: &str) -> Result<Option<(f32, f32)>> {
+    match t.get::<Value>(key)? {
+        Value::Nil => Ok(None),
+        Value::Table(sub) => {
+            if let (Some(w), Some(h)) = (opt_f32(&sub, "width")?, opt_f32(&sub, "height")?) {
+                Ok(Some((w, h)))
+            } else {
+                let w = checked_f32(sub.get::<f64>(1)?, "billboard_size[1]")?;
+                let h = checked_f32(sub.get::<f64>(2)?, "billboard_size[2]")?;
+                Ok(Some((w, h)))
+            }
+        }
+        _ => Err(Error::runtime(format!(
+            "{key:?} must be a {{width, height}} or {{w, h}} table"
+        ))),
+    }
+}
+
+fn foliage_records_to_lua(
+    lua: &Lua,
+    records: Vec<world_foliage::FoliageRecord>,
+) -> Result<Table> {
+    let arr = lua.create_table()?;
+    for (idx, r) in records.into_iter().enumerate() {
+        let row = lua.create_table()?;
+        row.set("form_id", r.form_id)?;
+        row.set(
+            "kind",
+            match r.kind {
+                world_foliage::FoliageKind::Tree => "tree",
+                world_foliage::FoliageKind::Grass => "grass",
+                world_foliage::FoliageKind::Flora => "flora",
+                world_foliage::FoliageKind::StaticFoliage => "static-foliage",
+            },
+        )?;
+        row.set("editor_id", r.editor_id)?;
+        row.set("model_path", r.model_path)?;
+        row.set("is_speedtree", r.is_speedtree)?;
+        row.set("billboard_width", r.billboard_width)?;
+        row.set("billboard_height", r.billboard_height)?;
+        arr.set(idx + 1, row)?;
+    }
+    Ok(arr)
+}
+
+fn install_world_foliage(lua: &Lua, nvf: &Table) -> Result<()> {
+    let m = lua.create_table()?;
+    m.set(
+        "list_trees",
+        lua.create_function(|lua, ()| foliage_records_to_lua(lua, world_foliage::list_trees()))?,
+    )?;
+    m.set(
+        "list_grass",
+        lua.create_function(|lua, ()| foliage_records_to_lua(lua, world_foliage::list_grass()))?,
+    )?;
+    m.set(
+        "list_flora",
+        lua.create_function(|lua, ()| foliage_records_to_lua(lua, world_foliage::list_flora()))?,
+    )?;
+    m.set(
+        "replace_tree",
+        lua.create_function(|lua, (target_v, spec_t): (Value, Table)| {
+            let target = parse_foliage_target(target_v)?;
+            let wind = match spec_t.get::<Value>("wind")? {
+                Value::Nil => None,
+                Value::Table(sub) => Some(parse_wind_profile(&sub)?),
+                _ => return Err(Error::runtime("wind must be a table")),
+            };
+            let variation = match spec_t.get::<Value>("variation")? {
+                Value::Nil => None,
+                Value::Table(sub) => Some(parse_variation_profile(&sub)?),
+                _ => return Err(Error::runtime("variation must be a table")),
+            };
+            let shader = match spec_t.get::<Value>("shader")? {
+                Value::Nil => None,
+                Value::Table(sub) => Some(parse_shader_effect(&sub)?),
+                _ => return Err(Error::runtime("shader must be a table")),
+            };
+            let impostor = match spec_t.get::<Value>("impostor")? {
+                Value::Nil => None,
+                Value::Table(sub) => Some(parse_impostor_settings(&sub)?),
+                _ => return Err(Error::runtime("impostor must be a table")),
+            };
+            let spec = world_foliage::TreeReplacement {
+                variants: parse_str_list(&spec_t, "variants")?,
+                lod1_variants: parse_str_list(&spec_t, "lod1_variants")?,
+                lod1_distance: opt_f32(&spec_t, "lod1_distance")?.unwrap_or(3400.0),
+                lod2_variants: parse_str_list(&spec_t, "lod2_variants")?,
+                lod2_distance: opt_f32(&spec_t, "lod2_distance")?.unwrap_or(6800.0),
+                scale: opt_f32(&spec_t, "scale")?.unwrap_or(1.0),
+                z_offset: opt_f32(&spec_t, "z_offset")?.unwrap_or(0.0),
+                fit_to_vanilla_height: opt_bool(&spec_t, "fit_to_vanilla_height")?.unwrap_or(true),
+                wind_sway: opt_f32(&spec_t, "wind_sway")?.unwrap_or(1.0),
+                wind,
+                variation,
+                shader,
+                alpha_cutoff: opt_f32(&spec_t, "alpha_cutoff")?.unwrap_or(0.42),
+                billboard_texture: opt_str(&spec_t, "billboard_texture")?,
+                billboard_size: opt_billboard_size(&spec_t, "billboard_size")?,
+                impostor,
+                priority: opt_i32_v04(&spec_t, "priority")?.unwrap_or(0),
+            };
+            map_u64(lua, world_foliage::replace_tree(&target, &spec))
+        })?,
+    )?;
+    m.set(
+        "replace_tree_lod",
+        lua.create_function(|lua, (target_v, spec_t): (Value, Table)| {
+            let target = parse_foliage_target(target_v)?;
+            let impostor = match spec_t.get::<Value>("impostor")? {
+                Value::Nil => None,
+                Value::Table(sub) => Some(parse_impostor_settings(&sub)?),
+                _ => return Err(Error::runtime("impostor must be a table")),
+            };
+            let shader = match spec_t.get::<Value>("shader")? {
+                Value::Nil => None,
+                Value::Table(sub) => Some(parse_shader_effect(&sub)?),
+                _ => return Err(Error::runtime("shader must be a table")),
+            };
+            let spec = world_foliage::TreeLodReplacement {
+                billboard_texture: text(&spec_t, "billboard_texture")?,
+                billboard_size: opt_billboard_size(&spec_t, "billboard_size")?,
+                impostor,
+                shader,
+                alpha_cutoff: opt_f32(&spec_t, "alpha_cutoff")?.unwrap_or(0.42),
+                priority: opt_i32_v04(&spec_t, "priority")?.unwrap_or(0),
+            };
+            map_u64(lua, world_foliage::replace_tree_lod(&target, &spec))
+        })?,
+    )?;
+    m.set(
+        "replace_grass",
+        lua.create_function(|lua, (target_v, spec_t): (Value, Table)| {
+            let target = parse_foliage_target(target_v)?;
+            let spec = world_foliage::GrassReplacement {
+                mesh_asset: text(&spec_t, "mesh_asset")?,
+                scale: opt_f32(&spec_t, "scale")?.unwrap_or(1.0),
+                z_offset: opt_f32(&spec_t, "z_offset")?.unwrap_or(0.0),
+                fit_to_vanilla_height: opt_bool(&spec_t, "fit_to_vanilla_height")?.unwrap_or(true),
+                sway_scale: opt_f32(&spec_t, "sway_scale")?.unwrap_or(1.0),
+                alpha_cutoff: opt_f32(&spec_t, "alpha_cutoff")?.unwrap_or(0.45),
+                priority: opt_i32_v04(&spec_t, "priority")?.unwrap_or(0),
+            };
+            map_u64(lua, world_foliage::replace_grass(&target, &spec))
+        })?,
+    )?;
+    m.set(
+        "replace_flora",
+        lua.create_function(|lua, (target_v, spec_t): (Value, Table)| {
+            let target = parse_foliage_target(target_v)?;
+            let wind = match spec_t.get::<Value>("wind")? {
+                Value::Nil => None,
+                Value::Table(sub) => Some(parse_wind_profile(&sub)?),
+                _ => return Err(Error::runtime("wind must be a table")),
+            };
+            let shader = match spec_t.get::<Value>("shader")? {
+                Value::Nil => None,
+                Value::Table(sub) => Some(parse_shader_effect(&sub)?),
+                _ => return Err(Error::runtime("shader must be a table")),
+            };
+            let spec = world_foliage::FloraReplacement {
+                variants: parse_str_list(&spec_t, "variants")?,
+                scale: opt_f32(&spec_t, "scale")?.unwrap_or(1.0),
+                z_offset: opt_f32(&spec_t, "z_offset")?.unwrap_or(0.0),
+                fit_to_vanilla_height: opt_bool(&spec_t, "fit_to_vanilla_height")?.unwrap_or(true),
+                wind_sway: opt_f32(&spec_t, "wind_sway")?.unwrap_or(1.0),
+                wind,
+                shader,
+                alpha_cutoff: opt_f32(&spec_t, "alpha_cutoff")?.unwrap_or(0.42),
+                priority: opt_i32_v04(&spec_t, "priority")?.unwrap_or(0),
+            };
+            map_u64(lua, world_foliage::replace_flora(&target, &spec))
+        })?,
+    )?;
+    m.set(
+        "set_global_tuning",
+        lua.create_function(|lua, t: Table| {
+            let shader_override = match t.get::<Value>("shader_override")? {
+                Value::Nil => None,
+                Value::Table(sub) => Some(parse_shader_effect(&sub)?),
+                _ => return Err(Error::runtime("shader_override must be a table")),
+            };
+            let tuning = world_foliage::FoliageTuning {
+                wind_strength_mult: opt_f32(&t, "wind_strength_mult")?,
+                wind_speed_mult: opt_f32(&t, "wind_speed_mult")?,
+                gust_mult: opt_f32(&t, "gust_mult")?,
+                lod_distance_mult: opt_f32(&t, "lod_distance_mult")?,
+                grass_height_mult: opt_f32(&t, "grass_height_mult")?,
+                wetness_override: opt_f32(&t, "wetness_override")?,
+                shader_override,
+            };
+            match world_foliage::set_global_tuning(tuning) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    m.set(
+        "get_climate_state",
+        lua.create_function(|lua, ()| {
+            let s = world_foliage::get_climate_state();
+            let t = lua.create_table()?;
+            t.set("worldspace_id", s.worldspace_id)?;
+            t.set("worldspace_name", s.worldspace_name)?;
+            if let Some(id) = s.region_id {
+                t.set("region_id", id)?;
+            }
+            t.set("region_name", s.region_name)?;
+            if let Some(id) = s.weather_id {
+                t.set("weather_id", id)?;
+            }
+            t.set("weather_name", s.weather_name)?;
+            let wd = lua.create_table()?;
+            wd.set("x", s.wind_direction.0)?;
+            wd.set("y", s.wind_direction.1)?;
+            t.set("wind_direction", wd)?;
+            t.set("wind_speed", s.wind_speed)?;
+            t.set("precipitation", s.precipitation)?;
+            t.set("is_snowing", s.is_snowing)?;
+            t.set("is_raining", s.is_raining)?;
+            let pp = lua.create_table()?;
+            pp.set("x", s.player_pos.0)?;
+            pp.set("y", s.player_pos.1)?;
+            pp.set("z", s.player_pos.2)?;
+            t.set("player_pos", pp)?;
+            t.set("game_hour", s.game_hour)?;
+            t.set("game_day", s.game_day)?;
+            t.set("game_month", s.game_month)?;
+            t.set("game_year", s.game_year)?;
+            t.set("day_of_year", s.day_of_year)?;
+            Ok(t)
+        })?,
+    )?;
+    m.set(
+        "release_replacement",
+        lua.create_function(|lua, h: f64| {
+            map_bool(
+                lua,
+                world_foliage::release_replacement(parse_u64_arg(h, "handle")?),
+            )
+        })?,
+    )?;
+    m.set(
+        "clear_replacements",
+        lua.create_function(|lua, ()| match world_foliage::clear_replacements() {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    nvf.set("world_foliage", m)?;
     Ok(())
 }
 

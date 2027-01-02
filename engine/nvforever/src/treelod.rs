@@ -238,8 +238,8 @@ pub(crate) fn trees_of(lo: &fnv_esm::LoadOrder, schema: &fnv_esm::Schema, index:
 }
 
 /// Filter and partition a cell's distant tree placements for billboard card generation:
-/// - Always excludes references hidden by a single-instance override or suppressed by a
-///   position-matched area/global rule (`is_tree_suppressed_at`).
+/// - Always excludes references suppressed by an active global tree rule
+///   (`is_tree_globally_suppressed`).
 /// - When `ring_failed_only` is `Some(failed)` (a mixed full-detail ring cell where only
 ///   those references genuinely failed to build), partitions eligible placements into
 ///   `(ordinary, fallback)`:
@@ -257,7 +257,7 @@ pub(crate) fn partition_distant_placements(
     let mut fallback = Vec::new();
     for &t in placed {
         if let Some(f) = foliage {
-            if crate::codemod_foliage::is_tree_suppressed_at(world, t.ref_id, t.base, t.pos, f) {
+            if crate::codemod_foliage::is_tree_globally_suppressed(world, t.base, f) {
                 continue;
             }
         }

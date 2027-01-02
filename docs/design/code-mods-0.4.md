@@ -626,6 +626,50 @@ row on) it keeps the prompt and the press, so the two never show at once.
   (`Phase2b1Bridge::publish_screen_size`); a read only, nothing to undo, and
   nothing is published while no mod is loaded (the system returns before it).
 
+## 11h. `world-foliage` (`world.foliage`): Global Tree, Grass & Flora Replacement [design]
+
+- **Capability, handles & limits:**
+  - Permission token: `world.foliage` (`api = "0.4"`, gameplay tier, Wasm and Luau).
+  - Unlocks `nvforever:api/world-foliage@0.4.0` (Luau: `nvf.world_foliage`).
+  - Owned handle kind: `HandleKind::FoliageOverride` (`CleanupDomain::Render`,
+    `MAX_FOLIAGE_OVERRIDES_PER_MOD = 8192`, `MAX_FOLIAGE_VARIANTS = 16`).
+  - All mesh (`.glb`/`.gltf`) and billboard (`.png`, `<= 2048` px, `<= 16 MiB`)
+    asset paths resolve strictly inside the calling mod's sandboxed `assets/`
+    directory.
+- **Visual-only (no collision):** Replaced trees, distant billboards, grass, and
+  flora meshes have no collision of their own; underlying game collision on
+  placed references is unchanged.
+- **Zero-overhead no-mod path & wrapper compatibility:** When no active rule
+  matches a `TREE`, `FLOR`, or `STAT`/`ACTI`/`MSTT` reference, `world.rs` and
+  `full_detail.rs` spawn the reference directly under its cell with zero
+  wrapper entities and zero copied editor IDs. Only references matched by an
+  active replacement rule insert a `nvf_play::FoliageWrapper` between the cell
+  and its `RefVisual` children, and both `nvf_play::moved::follow` and
+  `nvforever::destroyed::swap_models` traverse `FoliageWrapper` cleanly so
+  `SetPos`, `SetAngle`, `SetScale`, editor moves, script model swaps, and
+  destruction stages continue to work.
+- **Unified rule precedence (`rule_precedence_key`):** Every rule table uses one
+  deterministic order: `(priority, target.specificity(), write_order)`, where
+  specificity is `FormId(4) > EditorId(3) > EditorIdPrefix(2) >
+  ModelPathContains(1) > All(0)` (and `All` on `replace-flora` matches `FLOR`
+  records only). Prefix matching uses UTF-8-safe `.get(..prefix.len())`.
+- **Owner-scoped per-setting global tuning:** `set-global-tuning` submits an
+  optional per-setting patch (`FoliageTuningPatch`) tracked per `OwnerScope` and
+  recomputed on every change, `clear-replacements` (`ClearOwner`), or mod
+  unload/reload (`RetireOwner`), so two mods setting disjoint parameters never
+  overwrite each other and unloading any mod cleanly restores prior owners or
+  neutral defaults.
+- **Real calendar & batched scoped reloads:** `get-climate-state` reads the
+  simulation's real `Calendar` globals (`GameYear`, `GameMonth`, `GameDay`,
+  `GameHour`) alongside live weather and region state. Rule mutations coalesce
+  into a per-frame `FoliageDirtyBatch` (`FoliageDirtyMask` + affected targets)
+  so only affected caches and loaded/ring cells containing matching records
+  reload.
+- **Surface buffer & co-op:** `tree.wesl` marks `TREE_BARK` trunks `KIND_SOLID`
+  and leaves/billboards `KIND_FOLIAGE` in the surface buffer. Foliage rules are
+  purely client-local presentation: they are never synced over co-op and never
+  written to saves.
+
 ## 12. `0.4` Gameplay Events (`events-v04`) & Luau Host [design]
 
 Gated by `events` (`api = "0.4"`). Mods subscribe/unsubscribe via
@@ -640,11 +684,11 @@ Gated by `events` (`api = "0.4"`). Mods subscribe/unsubscribe via
 The bundled Luau script host (`crates/fnv-codemod/assets/luau_host.wasm`)
 implements all `0.1`–`0.3.1` modules (including `coop_net`) plus all non-motion
 `0.4` modules (`radio_audio`, `combat_vats`, `camera_cinematic`,
-`world_destruct`, `procedural_gfx`, `external_bridge`, `world_builder_v04`,
-`vfx_render_v04`, `anim_ik_v04`, `dialogue_v04`, `forms_v04`, `content_v04`,
-`coop_revive_v04`, `second_action_v04`, `world_read_v04`, `lang_v04`,
-`split_premades_v04`, `actor_control_v04`, `screen_v04`, `events_v04`). The following
-0.4 interfaces extend existing Luau tables.
+`world_destruct`, `world_foliage`, `procedural_gfx`, `external_bridge`,
+`world_builder_v04`, `vfx_render_v04`, `anim_ik_v04`, `dialogue_v04`,
+`forms_v04`, `content_v04`, `coop_revive_v04`, `second_action_v04`,
+`world_read_v04`, `lang_v04`, `split_premades_v04`, `actor_control_v04`,
+`screen_v04`, `events_v04`). The following 0.4 interfaces extend existing Luau tables.
 
 - `container-rules` (`game.write`) exposes `inventory.set_rules`.
 - `water` (`game.read`) exposes `spatial.water_height`.

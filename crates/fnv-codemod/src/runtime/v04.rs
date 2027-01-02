@@ -1818,15 +1818,6 @@ fn to_wit_foliage_record(r: foliage::FoliageRecordInfo) -> world_foliage::Foliag
     }
 }
 
-fn from_wit_foliage_kind(k: world_foliage::FoliageKind) -> foliage::FoliageKind {
-    match k {
-        world_foliage::FoliageKind::Tree => foliage::FoliageKind::Tree,
-        world_foliage::FoliageKind::Grass => foliage::FoliageKind::Grass,
-        world_foliage::FoliageKind::Flora => foliage::FoliageKind::Flora,
-        world_foliage::FoliageKind::StaticFoliage => foliage::FoliageKind::StaticFoliage,
-    }
-}
-
 fn from_wit_foliage_target(t: world_foliage::FoliageTarget) -> foliage::FoliageTarget {
     match t {
         world_foliage::FoliageTarget::FormId(id) => foliage::FoliageTarget::FormId(id),
@@ -1858,8 +1849,6 @@ fn from_wit_variation(
         scale_max: v.scale_max,
         tilt_max_deg: v.tilt_max_deg,
         random_yaw: v.random_yaw,
-        hue_jitter: v.hue_jitter,
-        value_jitter: v.value_jitter,
     })
     .map_err(invalid_arg)
 }
@@ -1888,8 +1877,6 @@ fn from_wit_shader(
         rim_light: s.rim_light,
         canopy_ao: s.canopy_ao,
         bark_moss: s.bark_moss,
-        snow_cover: s.snow_cover,
-        frost_amount: s.frost_amount,
         wetness: s.wetness,
         roughness_bias: s.roughness_bias,
         cel_bands: s.cel_bands,
@@ -1911,21 +1898,10 @@ fn from_wit_impostor(
     foliage::validate_impostor(foliage::ImpostorSettingsSpec {
         mode,
         grid: i.grid,
-        parallax: i.parallax,
         cutoff: i.cutoff,
-        softness: i.softness,
         backlight: i.backlight,
         brightness: i.brightness,
         saturation: i.saturation,
-    })
-    .map_err(invalid_arg)
-}
-
-fn from_wit_site(s: world_foliage::SiteProfile) -> Result<foliage::SiteProfileSpec, types::Error> {
-    foliage::validate_site(foliage::SiteProfileSpec {
-        root_depth_sink: s.root_depth_sink,
-        slope_align: s.slope_align,
-        collider_radius_scale: s.collider_radius_scale,
     })
     .map_err(invalid_arg)
 }
@@ -1944,9 +1920,9 @@ fn default_foliage_climate_state() -> world_foliage::FoliageClimateState {
         is_snowing: false,
         is_raining: false,
         player_pos: (0.0, 0.0, 0.0),
-        game_hour: 12.0,
-        game_day: 1,
-        game_month: 1,
+        game_hour: 0.0,
+        game_day: 0,
+        game_month: 0,
         game_year: 0,
         day_of_year: 0.0,
     }
@@ -2036,14 +2012,12 @@ impl world_foliage::Host for Data {
             wind: spec.wind.map(from_wit_wind).transpose()?,
             variation: spec.variation.map(from_wit_variation).transpose()?,
             shader: spec.shader.map(from_wit_shader).transpose()?,
-            site: spec.site.map(from_wit_site).transpose()?,
             alpha_cutoff: foliage::validate_finite_range("alpha_cutoff", spec.alpha_cutoff, 0.0, 0.99)
                 .map_err(invalid_arg)?,
             billboard_texture,
             billboard_size: foliage::validate_billboard_size(spec.billboard_size)
                 .map_err(invalid_arg)?,
             impostor: spec.impostor.map(from_wit_impostor).transpose()?,
-            area: None,
             priority: spec.priority,
         };
         let token =
@@ -2117,9 +2091,6 @@ impl world_foliage::Host for Data {
                 .map_err(invalid_arg)?,
             alpha_cutoff: foliage::validate_finite_range("alpha_cutoff", spec.alpha_cutoff, 0.0, 0.99)
                 .map_err(invalid_arg)?,
-            density_mult: foliage::validate_finite_range("density_mult", spec.density_mult, 0.0, 4.0)
-                .map_err(invalid_arg)?,
-            area: None,
             priority: spec.priority,
         };
         let token =
@@ -2160,12 +2131,9 @@ impl world_foliage::Host for Data {
             wind_sway: foliage::validate_finite_range("wind_sway", spec.wind_sway, 0.0, 5.0)
                 .map_err(invalid_arg)?,
             wind: spec.wind.map(from_wit_wind).transpose()?,
-            variation: spec.variation.map(from_wit_variation).transpose()?,
             shader: spec.shader.map(from_wit_shader).transpose()?,
-            site: spec.site.map(from_wit_site).transpose()?,
             alpha_cutoff: foliage::validate_finite_range("alpha_cutoff", spec.alpha_cutoff, 0.0, 0.99)
                 .map_err(invalid_arg)?,
-            area: None,
             priority: spec.priority,
         };
         let token =
@@ -2183,257 +2151,49 @@ impl world_foliage::Host for Data {
         Ok(token.get())
     }
 
-    fn add_scatter_zone(
-        &mut self,
-        spec: world_foliage::ScatterZoneSpec,
-    ) -> Result<u64, types::Error> {
-        self.v04_api("world-foliage")?;
-        self.permit_mutation("world.foliage")?;
-        let shape = match spec.shape {
-            world_foliage::ZoneShape::WorldWide => foliage::ZoneShapeSpec::WorldWide,
-            world_foliage::ZoneShape::Circle((cx, cy, radius)) => foliage::ZoneShapeSpec::Circle {
-                cx: foliage::validate_finite_range("circle.cx", cx, -1e7, 1e7)
-                    .map_err(invalid_arg)?,
-                cy: foliage::validate_finite_range("circle.cy", cy, -1e7, 1e7)
-                    .map_err(invalid_arg)?,
-                radius: foliage::validate_finite_range("circle.radius", radius, 32.0, 500_000.0)
-                    .map_err(invalid_arg)?,
-            },
-            world_foliage::ZoneShape::Rect((min_x, min_y, max_x, max_y)) => {
-                let min_x = foliage::validate_finite_range("rect.min_x", min_x, -1e7, 1e7)
-                    .map_err(invalid_arg)?;
-                let min_y = foliage::validate_finite_range("rect.min_y", min_y, -1e7, 1e7)
-                    .map_err(invalid_arg)?;
-                let max_x = foliage::validate_finite_range("rect.max_x", max_x, min_x, 1e7)
-                    .map_err(invalid_arg)?;
-                let max_y = foliage::validate_finite_range("rect.max_y", max_y, min_y, 1e7)
-                    .map_err(invalid_arg)?;
-                foliage::ZoneShapeSpec::Rect { min_x, min_y, max_x, max_y }
-            }
-        };
-        let variants =
-            foliage::validate_mesh_variants("variants", &spec.variants, !spec.exclude)
-                .map_err(invalid_arg)?;
-        let lod1_variants =
-            foliage::validate_mesh_variants("lod1_variants", &spec.lod1_variants, false)
-                .map_err(invalid_arg)?;
-        let lod2_variants =
-            foliage::validate_mesh_variants("lod2_variants", &spec.lod2_variants, false)
-                .map_err(invalid_arg)?;
-        let spec = foliage::ScatterZoneSpec {
-            name: spec.name,
-            kind: from_wit_foliage_kind(spec.kind),
-            worldspace: spec.worldspace.filter(|s| !s.trim().is_empty()),
-            shape,
-            exclude: spec.exclude,
-            elevation_min: foliage::validate_finite_range("elevation_min", spec.elevation_min, -1e6, 1e6)
-                .map_err(invalid_arg)?,
-            elevation_max: foliage::validate_finite_range("elevation_max", spec.elevation_max, -1e6, 1e6)
-                .map_err(invalid_arg)?,
-            slope_min_deg: foliage::validate_finite_range("slope_min_deg", spec.slope_min_deg, 0.0, 90.0)
-                .map_err(invalid_arg)?,
-            slope_max_deg: foliage::validate_finite_range("slope_max_deg", spec.slope_max_deg, 0.0, 90.0)
-                .map_err(invalid_arg)?,
-            density_per_cell: spec.density_per_cell.min(foliage::MAX_SCATTER_DENSITY_PER_CELL),
-            min_spacing: foliage::validate_finite_range("min_spacing", spec.min_spacing, 16.0, 8192.0)
-                .map_err(invalid_arg)?,
-            seed: spec.seed,
-            variants,
-            lod1_variants,
-            lod1_distance: foliage::validate_finite_range("lod1_distance", spec.lod1_distance, 0.0, 100_000.0)
-                .map_err(invalid_arg)?,
-            lod2_variants,
-            lod2_distance: foliage::validate_finite_range("lod2_distance", spec.lod2_distance, 0.0, 100_000.0)
-                .map_err(invalid_arg)?,
-            base_height: foliage::validate_finite_range("base_height", spec.base_height, 8.0, 16_384.0)
-                .map_err(invalid_arg)?,
-            scale: foliage::validate_finite_range("scale", spec.scale, 0.05, 25.0)
-                .map_err(invalid_arg)?,
-            z_offset: foliage::validate_finite_range("z_offset", spec.z_offset, -1024.0, 1024.0)
-                .map_err(invalid_arg)?,
-            wind: spec.wind.map(from_wit_wind).transpose()?,
-            variation: spec.variation.map(from_wit_variation).transpose()?,
-            shader: spec.shader.map(from_wit_shader).transpose()?,
-            site: spec.site.map(from_wit_site).transpose()?,
-            alpha_cutoff: foliage::validate_finite_range("alpha_cutoff", spec.alpha_cutoff, 0.0, 0.99)
-                .map_err(invalid_arg)?,
-            priority: spec.priority,
-        };
-        let token =
-            self.alloc_phase4b_handle(HandleKind::FoliageOverride, MAX_FOLIAGE_OVERRIDES_PER_MOD)?;
-        let host = self.foliage_host()?;
-        if let Err(err) = host.execute(FoliageCommand::AddScatterZone {
-            owner: self.scope.owner.clone(),
-            token,
-            spec,
-        }) {
-            let _ = self.release_phase4b_handle(token.get(), HandleKind::FoliageOverride);
-            return Err(failed(err));
-        }
-        Ok(token.get())
-    }
-
-    fn remove_scatter_zone(&mut self, handle: u64) -> Result<bool, types::Error> {
-        self.release_replacement(handle)
-    }
-
-    fn paint_instance(
-        &mut self,
-        spec: world_foliage::PaintedInstanceSpec,
-    ) -> Result<u64, types::Error> {
-        self.v04_api("world-foliage")?;
-        self.permit_mutation("world.foliage")?;
-        let asset_path =
-            foliage::validate_asset_path(&spec.asset_path, &[".glb", ".gltf"]).map_err(invalid_arg)?;
-        let lod1_asset = spec
-            .lod1_asset
-            .as_deref()
-            .map(|p| foliage::validate_asset_path(p, &[".glb", ".gltf"]))
-            .transpose()
-            .map_err(invalid_arg)?;
-        let lod2_asset = spec
-            .lod2_asset
-            .as_deref()
-            .map(|p| foliage::validate_asset_path(p, &[".glb", ".gltf"]))
-            .transpose()
-            .map_err(invalid_arg)?;
-        let spec = foliage::PaintedInstanceSpec {
-            asset_path,
-            lod1_asset,
-            lod2_asset,
-            kind: from_wit_foliage_kind(spec.kind),
-            worldspace: spec.worldspace.filter(|s| !s.trim().is_empty()),
-            position: [
-                foliage::validate_finite_range("pos.x", spec.position.0, -1e7, 1e7)
-                    .map_err(invalid_arg)?,
-                foliage::validate_finite_range("pos.y", spec.position.1, -1e7, 1e7)
-                    .map_err(invalid_arg)?,
-                foliage::validate_finite_range("pos.z", spec.position.2, -1e7, 1e7)
-                    .map_err(invalid_arg)?,
-            ],
-            yaw_rad: foliage::validate_finite_range("yaw_rad", spec.yaw_rad, -100.0, 100.0)
-                .map_err(invalid_arg)?,
-            pitch_rad: foliage::validate_finite_range("pitch_rad", spec.pitch_rad, -100.0, 100.0)
-                .map_err(invalid_arg)?,
-            roll_rad: foliage::validate_finite_range("roll_rad", spec.roll_rad, -100.0, 100.0)
-                .map_err(invalid_arg)?,
-            scale: foliage::validate_finite_range("scale", spec.scale, 0.05, 25.0)
-                .map_err(invalid_arg)?,
-            base_height: foliage::validate_finite_range("base_height", spec.base_height, 8.0, 16_384.0)
-                .map_err(invalid_arg)?,
-            wind: spec.wind.map(from_wit_wind).transpose()?,
-            shader: spec.shader.map(from_wit_shader).transpose()?,
-            alpha_cutoff: foliage::validate_finite_range("alpha_cutoff", spec.alpha_cutoff, 0.0, 0.99)
-                .map_err(invalid_arg)?,
-            visible: true,
-            group_id: None,
-            label: None,
-        };
-        let token =
-            self.alloc_phase4b_handle(HandleKind::FoliageOverride, MAX_FOLIAGE_OVERRIDES_PER_MOD)?;
-        let host = self.foliage_host()?;
-        if let Err(err) = host.execute(FoliageCommand::PaintInstance {
-            owner: self.scope.owner.clone(),
-            token,
-            spec,
-        }) {
-            let _ = self.release_phase4b_handle(token.get(), HandleKind::FoliageOverride);
-            return Err(failed(err));
-        }
-        Ok(token.get())
-    }
-
-    fn erase_painted_in_radius(
-        &mut self,
-        x: f32,
-        y: f32,
-        z: f32,
-        radius: f32,
-    ) -> Result<u32, types::Error> {
-        self.v04_api("world-foliage")?;
-        self.permit_mutation("world.foliage")?;
-        let center = [
-            foliage::validate_finite_range("x", x, -1e7, 1e7).map_err(invalid_arg)?,
-            foliage::validate_finite_range("y", y, -1e7, 1e7).map_err(invalid_arg)?,
-            foliage::validate_finite_range("z", z, -1e7, 1e7).map_err(invalid_arg)?,
-        ];
-        let radius =
-            foliage::validate_finite_range("radius", radius, 1.0, 100_000.0).map_err(invalid_arg)?;
-        let host = self.foliage_host()?;
-        Ok(host.erase_painted_in_radius(&self.scope.owner, center, radius))
-    }
-
     fn set_global_tuning(
         &mut self,
         tuning: world_foliage::FoliageTuning,
     ) -> Result<(), types::Error> {
         self.v04_api("world-foliage")?;
         self.permit_mutation("world.foliage")?;
-        let spec = foliage::FoliageTuningSpec {
-            wind_strength_mult: foliage::validate_finite_range(
-                "wind_strength_mult",
-                tuning.wind_strength_mult,
-                0.0,
-                5.0,
-            )
-            .map_err(invalid_arg)?,
-            wind_speed_mult: foliage::validate_finite_range(
-                "wind_speed_mult",
-                tuning.wind_speed_mult,
-                0.0,
-                5.0,
-            )
-            .map_err(invalid_arg)?,
-            gust_mult: foliage::validate_finite_range("gust_mult", tuning.gust_mult, 0.0, 5.0)
+        let patch = foliage::FoliageTuningPatch {
+            wind_strength_mult: tuning
+                .wind_strength_mult
+                .map(|v| foliage::validate_finite_range("wind_strength_mult", v, 0.0, 5.0))
+                .transpose()
                 .map_err(invalid_arg)?,
-            lod_distance_mult: foliage::validate_finite_range(
-                "lod_distance_mult",
-                tuning.lod_distance_mult,
-                0.2,
-                5.0,
-            )
-            .map_err(invalid_arg)?,
-            grass_height_mult: foliage::validate_finite_range(
-                "grass_height_mult",
-                tuning.grass_height_mult,
-                0.1,
-                4.0,
-            )
-            .map_err(invalid_arg)?,
-            snow_override: foliage::validate_finite_range(
-                "snow_override",
-                tuning.snow_override,
-                0.0,
-                1.0,
-            )
-            .map_err(invalid_arg)?,
-            frost_override: foliage::validate_finite_range(
-                "frost_override",
-                tuning.frost_override,
-                0.0,
-                1.0,
-            )
-            .map_err(invalid_arg)?,
-            wetness_override: foliage::validate_finite_range(
-                "wetness_override",
-                tuning.wetness_override,
-                0.0,
-                1.0,
-            )
-            .map_err(invalid_arg)?,
-            autumn_shift: foliage::validate_finite_range(
-                "autumn_shift",
-                tuning.autumn_shift,
-                0.0,
-                1.0,
-            )
-            .map_err(invalid_arg)?,
+            wind_speed_mult: tuning
+                .wind_speed_mult
+                .map(|v| foliage::validate_finite_range("wind_speed_mult", v, 0.0, 5.0))
+                .transpose()
+                .map_err(invalid_arg)?,
+            gust_mult: tuning
+                .gust_mult
+                .map(|v| foliage::validate_finite_range("gust_mult", v, 0.0, 5.0))
+                .transpose()
+                .map_err(invalid_arg)?,
+            lod_distance_mult: tuning
+                .lod_distance_mult
+                .map(|v| foliage::validate_finite_range("lod_distance_mult", v, 0.2, 5.0))
+                .transpose()
+                .map_err(invalid_arg)?,
+            grass_height_mult: tuning
+                .grass_height_mult
+                .map(|v| foliage::validate_finite_range("grass_height_mult", v, 0.1, 4.0))
+                .transpose()
+                .map_err(invalid_arg)?,
+            wetness_override: tuning
+                .wetness_override
+                .map(|v| foliage::validate_finite_range("wetness_override", v, 0.0, 1.0))
+                .transpose()
+                .map_err(invalid_arg)?,
             shader_override: tuning.shader_override.map(from_wit_shader).transpose()?,
         };
         let host = self.foliage_host()?;
         host.execute(FoliageCommand::SetGlobalTuning {
             owner: self.scope.owner.clone(),
-            tuning: spec,
+            tuning: patch,
         })
         .map_err(failed)
     }
@@ -2982,7 +2742,8 @@ impl world_builder_v04::Host for Data {
             scale: spec.scale,
             stream_radius: spec.stream_radius,
         };
-        phase4c_world::validate_static_chunk_spec(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase4c_world::validate_static_chunk_spec(&spec))
+            .map_err(invalid_arg)?;
         let host = self.phase4c_world_host()?;
         let token = self.alloc_phase4b_handle(
             HandleKind::StaticChunk,
@@ -3132,7 +2893,8 @@ impl vfx_render_v04::Host for Data {
             cast_shadows: spec.cast_shadows,
             max_draw_distance: spec.max_draw_distance,
         };
-        phase4c_world::validate_static_batch_spec(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase4c_world::validate_static_batch_spec(&spec))
+            .map_err(invalid_arg)?;
         let host = self.phase4c_world_host()?;
         let token = self.alloc_phase4b_handle(
             HandleKind::StaticBatch,

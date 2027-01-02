@@ -67,10 +67,6 @@ mod codemod_motion;
 mod codemod_motion_debug;
 mod codemod_destruct;
 mod codemod_foliage;
-mod codemod_terrain;
-mod foliage_live_link;
-mod foliage_live_stream;
-mod foliage_studio;
 mod codemod_procedural;
 mod codemod_rig;
 mod codemod_ui_menus;
@@ -948,7 +944,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // and `LocalSettings` (the profile's copies of `Fallout.ini`/`FalloutPrefs.ini`);
     // `initweaks.ini` holds the enabled mods' INI tweaks above them
     // (docs/spec-notes/mod-organizer-profile.md).
-    let saves_dir = mo2.as_ref().and_then(|l| l.saves_dir());
+    let mut saves_dir = mo2.as_ref().and_then(|l| l.saves_dir());
     if let Some(l) = &mo2 {
         let inis = l.ini_texts();
         if inis.is_empty() {
@@ -1029,6 +1025,46 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         crash::early_exit(&e);
         AppExit::error()
     };
+    let launcher_profile = if mo2.is_none() && !stock_benchmark {
+        if let Some(profile_name) = args.profile.as_deref() {
+            let Some(home) = fnv_install::EngineHome::user() else {
+                return fail(format!("no NVForever home folder found for --profile {profile_name}"));
+            };
+            let profile_dir = match home.launcher_profile_dir(profile_name) {
+                Ok(dir) => dir,
+                Err(e) => return fail(e.to_string()),
+            };
+            Some((home, profile_dir))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut launcher_profile_saves = None;
+    if !benchmarking {
+        if let Some((home, profile_dir)) = &launcher_profile {
+            let overrides = match home.launcher_profile_overrides(profile_dir) {
+                Ok(overrides) => overrides,
+                Err(e) => return fail(e.to_string()),
+            };
+            for w in &overrides.warnings {
+                eprintln!("warning: {w}");
+            }
+            if !overrides.ini_texts.is_empty() {
+                let names: Vec<String> = overrides.ini_texts.iter().map(|(p, _)| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+                eprintln!("settings: INI text from launcher profile ({}), lowest precedence first: {}", profile_dir.display(), names.join(", "));
+                nvf_play::script::set_ini_texts(overrides.ini_texts.into_iter().map(|(_, t)| t).collect());
+            } else if overrides.local_settings {
+                eprintln!("settings: the launcher profile enables LocalSettings but keeps no INI files; NVForever's own settings are used");
+            }
+            if let Some(d) = overrides.saves_dir {
+                eprintln!("saves: launcher profile local saves enabled ({})", d.display());
+                saves_dir = Some(d.clone());
+                launcher_profile_saves = Some(d);
+            }
+        }
+    }
     // The plugins, opened: a broken mod's plugin (and any that need it) is left out with
     // a warning, and the rest of the start uses the list without it (world.rs).
     // The mods folders: with --mo2, an MO2 profile's mods from the highest priority down
@@ -1169,20 +1205,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // shipped default.
     if mo2.is_none() && !stock_benchmark {
         let mut profile_archives_handled = false;
-        if let Some(profile_name) = args.profile.as_deref() {
-            let Some(home) = fnv_install::EngineHome::user() else {
-                return fail(format!("no NVForever home folder found for --profile {profile_name}"));
-            };
-            let profile_dir = match home.launcher_profile_dir(profile_name) {
-                Ok(dir) => dir,
-                Err(e) => return fail(e.to_string()),
-            };
+        if let Some((_, profile_dir)) = &launcher_profile {
             if !profile_dir.is_dir() {
                 eprintln!(
                     "setup: launcher profile {} not found; falling back to NVForever.ini SArchiveList or shipped default archive list",
                     profile_dir.display()
                 );
-            } else if let Some((list, from)) = fnv_install::read_launcher_profile_archives(&profile_dir) {
+            } else if let Some((list, from)) = fnv_install::read_launcher_profile_archives(profile_dir) {
                 profile_archives_handled = true;
                 if std::env::var(fnv_vfs::ARCHIVE_ORDER_ENV).is_ok_and(|v| !v.trim().is_empty()) {
                     eprintln!("vfs: launcher profile archive list from {} not used: {} sets the whole order", from.display(), fnv_vfs::ARCHIVE_ORDER_ENV);
@@ -2366,6 +2395,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         if benchmarking {
             app.insert_resource(nvf_play::BenchmarkRun);
         } else {
+            // Launcher profile local saves (opt-in via `[General] LocalSaves=true` in
+            // `<home>/profiles/<name>/settings.ini`, never under `--mo2` or benchmarking).
+            // Inserted before `PlayPlugin` so `SavePlugin::init_resource` keeps the directory
+            // while `SettingsPlugin` still applies stored autosave switches (#3010 review).
+            if let Some(dir) = launcher_profile_saves {
+                app.insert_resource(nvf_play::save::SaveConfig::with_dir(Some(dir)));
+            }
             install_code_mods(&mut app, &args, &dev_cfg, fnv_install::EngineHome::user);
         }
         app.insert_resource(nvf_play::pause::FosImporter(|fos, inputs, cosave_present| {
@@ -2437,7 +2473,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         // Test aid NVF_PLAY_TEST_TERRAIN_PARALLAX_AB: the terrain parallax's readback (#3322).
         terrain_parallax_ab::install(&mut app);
         // The terminal's monitor (terminal_view.rs).
-        app.add_plugins((terminal_view::TerminalViewPlugin, terminal_view::DialogueTerminalPlugin, terminal_view::world::WorldScreenPlugin));
+        app.add_plugins((terminal_view::TerminalViewPlugin, terminal_view::DialogueTerminalPlugin));
         dialogue_pipboy::install(&mut app);
         // A weapon's scope: its picture, night vision and sway (scope_view.rs).
         app.add_plugins(scope_view::ScopeViewPlugin);
@@ -3122,10 +3158,8 @@ impl Plugin for SingleThreadedSchedulesPlugin {
 /// (the world, cell, position, view, hour and weather of `args`); why not, when it cannot
 /// be loaded.
 fn start_from_save(name: &str, opened: &world::OpenedPlugins, args: &mut Args, saves: Option<&std::path::Path>) -> Result<nvf_play::save::PendingLoad, String> {
-    // `--mo2` with the profile's own saves: a bare name is looked up in the profile's
-    // folder for reading only (main, `saves_dir`); a path is used as given. Writes always
-    // use NVForever's own folder: this config is never put in the app (maintainer decision
-    // 2026-11-18).
+    // Bare names use the selected save folder. Explicit paths are used as given.
+    // MO2 redirects reads only. An opted-in launcher profile also sets the app's SaveConfig.
     let cfg = match saves {
         Some(d) => nvf_play::save::SaveConfig::with_dir(Some(d.to_path_buf())),
         None => nvf_play::save::SaveConfig::default(),
@@ -3339,7 +3373,7 @@ fn install_code_mods(
         app.insert_resource(bridge4b);
         app.add_plugins(codemod_destruct::CodemodDestructPlugin);
         let bridge_foliage = nvf_codemods::codemod_foliage::FoliageBridge::new();
-        if dev.dev_mode || launch.uses_foliage() {
+        if launch.uses_foliage() {
             if let Some(world) = app.world().get_resource::<WorldData>() {
                 codemod_foliage::populate_catalog(world.lo, world.schema, &bridge_foliage);
             }
@@ -3347,16 +3381,6 @@ fn install_code_mods(
         launch.set_foliage_bridge(bridge_foliage.clone());
         app.insert_resource(bridge_foliage);
         app.add_plugins(codemod_foliage::CodemodFoliagePlugin);
-        app.add_plugins(codemod_terrain::CodemodTerrainPlugin {
-            enabled: dev.dev_mode,
-        });
-        app.add_plugins(foliage_studio::FoliageStudioPlugin);
-        app.add_plugins(foliage_live_link::FoliageLiveLinkPlugin {
-            enabled: dev.dev_mode,
-        });
-        app.add_plugins(foliage_live_stream::FoliageLiveStreamPlugin {
-            enabled: dev.dev_mode,
-        });
         let bridge4c_proc = nvf_codemods::codemod_p4c_procedural::Phase4cProceduralBridge::new();
         launch.set_phase4c_procedural_bridge(bridge4c_proc.clone());
         app.insert_resource(bridge4c_proc);
