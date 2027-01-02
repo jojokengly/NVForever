@@ -1185,6 +1185,7 @@ fn spawn_ring_tree(commands: &mut Commands, ctx: &RefCtx, sp: Target, r: u32, p:
 
 /// A ring cell just spawned: at level 0 (cell fades on) or 1, then put through the
 /// hand-off with the loaded cell in its square, if any, before anything reads it.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn finished_state(entity: Entity, fading: bool, loaded_at: Option<(f32, bool)>, kept: KeptRefs, trees_kept: bool, small: Vec<u32>) -> RingCellState {
     finished_state_with_failed_trees(entity, fading, loaded_at, kept, trees_kept, BTreeSet::new(), small)
@@ -2166,13 +2167,16 @@ mod tests {
         glb
     }
 
+    type RingTreeRefPlacement = (u32, u32, [f32; 3]);
+    type RingCellTreePlacements<'a> = ((i32, i32), u32, &'a [RingTreeRefPlacement]);
+
     /// Build a synthetic ESM worldspace (`WORLD_ID`) + Bevy App with exterior cells,
     /// three SpeedTree bases (`TREE_BASE`, `MISSING_BASE`, `GLOBAL_SUPP_BASE`), and a
     /// sandboxed mod asset root holding a valid `.glb` and `.png` for exercising
     /// `spawn_ring_ref`, `treelod::board`, `treelod::update_distant_trees`,
     /// `codemod_foliage::sync_instance_overrides`, and `fade_ring` end-to-end.
     fn ring_tree_test_app(
-        cell_placements: &[((i32, i32), u32, &[(u32, u32, [f32; 3])])],
+        cell_placements: &[RingCellTreePlacements<'_>],
     ) -> (
         App,
         crate::outfits::tests::TestFiles,
@@ -2374,7 +2378,7 @@ mod tests {
                 panic!("billboard mesh missing ATTRIBUTE_POSITION");
             };
             assert_eq!(pos.len() % 4, 0);
-            for chunk in pos.chunks_exact(4) {
+            for chunk in pos.as_chunks::<4>().0 {
                 let p = Vec3::from_array(chunk[0]) + origin;
                 cards.push((p.to_array(), vr.clone()));
             }
@@ -2779,6 +2783,14 @@ mod tests {
         use nvf_codemods::codemod_p2a::fnv_codemod::foliage::{
             InstanceOverrideSpec, TreeReplacementSpec,
         };
+        type ChildMeshInfo = (
+            bevy::asset::AssetId<Mesh>,
+            bool,
+            bool,
+            Option<VisibilityRange>,
+            bool,
+            bool,
+        );
         const TREE_BASE: u32 = 0x00AA_0100;
         const CELL_ID: u32 = 0x00AA_0200;
         const REF_TREE: u32 = 0x00AA_0401;
@@ -2837,7 +2849,7 @@ mod tests {
         app.world_mut().resource_mut::<FullDetailRing>().cells.insert((3, 0), cell_state);
         app.update();
 
-        let child_mesh_info = |app: &mut App, root_ent: Entity| -> Vec<(bevy::asset::AssetId<Mesh>, bool, bool, Option<VisibilityRange>, bool, bool)> {
+        let child_mesh_info = |app: &mut App, root_ent: Entity| -> Vec<ChildMeshInfo> {
             let children: Vec<Entity> = app
                 .world()
                 .get::<Children>(root_ent)

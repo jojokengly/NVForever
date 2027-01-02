@@ -1379,12 +1379,14 @@ fn raymarch_terrain(
     None
 }
 
+type HttpErrorReply = (u16, &'static str, Vec<u8>);
+
 fn resolve_terrain_stroke_xy(
     v: &serde_json::Value,
     cam_item: Option<(&GlobalTransform, &Projection, &Camera, &crate::fly::FlyCam)>,
     world: Option<&crate::world::WorldData>,
     terrain_state: Option<&TerrainEditState>,
-) -> Result<Option<[f32; 2]>, (u16, &'static str, Vec<u8>)> {
+) -> Result<Option<[f32; 2]>, HttpErrorReply> {
     if let Some(c) = v.get("center_xy").and_then(parse_vec2_json) {
         return Ok(Some(c));
     }
@@ -1468,8 +1470,8 @@ impl<'a> BinReader<'a> {
         let mut out = Vec::with_capacity(count);
         for item in raw.chunks_exact(K * 4) {
             let mut arr = [0.0f32; K];
-            for (dst, ch) in arr.iter_mut().zip(item.chunks_exact(4)) {
-                *dst = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            for (dst, ch) in arr.iter_mut().zip(item.as_chunks::<4>().0) {
+                *dst = f32::from_le_bytes(*ch);
             }
             out.push(arr);
         }
@@ -1481,11 +1483,7 @@ impl<'a> BinReader<'a> {
             .checked_mul(4)
             .ok_or_else(|| "wind attribute size overflow".to_string())?;
         let raw = self.take(byte_len)?;
-        let mut out = Vec::with_capacity(count);
-        for ch in raw.chunks_exact(4) {
-            out.push([ch[0], ch[1], ch[2], ch[3]]);
-        }
-        Ok(out)
+        Ok(raw.as_chunks::<4>().0.to_vec())
     }
 
     fn read_u32_vec(&mut self, count: usize) -> Result<Vec<u32>, String> {
@@ -1494,8 +1492,8 @@ impl<'a> BinReader<'a> {
             .ok_or_else(|| "index buffer size overflow".to_string())?;
         let raw = self.take(byte_len)?;
         let mut out = Vec::with_capacity(count);
-        for ch in raw.chunks_exact(4) {
-            out.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+        for ch in raw.as_chunks::<4>().0 {
+            out.push(u32::from_le_bytes(*ch));
         }
         Ok(out)
     }
@@ -1647,9 +1645,11 @@ fn build_environment_json(
     } else {
         serde_json::Value::Null
     };
-    let fog_override = sky
-        .fog_override
-        .map(|(near, far)| serde_json::json!({ "near": near, "far": far }));
+    let fog_override = if let Some((near, far)) = sky.fog_override {
+        serde_json::json!({ "near": near, "far": far })
+    } else {
+        serde_json::Value::Null
+    };
     serde_json::json!({
         "available": true,
         "hour": env.pinned_hour.unwrap_or(sky.hour),
@@ -2058,10 +2058,8 @@ fn dispatch_request(
                     let fog_near = v.get("fog_near").and_then(|x| x.as_f64()).map(|x| x as f32);
                     let fog_far = v.get("fog_far").and_then(|x| x.as_f64()).map(|x| x as f32);
                     if fog_near.is_some() || fog_far.is_some() {
-                        let (cur_near, cur_far) = sky
-                            .fog_override
-                            .or_else(|| sky.fog().map(|(n, f, _)| (n, f)))
-                            .unwrap_or((500.0, 20_000.0));
+                        let (cur_near, cur_far) = crate::fog::weather_curve(sky)
+                            .map_or((500.0, 20_000.0), |c| (c.near, c.far));
                         let near = fog_near.unwrap_or(cur_near).clamp(0.0, 500_000.0);
                         let far = fog_far.unwrap_or(cur_far).clamp(near + 10.0, 1_000_000.0);
                         sky.fog_override = Some((near, far));

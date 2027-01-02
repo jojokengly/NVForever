@@ -355,13 +355,15 @@ pub struct TreeVisual {
     pub suppressed: bool,
 }
 
+type TreeVisualEntry = Option<Arc<Vec<Arc<TreeVisual>>>>;
+
 /// Generated trees per TREE FormID (one or more variants) and per `(TREE FormID, area rule)`
 /// for spatial-area replacement overrides; `None` remembers a failure (the caller falls back
 /// to the billboard).
 #[derive(Resource, Default)]
 pub struct TreeCache {
-    base: HashMap<u32, Option<Arc<Vec<Arc<TreeVisual>>>>>,
-    area: HashMap<(u32, u64), Option<Arc<Vec<Arc<TreeVisual>>>>>,
+    base: HashMap<u32, TreeVisualEntry>,
+    area: HashMap<(u32, u64), TreeVisualEntry>,
 }
 
 impl TreeCache {
@@ -841,7 +843,7 @@ pub fn spawn_with_seed(
             if var.tilt_max_deg > 0.05 {
                 let tilt = (u1 * 2.0 - 1.0) * var.tilt_max_deg.to_radians();
                 let roll = (u2 * 2.0 - 1.0) * var.tilt_max_deg.to_radians();
-                t.rotation = t.rotation * Quat::from_euler(EulerRot::XYZ, tilt, roll, 0.0);
+                t.rotation *= Quat::from_euler(EulerRot::XYZ, tilt, roll, 0.0);
             }
             if var.random_yaw {
                 let yaw = (((h >> 48) as f32) / 65535.0) * std::f32::consts::TAU;

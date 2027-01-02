@@ -697,6 +697,7 @@ struct FoliageEpochSync {
 
 /// Invalidates tree, distant-billboard, grass, and flora caches whenever a mod adds,
 /// releases, or clears foliage replacement rules.
+#[allow(clippy::too_many_arguments)]
 fn sync_foliage_epoch(
     mut commands: Commands,
     foliage: Option<Res<FoliageBridge>>,
@@ -1518,6 +1519,7 @@ fn build_billboard_mipmapped_image(width: u32, height: u32, mut rgba: Vec<u8>) -
 }
 
 /// Attempt to build a codemod-overridden distant tree LOD billboard / impostor atlas material.
+#[allow(clippy::too_many_arguments)]
 pub fn build_billboard_override(
     world: &crate::world::WorldData,
     base: u32,
@@ -3003,11 +3005,13 @@ pub struct LiveMeshUpdate {
     pub parts: Vec<LiveMeshPartInput>,
 }
 
+pub type LiveMeshTransformUpdate = (String, [f32; 3], f32, f32, f32, f32, bool);
+
 #[derive(Resource, Default)]
 pub struct LiveMeshQueue {
     pub pending: Vec<LiveMeshUpdate>,
     pub remove_slots: Vec<String>,
-    pub transform_only: Vec<(String, [f32; 3], f32, f32, f32, f32, bool)>,
+    pub transform_only: Vec<LiveMeshTransformUpdate>,
 }
 
 #[derive(Component)]
@@ -3071,7 +3075,9 @@ fn build_live_part_mesh(
         part.indices.clone()
     } else {
         part.indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .filter(|tri| tri[0] < max_idx && tri[1] < max_idx && tri[2] < max_idx)
             .flatten()
             .copied()
@@ -3838,11 +3844,13 @@ mod tests {
 
     #[test]
     fn pack_foliage_fx_keeps_snow_frost_and_hue_channels_clean() {
-        let mut tuning = FoliageTuningSpec::default();
-        tuning.snow_override = 1.0;
-        tuning.frost_override = 1.0;
-        tuning.autumn_shift = 1.0;
-        tuning.wetness_override = 0.6;
+        let tuning = FoliageTuningSpec {
+            snow_override: 1.0,
+            frost_override: 1.0,
+            autumn_shift: 1.0,
+            wetness_override: 0.6,
+            ..Default::default()
+        };
         let base = ShaderPreset::Realism.defaults();
         let (fx0, fx1, fx2, _fx3, _emissive) = pack_foliage_fx(base, &tuning, None, 0.5, 0.2, 0.8);
         assert_eq!(fx1.x, 0.0, "no flat chalk-white snow override");
@@ -3869,8 +3877,10 @@ mod tests {
 
         // Codemod shader specs packed via `pack_foliage_fx` always clamp brightness >= 0.05 so
         // `foliage_fx_0.z > 0.001` activates fragment FX cleanly.
-        let mut sh = ShaderEffectSpec::default();
-        sh.brightness = 0.0;
+        let sh = ShaderEffectSpec {
+            brightness: 0.0,
+            ..Default::default()
+        };
         let tuning = FoliageTuningSpec::default();
         let (fx0, _fx1, _fx2, fx3, _em) = pack_foliage_fx(sh, &tuning, None, 0.75, 0.0, 0.0);
         assert!((fx0.z - 0.05).abs() < 1e-4, "codemod shader brightness clamps safely above sentinel");

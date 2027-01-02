@@ -348,7 +348,7 @@ fn apply_terrain_edits(
         }
     }
 
-    let sculpts: Vec<TerrainSculptStroke> = queue.sculpts.drain(..).collect();
+    let sculpts: Vec<TerrainSculptStroke> = std::mem::take(&mut queue.sculpts);
     for stroke in sculpts {
         if !is_valid_sculpt(&stroke) {
             continue;
@@ -364,7 +364,7 @@ fn apply_terrain_edits(
         state.history.push(RecordedTerrainStroke::Sculpt(resolved));
     }
 
-    let paints: Vec<TerrainPaintStroke> = queue.paints.drain(..).collect();
+    let paints: Vec<TerrainPaintStroke> = std::mem::take(&mut queue.paints);
     for stroke in paints {
         if !is_valid_paint(&stroke) {
             continue;
@@ -539,14 +539,18 @@ fn mesh_aabb_from_positions(positions: &[[f32; 3]]) -> Option<Aabb> {
 fn mesh_triangles(mesh: &Mesh, vert_count: usize) -> Vec<[usize; 3]> {
     match mesh.try_indices_option() {
         Ok(Some(Indices::U32(idx))) => idx
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .filter_map(|c| {
                 let (a, b, d) = (c[0] as usize, c[1] as usize, c[2] as usize);
                 (a < vert_count && b < vert_count && d < vert_count).then_some([a, b, d])
             })
             .collect(),
         Ok(Some(Indices::U16(idx))) => idx
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .filter_map(|c| {
                 let (a, b, d) = (usize::from(c[0]), usize::from(c[1]), usize::from(c[2]));
                 (a < vert_count && b < vert_count && d < vert_count).then_some([a, b, d])
@@ -1374,6 +1378,8 @@ fn classify_surface_kind(sig: &[u8; 4], ax_x: Vec3, ax_y: Vec3, ax_z: Vec3) -> &
     }
 }
 
+type ObbTriangleThreeJs = ([f32; 3], [f32; 3], [f32; 3], [f32; 3]);
+
 /// Emit 12 outward-wound oriented box-face triangles in Three.js metres relative to `center_game`.
 fn obb_triangles_threejs(
     center_box_game: Vec3,
@@ -1381,7 +1387,7 @@ fn obb_triangles_threejs(
     ax_y: Vec3,
     mut ax_z: Vec3,
     center_game: Vec3,
-) -> Vec<([f32; 3], [f32; 3], [f32; 3], [f32; 3])> {
+) -> Vec<ObbTriangleThreeJs> {
     if ax_x.cross(ax_y).dot(ax_z) < 0.0 {
         ax_z = -ax_z;
     }
