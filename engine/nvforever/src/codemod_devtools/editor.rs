@@ -926,6 +926,16 @@ fn fly(t: &mut Transform, controls: &Controls, mouse: bool, pad: Option<&Gamepad
     t.translation += direction.clamp_length_max(1.) * speed * dt;
 }
 
+/// Placement pose 240 game units ahead of the flight camera, with `rot[2]` set
+/// to the camera's compass heading in radians (0 = north / game +Y, +pi/2 = east / game +X,
+/// matching `nvf_play::space::look_rotation`).
+fn cursor_pose(flight: &Transform) -> Pose {
+    let mut pose = Pose::at(to_game(flight.translation + flight.forward() * 240.));
+    let (yaw, _, _) = flight.rotation.to_euler(EulerRot::YXZ);
+    pose.rot[2] = (-yaw).rem_euclid(std::f32::consts::TAU);
+    pose
+}
+
 pub(super) fn update(
     mut ed: ResMut<Editor>,
     panel: Res<CodemodDevToolsState>,
@@ -1019,7 +1029,7 @@ pub(super) fn update(
     if !window.focused || ed.typing || (!controls.buttons.pressed(MouseButton::Left) && !pad_grab) {
         ed.grab = None;
     }
-    let at = Pose::at(to_game(flight.translation + flight.forward() * 240.));
+    let at = cursor_pose(&flight);
     match ed.author.resolve(&scene) {
         Ok(Some(s)) => {
             ed.status.clear();

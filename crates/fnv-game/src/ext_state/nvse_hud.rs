@@ -2,7 +2,20 @@
 //! work on it (#9648).
 
 use fnv_sim::FormId;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// One queued corner message waiting to start showing in headless mode
+/// (`!corner_queue_synced`), so `ShowOff:OnShowCornerMessage` fires as each message
+/// reaches the screen rather than bursting at queue time [design].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingCornerMessage {
+    pub text: String,
+    pub icon: String,
+    pub seconds: f64,
+}
+
+/// Cap on buffered headless show-time messages, matching `nvf_play::corner_messages`.
+pub const MAX_CORNER_WAITING: usize = 64;
 
 #[derive(Debug)]
 pub struct HudState {
@@ -11,9 +24,15 @@ pub struct HudState {
     /// Corner messages waiting, the one shown included, and when the shown one ends.
     pub corner_queue: usize,
     pub corner_until: f64,
+    /// True while a message currently occupies the headless corner slot (until
+    /// `corner_until`, cleared by `ClearMessageQueue` or `sync_corner_queue`) [design].
+    pub corner_showing: bool,
+    /// Headless corner messages waiting behind the currently showing message for
+    /// show-time `ShowOff:OnShowCornerMessage` dispatch (`!corner_queue_synced`) [design].
+    pub corner_show_waiting: VecDeque<PendingCornerMessage>,
     /// True once the engine's corner-message queue (`nvf_play::corner_messages`) syncs
-    /// its live count here [design]: `hud_tick` then leaves expiry to the engine instead
-    /// of advancing the headless [`CORNER_SECONDS`] timer.
+    /// its live count here [design]: `hud_tick` then leaves expiry and show-time
+    /// `ShowOff:OnShowCornerMessage` dispatch to the engine.
     pub corner_queue_synced: bool,
     /// `ClearMessageQueue` calls so far [design].
     pub corner_clears: u64,
@@ -51,6 +70,8 @@ impl Default for HudState {
             visibility: HUD_ALL,
             corner_queue: 0,
             corner_until: 0.0,
+            corner_showing: false,
+            corner_show_waiting: VecDeque::new(),
             corner_queue_synced: false,
             corner_clears: 0,
             corner_clear_pending: false,
@@ -68,7 +89,15 @@ impl HudState {
     /// corner-message queue (`nvf_play::corner_messages`) [design].
     pub fn sync_corner_queue(&mut self, count: usize) {
         self.corner_queue = count;
+        self.mark_corner_queue_synced();
+    }
+
+    /// Mark that the live engine owns corner-message expiry and show-time
+    /// `ShowOff:OnShowCornerMessage` dispatch, discarding any headless show queue [design].
+    pub fn mark_corner_queue_synced(&mut self) {
         self.corner_queue_synced = true;
+        self.corner_showing = false;
+        self.corner_show_waiting.clear();
     }
 
     /// Consume the live-HUD clear latch set by `ClearMessageQueue` without discarding

@@ -182,21 +182,36 @@ impl Studio {
             },
         }
     }
-    fn ref_quat(rot: [f32; 3]) -> Quat {
+    fn target_quat(target: Target, rot: [f32; 3]) -> Quat {
         let [x, y, z] = rot;
-        Quat::from_euler(EulerRot::XYZ, -x, -y, -z)
+        match target {
+            Target::Ref(_) => Quat::from_euler(EulerRot::XYZ, -x, -y, -z),
+            Target::Vehicle(_) => Quat::from_euler(EulerRot::XYZ, x, y, z),
+        }
     }
-    fn group_pose(primary: Pose, to: Pose, other: Pose) -> Pose {
-        let a = Self::ref_quat(primary.rot);
-        let b = Self::ref_quat(to.rot);
+    fn target_rot(target: Target, q: Quat) -> [f32; 3] {
+        let (x, y, z) = q.to_euler(EulerRot::XYZ);
+        match target {
+            Target::Ref(_) => [-x, -y, -z],
+            Target::Vehicle(_) => [x, y, z],
+        }
+    }
+    fn group_pose(
+        primary_target: Target,
+        primary: Pose,
+        to: Pose,
+        other_target: Target,
+        other: Pose,
+    ) -> Pose {
+        let a = Self::target_quat(primary_target, primary.rot);
+        let b = Self::target_quat(primary_target, to.rot);
         let q = b * a.inverse();
         let k = to.scale / primary.scale;
         let p = Vec3::from_array(to.pos)
             + q * (Vec3::from_array(other.pos) - Vec3::from_array(primary.pos)) * k;
-        let (x, y, z) = (q * Self::ref_quat(other.rot)).to_euler(EulerRot::XYZ);
         Pose {
             pos: p.to_array(),
-            rot: [-x, -y, -z],
+            rot: Self::target_rot(other_target, q * Self::target_quat(other_target, other.rot)),
             scale: other.scale * k,
         }
     }
@@ -219,11 +234,12 @@ impl Studio {
             next.pose = if target == primary.target {
                 p
             } else {
-                Self::group_pose(primary.pose, p, old.pose)
+                Self::group_pose(primary.target, primary.pose, p, target, old.pose)
             };
             if !next.pose.valid() || matches!(target, Target::Vehicle(_)) && next.pose.scale != 1. {
                 return Err("Group transform out of range".into());
             }
+            Self::object(&next).line(None)?;
             moves.push((old, next));
         }
         for (i, (old, next)) in moves.iter().enumerate() {
@@ -250,6 +266,10 @@ impl Studio {
         Ok(moves.into_iter().map(|(_, n)| n).collect())
     }
     fn bind(&mut self, s: &Selection, id: Option<u64>, release: Option<String>) {
+        let obj = Self::object(s);
+        if obj.line(None).is_err() {
+            return;
+        }
         let key = if let Some(id) = id {
             self.bindings.insert(id, s.target);
             id
@@ -260,7 +280,6 @@ impl Studio {
         if let Some(name) = release {
             self.releases.insert(key, name);
         }
-        let obj = Self::object(s);
         self.objects().insert(key, obj.clone());
         if id.is_none() {
             self.record(
@@ -560,6 +579,7 @@ impl Studio {
             item.reference = None;
             item.pose.pos =
                 (Vec3::from_array(item.pose.pos) - Vec3::from_array(primary.pose.pos)).to_array();
+            item.line(None)?;
             items.push(item)
         }
         Ok(items)
@@ -617,14 +637,14 @@ impl Studio {
             }
             Action::Open(auto) => {
                 let (data, preview) = Project::open(&self.name, auto)?;
-                if self.dirty && self.name != self.current_name {
-                    self.autosave(&ed.preview, &mut ed.status, true);
-                    if self.dirty {
-                        return Err("Save the current project before switching".into());
-                    }
-                }
+                self.open_loaded(
+                    self.name.clone(),
+                    auto,
+                    data,
+                    &mut ed.status,
+                    |st, status| st.autosave(&ed.preview, status, true),
+                )?;
                 ed.author.cancel();
-                self.load_opened(self.name.clone(), data);
                 ed.preview = preview;
                 ed.selected = None;
                 ed.layout.clear();
@@ -803,11 +823,17 @@ impl Studio {
             }
             Action::Group | Action::Ungroup => {
                 let targets = self.targets(primary()?);
-                let mut ids = vec![];
+                let mut entries = Vec::with_capacity(targets.len());
                 for t in targets {
                     let s = scene.read(t).ok_or("Selection changed")?;
+                    let obj = Self::object(&s);
+                    obj.line(None)?;
+                    entries.push((t, obj));
+                }
+                let mut ids = vec![];
+                for (t, obj) in entries {
                     let id = self.alloc(t);
-                    self.objects().entry(id).or_insert_with(|| Self::object(&s));
+                    self.objects().entry(id).or_insert(obj);
                     ids.push(id);
                 }
                 let area = self.data.areas.get_mut(&self.area).unwrap();
@@ -1021,7 +1047,10 @@ impl Studio {
         exists: impl FnOnce(&str) -> Result<bool, String>,
     ) -> Result<(), String> {
         if !self.is_owned(name) && exists(name)? {
-            return Err("Project exists. Open it or choose a different name.".into());
+            return Err(
+                "Project exists. Choose a different name to save, or open it with no unsaved edits."
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -1037,6 +1066,34 @@ impl Studio {
         self.owned_name = Some(name.to_owned());
         self.dirty = false;
         Ok(msg)
+    }
+    fn open_loaded(
+        &mut self,
+        name: String,
+        auto: bool,
+        data: Project,
+        status: &mut String,
+        autosave: impl FnOnce(&mut Self, &mut String),
+    ) -> Result<(), String> {
+        if self.dirty {
+            if name == self.current_name || self.current_name.is_empty() {
+                let verb = if auto { "recovering" } else { "reopening" };
+                let msg = if self.is_owned(&self.current_name) {
+                    format!("Save the current project before {verb} it.")
+                } else {
+                    format!(
+                        "Unsaved edits in this session. Save under a different name before {verb}."
+                    )
+                };
+                return Err(msg);
+            }
+            autosave(self, status);
+            if self.dirty {
+                return Err("Save the current project before switching".into());
+            }
+        }
+        self.load_opened(name, data);
+        Ok(())
     }
     fn load_opened(&mut self, name: String, data: Project) {
         self.reset_area(self.area.clone());
@@ -1145,10 +1202,320 @@ mod tests {
         let mut b = Pose::at([5., 4., 0.]);
         b.rot[2] = std::f32::consts::FRAC_PI_2;
         b.scale = 2.;
-        let p = Studio::group_pose(a, b, Pose::at([1., 0., 0.]));
+        let p = Studio::group_pose(Target::Ref(1), a, b, Target::Ref(2), Pose::at([1., 0., 0.]));
         assert!((Vec3::from_array(p.pos) - Vec3::new(5., 2., 0.)).length() < 0.001);
         assert!((p.rot[2] - std::f32::consts::FRAC_PI_2).abs() < 0.001);
         assert!((p.scale - 2.).abs() < 0.001);
+    }
+    #[test]
+    fn mixed_group_rotates_ref_and_vehicle_in_same_world_direction() {
+        let ref_target = Target::Ref(0x1234);
+        let veh_target = Target::Vehicle(HandleToken::new(7).unwrap());
+        let quarter = std::f32::consts::FRAC_PI_2;
+
+        // WorldRef as pivot rotated by rot[2] = +pi/2 (world Rz(-pi/2), +X -> -Y).
+        let ref_from = Pose::at([0., 0., 0.]);
+        let mut ref_to = ref_from;
+        ref_to.rot[2] = quarter;
+        let veh_from = Pose::at([1., 0., 0.]);
+        let veh_next = Studio::group_pose(ref_target, ref_from, ref_to, veh_target, veh_from);
+        assert!(
+            (Vec3::from_array(veh_next.pos) - Vec3::new(0., -1., 0.)).length() < 0.001,
+            "vehicle orbiting ref pivot must move in the same world direction"
+        );
+        let ref_world_q = Studio::target_quat(ref_target, ref_to.rot);
+        let veh_world_q = Quat::from_array(veh_next.quaternion());
+        assert!(
+            ref_world_q.angle_between(veh_world_q) < 0.001,
+            "vehicle rotation must match the ref pivot's world rotation"
+        );
+
+        // Vehicle as pivot rotated by rot[2] = +pi/2 (world Rz(+pi/2), +X -> +Y).
+        let veh_pivot_from = Pose::at([0., 0., 0.]);
+        let mut veh_pivot_to = veh_pivot_from;
+        veh_pivot_to.rot[2] = quarter;
+        let ref_other_from = Pose::at([1., 0., 0.]);
+        let ref_next = Studio::group_pose(
+            veh_target,
+            veh_pivot_from,
+            veh_pivot_to,
+            ref_target,
+            ref_other_from,
+        );
+        assert!(
+            (Vec3::from_array(ref_next.pos) - Vec3::new(0., 1., 0.)).length() < 0.001,
+            "ref orbiting vehicle pivot must move in the same world direction"
+        );
+        let veh_pivot_world_q = Quat::from_array(veh_pivot_to.quaternion());
+        let ref_next_world_q = Studio::target_quat(ref_target, ref_next.rot);
+        assert!(
+            veh_pivot_world_q.angle_between(ref_next_world_q) < 0.001,
+            "ref rotation must match the vehicle pivot's world rotation"
+        );
+    }
+    #[test]
+    fn open_refuses_to_discard_unsaved_edits_in_unowned_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let preview = preview::Browser::default();
+        let existing = Project { next: 7, ..Project::default() };
+        existing.write(root, &preview, "Workshop", false).unwrap();
+
+        let mut st = Studio {
+            name: "Workshop".into(),
+            current_name: "Workshop".into(),
+            area: "world/1".into(),
+            dirty: true,
+            ..Studio::default()
+        };
+        st.data.next = 1;
+        st.data.areas.entry("world/1".into()).or_default().objects.insert(
+            1,
+            Object {
+                asset: Asset::Game(0x800),
+                pose: Pose::at([1., 2., 3.]),
+                reference: None,
+            },
+        );
+
+        let mut status = String::new();
+        for auto in [false, true] {
+            let err = st.open_loaded(
+                "Workshop".into(),
+                auto,
+                Project { next: 7, ..Project::default() },
+                &mut status,
+                |s, st_msg| {
+                    s.autosave_with(
+                        st_msg,
+                        true,
+                        |n| project::exists_in(root, n),
+                        |d, n| d.write(root, &preview, n, true),
+                    );
+                },
+            );
+            assert!(
+                err.is_err(),
+                "Open/Recover (auto={auto}) must refuse while unowned session has unsaved edits"
+            );
+            assert!(st.dirty);
+            assert_eq!(st.owned_name, None);
+            assert_eq!(st.data.place_count(), 1);
+        }
+
+        // Saving under a different name clears dirty, allowing Open of Workshop afterwards.
+        st.save_with(
+            "Outpost",
+            |n| project::exists_in(root, n),
+            |d, n| d.write(root, &preview, n, false),
+        )
+        .unwrap();
+        assert!(!st.dirty);
+        st.open_loaded(
+            "Workshop".into(),
+            false,
+            Project { next: 7, ..Project::default() },
+            &mut status,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(st.owned_name.as_deref(), Some("Workshop"));
+        assert_eq!(st.data.next, 7);
+    }
+    #[test]
+    fn owned_dirty_project_refuses_same_name_open_and_recover_including_after_failed_autosave() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let preview = preview::Browser::default();
+
+        let mut st = Studio {
+            name: "Workshop".into(),
+            current_name: "Workshop".into(),
+            area: "world/1".into(),
+            ..Studio::default()
+        };
+        st.data.next = 1;
+        st.data.areas.entry("world/1".into()).or_default().objects.insert(
+            1,
+            Object {
+                asset: Asset::Game(0x800),
+                pose: Pose::at([1., 2., 3.]),
+                reference: None,
+            },
+        );
+        st.save_with(
+            "Workshop",
+            |n| project::exists_in(root, n),
+            |d, n| d.write(root, &preview, n, false),
+        )
+        .unwrap();
+        assert_eq!(st.owned_name.as_deref(), Some("Workshop"));
+        assert!(!st.dirty);
+
+        // Make an unsaved edit inside the 5-second autosave cooldown.
+        st.data.next = 2;
+        st.data.areas.entry("world/1".into()).or_default().objects.insert(
+            2,
+            Object {
+                asset: Asset::Game(0x801),
+                pose: Pose::at([4., 5., 6.]),
+                reference: None,
+            },
+        );
+        st.dirty = true;
+        st.last_save = Some(std::time::Instant::now());
+
+        let mut status = String::new();
+        st.autosave_with(
+            &mut status,
+            false,
+            |n| project::exists_in(root, n),
+            |d, n| d.write(root, &preview, n, true),
+        );
+        assert!(st.dirty, "non-forced autosave within 5s must leave dirty set");
+
+        // Same-name Open and Recover must both refuse while owned project is dirty.
+        for auto in [false, true] {
+            let res = st.open_loaded(
+                "Workshop".into(),
+                auto,
+                Project { next: 1, ..Project::default() },
+                &mut status,
+                |_, _| {},
+            );
+            assert!(
+                res.is_err(),
+                "owned dirty project must refuse same-name Open/Recover (auto={auto})"
+            );
+            assert!(st.dirty);
+            assert_eq!(st.data.place_count(), 2);
+        }
+
+        // Simulate a failed forced autosave and confirm Open, Recover, and switching all refuse.
+        st.autosave_with(
+            &mut status,
+            true,
+            |_| Ok(false),
+            |_, _| Err("disk full".into()),
+        );
+        assert!(status.contains("disk full"));
+        assert!(st.dirty);
+
+        for auto in [false, true] {
+            assert!(st
+                .open_loaded(
+                    "Workshop".into(),
+                    auto,
+                    Project { next: 1, ..Project::default() },
+                    &mut status,
+                    |_, _| {},
+                )
+                .is_err());
+            assert!(st.dirty);
+            assert_eq!(st.data.place_count(), 2);
+        }
+        assert!(st
+            .open_loaded(
+                "Other".into(),
+                false,
+                Project { next: 3, ..Project::default() },
+                &mut status,
+                |s, st_msg| {
+                    s.autosave_with(
+                        st_msg,
+                        true,
+                        |_| Ok(false),
+                        |_, _| Err("disk full".into()),
+                    );
+                },
+            )
+            .is_err());
+        assert!(st.dirty);
+        assert_eq!(st.current_name, "Workshop");
+        assert_eq!(st.data.place_count(), 2);
+
+        // Once saved cleanly, same-name Open and Recover succeed.
+        st.save_with(
+            "Workshop",
+            |n| project::exists_in(root, n),
+            |d, n| d.write(root, &preview, n, false),
+        )
+        .unwrap();
+        assert!(!st.dirty);
+        for auto in [false, true] {
+            st.open_loaded(
+                "Workshop".into(),
+                auto,
+                Project { next: 1, ..Project::default() },
+                &mut status,
+                |_, _| {},
+            )
+            .unwrap();
+            assert_eq!(st.owned_name.as_deref(), Some("Workshop"));
+            assert_eq!(st.data.next, 1);
+            assert!(!st.dirty);
+        }
+    }
+    #[test]
+    fn unserializable_target_is_rejected_and_does_not_poison_save() {
+        use bevy::ecs::system::RunSystemOnce;
+        let dir = tempfile::tempdir().unwrap();
+        let mut forms = fnv_sim::FormStore::default();
+        let valid_base = FormId(0x800);
+        let temp_base = FormId(0xFF00_0002);
+        forms.sigs.insert(valid_base, *b"STAT");
+        forms.sigs.insert(temp_base, *b"STAT");
+        let forms = Box::leak(Box::new(forms));
+        let refs = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let mut world = fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default());
+        let valid_ref = world.place(valid_base, None, [0., 0., 0.], [0.; 3], 1).unwrap();
+        let temp_ref = world.place(temp_base, None, [10., 0., 0.], [0.; 3], 1).unwrap();
+
+        let mut app = App::new();
+        app.insert_resource(SimState { forms, refs, world })
+            .insert_resource(nvf_play::script::fixtures::over_plugins(&[]))
+            .add_message::<nvf_play::RefChanged>()
+            .add_message::<RefRepose>();
+
+        let studio = app
+            .world_mut()
+            .run_system_once(move |mut scene: Scene| {
+                let mut st = Studio {
+                    area: "world/1".into(),
+                    ..Studio::default()
+                };
+                let valid_sel = scene.read(Target::Ref(valid_ref.0)).unwrap();
+                st.transform(&mut scene, &valid_sel, Pose::at([5., 0., 0.]), false)
+                    .unwrap();
+                assert_eq!(st.data.place_count(), 1);
+
+                let temp_sel = scene.read(Target::Ref(temp_ref.0)).unwrap();
+                assert!(
+                    st.transform(&mut scene, &temp_sel, Pose::at([20., 0., 0.]), false)
+                        .is_err(),
+                    "moving a runtime-only temporary clone must be rejected before recording"
+                );
+                assert_eq!(st.data.place_count(), 1);
+
+                let bad_vehicle = Selection {
+                    target: Target::Vehicle(HandleToken::new(9).unwrap()),
+                    asset: Asset::Vehicle("test-mod".into(), "bad!key".into()),
+                    pose: Pose::at([0., 0., 0.]),
+                    original: Pose::at([0., 0., 0.]),
+                };
+                st.raw(&bad_vehicle);
+                assert_eq!(st.data.place_count(), 1);
+                st
+            })
+            .unwrap();
+
+        assert!(
+            studio
+                .data
+                .write(dir.path(), &preview::Browser::default(), "Workshop", false)
+                .is_ok(),
+            "project save must succeed after rejecting unserializable targets"
+        );
     }
     #[test]
     fn unowned_session_refuses_to_overwrite_existing_project_or_recovery() {
