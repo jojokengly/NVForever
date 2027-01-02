@@ -24,7 +24,9 @@ path = "src/bin/nvforever.rs"
 [dependencies]
 bevy.workspace = true
 bevy_egui.workspace = true
+nvf-platform.workspace = true
 nvf-assets.workspace = true
+nvf-shader-types.workspace = true
 fnv-nif.workspace = true
 fnv-esm.workspace = true
 fnv-world.workspace = true
@@ -37,10 +39,17 @@ nvf-dlss-files.workspace = true
 # Which build this is: stable or nightly, and the nightly's id (docs/design/nightly-channel.md §3).
 nvf-build.workspace = true
 fnv-save.workspace = true
+fnv-save-convert.workspace = true
 texpresso.workspace = true
 fnv-spt.workspace = true
 fnv-font.workspace = true
 nvf-play.workspace = true
+nvf-minigames.workspace = true
+nvf-play-photo.workspace = true
+nvf-codemods.workspace = true
+nvf-tool-kit.workspace = true
+nvf-coop-voice.workspace = true
+nvf-touch.workspace = true
 # Split screen asks which controllers connected with no mapping (split.rs, #6303); the
 # vendored gilrs bevy_gilrs already builds (engine/vendor/README.md). Apache-2.0/MIT.
 gilrs = "0.11"
@@ -64,9 +73,11 @@ rapier3d = { version = "=0.36.1", features = ["enhanced-determinism"] }
 fnv-nav.workspace = true
 fnv-ai.workspace = true
 fnv-game.workspace = true
+fnv-extender.workspace = true
 fnv-script.workspace = true
 fnv-voice.workspace = true
 clap.workspace = true
+nvf-cli.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 same-file = "1"
@@ -79,9 +90,6 @@ toml = { version = "1", default-features = false, features = ["parse", "serde", 
 uuid = { version = "1", features = ["v4"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 png = "0.18"
-# Owned SVG touch icons at actual physical UI dimensions; already locked, BSD-3-Clause.
-# No runtime XML parser or PNG encoder. See docs/design/android-svg-icons.md.
-tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", "simd"] }
 rayon = "1"
 # Only for the window icon type (window_icon.rs); the version Bevy already uses.
 winit = { version = "0.30", default-features = false }
@@ -176,14 +184,23 @@ libc = "0.2"
 winresource = "0.1"
 
 [dev-dependencies]
+nvf-platform = { workspace = true, features = ["test-support", "dev-aids"] }
+nvf-cli = { workspace = true, features = ["test-support"] }
+nvf-touch = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 wat = "=1.263.0"
+# [#10442] The index type in Bevy's batching traits, which the shadow batch set test implements
+# (light_shadows.rs); already in the build through Bevy.
+nonmax = "0.5"
+fnv-ui.workspace = true
 # wgpu's no-op backend: a device without a GPU for the bind group layout and view key tests
 # (rtgi_volume/tests.rs). A feature of the wgpu already in the build.
 wgpu = { version = "30", default-features = false, features = ["noop"] }
 # [design, #2403] Exercise the real reports system with synthetic UI navigation states.
 # [design, #2652] Authored-plugin runtimes for the Use Weapon shooter tests.
+nvf-minigames = { workspace = true, features = ["test-support", "report-test-support", "dev-aids"] }
 nvf-play = { workspace = true, features = ["test-support", "report-test-support", "test-fixtures", "dev-aids"] }
+nvf-codemods = { workspace = true, features = ["test-support", "dev-aids"] }
 # [design, review of #6124] A ready reflection cube and its attach step for the physical IBL
 # tests (physical_ibl.rs).
 nvf-assets = { workspace = true, features = ["test-support"] }
@@ -202,10 +219,10 @@ dialogue-model-capture = ["nvf-play/test-fixtures"]
 default = ["intro-video"]
 # The intro film before a new game (nvf-play's `intro-video`: a GPL-3.0-or-later decoder,
 # as NVForever is).
-intro-video = ["nvf-play/intro-video"]
+intro-video = ["nvf-platform/intro-video", "nvf-play/intro-video"]
 # The developer aids of src/dev_aids.rs (the debug variables and tune files of the volumetric clouds
 # and the light in the air, `--preview-weather`, nvf-play's `NVF_PLAY_TEST_SHOT_DIFF`), which tests and debug builds have anyway; not for release builds.
-dev-aids = ["nvf-play/dev-aids"]
+dev-aids = ["nvf-platform/dev-aids", "nvf-cli/dev-aids", "nvf-play/dev-aids", "nvf-minigames/dev-aids"]
 # Bevy's spans for the in-engine span profile (profile.rs, NVF_PLAY_TEST_PROFILE); not for
 # release builds.
 profile = ["bevy/trace", "fnv-phys/solver-timers"]
@@ -219,4 +236,4 @@ tracy-memory = ["tracy", "bevy/trace_tracy_memory"]
 # (measured in NVForever, #5286). Off by default and in release builds (maintainer,
 # 2026-12-06); desktop only, an Android build ignores it. Its MIT notice joins the release
 # notices only when it is built in (tools/release/third_party_licenses.py).
-mimalloc = ["dep:mimalloc"]
+mimalloc = ["nvf-platform/mimalloc", "dep:mimalloc"]

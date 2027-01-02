@@ -6,7 +6,7 @@ use super::*;
 use fnv_collide::{CollisionObject, Iso, Motion, Shape};
 
 /// A handler for `event` that prints what a ray and MenuMode read.
-pub(crate) fn handler(event: &str) -> String {
+pub fn handler(event: &str) -> String {
     format!(
         r#"SetEventHandler "{event}" (Begin Function {{}}
 float d
@@ -20,12 +20,12 @@ End)"#
 
 /// What [`handler`] prints when the ray meets the fixture's wall (30 units ahead) under
 /// the container menu.
-pub(crate) const REACHED: &str = "ray 30 menu 1";
+pub const REACHED: &str = "ray 30 menu 1";
 
 /// A script state with [`handler`] registered for each event and the container menu
 /// open, and its simulation.
-pub(crate) fn scripts(events: &[&str]) -> (ScriptState, SimState) {
-    let mut script = ScriptState::over_no_plugins();
+pub fn scripts(events: &[&str]) -> (ScriptState, SimState) {
+    let mut script = ScriptState::over_plugins(&[]);
     let game = &mut script.rt.as_mut().unwrap().game;
     for event in events {
         game.run_source(&handler(event), Default::default()).unwrap();
@@ -37,7 +37,7 @@ pub(crate) fn scripts(events: &[&str]) -> (ScriptState, SimState) {
 }
 
 /// A physics world with one static wall across the x axis at x = 31 (its near face at 30).
-pub(crate) fn walled() -> (PhysState, Place) {
+pub fn walled() -> (PhysState, Place) {
     let mut phys = PhysState::default();
     let wall = CollisionObject {
         node: None,
@@ -61,26 +61,49 @@ pub(crate) fn walled() -> (PhysState, Place) {
 
 /// The handler's lines as `run_scripts` lends the world to the frame's scripts (the
 /// console's lines and `Game::tick` run under `with_ray_and_p2b` in `with_world`).
-pub(crate) fn as_run_scripts(script: &mut ScriptState, sim: &mut SimState, phys: &mut PhysState, place: Place, event: &str) -> Vec<String> {
+pub fn as_run_scripts(script: &mut ScriptState, sim: &mut SimState, phys: &mut PhysState, place: Place, event: &str) -> Vec<String> {
     let rt = script.rt.as_mut().unwrap();
-    with_world(rt, sim, |rt| with_ray_and_p2b(phys, &place.play, place.worldspace, &[], None, || rt.game.dispatch_event(event, Vec::new(), None)));
+    with_world(rt, sim, |rt| with_ray_and_p2b(phys, &place.play, place.worldspace, None, || rt.game.dispatch_event(event, Vec::new(), None)));
     std::mem::take(&mut rt.game.console_out)
 }
 
+#[cfg(test)]
 #[test]
 fn the_shared_entry_lends_the_ray_caster_and_the_spatial_queries_with_the_world() {
-    let (mut script, mut sim) = scripts(&[]);
-    let (mut phys, place) = walled();
-    let rt = script.rt.as_mut().unwrap();
-    let (ray, spatial) = with_script_world(rt, &mut sim, WorldReach::new(Some(&mut phys), Some(place)), |_| {
-        (fnv_game::ray::has_caster(), crate::codemod_p2b::live_phase2b_queries_lent())
+    fn test_p2b_scope(
+        _phys_cell: &std::sync::Mutex<&mut PhysState>,
+        _worldspace: u32,
+        _regions: Option<&std::collections::HashMap<FormId, fnv_game::data::RegionDef>>,
+        inner: &mut dyn FnMut(),
+    ) {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::codemod_hooks::set_live_phase2b_lent_flag(self.0);
+            }
+        }
+        let _restore = Restore(crate::codemod_hooks::set_live_phase2b_lent_flag(true));
+        inner();
+    }
+
+    crate::codemod_hooks::with_test_live_phase2b_scope(test_p2b_scope, || {
+        let (mut script, mut sim) = scripts(&[]);
+        let (mut phys, place) = walled();
+        let rt = script.rt.as_mut().unwrap();
+        let (ray, spatial) = with_script_world(rt, &mut sim, WorldReach::new(Some(&mut phys), Some(place)), |_| {
+            (fnv_game::ray::has_caster(), crate::codemod_hooks::live_phase2b_queries_lent())
+        });
+        assert!(ray && spatial);
+        assert!(!fnv_game::ray::has_caster() && !crate::codemod_hooks::live_phase2b_queries_lent(), "both are taken back");
+        // Without a physics world only the world is lent, as before.
+        let (no_ray, no_spatial) = with_script_world(rt, &mut sim, None, |_| {
+            (fnv_game::ray::has_caster(), crate::codemod_hooks::live_phase2b_queries_lent())
+        });
+        assert!(!no_ray && !no_spatial);
     });
-    assert!(ray && spatial);
-    assert!(!fnv_game::ray::has_caster() && !crate::codemod_p2b::live_phase2b_queries_lent(), "both are taken back");
-    // Without a physics world only the world is lent, as before.
-    assert!(!with_script_world(rt, &mut sim, None, |_| fnv_game::ray::has_caster()));
 }
 
+#[cfg(test)]
 #[test]
 fn the_fixture_tells_a_lent_caster_from_none() {
     let (mut script, mut sim) = scripts(&["ITR:Fixture"]);
@@ -92,6 +115,7 @@ fn the_fixture_tells_a_lent_caster_from_none() {
 }
 
 /// ExitToMainMenu (`exit_to_main_menu_event`) as a system.
+#[cfg(test)]
 #[test]
 fn exit_to_main_menu_handlers_reach_the_world_as_under_run_scripts() {
     let (mut reference, mut ref_sim) = scripts(&["ExitToMainMenu"]);

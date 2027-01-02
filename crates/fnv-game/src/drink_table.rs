@@ -1,13 +1,13 @@
 //! The drinking contest's prop (NVForever's own mini-game [design; the original game has no
 //! drinking contest]): a bottle of whiskey standing on a $100 NCR bill on a bar counter, and
-//! up to four places to stand along it. Activating the bottle starts the contest (nvf-play
+//! up to four places to stand along it. Activating the bottle starts the contest (nvf-minigames
 //! `drink_world`); the contest itself is `crate::drink_contest`. In the Prospector Saloon the
 //! prop stands on the bar counter's short end by the side wall [design].
 //!
 //! - **Only with the Extra co-op games on** [design]: the prop is a game NVForever adds, so
 //!   [`ensure`] makes it only while `Game::extra_games` is on, and with it off disables the
 //!   pieces it made (nothing is drawn, collided with or offered). Turning the row on again
-//!   enables them again. nvf-play calls [`ensure`] when the row changes and when the saloon's
+//!   enables them again. nvf-minigames calls [`ensure`] when the row changes and when the saloon's
 //!   cell loads ([`wanted_action`] says which).
 //! - **The pieces** [observed: `fnvtool esm decode --edid Whiskey` (ALCH) and `--edid NCRMoney100`
 //!   (MISC), and `fnvtool nif decode` of their two models, 2026-11-13]: the bottle is the `Whiskey` ALCH
@@ -127,7 +127,7 @@ pub const BARS: &[Bar] = &[Bar {
     // Behind the counter's curve on the barkeep's side, about 35 in from its inner edge, above
     // the counter top, looking back across it at the marks' fronts [design: the game camera
     // is not on the drinkers' backs but faces them, so everyone drinking is seen]. Pulled in
-    // by a ray when something stands between (nvf-play `drink_world`).
+    // by a ray when something stands between (nvf-minigames `drink_world`).
     contest_camera: [-130.0, -420.0, 150.0],
 }];
 

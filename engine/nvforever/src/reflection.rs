@@ -137,7 +137,7 @@ fn draws_water(layers: Option<&RenderLayers>) -> bool {
 /// The mirror follows the main camera, so its texture holds the main view: a point's
 /// place in it is where the main camera's unjittered clip-from-world puts the point's
 /// mirror image. The main view finds it by its own matrix (w = 0, as before). Another
-/// camera drawing water (the 3D scope's lens, with its narrow square view; a picture in
+/// camera drawing water (a code mod's, with a narrow square view; a picture in
 /// picture) found it by its own projection, so the reflection seen through it was
 /// stretched and shifted from the scenery it mirrors (#5071). While one is on, w = 1 and
 /// every view takes the main view's matrix [design: one uniform, no second mirror; the
@@ -473,12 +473,48 @@ fn complete_android_water_pixels(
     commands.entity(entity).despawn();
 }
 
+/// [design, #10848] Cache key for [`WaterCellCache`]: any change to worldspace, camera cell,
+/// target plane height, distant-water planes, or the loaded cell set invalidates the cached quads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WaterCellKey {
+    world: u32,
+    centre: (i32, i32),
+    height_bits: u32,
+    planes_rev: u64,
+    loaded_sig: (usize, u64, u64),
+}
+
+/// [design, #10848] Cached, nearest-first list of loaded + distant water cells matching the
+/// candidate reflection plane height, with their precomputed Bevy-space wet quads (`wet_quad`).
+/// Avoids allocating/sorting all distant-water cells and re-querying surfaces every frame
+/// when water is within `SEARCH` cells but out of sight.
+#[derive(Default)]
+struct WaterCellCache {
+    key: Option<WaterCellKey>,
+    entries: Vec<((i32, i32), [Vec3; 4])>,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+/// Order-independent signature of `loaded`'s cell keys.
+fn loaded_sig(loaded: &HashMap<(i32, i32), Entity>) -> (usize, u64, u64) {
+    let (mut xor, mut sum) = (0u64, 0u64);
+    for &(x, y) in loaded.keys() {
+        let k = ((x as u32 as u64) << 32) | (y as u32 as u64);
+        let m = k.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        xor ^= m;
+        sum = sum.wrapping_add(m);
+    }
+    (loaded.len(), xor, sum)
+}
+
 /// CPU retention is independent of GPU coverage. Track the selected world and height
 /// even while out of view so the grace period never holds an unrelated plane on.
 #[derive(Resource, Default)]
 struct ReflectionGate {
     plane: Option<(u32, f32)>,
     last_in_view: Option<f32>,
+    water_cells: WaterCellCache,
 }
 
 /// Placed water objects (models of a placed reference with the water material): where
@@ -490,7 +526,7 @@ type PlacedWater<'w, 's> = Query<
     (With<MeshMaterial3d<WaterMaterial>>, Without<ReflectionCamera>),
 >;
 
-/// Whether the camera is under water, and the other cameras (a 3D scope's lens, a picture
+/// Whether the camera is under water, and the other cameras (a code mod's, a picture
 /// in picture) with their render layers: whether one draws water.
 type SubmergedViewers<'w, 's> = (
     Option<Res<'w, crate::underwater::CameraSubmerged>>,
@@ -517,22 +553,71 @@ const SAME_HEIGHT: f32 = 1.0;
 /// objects whose bounds reach that height. Water at another height reflects only the sky
 /// and does not need the camera. What hides it from view (a hill, a wall) is not taken
 /// into account.
+#[allow(clippy::too_many_arguments)]
 fn water_on_screen(
     world: &WorldData,
     streamer: &Streamer,
     dw: &mut DistantWater,
+    cache: &mut WaterCellCache,
     placed: &PlacedWater,
     clip_from_world: Mat4,
     h: f32,
     cam: Vec3,
 ) -> Option<SeenWater> {
-    cell_water_on_screen(world, &streamer.loaded, dw, clip_from_world, h, cam).or_else(|| {
+    cell_water_on_screen_cached(world, &streamer.loaded, dw, cache, clip_from_world, h, cam).or_else(|| {
         placed_water_on_screen(placed.iter().map(|(t, aabb, r, v, _)| (t.affine(), aabb, r.0, v.get())), clip_from_world, h, cam)
     })
 }
 
 /// [`water_on_screen`]'s cells: the nearest loaded (`loaded`) or distant-water cell whose
-/// water at height `h` ([`drawn_surface`]) has its wet part in view.
+/// water at height `h` ([`drawn_surface`]) has its wet part in view, using `cache` so
+/// unchanged cell/plane sets skip per-frame sorting and surface lookups.
+fn cell_water_on_screen_cached(
+    world: &WorldData,
+    loaded: &HashMap<(i32, i32), Entity>,
+    dw: &mut DistantWater,
+    cache: &mut WaterCellCache,
+    clip_from_world: Mat4,
+    h: f32,
+    cam: Vec3,
+) -> Option<SeenWater> {
+    let g = bevy_to_game(cam);
+    let centre = cell_of(g.x, g.y);
+    let key = WaterCellKey {
+        world: world.world,
+        centre,
+        height_bits: if h == 0.0 { 0.0_f32.to_bits() } else { h.to_bits() },
+        planes_rev: dw.planes_rev(),
+        loaded_sig: loaded_sig(loaded),
+    };
+    if cache.key != Some(key) {
+        cache.entries.clear();
+        // Nearest first, so the water named is the same every run (the maps' order is not).
+        let cells = nearest_first(loaded.keys().copied().chain(dw.plane_cells()), centre);
+        for c in cells {
+            let Some((height, _)) = drawn_surface(world, loaded, dw, c) else { continue };
+            if (height - h).abs() > SAME_HEIGHT {
+                continue;
+            }
+            let Some(wet) = dw.wet_area(world, c) else { continue };
+            cache.entries.push((c, wet_quad(wet, height)));
+        }
+        cache.key = Some(key);
+        #[cfg(test)]
+        {
+            cache.rebuilds += 1;
+        }
+    }
+    for &(c, ref quad) in &cache.entries {
+        if polygon_in_view(clip_from_world, quad) {
+            return Some(SeenWater::Cell(c));
+        }
+    }
+    None
+}
+
+/// Uncached wrapper for tests (`cell_water_on_screen_cached` with a fresh cache).
+#[cfg(test)]
 fn cell_water_on_screen(
     world: &WorldData,
     loaded: &HashMap<(i32, i32), Entity>,
@@ -541,20 +626,7 @@ fn cell_water_on_screen(
     h: f32,
     cam: Vec3,
 ) -> Option<SeenWater> {
-    // Nearest first, so the water named is the same every run (the maps' order is not).
-    let g = bevy_to_game(cam);
-    let cells = nearest_first(loaded.keys().copied().chain(dw.plane_cells()), cell_of(g.x, g.y));
-    for c in cells {
-        let Some((height, _)) = drawn_surface(world, loaded, dw, c) else { continue };
-        if (height - h).abs() > SAME_HEIGHT {
-            continue;
-        }
-        let Some(wet) = dw.wet_area(world, c) else { continue };
-        if polygon_in_view(clip_from_world, &wet_quad(wet, height)) {
-            return Some(SeenWater::Cell(c));
-        }
-    }
-    None
+    cell_water_on_screen_cached(world, loaded, dw, &mut WaterCellCache::default(), clip_from_world, h, cam)
 }
 
 /// The nearest placed water object (to `cam`, Bevy space; the lower FormID on a tie) that
@@ -668,6 +740,71 @@ const VIEW_SIDES: [Vec4; 6] = [
 /// the polygon clipped against each side of the view volume in clip space
 /// (Sutherland-Hodgman) keeps something.
 fn polygon_in_view(clip_from_world: Mat4, points: &[Vec3]) -> bool {
+    if points.is_empty() {
+        return false;
+    }
+    // [design, #10848] Fast stack-allocated path for quads (all callers pass 4 points; a convex
+    // 4-gon clipped by 6 planes yields at most 10 vertices, with trivial-reject on each plane).
+    if points.len() <= 4 {
+        const CAP: usize = 20;
+        let mut buf_a = [Vec4::ZERO; CAP];
+        let mut buf_b = [Vec4::ZERO; CAP];
+        let mut len = points.len();
+        for (dst, p) in buf_a.iter_mut().zip(points) {
+            *dst = clip_from_world * p.extend(1.0);
+        }
+        let (mut cur, mut next_buf) = (&mut buf_a, &mut buf_b);
+        for side in VIEW_SIDES {
+            let mut dots = [0.0f32; CAP];
+            let mut any_in = false;
+            let mut all_in = true;
+            for (d_out, &v) in dots[..len].iter_mut().zip(&cur[..len]) {
+                let d = side.dot(v);
+                *d_out = d;
+                if d >= 0.0 {
+                    any_in = true;
+                } else {
+                    all_in = false;
+                }
+            }
+            if !any_in {
+                return false;
+            }
+            if all_in {
+                continue;
+            }
+            // Guard against theoretical non-convex degenerate overflow.
+            if len * 2 > CAP {
+                return polygon_in_view_heap(clip_from_world, points);
+            }
+            let mut out_len = 0usize;
+            for i in 0..len {
+                let next = if i + 1 < len { i + 1 } else { 0 };
+                let (a, b) = (cur[i], cur[next]);
+                let (da, db) = (dots[i], dots[next]);
+                let a_in = da >= 0.0;
+                let b_in = db >= 0.0;
+                if a_in {
+                    next_buf[out_len] = a;
+                    out_len += 1;
+                }
+                if a_in != b_in {
+                    next_buf[out_len] = a + (b - a) * (da / (da - db));
+                    out_len += 1;
+                }
+            }
+            len = out_len;
+            if len == 0 {
+                return false;
+            }
+            std::mem::swap(&mut cur, &mut next_buf);
+        }
+        return len > 0;
+    }
+    polygon_in_view_heap(clip_from_world, points)
+}
+
+fn polygon_in_view_heap(clip_from_world: Mat4, points: &[Vec3]) -> bool {
     let mut poly: Vec<Vec4> = points.iter().map(|p| clip_from_world * p.extend(1.0)).collect();
     for side in VIEW_SIDES {
         if poly.is_empty() {
@@ -776,7 +913,7 @@ fn update_reflection(
     probe: ResMut<WaterProbe>,
     pixels: ResMut<WaterPixels>,
     gate: ResMut<ReflectionGate>,
-    // The other cameras (a 3D scope's lens, a picture in picture): whether one draws water.
+    // The other cameras (a code mod's, a picture in picture): whether one draws water.
     submerged_viewers: SubmergedViewers,
 ) {
     update_reflection_with_readback(
@@ -820,7 +957,7 @@ fn update_reflection_with_readback(
     mut probe: ResMut<WaterProbe>,
     mut pixels: ResMut<WaterPixels>,
     mut gate: ResMut<ReflectionGate>,
-    // The other cameras (a 3D scope's lens, a picture in picture): whether one draws water.
+    // The other cameras (a code mod's, a picture in picture): whether one draws water.
     (submerged, viewers): SubmergedViewers,
     readback_written_by_shader: bool,
 ) {
@@ -851,7 +988,7 @@ fn update_reflection_with_readback(
             let corners = [(-r, -r), (r, -r), (r, r), (-r, r)].map(|(x, z)| pool.center + Vec3::new(x, 0.0, z));
             return polygon_in_view(clip_from_world, &corners).then_some(SeenWater::Synthetic);
         }
-        water_on_screen(&world, &streamer, &mut dw, &placed, clip_from_world, h, main_gt.translation())
+        water_on_screen(&world, &streamer, &mut dw, &mut gate.water_cells, &placed, clip_from_world, h, main_gt.translation())
     });
     let now = time.elapsed_secs();
     let candidate = near_water.map(|h| (world.world, h));
@@ -1151,6 +1288,7 @@ mod tests {
             centre: None,
             waiting: Vec::new(),
             model_overrides: HashMap::new(),
+            base_models: Default::default(),
             coop_areas: Vec::new(),
             travels: 0,
         };
@@ -1323,8 +1461,7 @@ mod tests {
         Projection::Perspective(proj).get_clip_from_view() * (mirror * main).inverse()
     }
 
-    /// A scope lens camera at the main camera's eye and turn: the 3D scope's narrow,
-    /// square view (scope_view.rs `draw_lens`).
+    /// A mod scope's camera at the main camera's eye and turn: a narrow, square view.
     fn lens_view(eye: Vec3, pitch: f32) -> Mat4 {
         let proj = PerspectiveProjection { fov: 0.1, aspect_ratio: 1.0, near: 5.0, ..default() };
         let world_from_view = Transform::from_translation(eye).with_rotation(Quat::from_rotation_x(pitch.to_radians())).to_matrix();
@@ -1342,7 +1479,7 @@ mod tests {
     #[test]
     fn the_scope_lens_finds_the_reflection_where_the_mirror_drew_it() {
         // #5071: a hill top 10,000 units ahead of a camera 200 units above a lake at 0,
-        // looking 3° down, its reflection seen in the water through the 3D scope's lens.
+        // looking 3° down, its reflection seen in the water through a mod's scope lens.
         let (eye, pitch, h) = (Vec3::new(0.0, 200.0, 0.0), -3.0, 0.0);
         let hill = Vec3::new(200.0, 300.0, -10000.0);
         let main = view(eye, pitch);
@@ -1401,7 +1538,7 @@ mod tests {
             let (_, m) = materials.iter().next().unwrap();
             (m.params.reflection_plane, m.params.reflection_clip_from_world)
         };
-        // A scope lens camera under the main camera, drawing water.
+        // A mod scope's camera under the main camera, drawing water.
         let lens = app
             .world_mut()
             .spawn((
@@ -1959,5 +2096,71 @@ mod tests {
         let mirrored_key = cache[&mirrored];
         assert!(mirrored_key.contains(MeshPipelineKey::DEPTH_PREPASS));
         assert!(mirrored_key.contains(MeshPipelineKey::INVERT_CULLING));
+    }
+
+    #[test]
+    fn polygon_in_view_stack_matches_heap_across_angles() {
+        for pitch in [-80.0, -30.0, 0.0, 30.0, 75.0] {
+            let v = view(Vec3::new(0.0, 100.0, 0.0), pitch);
+            for (x, z, r) in [
+                (0.0, -3000.0, 500.0),
+                (0.0, 3000.0, 500.0),
+                (6000.0, 0.0, 500.0),
+                (0.0, 0.0, 20_000.0),
+                (0.0, 0.0, 50.0),
+                (-1200.0, -800.0, 400.0),
+                (2500.0, -100.0, 300.0),
+            ] {
+                for y in [-200.0, 0.0, 100.0, 500.0] {
+                    let q = square(x, z, y, r);
+                    assert_eq!(
+                        polygon_in_view(v, &q),
+                        polygon_in_view_heap(v, &q),
+                        "mismatch at pitch={pitch} x={x} y={y} z={z} r={r}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn water_cell_cache_reuses_and_invalidates_on_changes() {
+        let world = WorldData {
+            lo: &LOAD_ORDER,
+            schema: &SCHEMA,
+            index: &NO_LOD_INDEX,
+            world: 2,
+            persistent_by_grid: HashMap::new(),
+            imposters: &IMPOSTERS,
+            weather_regions: &[],
+            dropped_plugins: Vec::new(),
+        };
+        let mut loaded = HashMap::from([((0, 0), Entity::PLACEHOLDER)]);
+        let mut dw = DistantWater::default();
+        let mut cache = WaterCellCache::default();
+        let eye = game_point(Vec3::new(2048.0, 2048.0, 300.0));
+        let down = view(eye, -80.0);
+        let up = view(eye, 60.0);
+
+        // First call builds cache; repeated calls (even with camera pitch changing) reuse it.
+        assert_eq!(cell_water_on_screen_cached(&world, &loaded, &mut dw, &mut cache, down, 100.0, eye), Some(SeenWater::Cell((0, 0))));
+        assert_eq!(cache.rebuilds, 1);
+        assert_eq!(cell_water_on_screen_cached(&world, &loaded, &mut dw, &mut cache, up, 100.0, eye), None);
+        assert_eq!(cache.rebuilds, 1);
+
+        // Changing target height invalidates cache.
+        assert_eq!(cell_water_on_screen_cached(&world, &loaded, &mut dw, &mut cache, down, 200.0, eye), None);
+        assert_eq!(cache.rebuilds, 2);
+
+        // Changing loaded cells invalidates cache.
+        loaded.clear();
+        assert_eq!(cell_water_on_screen_cached(&world, &loaded, &mut dw, &mut cache, down, 100.0, eye), None);
+        assert_eq!(cache.rebuilds, 3);
+
+        // Restoring loaded cell and moving to a different camera cell invalidates cache.
+        loaded.insert((0, 0), Entity::PLACEHOLDER);
+        let far_eye = game_point(Vec3::new(6000.0, 2048.0, 300.0));
+        assert_eq!(cell_water_on_screen_cached(&world, &loaded, &mut dw, &mut cache, down, 100.0, far_eye), Some(SeenWater::Cell((0, 0))));
+        assert_eq!(cache.rebuilds, 4);
     }
 }

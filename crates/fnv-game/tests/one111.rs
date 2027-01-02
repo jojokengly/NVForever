@@ -1,14 +1,15 @@
-//! The 1111 NVSE plugin's functions (fnv_game::nvse_one111) through compiled scripts, on a
+//! The 1111 NVSE plugin's functions (fnv_extender::nvse_one111) through compiled scripts, on a
 //! synthetic plugin written for the test (no game data, made-up names):
 //! docs/spec-notes/ext-one111.md.
 
+use fnv_extender::traits::*;
 use crate::common;
 
 use common::*;
 use fnv_esm::raw::Subrecord;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::game::{Game, GameConfig};
-use fnv_game::nvse_one111::{DamageCalc, INT_MIN};
+use fnv_extender::nvse_one111::{DamageCalc, DamageEvent, INT_MIN};
 use fnv_game::GameData;
 use fnv_script::vm::XVal;
 use fnv_script::FunctionTable;
@@ -26,6 +27,9 @@ const AMEF_DT: u32 = 0x871;
 const AMMO: u32 = 0x880;
 const ARMO: u32 = 0x890;
 const TERM: u32 = 0x8A0;
+const IDLE: u32 = 0x8B0;
+const SPEL: u32 = 0x8C0;
+const PERK: u32 = 0x8D0;
 
 /// GetGlobalValue's condition index [documented: the catalogue, opcode 0x104A].
 const GET_GLOBAL_VALUE: u16 = 0x4A;
@@ -79,6 +83,10 @@ fn fixture() -> Fixture {
         top(b"AMMO", &ammo),
         top(b"ARMO", &armo),
         top(b"TERM", &term),
+        // Their lists are set on the built data (`fixture_with_lists`).
+        top(b"IDLE", &record(b"IDLE", 0, IDLE, &[sub(b"EDID", z("Wave"))])),
+        top(b"SPEL", &record(b"SPEL", 0, SPEL, &[sub(b"EDID", z("Blessing"))])),
+        top(b"PERK", &record(b"PERK", 0, PERK, &[sub(b"EDID", z("Knack"))])),
         top(b"NPC_", &record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))])),
     ]
     .concat();
@@ -96,7 +104,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig::default())
+    fnv_extender::new_game(&f.data, world, GameConfig::default())
 }
 
 fn query(g: &mut Game, body: &str) -> XVal {
@@ -247,6 +255,32 @@ fn damage_event_values_read_inside_the_event_only() {
     assert_eq!(out.numbers[0], Some(10.0));
 }
 
+/// A damage event gives its handlers the hit's values and takes what they set; one that
+/// nobody listens for changes nothing, and the values outside it are back afterwards.
+#[test]
+fn a_damage_event_takes_what_its_handlers_set() {
+    let f = fixture();
+    let mut g = game(&f);
+    let mut d = DamageCalc::default();
+    d.numbers[0] = Some(22.0);
+    assert!(!g.one111_damage_heard());
+    g.one111_damage_event(DamageEvent::Calc, FormId::PLAYER_REF, &mut d);
+    assert_eq!(d.numbers[0], Some(22.0));
+    query(&mut g, "SetEventHandler \"One:OnDamageCalc\" (Begin Function {}\nSetOnDamageCalcNumb 0 ((GetOnDamageCalcNumb 0) * 2)\nEnd)");
+    assert!(g.one111_damage_heard());
+    g.one111_damage_event(DamageEvent::Pre, FormId::PLAYER_REF, &mut d);
+    assert_eq!(d.numbers[0], Some(22.0), "another event's handler");
+    g.one111_damage_event(DamageEvent::Calc, FormId::PLAYER_REF, &mut d);
+    assert_eq!(d.numbers[0], Some(44.0));
+    assert_eq!(val(&mut g, "GetOnDamageCalcNumb 0"), x(INT_MIN));
+    // A hit inside another hit's event: the outer one's values are back after it.
+    let mut outer = DamageCalc::default();
+    outer.numbers[0] = Some(7.0);
+    g.one111_damage_calc_begin(outer);
+    g.one111_damage_event(DamageEvent::Calc, FormId::PLAYER_REF, &mut d);
+    assert_eq!(val(&mut g, "GetOnDamageCalcNumb 0"), x(7.0));
+}
+
 #[test]
 fn weapon_stat_vectors_interpolate_between_pairs() {
     let f = fixture();
@@ -369,4 +403,84 @@ fn a_changed_terminal_item_list_hides_or_shows_the_item() {
     // != makes item 0 pass again.
     assert_eq!(val(&mut g, "SetConditionFormTwoInt DeskTerminal 0 0 4 1"), x(1.0));
     assert_eq!(fnv_game::terminal::items(&mut g, reference, base), vec![0]);
+}
+
+/// The fixture with an idle, an ability's effect, a quest objective's target and a perk
+/// (its own list and one entry point's page 0), each conditioned on Gate == 5 (passes).
+fn fixture_with_lists() -> Fixture {
+    use fnv_game::data::{EffectItem, EntryPointDef, IdleDef, PerkDef, PerkEffect, PerkEntry};
+    use fnv_game::quest::{Objective, Target};
+    let mut f = fixture();
+    let gate5 = f.data.messages[&FormId(MESG)].button_conditions[0][0].clone();
+    f.data.idles.insert(FormId(IDLE), IdleDef { conditions: Some(vec![gate5.clone()]), ..Default::default() });
+    f.data.spell_types.insert(FormId(SPEL), 4);
+    f.data.effect_items.insert(FormId(SPEL), vec![EffectItem { effect: FormId(EFSH), magnitude: 0, area: 0, duration: 0, actor_value: None, conditions: vec![gate5.clone()] }]);
+    let q = f.data.quests.get_mut(&FormId(QUST)).unwrap();
+    q.objectives.insert(10, Objective { index: 10, text: Some("Go".into()), targets: vec![Target { target: Some(FormId::PLAYER_REF), ignores_locks: false, conditions: vec![gate5.clone()] }] });
+    let ep = EntryPointDef { point: 25, function: 1, value: Some(2.0), conditions: Some(vec![(0, gate5.clone())]), ..Default::default() };
+    let entry = PerkEntry { rank: 0, priority: 0, effect: PerkEffect::EntryPoint(ep), ordinal: 0 };
+    f.data.perks.insert(FormId(PERK), PerkDef { name: "Knack".into(), ranks: 1, conditions: Some(vec![gate5]), entries: vec![entry], ..Default::default() });
+    f
+}
+
+#[test]
+fn a_changed_idle_list_allows_or_holds_back_the_idle() {
+    let f = fixture_with_lists();
+    let mut g = game(&f);
+    // Unchanged: the record's Gate == 5 passes.
+    assert!(g.idle_allowed(FormId::PLAYER_REF, FormId(IDLE)));
+    assert_eq!(val(&mut g, "SetConditionFormOneFloat Wave 0 0 6"), x(1.0));
+    assert!(!g.idle_allowed(FormId::PLAYER_REF, FormId(IDLE)));
+    assert_eq!(val(&mut g, "DeleteConditionFormOne Wave 0"), x(1.0));
+    assert!(g.idle_allowed(FormId::PLAYER_REF, FormId(IDLE)));
+}
+
+#[test]
+fn a_changed_effect_list_suspends_or_resumes_the_effect() {
+    let f = fixture_with_lists();
+    let mut g = game(&f);
+    let inactive = |g: &Game| g.effects.iter().find(|e| e.source == FormId(SPEL) && e.index == 0).map(|e| e.inactive);
+    // Unchanged: the record's Gate == 5 passes; the ability's effect holds.
+    assert!(g.add_spell(FormId::PLAYER_REF, FormId(SPEL)));
+    assert_eq!(inactive(&g), Some(false));
+    // Gate == 6 fails: the next condition check suspends it.
+    assert_eq!(val(&mut g, "SetConditionFormTwoFloat Blessing 0 0 0 6"), x(1.0));
+    g.advance_effects(1.0);
+    assert_eq!(inactive(&g), Some(true));
+    // Gate != 6 passes again.
+    assert_eq!(val(&mut g, "SetConditionFormTwoInt Blessing 0 0 4 1"), x(1.0));
+    g.advance_effects(1.0);
+    assert_eq!(inactive(&g), Some(false));
+}
+
+#[test]
+fn a_changed_quest_target_list_hides_or_shows_the_target() {
+    let f = fixture_with_lists();
+    let mut g = game(&f);
+    query(&mut g, "SetObjectiveDisplayed Quest 10 1");
+    let shown = |g: &mut Game| g.check_quest_targets(FormId(QUST)).iter().map(|t| t.shown).collect::<Vec<_>>();
+    // Unchanged: objective 10 is the quest's first (place 0), its target 0 shown.
+    assert_eq!(shown(&mut g), vec![true]);
+    assert_eq!(val(&mut g, "SetConditionFormThreeFloat Quest 0 0 0 0 6"), x(1.0));
+    assert_eq!(shown(&mut g), vec![false]);
+    assert_eq!(val(&mut g, "SetConditionFormThreeFloat Quest 0 0 0 0 5"), x(1.0));
+    assert_eq!(shown(&mut g), vec![true]);
+}
+
+#[test]
+fn a_changed_perk_list_is_the_one_evaluated() {
+    let f = fixture_with_lists();
+    let mut g = game(&f);
+    // The perk's own list (First −1): its requirements.
+    assert!(fnv_game::chargen::requirements_met(&mut g, FormId(PERK)));
+    assert_eq!(val(&mut g, "SetConditionFormThreeFloat Knack (-1) 0 0 0 6"), x(1.0));
+    assert!(!fnv_game::chargen::requirements_met(&mut g, FormId(PERK)));
+    // Entry 0's page 0: Set Value 2 applies while it passes.
+    g.player.perks.insert(FormId(PERK), 1);
+    assert_eq!(g.entry_point(FormId::PLAYER_REF, 25, 1.0).0, 2.0);
+    assert_eq!(val(&mut g, "SetConditionFormThreeFloat Knack 0 0 0 0 6"), x(1.0));
+    assert_eq!(g.entry_point(FormId::PLAYER_REF, 25, 1.0).0, 1.0);
+    // Its record's only condition deleted: the empty page passes.
+    assert_eq!(val(&mut g, "DeleteConditionFormThree Knack 0 0 0"), x(1.0));
+    assert_eq!(g.entry_point(FormId::PLAYER_REF, 25, 1.0).0, 2.0);
 }

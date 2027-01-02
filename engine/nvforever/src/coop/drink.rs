@@ -1,9 +1,9 @@
-//! The host's checks on a guest's drinking contest messages (`nvf_play::drink_coop`, game byte
+//! The host's checks on a guest's drinking contest messages (`nvf_minigames::drink_coop`, game byte
 //! `nvf_play::coop_tables::game::DRINK`), judged before the host's game sees them
 //! (`social::host_rules` registers [`Drink`]).
 //!
 //! What the host lets through [design]: only while its Extra co-op games are on, and then what
-//! [`nvf_play::drink_coop::Registry`] says of the contests it saw begin (its module notes: a
+//! [`nvf_minigames::drink_coop::Registry`] says of the contests it saw begin (its module notes: a
 //! nonce under the guest's own id, a bottle the game made, answers to the inviter, a start
 //! naming those who said yes, steering and getting up only from a seated drinker, snaps and the
 //! end only from the inviter). The registry is one for the process; [`note_own`] tells it
@@ -15,7 +15,7 @@ use bevy::prelude::*;
 use nvf_coop::action::GameRule;
 use nvf_coop::guard::{Ctx, Reason, Verdict};
 use nvf_play::coop_tables::{game, Tables};
-use nvf_play::drink_coop::Registry;
+use nvf_minigames::drink_coop::Registry;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -79,7 +79,7 @@ mod tests {
     use super::*;
     use nvf_coop::action::{Action, Actions, ANYONE};
     use nvf_coop::guard::{Rate, Rule, Subject};
-    use nvf_play::drink_coop::{nonce_for, Msg};
+    use nvf_minigames::drink_coop::{nonce_for, Msg};
     use std::time::Duration;
 
     const BOTTLE: u32 = 0xFF7F_A102;

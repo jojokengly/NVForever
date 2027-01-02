@@ -164,7 +164,7 @@ what writes it now).
 | CompleteAllObjectives | 0x11AD | 105/- | writes objectives | rules | matches |  |
 | CompleteQuest | 0x1071 | 124/- | writes completed | rules | matches | Does not stop the quest [hypothesis]. |
 | CreateDetectionEvent | 0x1068 | 1/ | queue_detection_event | engine hears | matches |  |
-| DamageActorValue | 0x1181 | 138/ | `av_damage` | rules | matches | Health at 0 or less kills, or knocks out an essential actor, with no killer [hypothesis: unconscious.md §2.2; observer-checks.md check 89]. |
+| DamageActorValue | 0x1181 | 138/ | `av_damage` | rules | matches | Less than 1 Health left kills [observed: p73b, p73c, #10011], or knocks out an essential actor, with no killer [hypothesis: unconscious.md §2.2; observer-checks.md check 89]. |
 | DamageObject | 0x116C | 89/- | `Game::damage_object` | rules + engine combat.rs:1783 | matches |  |
 | DetonatePlacedExplosives | 0x124D | 1/ | `combat_requests` | engine | matches |  |
 | Disable | 0x1022 | 3336/- | `w.enabled` | rules / RefChanged | matches |  |
@@ -475,7 +475,8 @@ what writes it now).
 | SetReputation | 0x1238 | 255/0 | writes | — | matches | [observed captures §9.3] |
 | SetRestrained | 0x10F3 | 281/117 | `extra.restrained` | `RefExtra::restrained` → fnv-ai | fixed here | Restrained actors kept walking their packages. Now they stay in place [documented: catalogue summary]; GetRestrained 1 [observed]. |
 | SetScale | 0x113C | 9/- | writes `RefState::scale` | drawn (moved.rs, script_draw.rs, actor_scale.rs) and collided (phys.rs) | fixed 2026-10-18 | spec-notes/misc-stats.md §5. |
-| SetSceneIsComplex / SetRumble / PurgeCellBuffers / PreloadMagicEffect | 0x115D / 0x11FB / 0x1189 / 0x1163 | 2/17/32/1 | NoOp | — | stub | script-stubs.md §5 |
+| SetSceneIsComplex / SetRumble / PreloadMagicEffect | 0x115D / 0x11FB / 0x1163 | 2/17/1 | NoOp | — | stub | script-stubs.md §5 |
+| PurgeCellBuffers | 0x1189 | 32 | `kept_cells` | the game | matches | built 2026-12-27 (#10169): scripts.md §7.2.1 |
 | SetSecuritronExpression | 0x1248 | 37/0 | texture swap | engine | matches |  |
 | SetSPECIALPoints | 0x1218 | 2/- | `ui.special`, open menu | rules / chargen | matches |  |
 | SetStage | 0x1039 | 2449/- | writes `g.quests` | rules | matches | Pure rules state. |
@@ -489,7 +490,7 @@ what writes it now).
 | ShowAllMapMarkers | 0x11F8 | 2/0 | writes `all_markers` | Pip-Boy map reads | matches |  |
 | ShowBarberMenu / ShowPlasticSurgeonMenu / ShowTutorialMenu | 0x11F1 / 0x11F2 / 0x11E3 | 4/2/2 | stub | — | stub |  |
 | ShowBarterMenu | 0x1173 | 168/0 | opens 1053 + request | engine menu.rs | matches |  |
-| ShowBlackJackMenuParams | 0x1254 | 6 | `blackjack_requests` → nvf-play `blackjack` | the casino, bets and max winnings of the call; refused without chips or when banned | implemented 2026-10-17 | docs/spec-notes/blackjack.md |
+| ShowBlackJackMenuParams | 0x1254 | 6 | `blackjack_requests` → nvf-minigames `blackjack` | the casino, bets and max winnings of the call; refused without chips or when banned | implemented 2026-10-17 | docs/spec-notes/blackjack.md |
 | ShowRoulette / SlotMachine MenuParams | 0x1256 / 0x1252 | 6/5 | stub | — | stub |  |
 | ShowCaravanMenu / AddCardToPlayer | 0x125A / 0x125B | 29/0, 4/0 | stub | — | stub |  |
 | ShowLoveTesterMenuParams | 0x1245 | 1/0 | opens 1074 | engine | matches |  |

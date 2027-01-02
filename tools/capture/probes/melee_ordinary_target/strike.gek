@@ -1,0 +1,5 @@
+int iKey
+Begin Function {iKey}
+PrintToConsole "MELEE swing %.0f" (Player.AuxVarGetFlt "*meleeFrame")
+TapControl 4
+End

@@ -2,7 +2,7 @@
 name = "visual-preset-split-tone"
 source = "#7524 stage 4 slice 1, docs/design/tonemapping-presets.md: a user preset with [post] imagespace_tint and [split_tone] loads, applies live through imagespace.wesl without a rendering error, and toggles cleanly A/B against Default"
 areas = ["graphics", "ui"]
-paths = ["engine/nvforever/src/tone_presets.rs", "engine/nvforever/src/imagespace.rs", "engine/nvforever/src/imagespace.wesl"]
+paths = ["engine/nvforever/src/tone_presets.rs", "engine/nvf-platform/src/tone_presets.rs", "engine/nvforever/src/imagespace.rs", "engine/nvforever/src/imagespace.wesl"]
 note = "The test aid overwrites smoke-stage4.toml each run, so the home does not grow. Default is picked first, then Smoke Stage 4, then Toggle Visual Preset bypasses and restores it."
 env = { NVFOREVER_HOME = "visual-preset-split-tone-home", NVF_PLAY_TEST_TONE_PRESET = "4", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "8:12", NVF_PLAY_TEST_SETTINGS = "9:page,10:tonemap-preset=Default,11:tonemap-preset=Smoke Stage 4,11.5:bind:Toggle Visual Preset=F11", NVF_PLAY_TEST_KEYS = "14:f11,16:f11" }
 args = ["--cell", "Goodsprings", "--play", "--size", "1280x720", "--hour", "12.35", "--graphics-only", "physical-pbr,glow,bloom", "--no-voice", "--no-lodgen", "--no-messages"]

@@ -110,6 +110,20 @@ fn f16_to_f32(h: u16) -> f32 {
     }
 }
 
+/// `rgb` (tight 8-bit RGB rows) as a PNG at `path`, its folder made.
+pub fn write_png(path: &std::path::Path, width: u32, height: u32, rgb: &[u8]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut w = enc.write_header().map_err(|e| e.to_string())?;
+    w.write_image_data(rgb).map_err(|e| e.to_string())?;
+    w.finish().map_err(|e| e.to_string())
+}
+
 /// In place of Bevy's `save_to_disk` for the window: the shot as an 8-bit sRGB PNG at
 /// `path`, written on a thread of its own; HDR output's fp16 window too (Bevy's clips its
 /// linear values at scRGB's 80 nits, a washed-out picture with the HUD's white above it).
@@ -120,7 +134,7 @@ pub fn save_to_disk(path: impl Into<std::path::PathBuf>) -> impl FnMut(bevy::pre
         let (w, h, format, hdr) = (img.width(), img.height(), img.texture_descriptor.format, HdrScale::now());
         let data = img.data.clone().unwrap_or_default();
         let path = path.clone();
-        std::thread::spawn(move || match rgb8(&data, w, h, format, hdr).and_then(|rgb| crate::photo_mode::write_png(&path, w, h, &rgb)) {
+        std::thread::spawn(move || match rgb8(&data, w, h, format, hdr).and_then(|rgb| write_png(&path, w, h, &rgb)) {
             Ok(()) => bevy::log::info!("screenshot saved to {}", path.display()),
             Err(e) => bevy::log::warn!("screenshot not saved to {}: {e}", path.display()),
         });

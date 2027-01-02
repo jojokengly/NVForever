@@ -27,7 +27,10 @@
 //!   another for [`IDLE_LINE_GAP`] seconds, and the actor that said it none for
 //!   [`IDLE_LINE_AGAIN`]. An actor the player comes up to while the area waits has
 //!   missed its hello, as one that has said it (so a crowd does not greet one after
-//!   another once the wait is over). No line said of late is said again, by anyone
+//!   another once the wait is over). So has one in a combat state (Alert, Combat, Lost)
+//!   with the player that close, whoever it fights: it greets neither during the fight
+//!   nor right after it [design: a raider fighting the player said hello as soon as its
+//!   battle cry was over]. No line said of late is said again, by anyone
 //!   (`Game::say_hello_fresh`, `fnv_game::dialogue::IDLE_LINE_MEMORY`) [design: owner's
 //!   playtest 2026-11-11, #2156: NPCs "way too talkative", the same line from everyone
 //!   in the Legion's Fort, idle lines through walls, "the proximity cut down 33%"].
@@ -45,7 +48,7 @@
 //!   nearest actor that may take part, for whom the starter has a HELLO line (Link From
 //!   blank) and to whom it has a way, within `fAISocialRadiusToTriggerConversationInterior`
 //!   (1000) indoors and `fAISocialRadiusToTriggerConversation` outdoors (not in the
-//!   masters: the indoor value stands in). Only an actor the player stands next to
+//!   masters: seeded at the same 1000 [hypothesis]). Only an actor the player stands next to
 //!   starts one: the player within [`CHAT_NEAR_PLAYER`] of the starter or its partner, in
 //!   the same space [owner's playtest list 5 item 28: "NPC idle conversations trigger too
 //!   far away: the player must stand next to them"; the distance is a stand-in].
@@ -90,7 +93,9 @@
 //! - **Observe combat** ("ObserveCombat: actors in "spectator" mode -- watching a combat
 //!   but not joining in" [documented: Misc Tab]): an actor within [`OBSERVE_DISTANCE`]
 //!   of an actor in Combat, and within [`REACT_DISTANCE`] of the player, says its line,
-//!   each actor at most once per `fCommentOnPlayerActionsTimer` [stand-in]. Spectators
+//!   each actor at most once per `fCommentOnPlayerActionsTimer` [stand-in]. Never one
+//!   someone in Combat is fighting (`Game::fought_by_someone`): it watches no fight, it is
+//!   in one [design, #9602]. Spectators
 //!   "run away if they get too close" [documented: GECK wiki Packages; no distance is
 //!   documented]: an actor whose package allows the behaviour, not in a combat state,
 //!   within [`SPECTATOR_FLEE_DISTANCE`] of a fighter [design: stand-in] runs from it,
@@ -98,7 +103,9 @@
 //!   straight away: `crate::alert`) without entering a combat state; at its spot it
 //!   stands facing the fight, runs again (at most once per
 //!   [`SPECTATOR_REFLEE_SECONDS`]) if the fight comes as close again, and goes back to
-//!   its package once no fighter is within [`OBSERVE_DISTANCE`] [design].
+//!   its package once no fighter is within [`OBSERVE_DISTANCE`] [design]. One that has
+//!   taken up a side's fight ([`helps_in`]) is no spectator of it, and one made a helper
+//!   while it runs stops running [design, #9221].
 //!
 //! While two actors talk, and while an actor says hello or a SayTo line, they turn to
 //! whom they talk to (`Game::facings`, which says who turns; [hypothesis] for hellos and
@@ -192,6 +199,9 @@ pub(crate) struct Social {
     next_chat: BTreeMap<FormId, f64>,
     /// Actors that said hello, or missed it, and wait for the player to go away.
     greeted: BTreeSet<FormId>,
+    /// Actors whose body the last frame turned to a listener, a speaker or a Look's target
+    /// ([`Ai::turned_to_someone`]).
+    turned: BTreeSet<FormId>,
     /// When (`Game::time`) the loaded area may next hear an idle line ([`IDLE_LINE_GAP`]).
     next_idle_line: f64,
     /// Until when each actor that said an idle line says no other ([`IDLE_LINE_AGAIN`]).
@@ -251,6 +261,7 @@ impl Default for Social {
             next_try: None,
             next_chat: BTreeMap::new(),
             greeted: BTreeSet::new(),
+            turned: BTreeSet::new(),
             next_idle_line: 0.0,
             quiet: BTreeMap::new(),
             rng: Rng(0x5EED_C0DE),
@@ -287,7 +298,7 @@ struct Free<'a> {
 }
 
 fn setting(game: &Game, name: &str, default: f32) -> f32 {
-    game.world.forms.setting_f32(name).unwrap_or(default)
+    game.world.setting_f32(name).unwrap_or(default)
 }
 
 /// Whether an actor is in a combat state (Alert, Combat, Lost).
@@ -331,6 +342,22 @@ fn foe_near(resident: Option<Place>, seen: Option<Place>, p: Place) -> bool {
     resident.or(seen).is_some_and(|f| f.space == p.space && dist(f.pos, p.pos) <= OBSERVE_DISTANCE)
 }
 
+/// Whether `actor` has been made a helper in the fight `fighter` is in: it holds a grudge
+/// for one of its sides (`Why::Assist`) or an ally's call to it (`Cause::Ally`), and
+/// `fighter` is the one helped, the one helped against, or fights either of them. Known
+/// from the moment it is asked, before its own combat state starts [design, #9221: a
+/// super mutant ran from a protectron as a spectator in the frame it took up the fight
+/// against it].
+fn helps_in(game: &Game, actor: FormId, fighter: FormId) -> bool {
+    use fnv_game::awareness::Cause;
+    use fnv_game::provocation::Why;
+    let fights = |a: FormId, b: FormId| game.awareness.get(a).is_some_and(|w| w.state.in_combat() && w.targets.contains_key(&b));
+    let in_it = |x: FormId| x == fighter || fights(fighter, x) || fights(x, fighter);
+    let grudges = game.provocations.grudges.range((actor, FormId(0))..=(actor, FormId(u32::MAX)));
+    grudges.filter_map(|((_, foe), g)| if let Why::Assist { victim } = g.why { Some([*foe, victim]) } else { None }).any(|sides| sides.into_iter().any(in_it))
+        || game.awareness.get(actor).is_some_and(|w| w.alarms.iter().any(|a| a.cause == Cause::Ally && a.expires > game.time && in_it(a.owner)))
+}
+
 /// Whether an actor is in the world and alive.
 fn here(game: &Game, actor: FormId) -> bool {
     game.present(actor) && !game.extra.get(&actor).is_some_and(|e| e.dead)
@@ -361,7 +388,17 @@ impl Ai {
         self.face_looks(game, dt);
         let now = game.time;
         let mut free: Vec<Free> = Vec::new();
+        let player = goal::place_of_ref(game, FormId::PLAYER_REF);
         for (&actor, a) in &self.agents {
+            // A moving fighter can finish the fight before it becomes free to greet.
+            if let Some(p) = player.filter(|_| self.is_high(actor) && here(game, actor)) {
+                let away = if a.walker.space == p.space { dist(a.walker.feet, p.pos) } else { f32::INFINITY };
+                if away > HELLO_DISTANCE * HELLO_REARM {
+                    self.social.greeted.remove(&actor);
+                } else if away <= HELLO_DISTANCE && in_combat(game, actor) {
+                    self.social.greeted.insert(actor);
+                }
+            }
             let Some(def) = a.package.and_then(|p| game.package_def(&p)) else { continue };
             let busy = a.activity == Activity::Travelling || a.talk.is_some() || a.chat.is_some() || a.search.is_some() || def.ty == PackageType::Sleep || asleep(game, actor, a);
             // Only actors in the loaded area talk (`crate::process`).
@@ -370,7 +407,6 @@ impl Ai {
             }
             free.push(Free { actor, at: Place { space: a.walker.space, pos: a.walker.feet }, def, seated: a.using.is_some() });
         }
-        let player = goal::place_of_ref(game, FormId::PLAYER_REF);
         let anywhere = self.cfg.chats_anywhere;
         let near_player = |at: &Place| player.is_some_and(|p| p.space == at.space && dist(p.pos, at.pos) <= CHAT_NEAR_PLAYER);
         let near = self.agents.iter().filter(|(id, a)| self.is_high(**id) && here(game, **id) && near_player(&Place { space: a.walker.space, pos: a.walker.feet })).count();
@@ -380,9 +416,6 @@ impl Ai {
         if let Some(p) = player {
             for f in &free {
                 let away = if f.at.space == p.space { dist(f.at.pos, p.pos) } else { f32::INFINITY };
-                if away > HELLO_DISTANCE * HELLO_REARM {
-                    self.social.greeted.remove(&f.actor);
-                }
                 if game.in_menu() || away > HELLO_DISTANCE || self.social.greeted.contains(&f.actor) || !allows(f.def, fallout::HELLOS_TO_PLAYER) || game.is_talking(f.actor) {
                     continue;
                 }
@@ -427,7 +460,7 @@ impl Ai {
             }
             let indoors = matches!(f.at.space, Space::Interior(_));
             let interior = setting(game, "fAISocialRadiusToTriggerConversationInterior", RADIUS);
-            let radius = if indoors { interior } else { setting(game, "fAISocialRadiusToTriggerConversation", interior) };
+            let radius = if indoors { interior } else { setting(game, "fAISocialRadiusToTriggerConversation", RADIUS) };
             let mut near: Vec<(f32, &Free)> = free
                 .iter()
                 .filter(|o| o.actor != f.actor && o.at.space == f.at.space && chats(o.def) && (anywhere || near_player(&f.at) || near_player(&o.at)))
@@ -610,10 +643,10 @@ impl Ai {
     /// Whether `actor` takes a side in a fight of `fighter` rather than watching it: the
     /// player's teammates and those following someone (a Follow or Accompany package) for
     /// the player, and an ally or friend of the fighter by their factions (who will join
-    /// it) [design: review of #1216].
+    /// it) [design: review of #1216], and one already made a helper in it ([`helps_in`]).
     fn takes_sides(&self, game: &Game, actor: FormId, fighter: FormId) -> bool {
         let follows = self.agents.get(&actor).and_then(|a| a.package).and_then(|p| game.package_def(&p)).is_some_and(|d| matches!(d.ty, PackageType::Follow | PackageType::Accompany));
-        game.is_teammate(actor) || follows || fnv_game::functions::faction_relation(game, actor, fighter) >= 2
+        game.is_teammate(actor) || follows || helps_in(game, actor, fighter) || fnv_game::functions::faction_relation(game, actor, fighter) >= 2
     }
 
     /// Comments on a fight nearby, and spectators running from one too close (module
@@ -631,6 +664,9 @@ impl Ai {
                     continue;
                 }
                 let Some((fighter, _, away)) = nearest_fighter(&fighters, actor, at).filter(|f| f.2 <= OBSERVE_DISTANCE) else { continue };
+                if game.fought_by_someone(actor) {
+                    continue;
+                }
                 // Tried once per wait, said or not, so an actor without a line does not
                 // look for one every frame.
                 self.social.observed.insert(actor, now + setting(game, "fCommentOnPlayerActionsTimer", COMMENT_SECONDS) as f64);
@@ -678,6 +714,11 @@ impl Ai {
         let a = &self.agents[&actor];
         let place = Place { space: a.walker.space, pos: a.walker.feet };
         match a.search {
+            Some(Search::Fleeing { from, .. } | Search::Fled { from, .. }) if helps_in(game, actor, from) => {
+                self.social.fleeing.remove(&actor);
+                self.search_over(game, nav, actor, "it takes a side in the fight it ran from");
+                false
+            }
             Some(Search::Fleeing { from, to, since }) => {
                 if a.activity != Activity::Travelling || now - since > FLEE_WALK_SECONDS {
                     let a = self.agents.get_mut(&actor).expect("listed");
@@ -694,7 +735,7 @@ impl Ai {
                 let player = goal::place_of_ref(game, FormId::PLAYER_REF);
                 let fighters = self.fighters(game, player);
                 match nearest_fighter(&fighters, actor, place) {
-                    Some((fighter, _, away)) if away <= SPECTATOR_FLEE_DISTANCE && now - set_off >= SPECTATOR_REFLEE_SECONDS => {
+                    Some((fighter, _, away)) if away <= SPECTATOR_FLEE_DISTANCE && now - set_off >= SPECTATOR_REFLEE_SECONDS && !helps_in(game, actor, fighter) => {
                         let at = fight_centre(&fighters, actor, place);
                         self.spectator_flee(game, nav, actor, fighter, at, away);
                     }
@@ -779,7 +820,7 @@ impl Ai {
 
     /// `starter` and `partner` are close: the conversation starts.
     fn chat_start(&mut self, game: &mut Game, starter: FormId, partner: FormId, away: f32) -> bool {
-        let Ok(line) = game.start_actor_conversation(starter, partner, None) else { return false };
+        let Ok(line) = game.start_ai_conversation(starter, partner, None) else { return false };
         for (who, with) in [(starter, partner), (partner, starter)] {
             if let Some(a) = self.agents.get_mut(&who) {
                 a.chat = Some(Chat::Talking { with });
@@ -838,7 +879,11 @@ impl Ai {
     /// partner turns to it as it comes. Not on furniture, on its way, or turning with its
     /// Dialogue package already; nor to one in another interior or worldspace, whose
     /// coordinates are not this space's [design: as a script's Look, #7056].
+    ///
+    /// The heading of the marker it stands at waits meanwhile, and is taken again once the
+    /// line is over, for as long as it stands there [design, #10468].
     fn face_listeners(&mut self, game: &mut Game, dt: f32) {
+        self.social.turned.clear();
         let mut pairs: Vec<(FormId, FormId)> = game.facings().into_iter().filter(|f| f.body).map(|f| (f.who, f.to)).collect();
         pairs.extend(self.agents.iter().filter_map(|(id, a)| match a.chat {
             Some(Chat::Waiting { starter }) => Some((*id, starter)),
@@ -853,9 +898,23 @@ impl Ai {
                 continue;
             }
             if let Some(at) = goal::place_of_ref(game, to).filter(|at| at.space == a.walker.space) {
+                let a = self.agents.get_mut(&who).expect("listed");
+                if a.face_to.is_none() && a.activity == Activity::There {
+                    // Only while it stands as the marker had it: one a script has turned
+                    // since does not go back to the marker's heading.
+                    a.face_to = a.faced.filter(|(h, feet)| *feet == a.walker.feet && heading_delta(a.walker.heading, *h).abs() < 1e-3).map(|(h, _)| h);
+                }
+                self.social.turned.insert(who);
                 self.face(game, who, at, dt);
             }
         }
+    }
+
+    /// Whether `actor`'s body is turned to someone now, so that the heading of the place it
+    /// stands at ([`crate::Agent::face_to`]) has to wait: it says a line to someone, hears
+    /// one in a conversation, waits for a partner, or a script's Look turns it whole.
+    pub(crate) fn turned_to_someone(&self, actor: FormId) -> bool {
+        self.social.turned.contains(&actor) || self.agents.get(&actor).is_some_and(|a| a.talk == Some(Talking::Speaking))
     }
 }
 
@@ -915,6 +974,7 @@ impl Ai {
             // space's, so the body is not turned to them (#7056).
             let Some(at) = goal::place_of_ref(game, to).filter(|at| at.space == a.walker.space) else { continue };
             let (feet, space, walking) = (a.walker.feet, a.walker.space, a.activity == Activity::Travelling);
+            self.social.turned.insert(who);
             let d = [at.pos[0] - feet[0], at.pos[1] - feet[1]];
             if d[0].hypot(d[1]) < 1.0 {
                 continue;

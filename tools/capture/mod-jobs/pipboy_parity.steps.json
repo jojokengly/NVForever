@@ -1,0 +1,26 @@
+{
+  "format": "fnv.capture.steps/1",
+  "name": "pipboy_parity",
+  "title": "Original-game Pip-Boy STATS, ITEMS and DATA reference frame capture recipe",
+  "start": "Original Fallout: New Vegas 1.4.0.525 with xNVSE 6.4.9 and nvf_capture.dll on an unlocked desktop with a save where the Pip-Boy is equipped; outputs written privately outside the repository",
+  "steps": [
+    { "frames": 30 },
+    { "screenshot": "world" },
+    { "frames": 20 },
+    { "script": "TapKey 59" },
+    { "frames": 90 },
+    { "label": "pipboy_stats", "field": "menumode_1003", "query": "MenuMode 1003" },
+    { "screenshot": "pipboy_stats" },
+    { "frames": 20 },
+    { "script": "TapKey 60" },
+    { "frames": 60 },
+    { "label": "pipboy_items", "field": "menumode_1002", "query": "MenuMode 1002" },
+    { "screenshot": "pipboy_items" },
+    { "frames": 20 },
+    { "script": "TapKey 61" },
+    { "frames": 60 },
+    { "label": "pipboy_data", "field": "menumode_1023", "query": "MenuMode 1023" },
+    { "screenshot": "pipboy_data" },
+    { "frames": 20 }
+  ]
+}

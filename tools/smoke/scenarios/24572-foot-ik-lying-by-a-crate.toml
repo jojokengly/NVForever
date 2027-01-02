@@ -1,0 +1,15 @@
+[[scenario]]
+name = "foot-ik-lying-by-a-crate"
+source = "engine/nvforever/src/foot_ik.rs `lie_on`, `LYING_OFF` (docs/spec-notes/actors.md §13.2): what stands over a lying body or beside it is not the ground it lies on"
+note = "flat ground at Goodsprings, the object put there at 11.8 s, the player set beside it at 12.3 s so that it has a crate at the head, the floor sleeping clip from 13 s. Before the check the body tilted by about 30 degrees. Shot: foot_ik_lying_by_a_crate.png"
+areas = ["actors", "animation", "player-body"]
+paths = ["engine/nvforever/src/foot_ik.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_CONTROL = "11:view,11.5:zoom=230,14.6:orbit=0:-35", NVF_PLAY_TEST_CONSOLE = "11.8:Player.PlaceAtMe 0010AAF2 1;12.3:Player.SetPos y 2110;13:Player.ActivateAnim \"characters\\_male\\idleanims\\floorsleepdynamicidle.kf\" 0 10 1 1 0.1;14.2:Player.GetNifBlockTranslation \"Bip01 Pelvis\" 2 0 1;14.5:close", NVF_PLAY_TEST_SHOTS = "16:foot_ik_lying_by_a_crate.png" }
+args = ["--play", "--cell", "Goodsprings", "--pos=-71680,2048,8400", "--heading", "0", "--hour", "12", "--no-voice"]
+run_seconds = 17
+expect = [
+  { re = 'PlaceAtMe on player >> 0xFF', label = "the object is put there" },
+  { re = 'Bip01 Pelvis" 2 0 1 >> .*2: (?P<n>[\d.]+)\]', range = [8370, 8390], label = "the player lies there, the hips on the ground" },
+  { re = 'foot ik: .*laid along a slope, (?P<n>\d+)° at most', range = [0, 5], label = "the lying body stays level" },
+]
+manual = "foot_ik_lying_by_a_crate.png: the body lies level beside the crate, not tilted up onto it"

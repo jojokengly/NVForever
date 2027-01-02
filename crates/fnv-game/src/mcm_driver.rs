@@ -44,6 +44,32 @@ pub enum McmOptionType {
 }
 
 impl McmOptionType {
+    /// Decode legacy MCM 1.5 `_type` values per `docs/spec-notes/mcm.md` §2.3:
+    /// `_type == 4` is OFF/ON (`Toggle`), `_type == 5` is checkbox (`Checkbox`), and
+    /// `_type == 6` is a `_textOff`/`_textOn` custom-label toggle (`Action`).
+    pub fn from_legacy_float(v: f64) -> Self {
+        if v < 0.0 {
+            return Self::Spacer;
+        }
+        if (v - 2.5).abs() < 0.05 {
+            return Self::ScaleFloat;
+        }
+        match v.round() as i32 {
+            0 => Self::Header,
+            1 => Self::ChoiceList,
+            2 => Self::ScaleInt,
+            3 => Self::Keybind,
+            4 => Self::Toggle,
+            5 => Self::Checkbox,
+            6 => Self::Action,
+            7 => Self::Text,
+            8 => Self::MultiScale,
+            9 => Self::Color,
+            _ => Self::Header,
+        }
+    }
+
+    /// Decode MCM Extender JSON `type` values (`4` Checkbox, `5` Toggle, `6` Action) [hypothesis].
     pub fn from_mcm_float(v: f64) -> Self {
         if v < 0.0 {
             return Self::Spacer;
@@ -73,15 +99,36 @@ pub struct McmOptionRow {
     pub id: u8,
     pub title: String,
     pub kind: McmOptionType,
+    /// True when `_enable == 1` (interactive). False for `_enable == 2` (greyed) or headers.
     pub enabled: bool,
+    /// True when `_enable == 2` (shown greyed-out and non-interactive) [documented: mcm.md §2.3].
+    pub visible_disabled: bool,
     pub value_text: String,
     pub value_num: f64,
     pub indent: u8,
     pub highlight: bool,
+    pub prefix: String,
     pub text_on: String,
     pub text_off: String,
     pub suffix: String,
     pub rgb: Option<(u8, u8, u8)>,
+    /// Dedicated RGB channels `[r, g, b]` for `_type == 9` color options, read from
+    /// non-negative `_value1..3` (falling back to packed `_value` only when `_value1..3` hold
+    /// the unset `-1` sentinel, never to presentation `_RGB`) [design].
+    pub color_values: Option<[u8; 3]>,
+    /// Optional visible image filename from `Option{id}/image/filename` [hypothesis:
+    /// observer check `8809-mcm-tile-tree-slots-and-capacities`].
+    pub image: Option<String>,
+}
+
+/// Active RGB color picker modal read from `MCM_RGB` / `MCM` (`_type == 9`) [design].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McmColorModal {
+    pub option_id: u8,
+    pub title: String,
+    pub rgb: [u8; 3],
+    /// True while `_ShowScale == 1` (script has not yet answered with `2` or cleared it).
+    pub initializing: bool,
 }
 
 /// One sub-menu row read from `StartMenu/MCM/MCM_ModList/SubMenu{id}`.
@@ -130,8 +177,11 @@ pub struct McmSnapshot {
     pub info_text: String,
     pub options: Vec<McmOptionRow>,
     pub scale_modal: Option<McmScaleModal>,
+    pub color_modal: Option<McmColorModal>,
+    pub default_scale_pending: bool,
     pub list_modal: Option<McmListModal>,
     pub awaiting_keybind: Option<u8>,
+    pub banner_image: Option<String>,
 }
 
 /// Stateless protocol driver acting on `Game`'s virtual `StartMenu/MCM` tree.
@@ -153,7 +203,8 @@ fn get_str(g: &Game<'_>, path: &str) -> String {
     g.ui_tree.get_string(path).unwrap_or_default()
 }
 
-fn decode_mcm_rgb(v: f64) -> Option<(u8, u8, u8)> {
+/// Decode a 9-digit MCM packed RGB value (`RRRGGGBBB`, e.g. `255182066`) into `(r, g, b)`.
+pub fn decode_mcm_rgb(v: f64) -> Option<(u8, u8, u8)> {
     if !v.is_finite() || v <= 0.0 {
         return None;
     }
@@ -162,6 +213,32 @@ fn decode_mcm_rgb(v: f64) -> Option<(u8, u8, u8)> {
     let g = ((n / 1_000) % 1000).min(255) as u8;
     let b = (n % 1000).min(255) as u8;
     Some((r, g, b))
+}
+
+/// Encode `(r, g, b)` into MCM's 9-digit `RRRGGGBBB` numeric representation (`0..=255255255`).
+pub fn encode_mcm_rgb(r: u8, g: u8, b: u8) -> f64 {
+    f64::from(u32::from(r) * 1_000_000 + u32::from(g) * 1_000 + u32::from(b))
+}
+
+/// Read explicit RGB channels from `Option{i}/_value1..3` (authoritative whenever all three
+/// are non-negative, preserving black `[0, 0, 0]`). Falls back to a packed `RRRGGGBBB`
+/// `_value` only when `_value1..3` hold the unset `-1` sentinel — never to presentation `_RGB`
+/// tint [design].
+fn read_option_color_rgb(g: &Game<'_>, base: &str, value_num: f64) -> [u8; 3] {
+    let r1 = get_num(g, &format!("{base}/_value1"));
+    let g1 = get_num(g, &format!("{base}/_value2"));
+    let b1 = get_num(g, &format!("{base}/_value3"));
+    if r1.is_finite() && g1.is_finite() && b1.is_finite() && r1 >= 0.0 && g1 >= 0.0 && b1 >= 0.0 {
+        return [
+            r1.clamp(0.0, 255.0).round() as u8,
+            g1.clamp(0.0, 255.0).round() as u8,
+            b1.clamp(0.0, 255.0).round() as u8,
+        ];
+    }
+    if let Some((r, gr, b)) = decode_mcm_rgb(value_num) {
+        return [r, gr, b];
+    }
+    [0, 0, 0]
 }
 
 fn sanitize_scale_slot(val: f64, min: f64, max: f64, inc: f64) -> Option<(f64, f64, f64, f64)> {
@@ -222,7 +299,10 @@ impl McmDriver {
         set_num(g, "StartMenu/MCM/_ActiveOption", 0.0);
         set_num(g, "StartMenu/MCM/_ShowScale", 0.0);
         set_num(g, "StartMenu/MCM/_ShowMultiScale", 0.0);
+        set_num(g, "StartMenu/MCM/_DefaultScale", 0.0);
         set_num(g, "StartMenu/MCM/_ShowList", 0.0);
+        set_num(g, "StartMenu/MCM/MCM_RGB/visible", 0.0);
+        set_num(g, "StartMenu/MCM/MCM_PressControl/visible", 0.0);
         set_num(g, "StartMenu/MCM/visible", 0.0);
         g.ui_tree.update_values();
     }
@@ -234,28 +314,48 @@ impl McmDriver {
         set_num(g, "StartMenu/MCM/MCM_Options/_selected", 0.0);
         set_str(g, "StartMenu/MCM/MCM_Info/string", "");
         set_num(g, "StartMenu/MCM/MCM_Info/visible", 0.0);
+        set_str(g, "StartMenu/MCM/MCM_ModTitle/ModTitle1/image/filename", "");
+        set_num(g, "StartMenu/MCM/MCM_ModTitle/ModTitle1/image/visible", 0.0);
+        set_str(g, "StartMenu/MCM/MCM_ModTitle/ModTitle2/image/filename", "");
+        set_num(g, "StartMenu/MCM/MCM_ModTitle/ModTitle2/image/visible", 0.0);
         for i in 1..=OPTION_SLOTS {
             set_num(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/_enable"), 0.0);
             set_num(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/_type"), 0.0);
             set_str(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/_title"), "");
+            set_str(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/title/string"), "");
             set_str(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/_value"), "");
+            set_num(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/_value1"), -1.0);
+            set_num(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/_value2"), -1.0);
+            set_num(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/_value3"), -1.0);
+            set_str(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/value/text/string"), "");
+            set_str(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/value/suffix/string"), "");
             set_num(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/_indent"), 0.0);
+            set_str(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/_prefix"), "");
             set_num(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/_suffix"), 0.0);
             set_str(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/_suffixText"), "");
             set_str(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/_textOn"), fnv_util::words::tr("ON"));
             set_str(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/_textOff"), fnv_util::words::tr("OFF"));
+            set_str(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/image/filename"), "");
+            set_num(g, &format!("StartMenu/MCM/MCM_Options/Option{i}/image/visible"), 0.0);
         }
     }
 
     /// Select a legacy mod (and optional sub-menu index `0..=10`) and trigger `_Reset = 1`
     /// so the mod's `MenuMode 1013` script populates `Option1..36`.
     pub fn select_mod(g: &mut Game<'_>, mod_index: u32, sub_menu: u8) {
+        Self::select_mod_menu(g, mod_index, 0, sub_menu);
+    }
+
+    /// Select a legacy mod entry including its `_modIndex2` (`_ActiveMenu`, for plugins that
+    /// register multiple menu rows; `docs/spec-notes/mcm.md` §2.2) and sub-menu index `0..=10`.
+    pub fn select_mod_menu(g: &mut Game<'_>, mod_index: u32, mod_index2: i32, sub_menu: u8) {
         if fnv_ui::mcm_virtual::ensure_virtual_mcm(&mut g.ui_tree).is_none() {
             return;
         }
         let prev_mod = get_num(g, "StartMenu/MCM/_ActiveMod") as u32;
+        let prev_menu = get_num(g, "StartMenu/MCM/_ActiveMenu").round() as i32;
         Self::clear_page(g);
-        if prev_mod != mod_index {
+        if prev_mod != mod_index || prev_menu != mod_index2 {
             for i in 1..=SUBMENU_SLOTS {
                 set_num(g, &format!("StartMenu/MCM/MCM_ModList/SubMenu{i}/_enable"), 0.0);
                 set_str(g, &format!("StartMenu/MCM/MCM_ModList/SubMenu{i}/text/string"), "");
@@ -264,11 +364,14 @@ impl McmDriver {
         }
         set_num(g, "StartMenu/MCM/_ActiveMod", f64::from(mod_index));
         set_num(g, "StartMenu/MCM/_ActiveSubMenu", f64::from(sub_menu));
-        set_num(g, "StartMenu/MCM/_ActiveMenu", f64::from(sub_menu));
+        set_num(g, "StartMenu/MCM/_ActiveMenu", f64::from(mod_index2));
         set_num(g, "StartMenu/MCM/_ActiveOption", 0.0);
         set_num(g, "StartMenu/MCM/_ShowScale", 0.0);
         set_num(g, "StartMenu/MCM/_ShowMultiScale", 0.0);
+        set_num(g, "StartMenu/MCM/_DefaultScale", 0.0);
         set_num(g, "StartMenu/MCM/_ShowList", 0.0);
+        set_num(g, "StartMenu/MCM/MCM_RGB/visible", 0.0);
+        set_num(g, "StartMenu/MCM/MCM_PressControl/visible", 0.0);
         set_num(g, "StartMenu/MCM/_NewValue", 0.0);
         set_num(g, "StartMenu/MCM/_Reset", 1.0);
         g.ui_tree.update_values();
@@ -281,30 +384,29 @@ impl McmDriver {
         g.ui_tree.update_values();
     }
 
-    /// Activate (click / Enter) an option row according to its MCM `_type`:
-    /// - Toggle (`4` / `5`): flips `0 <-> 1` and sets `_NewValue = 1`.
-    /// - Action (`6`): sets `_Value = 1` and `_NewValue = 1`.
+    /// Activate (click / Enter) an option row according to its legacy MCM `_type`:
+    /// - Toggle (`4` OFF/ON), Checkbox (`5`), Custom-label toggle (`6`): flips `0 <-> 1` and sets `_NewValue = 1`.
     /// - Scale (`2` / `2.5`): sets `_ShowScale = 1` so the mod populates min/max/step and sets `2`.
     /// - MultiScale (`8`): sets `_ShowMultiScale = 1`.
+    /// - Color (`9`): seeds `_Value1..3` and sets `MCM_RGB/visible = 1` + `_ShowScale = 1`.
     /// - ChoiceList (`1`): clears `MCM_List/Item1..20` and sets `_ShowList = 1`.
     /// - Keybind (`3`): marks `MCM_PressControl/visible = 1` (caller supplies scancode via [`Self::commit_keybind`]).
     pub fn activate_option(g: &mut Game<'_>, option_id: u8) {
         let base = format!("StartMenu/MCM/MCM_Options/Option{option_id}");
-        if get_num(g, &format!("{base}/_enable")) == 0.0 {
+        // Only `_enable == 1` is interactive; `0` is hidden and `2` is shown greyed-out (§2.3).
+        if get_num(g, &format!("{base}/_enable")).round() as i32 != 1 {
             return;
         }
-        let kind = McmOptionType::from_mcm_float(get_num(g, &format!("{base}/_type")));
+        let kind = McmOptionType::from_legacy_float(get_num(g, &format!("{base}/_type")));
         set_num(g, "StartMenu/MCM/_ActiveOption", f64::from(option_id));
         set_num(g, "StartMenu/MCM/MCM_Options/_optionID", f64::from(option_id));
         match kind {
-            McmOptionType::Checkbox | McmOptionType::Toggle => {
+            McmOptionType::Checkbox | McmOptionType::Toggle | McmOptionType::Action => {
+                // Legacy MCM types 4, 5, and 6 flip `_Value = 1 - _value` and fire `_NewValue = 1`
+                // [documented: docs/spec-notes/mcm.md §2.3].
                 let cur = get_num(g, &format!("{base}/_value"));
                 let next = if cur != 0.0 { 0.0 } else { 1.0 };
                 set_num(g, "StartMenu/MCM/_Value", next);
-                set_num(g, "StartMenu/MCM/_NewValue", 1.0);
-            }
-            McmOptionType::Action => {
-                set_num(g, "StartMenu/MCM/_Value", 1.0);
                 set_num(g, "StartMenu/MCM/_NewValue", 1.0);
             }
             McmOptionType::ScaleInt | McmOptionType::ScaleFloat => {
@@ -312,6 +414,29 @@ impl McmDriver {
             }
             McmOptionType::MultiScale => {
                 set_num(g, "StartMenu/MCM/_ShowMultiScale", 1.0);
+            }
+            McmOptionType::Color => {
+                let value_num = get_num(g, &format!("{base}/_value"));
+                let [r, gr, b] = read_option_color_rgb(g, &base, value_num);
+                set_num(g, "StartMenu/MCM/_Value1", f64::from(r));
+                set_num(g, "StartMenu/MCM/_Value2", f64::from(gr));
+                set_num(g, "StartMenu/MCM/_Value3", f64::from(b));
+                set_num(g, "StartMenu/MCM/_Value1Min", 0.0);
+                set_num(g, "StartMenu/MCM/_Value2Min", 0.0);
+                set_num(g, "StartMenu/MCM/_Value3Min", 0.0);
+                set_num(g, "StartMenu/MCM/_Value1Max", 255.0);
+                set_num(g, "StartMenu/MCM/_Value2Max", 255.0);
+                set_num(g, "StartMenu/MCM/_Value3Max", 255.0);
+                set_num(g, "StartMenu/MCM/_Value1Increment", 1.0);
+                set_num(g, "StartMenu/MCM/_Value2Increment", 1.0);
+                set_num(g, "StartMenu/MCM/_Value3Increment", 1.0);
+                set_num(g, "StartMenu/MCM/_Value1Decimal", 0.0);
+                set_num(g, "StartMenu/MCM/_Value2Decimal", 0.0);
+                set_num(g, "StartMenu/MCM/_Value3Decimal", 0.0);
+                set_str(g, "StartMenu/MCM/MCM_Scale/_Title", get_str(g, &format!("{base}/_title")));
+                set_num(g, "StartMenu/MCM/MCM_RGB/visible", 1.0);
+                // Signal `_ShowScale = 1` too so scripts that customize/reset color sliders respond.
+                set_num(g, "StartMenu/MCM/_ShowScale", 1.0);
             }
             McmOptionType::ChoiceList => {
                 for i in 1..=LIST_SLOTS {
@@ -323,8 +448,32 @@ impl McmDriver {
             McmOptionType::Keybind => {
                 set_num(g, "StartMenu/MCM/MCM_PressControl/visible", 1.0);
             }
-            McmOptionType::Header | McmOptionType::Text | McmOptionType::Color | McmOptionType::Spacer => {}
+            McmOptionType::Header | McmOptionType::Text | McmOptionType::Spacer => {}
         }
+        g.ui_tree.update_values();
+    }
+
+    /// Commit an RGB color (`[r, g, b]`) for an active color option (`_type == 9`) back to
+    /// the mod script via `_Value1..3`, packed `_Value`, and `_NewValue = 1` [design].
+    pub fn commit_color(g: &mut Game<'_>, rgb: [u8; 3]) {
+        set_num(g, "StartMenu/MCM/_Value1", f64::from(rgb[0]));
+        set_num(g, "StartMenu/MCM/_Value2", f64::from(rgb[1]));
+        set_num(g, "StartMenu/MCM/_Value3", f64::from(rgb[2]));
+        set_num(g, "StartMenu/MCM/_Value", encode_mcm_rgb(rgb[0], rgb[1], rgb[2]));
+        set_num(g, "StartMenu/MCM/MCM_RGB/visible", 0.0);
+        set_num(g, "StartMenu/MCM/_ShowScale", 0.0);
+        set_num(g, "StartMenu/MCM/_ShowMultiScale", 0.0);
+        set_num(g, "StartMenu/MCM/_DefaultScale", 0.0);
+        set_num(g, "StartMenu/MCM/_NewValue", 1.0);
+        g.ui_tree.update_values();
+    }
+
+    /// Cancel an open RGB color picker modal without firing `_NewValue`.
+    pub fn cancel_color(g: &mut Game<'_>) {
+        set_num(g, "StartMenu/MCM/MCM_RGB/visible", 0.0);
+        set_num(g, "StartMenu/MCM/_ShowScale", 0.0);
+        set_num(g, "StartMenu/MCM/_ShowMultiScale", 0.0);
+        set_num(g, "StartMenu/MCM/_DefaultScale", 0.0);
         g.ui_tree.update_values();
     }
 
@@ -339,6 +488,7 @@ impl McmDriver {
             set_num(g, "StartMenu/MCM/_Value", values[0]);
             set_num(g, "StartMenu/MCM/_ShowScale", 0.0);
         }
+        set_num(g, "StartMenu/MCM/_DefaultScale", 0.0);
         set_num(g, "StartMenu/MCM/_NewValue", 1.0);
         g.ui_tree.update_values();
     }
@@ -347,12 +497,19 @@ impl McmDriver {
     pub fn cancel_scale(g: &mut Game<'_>) {
         set_num(g, "StartMenu/MCM/_ShowScale", 0.0);
         set_num(g, "StartMenu/MCM/_ShowMultiScale", 0.0);
+        set_num(g, "StartMenu/MCM/_DefaultScale", 0.0);
         g.ui_tree.update_values();
     }
 
     /// Ask the mod script to fill the current scale modal with its default value (`_DefaultScale = 1`).
     pub fn default_scale(g: &mut Game<'_>) {
         set_num(g, "StartMenu/MCM/_DefaultScale", 1.0);
+        g.ui_tree.update_values();
+    }
+
+    /// Clear a pending `_DefaultScale` request when the user edits manually or a timeout expires [design].
+    pub fn clear_default_scale(g: &mut Game<'_>) {
+        set_num(g, "StartMenu/MCM/_DefaultScale", 0.0);
         g.ui_tree.update_values();
     }
 
@@ -417,44 +574,90 @@ impl McmDriver {
         let mut options = Vec::new();
         for i in 1..=OPTION_SLOTS {
             let base = format!("StartMenu/MCM/MCM_Options/Option{i}");
-            let enabled = get_num(g, &format!("{base}/_enable")) != 0.0;
-            let title = get_str(g, &format!("{base}/_title"));
-            if !enabled && title.is_empty() {
+            let raw_enable = get_num(g, &format!("{base}/_enable")).round() as i32;
+            let mut title = get_str(g, &format!("{base}/_title"));
+            if title.is_empty() {
+                title = get_str(g, &format!("{base}/title/string"));
+            }
+            let kind = McmOptionType::from_legacy_float(get_num(g, &format!("{base}/_type")));
+            // `_enable == 0` hides non-header rows regardless of title (§2.3); headers with a
+            // non-empty title remain visible even when a mod leaves `_enable` at 0.
+            if raw_enable == 0 && (kind != McmOptionType::Header || title.is_empty()) {
                 continue;
             }
-            let kind = McmOptionType::from_mcm_float(get_num(g, &format!("{base}/_type")));
-            let value_text = get_str(g, &format!("{base}/_value"));
+            let enabled = raw_enable == 1;
+            let visible_disabled = raw_enable == 2;
+            let mut value_text = get_str(g, &format!("{base}/_value"));
+            if value_text.is_empty() {
+                // Mods using `SetUIStringEx` write formatted text to `*:1/*:N/value/*:1/string` (§2.1).
+                value_text = get_str(g, &format!("{base}/value/text/string"));
+            }
             let value_num = get_num(g, &format!("{base}/_value"));
             let indent = get_num(g, &format!("{base}/_indent")).clamp(0.0, 10.0) as u8;
             let highlight = get_num(g, &format!("{base}/_highlight")) != 0.0;
+            let prefix = get_str(g, &format!("{base}/_prefix"));
             let text_on = get_str(g, &format!("{base}/_textOn"));
             let text_off = get_str(g, &format!("{base}/_textOff"));
             let suffix = if get_num(g, &format!("{base}/_suffix")) != 0.0 {
                 get_str(g, &format!("{base}/_suffixText"))
             } else {
-                String::new()
+                get_str(g, &format!("{base}/value/suffix/string"))
             };
             let rgb = decode_mcm_rgb(get_num(g, &format!("{base}/_RGB")));
+            let color_values = (kind == McmOptionType::Color)
+                .then(|| read_option_color_rgb(g, &base, value_num));
+            let image = (get_num(g, &format!("{base}/image/visible")) != 0.0)
+                .then(|| get_str(g, &format!("{base}/image/filename")))
+                .filter(|s| !s.is_empty());
             options.push(McmOptionRow {
                 id: i as u8,
                 title,
                 kind,
                 enabled,
+                visible_disabled,
                 value_text,
                 value_num,
                 indent,
                 highlight,
+                prefix,
                 text_on: if text_on.is_empty() { fnv_util::words::tr("ON").into() } else { text_on },
                 text_off: if text_off.is_empty() { fnv_util::words::tr("OFF").into() } else { text_off },
                 suffix,
                 rgb,
+                color_values,
+                image,
             });
         }
 
         let active_option = get_num(g, "StartMenu/MCM/_ActiveOption").clamp(0.0, 255.0) as u8;
+        let active_opt_row = options.iter().find(|o| o.id == active_option);
+        let active_is_color = active_opt_row.is_some_and(|o| o.kind == McmOptionType::Color);
         let show_scale = get_num(g, "StartMenu/MCM/_ShowScale") as i32;
         let show_multi = get_num(g, "StartMenu/MCM/_ShowMultiScale") as i32;
-        let scale_modal = if show_scale == 2 || show_multi == 2 {
+        let rgb_modal_visible = get_num(g, "StartMenu/MCM/MCM_RGB/visible") != 0.0;
+        let default_scale_pending = get_num(g, "StartMenu/MCM/_DefaultScale") != 0.0;
+
+        let color_modal = if active_option > 0
+            && (rgb_modal_visible || (active_is_color && (show_scale == 2 || show_multi == 2)))
+        {
+            let mut title = get_str(g, "StartMenu/MCM/MCM_Scale/_Title");
+            if title.is_empty() {
+                title = active_opt_row.map(|o| o.title.clone()).unwrap_or_default();
+            }
+            let r = get_num(g, "StartMenu/MCM/_Value1").clamp(0.0, 255.0).round() as u8;
+            let gr = get_num(g, "StartMenu/MCM/_Value2").clamp(0.0, 255.0).round() as u8;
+            let b = get_num(g, "StartMenu/MCM/_Value3").clamp(0.0, 255.0).round() as u8;
+            Some(McmColorModal {
+                option_id: active_option,
+                title,
+                rgb: [r, gr, b],
+                initializing: show_scale == 1 || show_multi == 1,
+            })
+        } else {
+            None
+        };
+
+        let scale_modal = if color_modal.is_none() && (show_scale == 2 || show_multi == 2) {
             let multi = show_multi == 2;
             let scales = if multi {
                 get_num(g, "StartMenu/MCM/MCM_Scale/_Scales").clamp(1.0, 3.0) as u8
@@ -552,6 +755,15 @@ impl McmDriver {
         let awaiting_keybind = (get_num(g, "StartMenu/MCM/MCM_PressControl/visible") != 0.0 && active_option > 0)
             .then_some(active_option);
 
+        let banner_image = (get_num(g, "StartMenu/MCM/MCM_ModTitle/ModTitle1/image/visible") != 0.0)
+            .then(|| get_str(g, "StartMenu/MCM/MCM_ModTitle/ModTitle1/image/filename"))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                (get_num(g, "StartMenu/MCM/MCM_ModTitle/ModTitle2/image/visible") != 0.0)
+                    .then(|| get_str(g, "StartMenu/MCM/MCM_ModTitle/ModTitle2/image/filename"))
+                    .filter(|s| !s.is_empty())
+            });
+
         McmSnapshot {
             open,
             mods,
@@ -563,8 +775,11 @@ impl McmDriver {
             info_text,
             options,
             scale_modal,
+            color_modal,
+            default_scale_pending,
             list_modal,
             awaiting_keybind,
+            banner_image,
         }
     }
 }

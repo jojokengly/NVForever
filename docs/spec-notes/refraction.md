@@ -79,14 +79,19 @@ note covers the whole census, fire refraction and actors.
 
 ## 5. The Stealth Boy's field on actors
 
-- While the player's Chameleon is 1 or more, every mesh of the player's body and
-  first-person arms is drawn refracting, a screen shift of 0.03 per unit of tilt (strength
-  0.3 in the unit of §6), normal map scrolling once every
-  2 s [hypothesis: chosen between the game's own refracting effects, 0.04 for Mister
-  Handy's jet and 0.0556 for the Incinerator; the original's look is the engine's (§1)
-  and has not been compared with game frames]. Nothing of the body's colour is drawn:
-  the body shows as a bent outline of what lies behind it. This replaces the earlier
-  blended copy at 30 % opacity tinted blue (aid-items.md §2).
+- [hypothesis] Use 0.46 linear transmission for the local player and unity
+  for other actors. Scale displacement with remaining visibility relative
+  to Chameleon 75, easing the falloff above 75 and retaining one eighth of
+  the reference bend at 100. These parameters affect rendering only.
+- [design] Combine the displaced background with detail from the same
+  position before menu blur. Rasterize the worn display separately, test
+  its depth against the casing, then add its light over the tinted glass.
+  Only the posed active lamp contributes spill to the surrounding housing.
+- [design] At Chameleon 1 or higher the field uses stationary view-space normals
+  with separate geometry and relief weights, a scale of 0.036 screen heights at 75
+  and aspect correction. The material contributes its cutout and normals. The
+  refraction sample supplies the colour. First-person depth protects the silhouette
+  from subsequent background blur. World heat haze retains its own scrolling rule.
 - [design, #2557] `engine/nvforever/src/stealth_field.rs` also draws every loaded
   living actor with Chameleon >= 1 using the same material copies, under its `ActorRig`
   visual root (`actors.rs`): body, outfit and carried weapons. The threshold follows
@@ -135,12 +140,33 @@ note covers the whole census, fire refraction and actors.
   adds it again out of combat while alive, and removes it on death. Its StealthBoyInvis
   effect (MGEF 0x00043E95) supplies Chameleon 95 with no effect shader. Jacobstown
   Nightkin (0x0013AFDC) have no cloak script; the renderer has no base-specific exception.
-- [design: `stealth_field.rs`, `pipboy_arm.rs`] The player's body/arms path, rendering
-  parameters and logs are unchanged. Only the player's Pip-Boy screen and glare are
-  drawn plain while its menus are on the model (owner choice, 2026-10-23), and its tab
-  buttons' glows with them, so the lit button keeps its glow (#7151; smoke
-  `stealth-boy-pipboy-glow`). Whether the original keeps the glow under a Stealth Boy
-  is not checked [hypothesis].
+- [design] The screen, glare and tab glows
+  stay outside the field copy while the menus are up (#7151, smoke
+  `stealth-boy-pipboy-glow`). The screen and bezel read the same transmission
+  snapshot so the menu cannot refract onto the bezel. The posed active cap sets
+  the centre and scale of a local light estimate on nearby cloaked surfaces.
+  [hypothesis] Treat the lamp as a finite source above the cap. Reduce light
+  near the shielded rim and let incidence and distance control the housing
+  brightness. Compress large normal deviations while retaining fine relief.
+- [design, #9147; `engine/nvforever/src/coop/stealth.rs`, `nvf_coop::stealth`] Co-op:
+  a guest's game runs neither the host's actors' scripts nor the spells they add, so it
+  drew the cloaked Chupacabra nightkin by Novac plain while the host saw it cloaked
+  [observed: player report R-FQHZSPD5, issue #9147]. [documented: FalloutNV.esm, fnvtool
+  decode, as quoted in #9147] Its script `VNovacChupacabraNightkinSCRIPT` (0x000B9A39)
+  adds `StealthBoyInvisibilitySpell` on load and out of combat, and in combat turns the
+  spell and `NightkinCloakFXShader` on and off. The host now sends each guest, on an
+  optional kind-32 lane (feature 9147 rev 1, `engine/nvf-coop/features/stealth-fields.wire`),
+  a snapshot of the living actors of its world in that guest's area with Chameleon >= 1
+  or a script-played effect shader: reference, Chameleon (whole points, at most 255) and
+  up to 4 shaders, at most 32 actors (the nearest), every 0.25 s when it changed (sent
+  `COPIES` times) and once a second unchanged. The guest draws every actor but the
+  players' with the host's Chameleon (`stealth_field::HostFields`; 0 when not listed)
+  and plays the listed shaders as script plays with no end, stopping the ones the host
+  drops (its own scripts' plays are left alone). With no snapshot for 3.5 s (an older
+  host without the lane, the host lost) the guest's own values are drawn again. Not
+  covered: shaders of the host actors' active magic effects (MGEF effect shader), which
+  the guest's game does not hold either, and the players' own fields (a player's Stealth
+  Boy as the other players see it).
 - [hypothesis] The existing strength/period above provisionally apply to other actors
   too. Visual parity and the cave Nightkin/nightstalker question from #2557 remain
   observer check 170 (`docs/handoff/observer-checks.md`). [design, #2557] Smoke:
@@ -158,13 +184,31 @@ screen and drew the boulder behind it as a magnified dome. Reasons for a tenth: 
 strengths run up to 1.0 (§2: the HELIOS One beam, the displacer impact), which as screen UV
 would move the picture by a whole screen; with 0.1 the Incinerator's peak is about 2 % of
 the screen, Mister Handy's jet 0.4 % (8 pixels at 1920 wide), the Ghoul body glow 0.15 %, and
-1.0 a tenth of the screen. Not compared with game frames. The Stealth Boy's field (§5) keeps
-its shift (0.03 screen UV per unit of tilt): its material strength is 0.3.
+1.0 a tenth of the screen. Not compared with game frames. [design] At Chameleon 75 the actor field (§5)
+uses material strength 0.36 for a reference shift of 0.036 screen heights.
 
 As in explosion-effects.md §7: after the opaque pass from Bevy's copy of it (the view
 transmission texture), no depth written, nothing in the shadow maps; particles and other
 blended shapes are drawn later and are not bent; a refracting shape behind another
 refracting shape is not seen through it (Bevy's single transmission step).
+
+**After the water** [engineering choice, #8959]: the water is drawn from the same copy
+(nvforever `water.rs`), and the copy was taken once, before any of them drew. A refracting
+shape that sorted after a water surface (back to front, by the meshes' centres) repainted
+the pixels in front of it with the frame *without* the water, and as the camera moved the
+order of the tiles and the shapes changed, so the water vanished tile by tile [observed in
+the code; the report: Vault 92's reactor room, TTW, `trapgasfire01.nif`'s four 245-unit gas
+blobs 97 units over the flooded corridor, "as you move forward, it loads in, but the
+previous section disappears"; gone once the traps blew up and were disabled]. Now the
+refracting shapes are drawn last, from a second copy taken after the water and the other
+readers (vendored bevy_pbr "transmission after readers", engine/vendor/README.md;
+`nif_material::refracts_after_water`), so they bend the water with the rest. The second
+copy (or MSAA resolve) is made only while a refracting shape and water (or another reader
+that draws) are in view together: the always-visible transmission anchor draws nothing and
+is marked so (`transmission_reader_draws_nothing`), so heat haze or an explosion without
+water keeps the one copy [engineering choice; its frame time not measured]. A refracting shape behind a water surface is still hidden by it (the water writes
+depth). What the original draws there is not checked: observer check
+8959-gas-trap-over-water.
 
 Log lines (`nvforever/src/refraction.rs`): `refraction: drawn: <n> refracting meshes in
 view (<m> with a moving bend)` when refracting meshes come into view after none were

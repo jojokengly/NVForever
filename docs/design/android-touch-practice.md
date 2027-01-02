@@ -58,7 +58,7 @@ stays fixed until release/cancellation; another movement finger cannot replace i
 Fixed movement retains its demonstration-ring anchor and ring-only
 admission. The ring renderer follows the same owned origin used by direction feedback.
 
-[documented: engine/nvforever/src/touch.rs, toggle aim and TouchPhase::Canceled]
+[documented: engine/nvf-touch/src/touch.rs, toggle aim and TouchPhase::Canceled]
 The synthetic Aim model mirrors live source timing: toggle at Started once while
 no other Aim contact is down, retain through drag and Ended, and clear the toggle
 on any Canceled touch. Hold mode stays active while an Aim contact remains. These

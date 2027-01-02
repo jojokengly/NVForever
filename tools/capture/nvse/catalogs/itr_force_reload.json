@@ -1,0 +1,77 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "itr_force_reload",
+  "description": "Clean-room live FNV 1.4.0.525 + ITR NVSE 2.3.0 black-box probe for ForceReload.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "ITR NVSE": "2.3.0 (20300)"
+  },
+  "batches": [
+    {
+      "id": "itr_force_reload",
+      "title": "ITR ForceReload",
+      "extender": "ITR NVSE 2.3.0",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "itr-nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "itr_force_reload",
+          "bucket": "A",
+          "extender": "ITR NVSE 2.3.0",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "itr-nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-itr.md",
+          "spec_line": 457,
+          "functions_tested": [
+            "ForceReload"
+          ],
+          "claim": "ForceReload returns 0 unarmed and 1 with an equipped firearm (acceptance returns only; physical ammo and animation completion unverified live).",
+          "expected": "unarmed=0; armed=1",
+          "script_lines": [
+            "ref rPistol = GetFormFromMod \"FalloutNV.esm\" \"00434F\"",
+            "ref rAmmo = GetFormFromMod \"FalloutNV.esm\" \"004241\"",
+            "int rUnarmed = Player.ForceReload",
+            "Player.AddItem rPistol 1 1",
+            "Player.AddItem rAmmo 24 1",
+            "Player.EquipItem rPistol 0 1",
+            "PrintToConsole \"PROBE|itr_force_reload_pre|unarmed=%g\" rUnarmed"
+          ],
+          "wait_ticks_after": 15,
+          "extra_steps": [
+            {
+              "suffix": "armed",
+              "wait_ticks": 5,
+              "script_lines": [
+                "int rArmed = Player.ForceReload",
+                "PrintToConsole \"PROBE|itr_force_reload|armed=%g\" rArmed"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

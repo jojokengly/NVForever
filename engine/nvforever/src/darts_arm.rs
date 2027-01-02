@@ -26,9 +26,9 @@
 use crate::limbs::ActorRig;
 use bevy::prelude::*;
 use fnv_sim::FormId;
-use nvf_play::coop_tables::{game, DartsView, Tables};
-use nvf_play::darts_foes::DartsOpponent;
-use nvf_play::minigames::{arm_draw, BoardFrame, DartsScreen, Page, UP};
+use nvf_minigames::coop_tables::{game, DartsView, Tables};
+use nvf_minigames::darts_foes::DartsOpponent;
+use nvf_minigames::minigames::{arm_draw, BoardFrame, DartsScreen, Page, UP};
 use nvf_play::sim::SimState;
 use nvf_play::space::{to_bevy, to_game};
 use std::collections::HashMap;
@@ -438,7 +438,7 @@ const NEAR_BOARD: f32 = 160.0;
 /// player's body when two players throw at it).
 #[allow(clippy::too_many_arguments)]
 fn own_board(
-    d: &nvf_play::minigames::Darts,
+    d: &nvf_minigames::minigames::Darts,
     dt: f32,
     opp: &DartsOpponent,
     body: Option<&crate::player_body::PlayerBody>,
@@ -452,7 +452,7 @@ fn own_board(
     let now = d.now;
     let opponent = opp.0.as_ref().filter(|o| o.board == d.board && !o.gone);
     // Two players at this board: the other one's body, the co-op puppet nearest the line.
-    let two = d.joined.is_some() || matches!(d.foe, nvf_play::minigames::Foe::Player(_));
+    let two = d.joined.is_some() || matches!(d.foe, nvf_minigames::minigames::Foe::Player(_));
     let line = to_bevy(f.to_world(UP));
     let local = body.and_then(|b| b.third_rig()).map(|r| r.0);
     let flat = |g: &GlobalTransform| Vec2::new(g.translation().x - line.x, g.translation().z - line.z).length();

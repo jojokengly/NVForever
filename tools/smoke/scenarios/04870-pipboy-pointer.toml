@@ -1,8 +1,12 @@
 [[scenario]]
 name = "pipboy-pointer"
-source = "CLAUDE.md: after changes to the Pip-Boy's pointer (pipboy_arm.rs follow_pointer, pipboy::drive_pointer), click on the model's screen"
+source = "CLAUDE.md: after changes to the Pip-Boy's pointer (nvf-touch/src/projection.rs follow_pointer, pipboy::drive_pointer), click on the model's screen"
 areas = ["pipboy"]
-paths = ["engine/nvforever/src/pipboy_arm.rs", "engine/nvf-play/src/pipboy*"]
+paths = [
+  "engine/nvforever/src/pipboy_arm.rs", "engine/nvf-play/src/pipboy*",
+  "engine/nvf-touch/src/lib.rs", "engine/nvf-touch/src/projection.rs",
+  "engine/nvf-touch/src/seams.rs", "engine/nvf-touch/src/fixtures.rs",
+]
 env = { NVF_PLAY_TEST_TILE_MENUS = "", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_PIPBOY = "12:open,13:point=stats,13.5:point=off,14:click=320:650,16:click=stats,18:click=600:650", NVF_PLAY_TEST_SHOTS = "13.3:pipboy_hover.png,17:pipboy_clicked.png" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--hour", "12", "--size", "1280x720"]
 run_seconds = 21

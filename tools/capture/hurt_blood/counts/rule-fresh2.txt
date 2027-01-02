@@ -1,0 +1,19 @@
+lost hits mean | counts | seen and by the rule
+   8.0  24  2.50 | [1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3] | 1: 0.04 0.11, 2: 0.42 0.51, 3: 0.54 0.39; mean 2.28
+  35.0  24  4.83 | [4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6] | 4: 0.38 0.28, 5: 0.42 0.49, 6: 0.21 0.22; mean 4.91
+  50.0  24  6.29 | [5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7] | 5: 0.08 0.06, 6: 0.54 0.51, 7: 0.38 0.42; mean 6.35
+  90.0  24 10.17 | [9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11] | 8: 0.00 0.02, 9: 0.08 0.16, 10: 0.67 0.49, 11: 0.25 0.32; mean 10.11
+rule: log-likelihood of all counts (higher is better; a count a rule can't give costs 9.2), hits it can't give
+2 + d/10, rounded up (the first rule)     -175.3   1
+d/10 + 1 to 3, fraction dropped            -91.5   0
+d/10 + 1 to 2.5, fraction dropped         -131.5   5
+d/10 + 1 to 2, fraction dropped           -336.1  33
+d/10 + 0.5 to 3.5, fraction dropped       -108.8   0
+d/10 + 1 to 2, to the nearest             -137.5   5
+d/10 to the nearest, + 1 or 2             -103.8   0
+d/10 rounded up, + 1 or 2                 -103.8   0
+d/10 rounded down, + 1, 2 or 3            -110.6   0
+the same, a loss under 5 counts as 5       -91.5   0
+the same, a loss under 3 counts as 3       -91.5   0
+the same, a loss under 6 counts as 6       -91.5   0
+the same, a loss under 8 counts as 8       -91.5   0

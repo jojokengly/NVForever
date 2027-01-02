@@ -1,18 +1,18 @@
-//! Synthetic HUD and UIO fixtures for the Modern Minimap compatibility rule.
+//! Synthetic HUD and UIO fixtures for the Modern Minimap override.
 
 use super::fixture;
-use fnv_game::{ui_loading, Game, GameConfig};
+use fnv_game::{ui_loading, GameConfig};
 use fnv_sim::{SimConfig, World};
 use fnv_ui::{MemSource, Value};
 
 const HUD: &str = r"menus\main\hud_main_menu.xml";
 
 #[test]
-fn skips_only_the_realtime_pip_boy_map_override_without_depth_resolve() {
+fn applies_the_realtime_pip_boy_map_override_without_depth_resolve() {
     assert_eq!(fnv_script::vm::plugin_version("Depth Resolve"), None);
 
     let f = fixture();
-    let mut game = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+    let mut game = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
     let files = MemSource::default()
         .with(HUD, r#"<menu name="HUDMainMenu"><include src="Stentorious\ModernMinimap\Main.xml"/></menu>"#)
         .with(
@@ -35,20 +35,19 @@ true",
     let [realtime, other] = ui.uio.decisions.as_slice() else {
         panic!("expected both UIO entries");
     };
-    assert!(!realtime.enabled);
-    assert_eq!(realtime.reason, "Depth Resolve unavailable for Realtime Pip-Boy Map");
-    assert_eq!(realtime.applied, 0);
+    assert!(realtime.enabled);
+    assert_eq!(realtime.applied, 1);
     assert!(other.enabled);
     assert_eq!(other.applied, 1);
-    assert_eq!(ui.get_float("HUDMainMenu/ModernMinimap/x"), Some(100.0));
-    assert_eq!(ui.get_float("HUDMainMenu/ModernMinimap/visible"), Some(1.0));
+    assert_eq!(ui.get_float("HUDMainMenu/ModernMinimap/x"), Some(-15000.0));
+    assert_eq!(ui.get_float("HUDMainMenu/ModernMinimap/visible"), Some(0.0));
     assert_eq!(ui.get_float("HUDMainMenu/ModernMinimap/y"), Some(20.0));
 }
 
 #[test]
 fn leaves_the_vanilla_hud_unchanged_without_uio() {
     let f = fixture();
-    let mut game = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+    let mut game = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
     let files = MemSource::default().with(
         HUD,
         r#"<menu name="HUDMainMenu"><rect name="Reticle"><x>50</x><visible>1</visible></rect></menu>"#,

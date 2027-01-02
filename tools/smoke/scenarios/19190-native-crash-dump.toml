@@ -1,8 +1,8 @@
 [[scenario]]
 name = "native-crash-dump"
-source = "#2055, docs/design/player-reports.md section 3.2 (#1425, #1825): a native crash leaves a minidump beside the run log (engine/nvforever/src/native_crash.rs)"
+source = "#2055, docs/design/player-reports.md section 3.2 (#1425, #1825): a native crash leaves a minidump beside the run log (engine/nvf-platform/src/native_crash.rs)"
 areas = ["crash"]
-paths = ["engine/nvforever/src/native_crash.rs", "engine/nvforever/src/crash.rs", "engine/nvforever/src/foreign_modules.rs"]
+paths = ["engine/nvf-platform/src/native_crash.rs", "engine/nvf-platform/src/crash.rs", "engine/nvforever/src/foreign_modules.rs"]
 # Windows only: the minidump is that side's evidence; native-crash-signal covers Linux.
 requires = ["WINDIR"]
 # A thread of its own writes to an unmapped address 5 s after the first frame: the process ends with 0xC0000005.

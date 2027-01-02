@@ -1,0 +1,130 @@
+#!/bin/sh
+# The AppImage's entry point (docs/design/linux-appimage.md, #6630). The runtime mounts the
+# AppImage and runs this with APPDIR (the mounted tree), APPIMAGE (the file) and ARGV0 (the
+# name it was opened as) set. After --appimage-extract, squashfs-root/AppRun runs with none of
+# them. Either way the tree is this script's own folder: APPDIR, APPIMAGE and ARGV0 are kept
+# only when APPDIR is that folder, else they were inherited (a shell started from another
+# AppImage) and are dropped. APPDIR is then exported resolved, for the programs' own checks.
+#
+# What starts:
+#   the file itself (whatever it is named now), or squashfs-root/AppRun  -> the launcher
+#   a symlink to either named nvforever-launcher / nvforever-game / nvf-viewer / fnvtool -> that program
+#   any other symlink name -> a message, exit 2
+#   --launcher / --game / --viewer / --fnvtool as the first argument -> that program (the flag is
+#   dropped, the rest passed on); the documented way, as AppImageLauncher hides symlink names.
+set -u
+
+# Nothing from the environment chooses the program run (`run` sets it only for two programs).
+wrapper=
+# This script's own folder, resolved; no guess when it cannot be found.
+self=$(readlink -f -- "$0") && [ -n "$self" ] || { printf 'NVForever: cannot find the folder of %s\n' "$0" >&2; exit 1; }
+here=${self%/*}
+if ! { [ -n "${APPDIR:-}" ] && [ "$(readlink -f -- "$APPDIR" 2>/dev/null)" = "$here" ]; }; then
+    unset APPDIR APPIMAGE ARGV0
+fi
+APPDIR=$here
+export APPDIR
+lib="$here/usr/lib/nvforever"
+glibc_floor=2.39
+
+# The folder for AppRun's log: XDG_STATE_HOME when absolute, else ~/.local/state; none when
+# HOME is unset or relative, or is the runtime's portable home beside the file (<file>.home,
+# which may lie in the game folder, where NVForever never writes). Never NVFOREVER_HOME, which
+# no separation check has looked at yet.
+state_dir() {
+    case ${XDG_STATE_HOME:-} in
+        /*) printf '%s\n' "$XDG_STATE_HOME"; return 0 ;;
+    esac
+    if [ -n "${APPIMAGE:-}" ] && [ -n "${HOME:-}" ]; then
+        home_real=$(readlink -m -- "$HOME" 2>/dev/null || printf '%s' "${HOME%/}")
+        portable_real=$(readlink -m -- "$APPIMAGE.home" 2>/dev/null || printf '%s' "$APPIMAGE.home")
+        if [ "$home_real" = "$portable_real" ]; then
+            return 1
+        fi
+    fi
+    case ${HOME:-} in
+        /*) printf '%s\n' "$HOME/.local/state" ;;
+        *) return 1 ;;
+    esac
+}
+
+# A line in the log (state_dir) and, when nobody sees stderr (a double-click, Steam), a
+# desktop notice: the loader's own errors never reach a player who started from a menu. No
+# notice with NVFOREVER_NO_NOTICE set: the launcher tries a downloaded AppImage out before it
+# replaces the old one, and shows what this says in its own window.
+say() {
+    printf 'NVForever: %s\n' "$1" >&2
+    if state=$(state_dir) && mkdir -p "$state/nvforever" 2>/dev/null; then
+        printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >>"$state/nvforever/apprun.log" 2>/dev/null
+    fi
+    if [ ! -t 2 ] && [ -z "${NVFOREVER_NO_NOTICE:-}" ]; then
+        # Notices may read markup; a link's name must not become some (no < > &).
+        plain=$(printf '%s' "$1" | tr -d '<>&')
+        if command -v notify-send >/dev/null 2>&1; then
+            notify-send -a NVForever -- "NVForever cannot start" "$plain" 2>/dev/null
+        elif command -v zenity >/dev/null 2>&1; then
+            zenity --error --no-markup --title="NVForever" --text="$1" 2>/dev/null
+        elif command -v kdialog >/dev/null 2>&1; then
+            kdialog --title NVForever --error -- "$plain" 2>/dev/null
+        fi
+    fi
+}
+
+# The programs are built on Ubuntu 24.04 and need its glibc or newer (build.yml's "Linux glibc
+# floor" step), and take a few libraries from the system (asound, udev, wayland-client,
+# OpenSSL 3): say which is missing rather than let the loader fail where nobody sees it.
+check_host() {
+    have=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc //p')
+    if [ -n "$have" ] && [ "$(printf '%s\n%s\n' "$glibc_floor" "$have" | sort -V | head -n 1)" != "$glibc_floor" ]; then
+        say "This system has glibc $have; NVForever needs $glibc_floor or newer. Update the system, or build NVForever from source."
+        exit 1
+    fi
+    if command -v ldd >/dev/null 2>&1; then
+        missing=$(ldd "$1" 2>/dev/null | sed -n 's/^[[:space:]]*\([^[:space:]]*\) => not found.*/\1/p' | tr '\n' ' ')
+        if [ -n "$missing" ]; then
+            say "Libraries missing on this system: ${missing% }. Install them with the system's package manager (docs/linux-appimage.md)."
+            exit 1
+        fi
+    fi
+}
+
+run() {
+    prog=$1
+    shift
+    case $prog in
+        launcher) bin="$lib/nvforever-launcher" ;;
+        game) bin="$lib/nvforever"; wrapper="$lib/nvforever.sh" ;;
+        viewer) bin="$lib/nvf-viewer"; wrapper="$lib/nvf-viewer.sh" ;;
+        fnvtool) bin="$lib/fnvtool" ;;
+    esac
+    for part in "$bin" ${wrapper:+"$wrapper"}; do
+        if [ ! -x "$part" ]; then
+            say "$part is missing: this is not a whole NVForever AppImage. Download it again from the release page."
+            exit 1
+        fi
+    done
+    check_host "$bin"
+    # The wrappers pass the schemas shipped beside the programs.
+    exec "${wrapper:-$bin}" "$@"
+}
+
+case ${1:-} in
+    --launcher) shift; run launcher "$@" ;;
+    --game) shift; run game "$@" ;;
+    --viewer) shift; run viewer "$@" ;;
+    --fnvtool) shift; run fnvtool "$@" ;;
+esac
+
+# A link's own name chooses, in an unpacked tree too (no APPIMAGE there).
+name=$(basename -- "${ARGV0:-$0}")
+if [ "$name" = AppRun ] || { [ -n "${APPIMAGE:-}" ] && [ "$name" = "$(basename -- "$APPIMAGE")" ]; }; then
+    run launcher "$@"
+fi
+case $name in
+    nvforever-launcher) run launcher "$@" ;;
+    nvforever-game) run game "$@" ;;
+    nvf-viewer) run viewer "$@" ;;
+    fnvtool) run fnvtool "$@" ;;
+esac
+say "Unknown name \"$name\": name a link to the AppImage nvforever-launcher, nvforever-game, nvf-viewer or fnvtool, or start the AppImage with --game, --viewer or --fnvtool."
+exit 2

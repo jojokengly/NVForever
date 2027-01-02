@@ -2,7 +2,7 @@
 name = "visual-preset-display-guard"
 source = "docs/design/tonemapping-presets.md: in display-value mode, picking an AgX preset keeps the display clip instead of double-curving, and Toggle Visual Preset switches A/B between the active preset and Default"
 areas = ["graphics", "ui"]
-paths = ["engine/nvforever/src/tone_presets.rs", "engine/nvforever/src/lights.rs", "engine/nvf-play/src/bindings.rs"]
+paths = ["engine/nvforever/src/tone_presets.rs", "engine/nvf-platform/src/tone_presets.rs", "engine/nvforever/src/lights.rs", "engine/nvf-play/src/bindings.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "8:13", NVF_PLAY_TEST_SETTINGS = "9:page,10:tonemap-preset=Mojave Filmic,11:bind:Toggle Visual Preset=F11", NVF_PLAY_TEST_KEYS = "15:f11,17:f11" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--size", "1280x720", "--no-voice", "--no-lodgen", "--no-messages"]
 run_seconds = 20

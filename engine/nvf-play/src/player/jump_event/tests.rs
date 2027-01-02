@@ -10,6 +10,17 @@ const HANDLER: &str = r#"SetEventHandler "ITR:OnJumpStart" (Begin Function {ref 
 PrintC "%i" actor
 End)"#;
 
+const SHOWOFF: &str = r#"SetEventHandler "ShowOff:OnPlayerJump" (Begin Function {ref extra, float amount}
+ref caller
+let caller := GetSelfAlt
+PrintC "jump %i|%i|%g" caller extra amount
+End)"#;
+const REPORT: &str = "jump 00000014|00000000|0";
+
+fn listen(app: &mut App, source: &str) {
+    app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.run_source(source, Default::default()).unwrap();
+}
+
 fn scene(listening: bool) -> App {
     let mut phys = PhysState::default();
     for (x, z) in [(0, 128.0), (1, 0.0)] {
@@ -64,8 +75,20 @@ fn console(app: &App) -> &[String] {
 }
 
 #[test]
+fn showoff_player_jump_accepts_both_registrations_without_itr() {
+    for command in ["SetEventHandler", "SetEventHandlerAlt"] {
+        let mut app = scene(false);
+        listen(&mut app, &SHOWOFF.replace("SetEventHandler", command));
+        app.world_mut().resource_mut::<MoveIntent>().jump = true;
+        tick(&mut app);
+        assert_eq!(console(&app), [REPORT]);
+    }
+}
+
+#[test]
 fn itr_jump_start_reports_player_and_npc_impulses_once_with_physics_parity() {
     let mut listening = scene(true);
+    listen(&mut listening, SHOWOFF);
     let mut silent = scene(false);
     for i in 0..75 {
         for app in [&mut listening, &mut silent] {
@@ -80,7 +103,7 @@ fn itr_jump_start_reports_player_and_npc_impulses_once_with_physics_parity() {
         assert_eq!(player(&listening).vertical_speed, player(&silent).vertical_speed);
         assert_eq!(player(&listening).grounded, player(&silent).grounded);
     }
-    assert_eq!(console(&listening), ["00000014", "00000801"]);
+    assert_eq!(console(&listening), ["00000014", REPORT, "00000801"]);
     assert!(console(&silent).is_empty());
     assert!(silent.world().resource::<Messages<JumpStarted>>().is_empty());
 }
@@ -88,6 +111,7 @@ fn itr_jump_start_reports_player_and_npc_impulses_once_with_physics_parity() {
 #[test]
 fn itr_jump_start_ledge_and_reload_do_not_supply_a_jump_impulse() {
     let mut app = scene(true);
+    listen(&mut app, SHOWOFF);
     app.world_mut().resource_mut::<MoveIntent>().right = 1.0;
     let mut was_airborne = false;
     for _ in 0..85 {
@@ -100,7 +124,7 @@ fn itr_jump_start_ledge_and_reload_do_not_supply_a_jump_impulse() {
     app.world_mut().resource_mut::<MoveIntent>().right = 0.0;
     app.world_mut().resource_mut::<MoveIntent>().jump = true;
     tick(&mut app);
-    assert_eq!(console(&app), ["00000014"]);
+    assert_eq!(console(&app), ["00000014", REPORT]);
 
     app.world_mut().resource_scope(|world, mut sim: Mut<SimState>| {
         let mut scripts = world.resource_mut::<ScriptState>();
@@ -108,6 +132,7 @@ fn itr_jump_start_ledge_and_reload_do_not_supply_a_jump_impulse() {
         let saved = with_world(rt, &mut sim, |rt| rt.game.snapshot());
         rt.restore_save(&mut sim, saved).unwrap();
         rt.game.run_source(HANDLER, Default::default()).unwrap();
+        rt.game.run_source(SHOWOFF, Default::default()).unwrap();
     });
     tick(&mut app);
     assert!(console(&app).is_empty(), "loading cannot replay a consumed jump");

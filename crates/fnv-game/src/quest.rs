@@ -137,6 +137,9 @@ pub struct ObjectiveState {
 /// A quest at run time.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuestState {
+    /// Once listed, hiding the last objective does not make this a new journal entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub journal_added: bool,
     pub running: bool,
     pub completed: bool,
     pub failed: bool,

@@ -210,7 +210,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     return vec4(to_linear(clamp(c, vec3(0.0), vec3(1.0))) + excess, select(src.a, 1.0, marked));
 }
 
-// Photo mode's look (nvf_play::photo_mode) on the display values [design]: warmth leans
+// Photo mode's look (nvf_play_photo::photo_mode) on the display values [design]: warmth leans
 // the colours towards orange or blue, the vignette darkens towards the corners, film grain
 // adds a fresh noise each frame, and letterbox bars cover what lies outside the aspect
 // chosen. All off (0) outside photo mode.

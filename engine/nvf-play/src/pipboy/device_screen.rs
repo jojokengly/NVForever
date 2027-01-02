@@ -96,7 +96,7 @@ const BACKGROUND_RED: f32 = 0.7;
 /// How much of the undercoat the picture covers. What it adds stays what it would over
 /// black, its vignette whole; the undercoat shows through [design: the terminal's way,
 /// `terminal::screen::BACKGROUND_ALPHA`; the value is its].
-const BACKGROUND_ALPHA: f32 = 0.4;
+pub const BACKGROUND_ALPHA: f32 = 0.4;
 
 /// The scanlines: the band of `pipboyscanlines.dds`, again every 9.5 of the canvas, dimming
 /// the display values by about 15% at its dark end [observed: pipboy.md §3, the solid
@@ -167,7 +167,7 @@ const BEAM_LIGHTEN: f32 = 0.2;
 /// Where the beam's top edge is at `phase` seconds into its period: from a band's height
 /// above the canvas to the canvas's foot, in [`BEAM_TRAVEL`]; `None` while it is hidden.
 pub fn beam_top(phase: f32) -> Option<f32> {
-    (0.0..BEAM_TRAVEL).contains(&phase).then(|| -BEAM_HEIGHT + (CANVAS.y + BEAM_HEIGHT) * phase / BEAM_TRAVEL)
+    (0.0..BEAM_TRAVEL).contains(&phase).then_some(-BEAM_HEIGHT + (CANVAS.y + BEAM_HEIGHT) * phase / BEAM_TRAVEL)
 }
 
 /// The wave's shape at row `y` of the beam from its top, 0 to 1: a straight rise to the peak,

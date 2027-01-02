@@ -33,13 +33,9 @@ pub fn start() -> Startup {
     if !cfg!(test) {
         let _ = std::thread::Builder::new().spawn(|| {
             if let Ok(exe) = std::env::current_exe() {
-                if !exe.starts_with(std::env::temp_dir())
-                    && !exe.components().any(|c| c.as_os_str() == "deps")
-                    && exe.file_name() == Some(crate::update::launcher_exe().as_ref())
-                {
-                    if let Some(path) = exe.to_str() {
-                        register(path);
-                    }
+                let program = handler(&exe, &std::env::temp_dir(), crate::update::appimage());
+                if let Some(path) = program.as_deref().and_then(Path::to_str) {
+                    register(path);
                 }
             }
         });
@@ -49,6 +45,40 @@ pub fn start() -> Startup {
         return route(&home.root, source.as_deref()).unwrap_or(Open(None));
     }
     Open(None)
+}
+
+/// The program a link opens: this launcher, or the AppImage file it runs from, whose AppRun
+/// passes the arguments on to the launcher. Never a path in the AppImage's mount: it goes away
+/// at exit, and another user could later put a program there (docs/design/linux-appimage.md).
+/// `None`: nothing is registered (a test's program, or one in the temporary folder `temp`).
+fn handler(exe: &Path, temp: &Path, appimage: Option<crate::update::AppImage>) -> Option<PathBuf> {
+    if exe.file_name() != Some(crate::update::launcher_exe().as_ref())
+        || exe.components().any(|c| c.as_os_str() == "deps")
+    {
+        return None;
+    }
+    let program = match appimage {
+        Some(crate::update::AppImage::Mounted(file)) => {
+            Some(file).filter(|f| f.is_absolute() && f.is_file())?
+        }
+        _ => exe.to_path_buf(),
+    };
+    // The runtime mounts at `<TMPDIR>/.mount_<name>` [documented: type2-runtime runtime.c
+    // @20251108]: a launcher started from there by hand has no AppImage file to name.
+    // Check both the given path and its resolved target so a symlink cannot hide either.
+    let resolved = fs::canonicalize(&program).ok();
+    let is_mounted = |p: &Path| {
+        p.components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with(".mount_"))
+    };
+    let mounted = is_mounted(&program) || resolved.as_deref().is_some_and(is_mounted);
+    // The program's own path is resolved, `TMPDIR` is as given.
+    let temp_resolved = fs::canonicalize(temp).ok();
+    let in_temp = |p: &Path| {
+        p.starts_with(temp) || temp_resolved.as_deref().is_some_and(|t| p.starts_with(t))
+    };
+    let temporary = in_temp(&program) || resolved.as_deref().is_some_and(in_temp);
+    (!mounted && !temporary).then_some(program)
 }
 
 impl Drop for Inbox {
@@ -330,6 +360,60 @@ mod tests {
 "#
         ));
         assert!(desktop("/a\n").is_none());
+    }
+    #[test]
+    fn a_link_opens_the_launcher_or_the_appimage_file() {
+        use crate::update::AppImage::{Extracted, Mounted};
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (apps, temp) = (root.join("apps"), root.join("tmp"));
+        fs::create_dir_all(&apps).unwrap();
+        fs::create_dir_all(&temp).unwrap();
+        let file = apps.join("NVForever-x86_64.AppImage");
+        fs::write(&file, "x").unwrap();
+        let name = &crate::update::launcher_exe();
+        let lib = "usr/lib/nvforever";
+        let mount = root.join("other/.mount_NVForeXYZ").join(lib).join(name);
+
+        // A release folder and an unpacked AppImage: the program itself.
+        assert_eq!(handler(&apps.join(name), &temp, None), Some(apps.join(name)));
+        let tree = apps.join("squashfs-root");
+        let unpacked = tree.join(lib).join(name);
+        assert_eq!(handler(&unpacked, &temp, Some(Extracted(tree))), Some(unpacked.clone()));
+
+        // The AppImage: its file, wherever it is mounted; never the mount.
+        for exe in [&mount, &temp.join(".mount_NVForeXYZ").join(lib).join(name)] {
+            assert_eq!(handler(exe, &temp, Some(Mounted(file.clone()))), Some(file.clone()));
+            assert_eq!(handler(exe, &temp, None), None);
+            assert_eq!(handler(exe, &temp, Some(Extracted(root.clone()))), None);
+        }
+        // A file that is gone, a relative one, one in the temporary folder: nothing.
+        let in_temp = temp.join("NVForever-x86_64.AppImage");
+        fs::write(&in_temp, "x").unwrap();
+        for bad in [apps.join("gone"), PathBuf::from("NVForever-x86_64.AppImage"), in_temp] {
+            assert_eq!(handler(&mount, &temp, Some(Mounted(bad.clone()))), None, "{bad:?}");
+        }
+        assert_eq!(handler(&temp.join(name), &temp, None), None);
+        assert_eq!(handler(&apps.join("deps").join(name), &temp, None), None);
+        assert_eq!(handler(&apps.join("nvf_launcher-0123"), &temp, None), None);
+
+        // A temporary folder given through a link, and symlinks pointing into temp or .mount_*.
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&temp, &link).unwrap();
+            let exe = fs::canonicalize(&temp).unwrap().join(name);
+            assert_eq!(handler(&exe, &link, None), None);
+            let link_to_temp = apps.join("link-to-temp.AppImage");
+            std::os::unix::fs::symlink(temp.join("NVForever-x86_64.AppImage"), &link_to_temp).unwrap();
+            assert_eq!(handler(&mount, &temp, Some(Mounted(link_to_temp))), None);
+            let real_mount_img = root.join(".mount_NVForeReal").join("fake.AppImage");
+            fs::create_dir_all(real_mount_img.parent().unwrap()).unwrap();
+            fs::write(&real_mount_img, "x").unwrap();
+            let link_to_mount = apps.join("link-to-mount.AppImage");
+            std::os::unix::fs::symlink(&real_mount_img, &link_to_mount).unwrap();
+            assert_eq!(handler(&mount, &temp, Some(Mounted(link_to_mount))), None);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn channel() {

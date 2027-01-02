@@ -1,0 +1,18 @@
+[[scenario]]
+name = "ammo-type-forgotten-on-switch"
+source = "#9778: with Keep Chosen Ammo off (the default) a weapon switch forgets the type Ammo Swap picked, as the original does [documented: docs/spec-notes/combat-data.md §2]"
+note = "10mm Pistol (0000434F) with 10mm (00004241) and 10mm JHP (0013E43B) in slot 1, .357 Magnum Revolver (0008F216) in slot 3. Slot 1 at 18 s, drawn at 20 s, Ammo Swap at 24 s, slot 3 at 28 s, slot 1 again at 34 s. Written without the game (#9778): the times are not tried yet"
+areas = ["combat", "hotkeys"]
+paths = ["engine/nvf-play/src/combat.rs", "engine/nvf-play/src/hotkeys.rs", "engine/nvf-play/src/weapon_wheel.rs", "crates/fnv-combat/src/data.rs"]
+env = { NVFOREVER_HOME = "", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GIVE = "0000434F:1,00004241:40,0013E43B:40,0008F216:1,0008ED02:24", NVF_PLAY_TEST_HOTKEYS = "16:assign:1:0000434F,16.1:assign:3:0008F216,18:tap:1,28:tap:3,34:tap:1", NVF_PLAY_TEST_CONTROL = "20:weapon,24:swap" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--hour", "14", "--no-voice", "--no-messages"]
+run_seconds = 42
+expect = [
+  { re = 'combat: weapon \S+ \(0x0000434F\), ammo Ammo10mm,', count = 2, label = "the plain round at first, and again after the switch" },
+]
+order = [[
+  { re = 'combat: weapon \S+ \(0x0000434F\), ammo Ammo10mm,' },
+  { re = 'combat: ammo swapped to ' },
+  { re = 'combat: weapon \S+ \(0x0008F216\), ammo ' },
+  { re = 'combat: weapon \S+ \(0x0000434F\), ammo Ammo10mm,' },
+]]

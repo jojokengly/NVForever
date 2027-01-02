@@ -1,6 +1,6 @@
 //! Texas Hold'em at a casino table (docs/design/poker.md): NVForever's own minigame, not
 //! in the original game. The cards, the hands' ranking, the betting rounds, the pots and
-//! the opponents' choices; the engine draws it and settles the caps (nvf-play `poker`).
+//! the opponents' choices; the engine draws it and settles the caps (nvf-minigames `poker`).
 
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};

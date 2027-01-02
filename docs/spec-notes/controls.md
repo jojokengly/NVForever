@@ -122,6 +122,72 @@ key text [observed: the prefab's `_xbox` switch]. `FalloutPrefs.ini` also holds
 - Not built yet (a line on screen says so): attacking, reloading, VATS, the
   hotkeys and Ammo Swap, Quick Save, Quick Load.
 
+### 3.1 The third-person camera on a steep hill (#6043)
+
+[observed: capture jobs `p53h_orbit_look_6043` and `p53j_orbit_hill_6043`, 2026-12-24, one run
+each, at (-78361, 1413) in WastelandNV on a slope of about 46° (uphill is heading 332°), at the
+distance third person starts with, the mouse moved by script; the samples were read again the
+same day, in the comment "The low end of the tilt" on #6043.] Distances in this section are
+from the camera to a point 108 units above the player's feet, the camera's height with the view
+level, unless they say "from the centre".
+
+- **The centre it turns around is 117.7 units straight above the feet**: with Toggle POV held
+  and nothing in the way, its places lie on a sphere of radius 126.9 around it, to 0.07.
+
+- With nothing in the way the camera stands 120 units off, and 126.5 with Toggle POV held.
+- **It comes nearer along its line, and is not lifted over the slope.** Held and circled with
+  the view level, it comes in to 100 units straight uphill, at an unchanged height, and is back
+  at full distance about 40° to either side.
+- Tilted low on the uphill side, it follows the slope down and inwards to 85 units from the
+  centre (79 from the 108 point). **While the hill holds it in it stays about 9.5 to 12 units
+  from the slope, measured square to it** [the ground: our terrain from the game's landscape
+  data]. Past the slope it is back at its full distance: at the last reading downhill of the
+  player, at the height of the feet and 40 units above the ground. That was neither a floor nor
+  a tilt limit, as this section first said; no tilt limit was reached. It never went through
+  the ground. The player was drawn all the time.
+- Running uphill with the button held: 118 units at the start, 126 within 0.3 s, and there it
+  stays; the camera's side does not turn with the run. Tilted low: 84 at the start, out to 122
+  within 1.7 s as the slope allows, in again to 85 to 104 where the ground rises.
+- Running uphill without the button: always 120. Downhill, with the camera on the uphill side:
+  120 but for a rock behind the player, where it came in from 120 to 44 between two readings
+  (0.08 s), was 30 at the nearest, with the player still drawn, and went back out over about
+  0.4 s as the rock passed.
+
+Not tried: zoomed out further with the wheel.
+
+NVForever's camera, worked out on a plane slope of 46° and placed at 126 units [observed:
+`nvf_play::control`'s test `the_camera_circled_into_a_steep_hill_keeps_most_of_its_distance`],
+from the original's centre: 101 units straight uphill with the view level (the original about
+100), at an unchanged height, and all of its distance 40° to either side, as the original.
+Tilted low it is 74 at the nearest. That is not to be set beside the original's 85, as the
+real hill is no plane; its gap to the slope is: 6 to 8 units square to it, a few less than the
+original's, because ours stops 8 units short along its line (`WALL_MARGIN`), whatever the
+angle it meets the ground at.
+
+On the hill itself, circled straight uphill at 126 units [observed: NVForever at d039e2c36, the
+smoke scenario `orbit-camera-steep-hill`, 2026-12-24, one run]:
+
+| View | From the centre | To the side | Above the feet | Off the slope |
+|---|---|---|---|---|
+| level | 109 | 109 | 113 | 5.7 |
+| tilted 20° | 86 | 79 | 84 | 7.3 |
+| tilted 44° | 79 | 55 | 60 | 8.0 |
+| tilted 60° | 83 | 40 | 44 | 7.7 |
+| tilted 80° | 101 | 17 | 18 | 6.4 |
+| running uphill, button let go | 133 | 132 | 105 | 161 |
+| the same, 1 s later | 133 | 132 | 106 | 149 |
+
+So held in by the hill ours stays 5.7 to 8.0 units off the slope, the original 9.5 to 12; the
+nearest is 79 for ours and 85 for the original, whose camera was about 30 units to one side of
+straight uphill then.
+
+**Recommendation: leave the margin as it is** (the owner decides; nothing was changed). The
+camera behaves as the original's: in along its line, never in the ground, never at the player's
+head. What is left is 2 to 6 units in the gap, 6 at the nearest and about 9 with the view level
+(where ours keeps more of its distance), of 126, against one run of the original. A wider margin, square to the surface, would bring the camera nearer to the
+player along every wall and low ceiling it meets at a slant, and nothing in the original was
+measured there.
+
 ## 4. Captures wanted
 
 - The hold time that holsters with Ready Item, and whether a tap with the weapon out
@@ -231,7 +297,7 @@ written to the script trace as a `controls` line.
 | Group | While it is off | Tag |
 |---|---|---|
 | movement | Forward, Back, the slides, Jump and Auto Move do nothing; Activate does nothing; the crosshair and the player's health line are hidden | [documented]; Jump and Auto Move [hypothesis] |
-| Pip-Boy | Menu Mode does not open the inventory | [documented] |
+| Pip-Boy | Menu Mode does not open the inventory, and held it does not switch the Pip-Boy light on | [documented]; the light [observed: p86a_pipboy_light_without_a_pipboy_8950, p86b_pipboy_light_without_a_pipboy_8950] |
 | fighting | Ready Item and Use do not draw; a drawn weapon is put away (the holster clip plays); no firing, aiming, blocking, reloading or Ammo Swap | [documented]; aiming and blocking [hypothesis] |
 | POV | Toggle POV does nothing; third person and the circling camera go back to first person | [documented]; the circling camera [hypothesis] |
 | looking | the mouse does not turn the view (nor circle the camera) | [documented] |
@@ -249,6 +315,13 @@ written to the script trace as a `controls` line.
   view stays in first person, the player stays standing [hypothesis].
 - With movement off, a movement key does not get the player up from furniture
   [hypothesis].
+- **The Pip-Boy light follows this lock, not the Pip-Boy** (#8950). In the original the held
+  key switched the light on and off with the Pip-Boy worn, taken off, or not carried at all,
+  as long as the Pip-Boy group was free; with the group off it did nothing in all three
+  cases. Taking the Pip-Boy off left a lit light on [observed:
+  p86a_pipboy_light_without_a_pipboy_8950, p86b_pipboy_light_without_a_pipboy_8950]. Not
+  measured with the group off: switching off a light that is on, and a script's
+  `TogglePipBoyLight`; both still work here [hypothesis].
 - Not held: the pause menu (Esc), conversations and menus that scripts or actors open,
   what scripts do to the player (`MoveTo`, a script's `Activate`).
 - `--new-game`: every group is held from the first frame until the opening's first

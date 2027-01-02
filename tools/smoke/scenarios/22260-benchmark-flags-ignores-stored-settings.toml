@@ -3,7 +3,7 @@ name = "benchmark-flags-ignores-stored-settings"
 source = "[design, #5085 #5229] docs/design/benchmark-mode.md (Stored settings): without --benchmark-settings stored a benchmark reads no INI"
 note = "The same fixture home as benchmark-stored-settings, without the option: its anti-aliasing=Off is not read"
 areas = ["benchmark"]
-paths = ["engine/nvforever/src/benchmark/**", "engine/nvforever/src/settings.rs", "tools/smoke/fixtures/benchmark-stored-settings-home/**"]
+paths = ["engine/nvforever/src/benchmark/**", "engine/nvf-platform/src/settings.rs", "engine/nvforever/src/platform_rows.rs", "tools/smoke/fixtures/benchmark-stored-settings-home/**"]
 env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/benchmark-stored-settings-home" }
 args = ["--benchmark", "saloon-interior", "--size", "960x540"]
 run_seconds = 24

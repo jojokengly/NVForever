@@ -1,0 +1,142 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "fix-set-enable-parent-null-and-propagation-20261229",
+  "description": "Clean-room live FNV 1.4.0.525 probe for SetEnableParent and SetParentRef multi-tick propagation, null non-clearing, omitted-arg clear, and self-parenting.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "jip_nvse.dll": "57.30",
+    "ShowOffNVSE.dll": "184"
+  },
+  "batches": [
+    {
+      "id": "fix_set_enable_parent_null_and_propagation_20261229",
+      "title": "SetEnableParent null non-clearing, omitted clear, and multi-tick propagation",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30 + ShowOffNVSE 184",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "ShowOffNVSE.dll"
+      ],
+      "probes": [
+        {
+          "id": "fix_sep_01_setenableparent",
+          "bucket": "showoff_enable",
+          "extender": "xNVSE 6.4.9 + JIP LN 57.30 + ShowOffNVSE 184",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "ShowOffNVSE.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": null,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-showoff.md",
+          "spec_line": 827,
+          "functions_tested": [
+            "SetEnableParent",
+            "SetParentRef"
+          ],
+          "claim": "Verify SetEnableParent multi-tick propagation, omitted-arg vs 0 vs self-parent clearing, and SetParentRef alias.",
+          "expected": "Record next-tick child disable/enable state and GetParentRef after omitted-arg, 0, and self-parent calls.",
+          "script_lines": [
+            "ref rCaps = GetFormFromMod \"FalloutNV.esm\" \"F\"",
+            "ref rP = Player.PlaceAtMe rCaps 1 40 0",
+            "ref rC = Player.PlaceAtMe rCaps 1 60 0",
+            "Player.AuxVarSetRef \"*sep_p\" rP",
+            "Player.AuxVarSetRef \"*sep_c\" rC",
+            "int iSet = rC.SetEnableParent rP",
+            "int iPr1 = ((rC.GetParentRef) == rP)",
+            "rP.Disable 0",
+            "Player.AuxVarSetFlt \"*sep_set\" iSet",
+            "Player.AuxVarSetFlt \"*sep_pr1\" iPr1",
+            "Player.AuxVarSetFlt \"*sep_d0\" (rC.GetDisabled)"
+          ],
+          "wait_ticks_after": 2,
+          "helper_scripts": {
+            "nvseprobe_s_fix_sep_01_omit.gek": [
+              "begin Function {}",
+              "int iR = SetEnableParent",
+              "SetFunctionValue iR"
+            ],
+            "nvseprobe_s_fix_sep_01_alias.gek": [
+              "begin Function { ref rPar }",
+              "int iR = SetParentRef rPar",
+              "SetFunctionValue iR"
+            ]
+          },
+          "extra_steps": [
+            {
+              "suffix": "s1_after_dis",
+              "wait_ticks": 2,
+              "script_lines": [
+                "ref rP = Player.AuxVarGetRef \"*sep_p\"",
+                "ref rC = Player.AuxVarGetRef \"*sep_c\"",
+                "Player.AuxVarSetFlt \"*sep_d1\" (rC.GetDisabled)",
+                "Player.AuxVarSetFlt \"*sep_pd1\" (rP.GetDisabled)",
+                "rP.Enable 0",
+                "Player.AuxVarSetFlt \"*sep_e0\" (rC.GetDisabled)"
+              ]
+            },
+            {
+              "suffix": "s2_clear_and_edge",
+              "script_lines": [
+                "ref rP = Player.AuxVarGetRef \"*sep_p\"",
+                "ref rC = Player.AuxVarGetRef \"*sep_c\"",
+                "ref rCaps = GetFormFromMod \"FalloutNV.esm\" \"F\"",
+                "ref rNull = 0",
+                "int iE1 = rC.GetDisabled",
+                "int iClrZ = rC.SetEnableParent rNull",
+                "int iPrZ = ((rC.GetParentRef) == rP)",
+                "int iClrSelf = rC.SetEnableParent rC",
+                "int iPrSelf = ((rC.GetParentRef) == rP)",
+                "int iPrSelfEq = ((rC.GetParentRef) == rC)",
+                "int iOmitC = 0",
+                "int iPrOmit0 = -9",
+                "ref rUO = CompileScript \"nvseprobe_s_fix_sep_01_omit.gek\"",
+                "if rUO",
+                "  iOmitC = 1",
+                "  rC.Call rUO",
+                "  iPrOmit0 = ((rC.GetParentRef) == 0)",
+                "endif",
+                "int iAlC = 0",
+                "int iAlOk = -9",
+                "ref rUA = CompileScript \"nvseprobe_s_fix_sep_01_alias.gek\"",
+                "if rUA",
+                "  iAlC = 1",
+                "  rC.Call rUA rP",
+                "  iAlOk = ((rC.GetParentRef) == rP)",
+                "endif",
+                "int iD0 = Player.AuxVarGetFlt \"*sep_d0\"",
+                "int iD1 = Player.AuxVarGetFlt \"*sep_d1\"",
+                "int iPD1 = Player.AuxVarGetFlt \"*sep_pd1\"",
+                "int iE0 = Player.AuxVarGetFlt \"*sep_e0\"",
+                "rC.Disable",
+                "rC.MarkForDelete",
+                "rP.Disable",
+                "rP.MarkForDelete",
+                "string_var sA = sv_Construct \"dis(p=%.0f,d0=%.0f,d1=%.0f)|en(e0=%.0f,e1=%.0f)\" iPD1 iD0 iD1 iE0 iE1",
+                "string_var sB = sv_Construct \"keep(z=%.0f,self=%.0f,sEq=%.0f)|omit(c=%.0f,clr=%.0f)|al=%.0f\" iPrZ iPrSelf iPrSelfEq iOmitC iPrOmit0 iAlOk",
+                "PrintToConsole \"PROBE|fix_sep_01_setenableparent|%z|%z\" sA sB",
+                "sv_Destruct sA",
+                "sv_Destruct sB"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

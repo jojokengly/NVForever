@@ -2,7 +2,7 @@
 //! normal editor placement so their transforms have a single source of truth.
 use super::author::literal;
 use super::*;
-use nvf_play::codemod_p2a::fnv_codemod::{phase2a, phase3b};
+use nvf_codemods::codemod_p2a::fnv_codemod::{phase2a, phase3b};
 use serde::{Deserialize, Serialize};
 
 type Point = [f32; 3];
@@ -15,7 +15,7 @@ pub(super) struct Definition {
 }
 
 pub(super) fn open_air(scene: &Scene, owner: &str, key: &str) -> Result<(), String> {
-    use nvf_play::codemod_p3b::{EnvironmentKind, EnvironmentSpec};
+    use nvf_codemods::codemod_p3b::{EnvironmentKind, EnvironmentSpec};
     use phase3b::Phase3bHost;
     let bridge = scene.builder.as_deref().ok_or("Room bridge unavailable")?;
     let r = bridge
@@ -326,9 +326,10 @@ impl Live {
                     _ => (y, 0.),
                 };
                 let mut pose = selection.pose;
+                // References turn with negated Euler angles (fnv_world::transform::ref_rotation).
                 pose.pos = [
-                    at.pos[0] + cos * x - sin * y,
-                    at.pos[1] + sin * x + cos * y,
+                    at.pos[0] + cos * x + sin * y,
+                    at.pos[1] - sin * x + cos * y,
                     at.pos[2] + z,
                 ];
                 if !pose.valid() {
@@ -515,7 +516,7 @@ impl Tool {
                     spawn: s.default_spawn.pos,
                     yaw: s.default_spawn.yaw,
                     fast: s.allow_fast_travel,
-                    outside: record.env.kind == nvf_play::codemod_p3b::EnvironmentKind::Exterior,
+                    outside: record.env.kind == nvf_codemods::codemod_p3b::EnvironmentKind::Exterior,
                 }
             }
             Action::Sculpt(b) => {
@@ -573,7 +574,7 @@ impl Tool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nvf_play::codemod_p2a::fnv_codemod::{Host, Package};
+    use nvf_codemods::codemod_p2a::fnv_codemod::{Host, Package};
     use std::{sync::Arc, time::Duration};
 
     #[test]
@@ -594,9 +595,9 @@ mod tests {
         let wall = live.array(Action::Wall, cursor, &selected).unwrap();
         assert_eq!(wall.len(), 6);
         assert_eq!(wall[1].1.pos, [10., 20., 158.]);
-        assert!((wall[2].1.pos[1] - 148.).abs() < 0.001);
+        assert!((wall[2].1.pos[1] + 108.).abs() < 0.001);
         let floor = live.array(Action::Floor, cursor, &selected).unwrap();
-        assert!((floor[1].1.pos[0] + 118.).abs() < 0.001);
+        assert!((floor[1].1.pos[0] - 138.).abs() < 0.001);
         assert_eq!(floor[1].1.pos[2], 30.);
         assert_eq!(
             live.array(Action::Ceiling, cursor, &selected).unwrap()[1]
@@ -617,7 +618,7 @@ mod tests {
         let mut script = nvf_play::script::fixtures::over_plugins(&[]);
         let game = &mut script.rt.as_mut().unwrap().game;
         let mut host = Host::new(None, 123, Duration::ZERO).unwrap();
-        let builder = nvf_play::codemod_p3b::Phase3bBridge::new();
+        let builder = nvf_codemods::codemod_p3b::Phase3bBridge::new();
         host.set_dev_mode(true);
         host.set_phase3b_host(Arc::new(builder.clone())).unwrap();
         host.set_phase2c_host(Arc::new(Phase2cBridge::default()))

@@ -207,12 +207,26 @@ fn first_of_base(refs: impl Iterator<Item = (FormId, FormId)>, base: FormId) -> 
     refs.into_iter().find(|(_, b)| *b == base).map(|(r, _)| r)
 }
 
+/// The created references in `cell`, in FormID order, from the world's index by cell: the
+/// table is asked for every frame, and what is in other cells needs no look.
+fn created_in(g: &Game, cell: FormId) -> Vec<FormId> {
+    let mut here = Vec::new();
+    g.world.changed_in_cell(cell, &mut here);
+    here.retain(|&r| r >= FormId::FIRST_DYNAMIC);
+    here.sort_unstable();
+    here
+}
+
+/// The first of `here` ([`created_in`]) that is a `base` standing at `pos`.
+fn standing_at(g: &Game, here: &[FormId], base: FormId, pos: [f32; 3]) -> Option<FormId> {
+    here.iter()
+        .copied()
+        .find(|&r| g.world.peek(r).is_some_and(|s| s.base == base && !s.deleted() && (0..3).all(|i| (s.pos[i] - pos[i]).abs() <= SAME_SPOT)))
+}
+
 /// The created reference of `base` in `cell` standing at `pos`, if there is one.
 fn created_at(g: &Game, base: FormId, cell: FormId, pos: [f32; 3]) -> Option<FormId> {
-    g.world
-        .created()
-        .find(|(_, s)| s.base == base && s.cell == Some(cell) && !s.deleted() && (0..3).all(|i| (s.pos[i] - pos[i]).abs() <= SAME_SPOT))
-        .map(|(id, _)| id)
+    standing_at(g, &created_in(g, cell), base, pos)
 }
 
 /// The test aid naming another table base to make in the table's place, for comparison
@@ -238,9 +252,13 @@ fn table_heading() -> f32 {
 /// The created table and stool references in the saloon, whether enabled or disabled.
 fn existing_refs(g: &Game) -> [Option<FormId>; 3] {
     let Some(cell) = saloon(g) else { return [None; 3] };
-    let table = table_base(g).and_then(|b| created_at(g, b, cell, TABLE_POS));
-    let s0 = g.data.by_edid(SEAT_EDIDS[0]).and_then(|b| created_at(g, b, cell, stool_spot(0).0));
-    let s1 = g.data.by_edid(SEAT_EDIDS[1]).and_then(|b| created_at(g, b, cell, stool_spot(1).0));
+    let here = created_in(g, cell);
+    if here.is_empty() {
+        return [None; 3];
+    }
+    let table = table_base(g).and_then(|b| standing_at(g, &here, b, TABLE_POS));
+    let s0 = g.data.by_edid(SEAT_EDIDS[0]).and_then(|b| standing_at(g, &here, b, stool_spot(0).0));
+    let s1 = g.data.by_edid(SEAT_EDIDS[1]).and_then(|b| standing_at(g, &here, b, stool_spot(1).0));
     [table, s0, s1]
 }
 
@@ -549,5 +567,37 @@ mod gate_tests {
         assert_eq!([restored.table, restored.stools[0], restored.stools[1]], ids);
         assert!(ids.iter().all(|&r| g.world.peek(r).is_some_and(|s| s.enabled())));
         assert_eq!(g.world.created().count(), 3);
+
+        // Whatever is made, moved and taken away here and elsewhere, the cell's own list
+        // finds what a look through every created reference finds.
+        let plain = |g: &Game| {
+            let at = |base: u32, pos: [f32; 3]| {
+                let there = |s: &fnv_sim::world::RefState| s.base == FormId(base) && s.cell == Some(cell) && !s.deleted();
+                g.world.created().find(|(_, s)| there(s) && (0..3).all(|i| (s.pos[i] - pos[i]).abs() <= SAME_SPOT)).map(|(id, _)| id)
+            };
+            [at(0x801, TABLE_POS), at(0x802, stool_spot(0).0), at(0x803, stool_spot(1).0)]
+        };
+        let spots = [TABLE_POS, stool_spot(0).0, stool_spot(1).0, [0.0; 3]];
+        let mut made = ids.to_vec();
+        let mut seed = 7u32;
+        let mut draw = |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as usize % n
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for step in 0..400 {
+            let (spot, place) = (spots[draw(4)], [Some(cell), Some(cell), None][draw(3)]);
+            let one = made[draw(made.len())];
+            match draw(5) {
+                0 if made.len() < 40 => made.push(g.world.place(FormId(0x801 + draw(3) as u32), place, spot, [0.0; 3], 1).unwrap()),
+                1 => g.world.set_deleted(one, draw(3) != 0).unwrap(),
+                2 => g.world.get(one).unwrap().cell = place,
+                _ => g.world.get(one).unwrap().pos = spot,
+            }
+            let found = existing_refs(&g);
+            assert_eq!(found, plain(&g), "step {step}");
+            seen.insert(found);
+        }
+        assert!(seen.len() > 5, "{} different answers", seen.len());
     }
 }

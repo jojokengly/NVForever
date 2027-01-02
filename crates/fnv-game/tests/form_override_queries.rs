@@ -210,7 +210,7 @@ fn eval(g: &mut Game<'_>, body: &str) -> XVal {
 #[test]
 fn override_queries_report_load_order_winners_for_base_forms_refs_clones_and_missing() {
     let f = fixture();
-    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() });
+    let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() });
 
     // Confirm each synthetic plugin UDF was admitted and runs under its own plugin index.
     assert_eq!(eval(&mut g, "SetFunctionValue (Call SelfModBase)"), XVal::Num(0.0));
@@ -272,6 +272,11 @@ fn override_queries_report_load_order_winners_for_base_forms_refs_clones_and_mis
     assert_eq!(eval(&mut g, "SetFunctionValue (IsFormOverridden FormOverriddenTwice)"), XVal::Num(0.0));
     assert_eq!(eval(&mut g, "SetFunctionValue (IsFormOverridden RefOverridden)"), XVal::Num(0.0));
     assert_eq!(eval(&mut g, "SetFunctionValue (RefOverridden.IsFormOverridden)"), XVal::Num(0.0));
+
+    // A later override does not change which plugin introduced the form.
+    assert_eq!(eval(&mut g, "SetFunctionValue (GetSourceModIndex RefOverridden)"), XVal::Num(0.0));
+    assert_eq!(eval(&mut g, "SetFunctionValue (GetSourceModIndex CheckFromPatchB)"), XVal::Num(2.0));
+    assert_eq!(eval(&mut g, "ref c\nlet c := TempCloneForm FormOverriddenTwice\nSetFunctionValue (GetSourceModIndex c)"), XVal::Num(255.0));
 
     // Runtime-cloned form (0xFE...): not overridden, index 255 (matching GetSourceModIndex).
     assert_eq!(eval(&mut g, "ref c\nlet c := TempCloneForm FormOverriddenTwice\nSetFunctionValue (Call CheckFromBase c)"), XVal::Num(0.0));

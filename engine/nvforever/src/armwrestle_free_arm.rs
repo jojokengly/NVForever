@@ -291,7 +291,7 @@ pub struct Rest {
 }
 
 /// The table, its seats and the player's place (the resources [`rest`] reads).
-type Seats<'w> = (Option<Res<'w, nvf_play::armwrestle::ArmTable>>, Option<Res<'w, nvf_play::sim::SimState>>, Option<Res<'w, nvf_play::furniture::PlayerSeat>>, Option<Res<'w, crate::player_body::PlayerBody>>);
+type Seats<'w> = (Option<Res<'w, nvf_minigames::armwrestle::ArmTable>>, Option<Res<'w, nvf_play::sim::SimState>>, Option<Res<'w, nvf_play::furniture::PlayerSeat>>, Option<Res<'w, crate::player_body::PlayerBody>>);
 
 /// The bodies that may sit on a seat: the rig, its furniture, its place, and whether it is
 /// another player's puppet.

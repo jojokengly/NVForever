@@ -1,0 +1,77 @@
+name: Restore Rust dependency, vendor, and workspace-lib cache
+description: Restore third-party, vendored, and content-validated workspace library artifacts via actions/cache/restore@v6.
+inputs:
+  workspaces:
+    description: Newline-separated `<workspace> -> <target>` list (default `. -> target`).
+    required: false
+    default: ". -> target"
+  vendor-roots:
+    description: Comma-separated repo-relative directories containing vendored path crates.
+    required: false
+    default: "vendor,engine/vendor"
+  cache-workspace-libs:
+    description: Set to `'true'` to also cache content-validated workspace library and build-script artifacts.
+    required: false
+    default: "true"
+  min-save-interval-hours:
+    description: Minimum hours between warm workspace-lib cache refreshes when deps and vendor are unchanged (default `12`; preserves the 10 GB repo cache limit).
+    required: false
+    default: "12"
+outputs:
+  key:
+    description: Primary cache key (`compat-dep-vendor[-ws]`).
+    value: ${{ steps.keys.outputs.key }}
+  cache-paths:
+    description: Newline-separated paths to save if `cache-hit` is not `true`.
+    value: ${{ steps.keys.outputs.cache-paths }}
+  cache-hit:
+    description: Whether `actions/cache/restore` found an exact match for the primary key.
+    value: ${{ steps.restore.outputs.cache-hit }}
+  cache-valid:
+    description: Whether restored sources and artifacts passed manifest validation (`true` or `false`).
+    value: ${{ steps.validate.outputs.cache-valid }}
+  save-recommended:
+    description: Whether saving a new cache is recommended (`false` on exact hit or when deps+vendor match and the restored cache is newer than `min-save-interval-hours`).
+    value: ${{ steps.validate.outputs.save-recommended }}
+runs:
+  using: composite
+  steps:
+    - name: Disable incremental compilation and compute cache keys
+      id: keys
+      shell: bash
+      env:
+        NVF_WORKSPACES: ${{ inputs.workspaces }}
+        NVF_VENDOR_ROOTS: ${{ inputs.vendor-roots }}
+        NVF_CACHE_WS_LIBS: ${{ inputs.cache-workspace-libs }}
+      run: |
+        echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+        if python3 -c 'import tomllib' >/dev/null 2>&1; then PY=python3; elif python -c 'import tomllib' >/dev/null 2>&1; then PY=python; else echo "Python 3.11+ (with tomllib) required" >&2; exit 1; fi
+        extra_flags=()
+        if [ "$NVF_CACHE_WS_LIBS" = "true" ]; then extra_flags+=(--cache-workspace-libs); fi
+        "$PY" .github/scripts/rust_dep_cache.py keys --workspaces "$NVF_WORKSPACES" --vendor-roots "$NVF_VENDOR_ROOTS" "${extra_flags[@]}"
+
+    - name: Restore Actions cache
+      id: restore
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ steps.keys.outputs.cache-paths }}
+        key: ${{ steps.keys.outputs.key }}
+        restore-keys: ${{ steps.keys.outputs.restore-keys }}
+
+    - name: Validate cached crate contents and timestamps
+      id: validate
+      shell: bash
+      env:
+        NVF_WORKSPACES: ${{ inputs.workspaces }}
+        NVF_VENDOR_ROOTS: ${{ inputs.vendor-roots }}
+        NVF_CACHE_WS_LIBS: ${{ inputs.cache-workspace-libs }}
+        NVF_CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+        NVF_KEY: ${{ steps.keys.outputs.key }}
+        NVF_DEP_HASH: ${{ steps.keys.outputs.dep-hash }}
+        NVF_VENDOR_HASH: ${{ steps.keys.outputs.vendor-hash }}
+        NVF_MIN_SAVE_INTERVAL_HOURS: ${{ inputs.min-save-interval-hours }}
+      run: |
+        if python3 -c 'import tomllib' >/dev/null 2>&1; then PY=python3; elif python -c 'import tomllib' >/dev/null 2>&1; then PY=python; else echo "Python 3.11+ (with tomllib) required" >&2; exit 1; fi
+        extra_flags=()
+        if [ "$NVF_CACHE_WS_LIBS" = "true" ]; then extra_flags+=(--cache-workspace-libs); fi
+        "$PY" .github/scripts/rust_dep_cache.py restore --workspaces "$NVF_WORKSPACES" --vendor-roots "$NVF_VENDOR_ROOTS" --cache-hit "$NVF_CACHE_HIT" --key "$NVF_KEY" --dep-hash "$NVF_DEP_HASH" --vendor-hash "$NVF_VENDOR_HASH" --min-save-interval-hours "$NVF_MIN_SAVE_INTERVAL_HOURS" "${extra_flags[@]}"

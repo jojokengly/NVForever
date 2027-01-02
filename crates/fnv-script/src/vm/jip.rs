@@ -37,6 +37,31 @@ impl JipStores {
     pub fn is_empty(&self) -> bool {
         self.aux.is_empty() && self.refmaps.is_empty() && self.strmaps.is_empty()
     }
+
+    /// What of the temporary (`*`) names a load in the same session keeps
+    /// (jip-variable-stores.md §1): all of it but what belongs to the game left behind,
+    /// which is array values and the references that game made (0xFF ids, which the loaded
+    /// game gives out again) as owner, key or value [design].
+    pub fn for_session(mut self) -> Self {
+        let made = |id: u32| id >> 24 == 0xFF;
+        let stays = |v: &XVal| !matches!(v, XVal::Array(_)) && !matches!(v, XVal::Ref(id) if made(*id));
+        self.aux.retain(|owner, names| {
+            // An element's place in its variable counts, so one bad element drops them all.
+            names.retain(|_, values| values.iter().all(stays));
+            !made(*owner) && !names.is_empty()
+        });
+        self.refmaps.retain(|_, pairs| {
+            pairs.retain(|(key, v)| !made(*key) && stays(v));
+            !pairs.is_empty()
+        });
+        self.strmaps.retain(|_, pairs| {
+            pairs.retain(|_, (_, v)| stays(v));
+            !pairs.is_empty()
+        });
+        self.cursor.clear();
+        self.strmap_cursor.clear();
+        self
+    }
 }
 
 /// Between a private name and its plugin in a store's key.
@@ -94,6 +119,18 @@ pub const JIP_VERSION: f64 = 57.3;
 /// The plugin names JIP LN registers [documented: ext-version.md §2a].
 pub const JIP_NAMES: [&str; 1] = ["JIP NVSE Plugin"];
 
+/// Native capability independent of the script-only compatibility version [design].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PluginSupport {
+    /// A numeric minimum can be checked against this version.
+    Versioned(f64),
+    /// Only presence is known.
+    PresentUnversioned,
+}
+
+use PluginSupport::Versioned;
+
+/// Registered names, additional DLL stems for file requirements, and support [design].
 /// The extender plugins NVForever reports as installed, by the name each registers, at
 /// the version the owner's game reports (the one whose behaviour NVForever's functions
 /// follow, extender-compat.md §5.7) [observed: the peer's lu-leveled and mcm sets,
@@ -103,7 +140,7 @@ pub const JIP_NAMES: [&str; 1] = ["JIP NVSE Plugin"];
 /// could be read; Tale of Two Wastelands' start-up checks (`TTWGenericHandlerScript`:
 /// "lStewieAl's Tweaks" at least 941, `IsPluginInstalled ttw_nvse`) showed their "plugin
 /// missing" messages although NVForever runs the functions TTW calls from them
-/// (`TTW_GetPlugins` and the other `TTW_*`, StewieGetValue; `fnv_game::nvse_small`)
+/// (`TTW_GetPlugins` and the other `TTW_*`, StewieGetValue; `fnv_extender::nvse_small`)
 /// [design, owner 2026-11-08: "technically the dll is present, just in engine"]:
 /// Stewie's Tweaks started at 941 (TTW 3.4's minimum), was promoted to 945 once the
 /// 9.42–9.45 changelog features and Casino Rewards Fix 1.1 consumers were verified
@@ -116,7 +153,10 @@ pub const JIP_NAMES: [&str; 1] = ["JIP NVSE Plugin"];
 /// live `StewVal`/`StewieGetValue` bindings, `bRememberWeaponAmmos`, `bRunningCostsAP`,
 /// `bBarterCheckActorBuySellFlags`, and modular `Tweaks\INIs`/`Tweaks\GameSettings` with
 /// explicit `NVForever.ini` override precedence) were verified (#3193, ext-version.md §5.1);
-/// ttw_nvse stays at 1, as TTW only asks whether it is there. Higher versions (980–1005)
+/// `ttw_nvse` reports `333.0` [observed: 2026-12-28, FNV 1.4.0.525 (040020D0) + xNVSE
+/// 6.4.9 + ROOGNVSE `ttw_nvse.dll` v3.3.3b, 10 official base masters, isolated staging
+/// copy, `nvse.log` (`ttw_nvse; version 333; infoVersion 1`) and `GetPluginVersion
+/// "ttw_nvse" == 333`; zero DLL or source consulted]. Higher Stewie versions (980–1005)
 /// remain unpromoted until a gated feature requires and verifies them.
 ///
 /// The same holds for every other plugin whose functions the engine builds: a mod that
@@ -125,13 +165,38 @@ pub const JIP_NAMES: [&str; 1] = ["JIP NVSE Plugin"];
 /// ext queries`, 2026-11-12, 0 and -1 for the six names below]. They are reported under
 /// the names the wiki's list gives [documented: ext-version.md §2a]:
 ///
-/// - CacheUI (`CUI`) and hNVSE at the highest version their function pages name, times
-///   100 [documented: the pages' "added in" versions, the catalogue's `origin_version`,
-///   1.2 for both; GetPluginVersion, "usually the version times 100"]. The numbers read
-///   on the owner's install for the plugins above are at or over the same figure for
-///   theirs (JIP 57.30 = 57.30, JohnnyGuitar 528 = 5.28, ShowOff 184 ≥ 1.83, kNVSE 37 ≥ 30).
-/// - SUP, JIP PP LN, AnhNVSE, NX, UIO and ClimateControl at [`UNOBSERVED_VERSION`]:
-///   their catalogue functions have no documented version floor or observed version.
+/// - CacheUI (`"CacheUI"`, DLL `CacheUI.dll`) at `125.0` [observed: 2026-12-28, CacheUI
+///   v1.25 (Nexus 96822), `GetPluginVersion "CacheUI" == 125`, while `"CUI"` returned
+///   `-1`]; legacy wiki alias `"CUI"` is kept at `120.0` [design] for older scripts
+///   following the wiki category page. hNVSE reports `120.0` [documented: GECK wiki,
+///   "added in 1.2" * 100; observer check 119].
+/// - SUP NVSE (`"SUP NVSE Plugin"`) at `855.0`, AnhNVSE (`"AnhNVSE"`) at `131.0`,
+///   Climate Control NVSE (`"ClimateControl"`) at `0.0`, FNV Mod Limit Fix (`"MLF"`) at
+///   `7.0`, Book Menu Restored (`"Book Menu Restored"`) at `1.0`, JIP PP LN (`"JIP PP
+///   LN"`) at `57.55` (the standalone fork DLL registers `57.54` [observed: 2026-12-28];
+///   reporting `57.55` [design] satisfies `>= 57.54` dependents out of the box while
+///   avoiding `> 57.30 && <= 57.54` incompatibility gates such as MCM Extender 1.6.3
+///   (Nexus 91628, `Data\NVSE\Plugins\Scripts\gr_MCMExtender.txt` line 34) without any
+///   mod-specific branch; overridable via `[PluginVersions]` in `NVForever.ini`), NX
+///   (`"Extensions for NVSE"`) at `20.0`, and Plugins+ (`"Plugins+"`) at `17600.0`
+///   [observed: 2026-12-28, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9, 10
+///   official base masters, isolated staging copy,
+///   `tools/capture/nvse/catalogs/extender_plugin_versions_observed.json`, `nvse.log`
+///   registrations and runtime `IsPluginInstalled` / `GetPluginVersion` queries; zero
+///   DLL, PDB, or source consulted].
+/// - Zero `PresentUnversioned` (`9999`) placeholders remain in [`PLUGINS`] (all built-in
+///   entries carry observed versions except `"hNVSE"` at `120.0` [documented: wiki "added
+///   in 1.2"] and the explicit `[design]` choices noted above: `"JIP PP LN"` at `57.55`
+///   and legacy wiki alias `"CUI"` at `120.0`).
+/// - UI Organizer (`"UI Organizer Plugin"`) at `230.0` [documented: ext-version.md §2a
+///   registered name `"UI Organizer Plugin"`; observed: 2026-12-27, Fallout: New Vegas
+///   1.4.0.525 (040020D0) + xNVSE 6.4.9 + UIO - User Interface Organizer v2.30 (Nexus
+///   57174), 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated
+///   staging copy, probe `w4c_b4_10_optional_dll_versions` in
+///   `tools/capture/nvse/catalogs/wave4c_extenders.json`
+///   (`GetPluginVersion "UI Organizer Plugin"` returned `230`); zero DLL or source consulted].
+///   UIO has no script functions of its own; the engine reads `uio\supported.txt` and
+///   `uio\public\*.txt` directly (`menu-xml.md`).
 /// - Improved Console (`"Improved Console"`) at `3.0` [documented: ext-version.md §2a
 ///   registered name `"Improved Console"`; observed: Fallout: New Vegas 1.4.0.525 +
 ///   xNVSE 6.4.9 + Improved Console v3 (10 official masters), `nvse.log` version `3`,
@@ -142,9 +207,10 @@ pub const JIP_NAMES: [&str; 1] = ["JIP NVSE Plugin"];
 ///
 /// UIO has no script functions: the engine reads its `uio\public` lists itself
 /// (`fnv_ui`), which is all the plugin does for a mod that asks whether it is there.
-/// `"yUI"` stays out of [`PLUGINS`] so unmodded vanilla sessions leave it absent, while
-/// `Host::dynamic_plugin_version` reports `"yUI"` at `140.0` only when yUI/ySI Data files
-/// are installed.
+/// `"yUI"` and `"pn_nvse"` stay out of [`PLUGINS`] so unmodded vanilla sessions leave
+/// them absent, while `Host::dynamic_plugin_version` reports `"yUI"` at `140.0` when
+/// yUI/ySI Data files are installed and `"pn_nvse"` at `2.0` when `NVSE\Plugins\pn_nvse.dll`
+/// is present in Data.
 ///
 /// ITR NVSE as `"itr-nvse"` at `20300` (its 2.3.0) [observed, operator report: the
 /// `itr230` capture set, 2026-12-04, asks `IsPluginInstalled`/`GetPluginVersion
@@ -154,10 +220,11 @@ pub const JIP_NAMES: [&str; 1] = ["JIP NVSE Plugin"];
 /// (ext-itr.md, ITR:OnCornerMessage among them, #9041); ext-version.md §5 (#9040).
 ///
 /// Still not reported: the plugins whose registered name no page gives (One111, ppNVSE,
-/// vheyes-nvse and the smaller ones): ext-version.md §6.
-pub const PLUGINS: [(&str, f64); 22] = [
-    ("JIP NVSE Plugin", JIP_VERSION),
-    ("JIP LN NVSE", JIP_VERSION),
+/// vheyes-nvse and the smaller ones) and intentional non-installed shims (NVR, Overcharge,
+/// HotReload, FO3-only Command Extender / ButcherPete): ext-version.md §6.
+pub const PLUGINS: &[(&str, &[&str], PluginSupport)] = &[
+    ("JIP NVSE Plugin", &["jip_nvse"], Versioned(JIP_VERSION)),
+    ("JIP LN NVSE", &[], Versioned(JIP_VERSION)),
     // Legacy Lutana NVSE alias: Lutana NVSE was merged into JIP LN NVSE in v40.00
     // (2017-03-21) [documented: JIP LN NVSE Nexus mod 58277 changelog, v40.00].
     // [observed: JIP Selective-Fire.esm v1.21 (Nexus mod 49478), QUST JIPSFMain
@@ -167,35 +234,75 @@ pub const PLUGINS: [(&str, f64); 22] = [
     // unobserved here [hypothesis]; reporting `1` / `19.0` alongside JIP LN is an
     // explicit compatibility choice [design: any version above 12 passes the JIP
     // Selective-Fire gate; 19 is NVForever's pick].
-    ("lutana_nvse", 19.0),
-    ("ShowOffNVSE Plugin", 184.0),
-    ("kNVSE", 37.0),
-    ("JohnnyGuitarNVSE", 528.0),
-    ("MCM Extensions", 1.0),
-    ("lStewieAl's Tweaks", 975.0),
-    ("ttw_nvse", 1.0),
-    ("CUI", 120.0),
-    ("hNVSE", 120.0),
-    ("SUP NVSE Plugin", UNOBSERVED_VERSION),
-    ("JIP PP LN", UNOBSERVED_VERSION),
-    ("AnhNVSE", UNOBSERVED_VERSION),
-    ("Extensions for NVSE", UNOBSERVED_VERSION),
-    ("UI Organizer Plugin", UNOBSERVED_VERSION),
-    ("ClimateControl", UNOBSERVED_VERSION),
-    ("Improved Console", 3.0),
+    ("lutana_nvse", &[], Versioned(19.0)),
+    ("ShowOffNVSE Plugin", &["showoffnvse", "showoff_nvse"], Versioned(184.0)),
+    ("kNVSE", &[], Versioned(37.0)),
+    ("JohnnyGuitarNVSE", &["johnnyguitar"], Versioned(528.0)),
+    ("MCM Extensions", &[], Versioned(1.0)),
+    ("lStewieAl's Tweaks", &["nvse_stewie_tweaks", "stewie_tweaks"], Versioned(975.0)),
+    // ROOGNVSE `ttw_nvse.dll` v3.3.3b [observed: 2026-12-28, FNV 1.4.0.525 (040020D0) +
+    // xNVSE 6.4.9, 10 official base masters, `GetPluginVersion "ttw_nvse" == 333`].
+    ("ttw_nvse", &[], Versioned(333.0)),
+    // CacheUI v1.25 (Nexus 96822) registers "CacheUI" at version 125 [observed:
+    // 2026-12-28, FNV 1.4.0.525 + xNVSE 6.4.9 + CacheUI.dll, 10 official base masters,
+    // `GetPluginVersion "CacheUI" == 125`; `"CUI"` returned `-1`]. Keep `"CUI"` at 120.0
+    // as a legacy wiki-category compatibility alias [design].
+    ("CacheUI", &["cacheui"], Versioned(125.0)),
+    ("CUI", &[], Versioned(120.0)),
+    ("hNVSE", &[], Versioned(120.0)),
+    // SUP NVSE Plugin v8.55 (Nexus 73160) [observed: 2026-12-28, FNV 1.4.0.525 +
+    // xNVSE 6.4.9, 10 official base masters, `GetPluginVersion "SUP NVSE Plugin" == 855`].
+    ("SUP NVSE Plugin", &["supnvse", "sup_nvse"], Versioned(855.0)),
+    // JIP PP LN v57.54 (Nexus 88687) [observed: 2026-12-28, FNV 1.4.0.525 + xNVSE 6.4.9
+    // + JIP PP LN jip_nvse.dll, 10 official base masters, `GetPluginVersion "JIP PP LN"
+    // == 57.54`]. Report `57.55` [design] so `>= 57.54` dependents pass out of the box
+    // while `> 57.30 && <= 57.54` incompatibility gates (e.g. MCM Extender 1.6.3, Nexus
+    // 91628, `Data\NVSE\Plugins\Scripts\gr_MCMExtender.txt` line 34) are not tripped
+    // without any mod-specific branch; overridable via `[PluginVersions]` in
+    // `NVForever.ini`.
+    ("JIP PP LN", &[], Versioned(57.55)),
+    // AnhNVSE v1.3.1 (Nexus 74012) [observed: 2026-12-28, FNV 1.4.0.525 + xNVSE 6.4.9,
+    // 10 official base masters, `GetPluginVersion "AnhNVSE" == 131`].
+    ("AnhNVSE", &[], Versioned(131.0)),
+    // NX (NVSE Extender v20, `nvse_extender.dll`) [observed: 2026-12-28, FNV 1.4.0.525 +
+    // xNVSE 6.4.9, 10 official base masters, `nvse.log` (`Extensions for NVSE; version
+    // 20`) and `GetPluginVersion "Extensions for NVSE" == 20`; `"NX"` returned `-1`].
+    ("Extensions for NVSE", &["nvse_extender"], Versioned(20.0)),
+    // UIO v2.30 (Nexus 57174) [observed: 2026-12-27, FNV 1.4.0.525 (040020D0) +
+    // xNVSE 6.4.9 + UIO v2.30, 10 official base masters, `GSDocMitchellHouse`,
+    // probe `w4c_b4_10_optional_dll_versions` in `tools/capture/nvse/catalogs/wave4c_extenders.json`
+    // (`GetPluginVersion "UI Organizer Plugin"` returned `230`);
+    // zero DLL or source consulted].
+    ("UI Organizer Plugin", &["ui_organizer", "uio"], Versioned(230.0)),
+    // Climate Control NVSE v1.0 (Nexus 77205) [observed: 2026-12-28, FNV 1.4.0.525 +
+    // xNVSE 6.4.9, 10 official base masters, `IsPluginInstalled "ClimateControl" == 1`
+    // and `GetPluginVersion "ClimateControl" == 0` (distinct from absent `-1`)].
+    ("ClimateControl", &[], Versioned(0.0)),
+    ("Improved Console", &["improvedconsole", "improved_console"], Versioned(3.0)),
     // No script functions of their own; their work (engine speed-ups, a sharper local map)
     // is the engine's own here, as UIO's lists are (ext-version.md §4). Nuclear Sunset's
     // start-up Script Runner check shows "Outdated xNVSE plugins detected!" without them
     // [observed in FadedLight's Nuclear Sunset fork: an installed copy's nvse.log,
     // "Engine Optimizations; version 100", "HighResLocalMaps; version 12" (#4491)].
-    ("Engine Optimizations", 100.0),
-    ("HighResLocalMaps", 12.0),
-    // `"Plugins+"` (registered name in `docs/spec-notes/ext-version.md` §2a;
-    // correspondence with `ppNVSE` is [hypothesis]). Reports `UNOBSERVED_VERSION`
-    // pending an original-game capture [design].
-    ("Plugins+", UNOBSERVED_VERSION),
+    ("Engine Optimizations", &["nvse_engine_optimizations", "engineoptimizations"], Versioned(100.0)),
+    ("HighResLocalMaps", &[], Versioned(12.0)),
+    // Plugins Plus / pplus v1.76 (Nexus 93634, `VanillaPluginsPlus.dll`) registers
+    // `"Plugins+"` at version `17600` [observed: 2026-12-28, FNV 1.4.0.525 + xNVSE 6.4.9,
+    // 10 official base masters, `nvse.log` (`Plugins+; version 17600`) and
+    // `GetPluginVersion "Plugins+" == 17600`; `"VanillaPluginsPlus"` / `"ppNVSE"` `-1`].
+    ("Plugins+", &["vanillapluginsplus"], Versioned(17600.0)),
     // ITR NVSE 2.3.0 [observed, operator report: itr230 capture, `itr-nvse` 20300].
-    ("itr-nvse", 20300.0),
+    ("itr-nvse", &[], Versioned(20300.0)),
+    // FNV Mod Limit Fix v7 (Nexus 68714) registers "MLF" at version 7 [documented:
+    // ext-version.md §2a; observed: 2026-12-28, FNV 1.4.0.525 + xNVSE 6.4.9 + mlf.dll,
+    // 10 official base masters, `GetPluginVersion "MLF" == 7`]. NVForever has no open-file
+    // cap, so the work is the engine's own.
+    ("MLF", &["mlf"], Versioned(7.0)),
+    // Book Menu Restored (`BookMenuRestored.dll`) registers "Book Menu Restored" at
+    // version 1 [documented: ext-version.md §2a; observed: 2026-12-28, FNV 1.4.0.525 +
+    // xNVSE 6.4.9, 10 official base masters, `GetPluginVersion "Book Menu Restored" == 1`].
+    // NVForever implements `ShowBookMenu` and standalone `BookMenu` (1026).
+    ("Book Menu Restored", &["bookmenurestored"], Versioned(1.0)),
 ];
 
 /// The version reported for a plugin the engine builds whose own number is neither
@@ -323,11 +430,14 @@ impl Vm<'_, '_> {
             // [documented: GetFormFromMod; observed: "14" and "000014" give the player;
             // observed: `w6d11_08_form_resolution_gffm_buildref_sourcemod`,
             // `gffm(pad=1,d8=1,ox=1,lo=1,dm=1,mid=1,mmod=1)`].
+            // A plugin named without its extension, and an ID typed without quotes (the
+            // compiler's, text by now; any other number is no ID): ext-forms.md §3.
             "getformfrommod" | "gffm" => {
                 let (p, h) = (text(val(self, 0)?).unwrap_or_default(), text(val(self, 1)?).unwrap_or_default());
                 let h = h.trim();
                 let h = h.strip_prefix("0x").unwrap_or(h);
-                Ok(Some(XVal::Ref(self.plugin_form(&p, h).unwrap_or(0))))
+                let f = self.loaded_plugin(&p).and_then(|i| self.form_of(i, h));
+                Ok(Some(XVal::Ref(f.unwrap_or(0))))
             }
             // [documented: StringToRef; observed: "00000014" gives the player] RefToString's
             // "Plugin:hex", or a whole FormID in hex.
@@ -562,8 +672,14 @@ impl Vm<'_, '_> {
             }
             // Names and text fields (jip-strings.md §3): a missing entry is "" [observed].
             "lngetname" => {
+                // A text names no form: no name, and the line goes on [observed: #11418, the
+                // original with JIP LN gives "" and runs the next line; a mod sorts its file
+                // names by it].
                 let f = match (c.args.first(), &c.on) {
-                    (Some(a), _) => self.xeval(a)?.value()?.as_form(),
+                    (Some(a), _) => match self.xeval(a)? {
+                        XVal::Str(_) => None,
+                        v => v.value()?.as_form(),
+                    },
                     (None, Some(e)) => self.xeval(e)?.value()?.as_form(),
                     (None, None) => self.host.calling_ref(),
                 };
@@ -979,10 +1095,10 @@ impl Vm<'_, '_> {
             return self.refmap_get_all(c).map(Some);
         }
         let name = match self.jarg(c, 0)? {
-            Some(XVal::Str(s)) => s.to_lowercase(),
+            Some(XVal::Str(s)) => lowered(s),
             _ => return Err(VmError::Type(format!("{n} without a name"))),
         };
-        let name = self.store_key(&name);
+        let name = self.store_key(name);
         if aux {
             return self.aux_function(n, op, &name, c);
         }
@@ -1233,13 +1349,19 @@ impl Vm<'_, '_> {
     /// has its own [documented: Auxiliary-Variable Functions (JIP), JIP.xml]. A runtime
     /// script belongs to no plugin: its names are shared [observed: aux.class.*, each
     /// variable showed in both its private and its public class].
-    fn store_key(&mut self, name: &str) -> String {
-        let name: String = name.chars().take(79).collect();
-        let public = name.trim_start_matches('*').starts_with('_');
-        match self.host.calling_plugin() {
-            Some(p) if !public => format!("{name}{PRIVATE}{p}"),
-            _ => name,
+    fn store_key(&mut self, mut name: String) -> String {
+        if let Some((end, _)) = name.char_indices().nth(79) {
+            name.truncate(end);
         }
+        if name.trim_start_matches('*').starts_with('_') {
+            return name;
+        }
+        if let Some(p) = self.host.calling_plugin() {
+            name.reserve_exact(PRIVATE.len_utf8() + p.len());
+            name.push(PRIVATE);
+            name.push_str(&p);
+        }
+        name
     }
 
     /// AuxiliaryVariableGetAll class [base]: a string map of name -> list of values.
@@ -1319,9 +1441,38 @@ impl Vm<'_, '_> {
     /// The form `hex` (without the mod index) of plugin `name`.
     fn plugin_form(&mut self, name: &str, hex: &str) -> Option<u32> {
         let i = self.host.mod_index(name.trim())?;
+        self.form_of(i, hex)
+    }
+
+    /// The form `hex` (without the mod index) of the plugin at index `i`.
+    fn form_of(&mut self, i: u32, hex: &str) -> Option<u32> {
         let low = u32::from_str_radix(hex.trim(), 16).ok()? & 0x00FF_FFFF;
         let f = (i << 24) | low;
         self.host.form_sig(f).map(|_| f)
+    }
+
+    /// The index of the plugin `name`, or, when it names no loaded plugin and carries no
+    /// plugin extension, of `name.esm` or else `name.esp` (ext-forms.md §3).
+    fn loaded_plugin(&mut self, name: &str) -> Option<u32> {
+        let name = name.trim();
+        if let Some(i) = self.host.mod_index(name) {
+            return Some(i);
+        }
+        let low = name.to_ascii_lowercase();
+        if name.is_empty() || low.ends_with(".esm") || low.ends_with(".esp") {
+            return None;
+        }
+        [".esm", ".esp"].iter().find_map(|ext| self.host.mod_index(&format!("{name}{ext}")))
+    }
+}
+
+/// `s.to_lowercase()`, in place when `s` is ASCII.
+fn lowered(mut s: String) -> String {
+    if s.is_ascii() {
+        s.make_ascii_lowercase();
+        s
+    } else {
+        s.to_lowercase()
     }
 }
 
@@ -1386,6 +1537,33 @@ fn fast_atan2(y: f64, x: f64) -> f64 {
         a = -a;
     }
     f64::from(a).to_degrees()
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::{JipStores, XVal};
+
+    /// A load in the same session keeps the temporary names but what the old game made.
+    #[test]
+    fn a_session_keeps_all_but_what_the_old_game_made() {
+        let (player, made) = (0x14, 0xFF00_0801);
+        let mut s = JipStores::default();
+        let names = s.aux.entry(player).or_default();
+        names.insert("*num".into(), vec![XVal::Num(2.5), XVal::Str("x".into())]);
+        names.insert("*made".into(), vec![XVal::Num(1.0), XVal::Ref(made)]);
+        s.aux.entry(made).or_default().insert("*num".into(), vec![XVal::Num(1.0)]);
+        s.refmaps.insert("*map".into(), vec![(made, XVal::Num(1.0)), (0x0100_0800, XVal::Ref(player))]);
+        s.refmaps.insert("*gone".into(), vec![(player, XVal::Ref(made))]);
+        s.strmaps.entry("*str".into()).or_default().insert("k".into(), ("K".into(), XVal::Num(3.0)));
+
+        let kept = s.for_session();
+        assert_eq!(kept.aux.len(), 1);
+        assert_eq!(kept.aux[&player].len(), 1);
+        assert_eq!(kept.aux[&player]["*num"], [XVal::Num(2.5), XVal::Str("x".into())]);
+        assert_eq!(kept.refmaps.len(), 1);
+        assert_eq!(kept.refmaps["*map"], [(0x0100_0800, XVal::Ref(player))]);
+        assert_eq!(kept.strmaps["*str"]["k"].1, XVal::Num(3.0));
+    }
 }
 
 #[cfg(test)]
@@ -1539,5 +1717,55 @@ let fSzBad := Ar_Size (GetHit3DData 9)";
         assert_eq!(host.vars[&1], Value::Ref(0));
         assert_eq!(host.vars[&2], Value::Num(0.0));
         assert_eq!(host.vars[&5], Value::Num(-1.0));
+    }
+}
+
+#[cfg(test)]
+mod store_key_tests {
+    use super::super::{ArgValue, Host, RunOpts, Value};
+    use super::*;
+    use crate::ir::{RefIndex, VarRef};
+
+    /// A host whose scripts come from the plugin it names.
+    struct Plugin(Option<String>);
+
+    impl Host for Plugin {
+        fn get_var(&mut self, _: &VarRef) -> Result<Value, String> {
+            Ok(Value::ZERO)
+        }
+        fn set_var(&mut self, _: &VarRef, _: Value) -> Result<(), String> {
+            Ok(())
+        }
+        fn ref_value(&mut self, _: RefIndex) -> Result<Value, String> {
+            Ok(Value::ZERO)
+        }
+        fn call(&mut self, _: u16, _: Option<Value>, _: &[ArgValue]) -> Result<Value, String> {
+            Ok(Value::ZERO)
+        }
+        fn calling_plugin(&mut self) -> Option<String> {
+            self.0.clone()
+        }
+    }
+
+    /// A variable's stored name: lower case, cut to 79 characters, with the plugin's behind
+    /// it unless the name is public or the script is no plugin's.
+    #[test]
+    fn a_stored_name_is_cut_and_tied_to_its_plugin() {
+        let table = crate::table::FunctionTable::default();
+        let names = ["", "*", "_", "*_", "**_x", "abc", "*Abc", "_Shared", "*_Shared", "a_b", "Ünïcode", "_ÜNÏ", "İİ", "ΟΔΟΣ"];
+        let long = ["ab", "Ä", "_a", "*Q"].map(|s| s.repeat(60));
+        for name in names.into_iter().map(String::from).chain(long) {
+            for plugin in [None, Some("some mod.esp".to_string())] {
+                let cut: String = name.to_lowercase().chars().take(79).collect();
+                let public = cut.trim_start_matches('*').starts_with('_');
+                let want = match &plugin {
+                    Some(p) if !public => format!("{cut}{PRIVATE}{p}"),
+                    _ => cut,
+                };
+                let mut host = Plugin(plugin);
+                let mut vm = Vm::new(&table, &mut host, RunOpts::default());
+                assert_eq!(vm.store_key(lowered(name.clone())), want, "{name:?}");
+            }
+        }
     }
 }

@@ -62,8 +62,8 @@ class SvgTests(unittest.TestCase):
         self.assertEqual(
             actual,
             expected,
-            "engine/nvforever/src/touch/icons_generated.rs is out of sync with assets/touch; "
-            "run: python tools/android/svg_icons.py --out engine/nvforever/src/touch/icons_generated.rs",
+            "engine/nvf-touch/src/touch/icons_generated.rs is out of sync with assets/touch; "
+            "run: python tools/android/svg_icons.py --out engine/nvf-touch/src/touch/icons_generated.rs",
         )
 
     def test_sources_match_exact_family_style_and_original_licence(self):

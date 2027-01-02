@@ -1,6 +1,7 @@
 //! WorldStreamingPlugin: load the cells around the camera and spawn their terrain and
 //! references; unload cells that fall out of range.
 
+use fnv_extender::traits::*;
 use crate::fade::CellFade;
 use crate::place_layers::{self, Layered, PlaceRoot, PlaceSlots, Slot};
 use crate::terrain::{prepare_terrain, TerrainCtx, TerrainMaterials, TerrainPrep};
@@ -18,9 +19,11 @@ use nvf_assets::actor::{ActorCtx, ActorParts};
 use nvf_assets::model::{ModelCtx, PreparedModel, ReadyKey};
 use nvf_assets::read_pool::{ReadClass, ReadPriority, ReadTicket};
 use nvf_assets::{nif_material, NifMaterial};
+use nvf_play::pause::left_out_notice::{LeftOut, Why};
+use nvf_play::script_draw::EditedModels;
 use nvf_play::{RefVisual, RenderCell};
 use nvf_play::seamless::{PlaceSwap, StageEvent, StagedRender};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 
@@ -54,6 +57,8 @@ pub struct WorldData {
 pub struct OpenedPlugins {
     pub plugins: Vec<EsmPlugin>,
     pub dropped: Vec<String>,
+    /// The same plugins for the notice in the game (`left_out.rs`, #9500).
+    pub left_out: Vec<LeftOut>,
 }
 
 /// Open the plugins `names` (load order) for the game, each from the file `file_of` names
@@ -64,25 +69,30 @@ pub struct OpenedPlugins {
 /// them; a line for each is printed now (the log is not up yet) and kept for the log.
 pub fn open_plugins(names: &[String], file_of: impl Fn(&str) -> PathBuf) -> OpenedPlugins {
     let mut dropped = Vec::new();
+    let mut left_out = Vec::new();
     let mut plugins = Vec::with_capacity(names.len());
-    for n in names {
-        // The file whatever its case on disk (a case-sensitive copy may hold
-        // `deadmoney.esm`; #995); the plugin keeps the name the load order gives it.
-        let path = file_of(n);
-        match EsmPlugin::open(path) {
+    // The file whatever its case on disk (a case-sensitive copy may hold `deadmoney.esm`;
+    // #995); the plugin keeps the name the load order gives it.
+    let paths: Vec<PathBuf> = names.iter().map(|n| file_of(n)).collect();
+    for (n, opened) in names.iter().zip(EsmPlugin::open_all(&paths)) {
+        match opened {
             Ok(mut p) => {
                 p.name = n.clone();
                 plugins.push(p)
             }
-            Err(e) => dropped.push(format!("plugin {n} left out: cannot be read: {e}")),
+            Err(e) => {
+                dropped.push(format!("plugin {n} left out: cannot be read: {e}"));
+                left_out.push(LeftOut { plugin: n.clone(), why: Why::Unreadable });
+            }
         }
     }
     let (plugins, refused) = fnv_esm::loadorder::drop_unloadable(plugins);
+    crate::left_out::add_refused(&mut left_out, &refused);
     dropped.extend(refused.into_iter().map(|d| format!("plugin {} left out: {}", d.plugin, d.reason)));
     for d in &dropped {
         eprintln!("warning: {d}");
     }
-    OpenedPlugins { plugins, dropped }
+    OpenedPlugins { plugins, dropped, left_out }
 }
 
 /// Per-session random seed for Base Object Swapper `chanceR(...)` rolls [design].
@@ -120,7 +130,7 @@ impl WorldData {
     ) -> Result<WorldData, String> {
         let schema: &'static EsmSchema =
             Box::leak(Box::new(EsmSchema::load_dir(schema_dir).map_err(|e| format!("{}: {e}", schema_dir.display()))?));
-        let OpenedPlugins { plugins, dropped: dropped_plugins } = opened;
+        let OpenedPlugins { plugins, dropped: dropped_plugins, left_out: _ } = opened;
         let plugins: &'static [EsmPlugin] = Box::leak(plugins.into_boxed_slice());
         let lo: &'static LoadOrder<'static> = Box::leak(Box::new(LoadOrder::new(plugins).map_err(|e| e.to_string())?));
         let mut built = WorldIndex::build(lo, schema);
@@ -139,6 +149,9 @@ impl WorldData {
                     rep.reference_rules,
                     rep.total_skipped(),
                 );
+                for note in &rep.notes {
+                    info!("base object swapper: {note}");
+                }
             }
             built.apply_bos(bos);
         }
@@ -157,7 +170,7 @@ impl WorldData {
         self.persistent_by_grid.clear();
         let pc = self.index.worldspaces.get(&world).and_then(|w| w.persistent_cell).and_then(|c| self.index.cells.get(&c));
         for &r in pc.map_or(&[][..], |c| &c.refs) {
-            if let Some(p) = placement(self.lo, self.schema, r) {
+            if let Some(p) = self.index.placement(self.lo, self.schema, r) {
                 self.persistent_by_grid.entry(cell_of(p.position[0], p.position[1])).or_default().push(r);
             }
         }
@@ -207,8 +220,7 @@ pub fn enabled(lo: &LoadOrder, schema: &EsmSchema, p: &Placement, depth: usize) 
 }
 
 /// Marks the root that maps game space (Z up) to Bevy space (Y up).
-#[derive(Component)]
-pub struct WorldRoot;
+pub use nvf_platform::quality_probe::WorldRoot;
 
 /// [design, #5771] The second world root, seamless doors': the staged place (the far side
 /// of the door near the player, drawn ahead) hangs under it as the current place hangs
@@ -294,6 +306,9 @@ pub struct Streamer {
     /// Destroyed references drawn with their destruction stage's replacement model
     /// (`destroyed.rs`): kept here so a cell drawn again draws them so.
     pub model_overrides: HashMap<u32, String>,
+    /// The models scripts gave base forms (`destroyed::sync_base_models`): what a cell
+    /// drawn from now on shows of their references without an override of their own.
+    pub base_models: EditedModels,
     /// Co-op replication, the host's: its guests' surroundings, away from the host's own
     /// (`coop::replication`). Not drawn here; their residents run in the high process as
     /// those drawn do (`residents::simulated`).
@@ -377,6 +392,7 @@ impl Streamer {
             centre: None,
             waiting: Vec::new(),
             model_overrides: self.model_overrides.clone(),
+            base_models: self.base_models.clone(),
             coop_areas: Vec::new(),
             travels: self.travels,
         }
@@ -494,7 +510,7 @@ pub fn setup_root(mut commands: Commands) {
 
 /// [`stream`]'s actor resources and the frame's pace, as one parameter (a system takes at
 /// most 16).
-type StreamActors<'w> = (Option<Res<'w, crate::actors::ActorWorld>>, Option<Res<'w, nvf_play::sim::SimState>>, ResMut<'w, crate::readahead::ReadAhead>, Res<'w, crate::stream_pace::StreamPace>);
+type StreamActors<'w> = (Option<Res<'w, crate::actors::ActorWorld>>, Option<Res<'w, nvf_play::sim::SimState>>, ResMut<'w, crate::readahead::ReadAhead>, Res<'w, crate::stream_pace::StreamPace>, Option<Res<'w, nvf_play::seamless::SeamlessSettings>>);
 
 #[allow(clippy::too_many_arguments)]
 pub fn stream(
@@ -510,7 +526,7 @@ pub fn stream(
     mut grass: crate::grass::GrassCtx,
     mut emittance: ResMut<crate::emittance::EmittanceState>,
     time: Res<Time>,
-    (actor_world, sim, mut ahead, pace): StreamActors,
+    (actor_world, sim, mut ahead, pace, seamless): StreamActors,
     mut actor_parts: ResMut<ActorParts>,
     loading: Option<Res<nvf_play::loading::Loading>>,
     children: Query<&Children>,
@@ -531,6 +547,7 @@ pub fn stream(
     let pool_travel = loading.as_deref().is_some_and(|l| travel_pool_cells(stream_pool_wait(), l.travelling()));
     let behind_screen = loading.is_some_and(|l| l.unseen_frames());
     let mut actors = actor_world.as_deref().map(|w| (w, &mut *actor_parts, sim.as_deref().map(|s| &s.world), &mut *ahead));
+    let ajar_doors = crate::doors::ajar_drawn(seamless.as_deref());
     // Before the start square is in, and behind a loading screen, the budgets are whole.
     let paced = streamer.settled && !behind_screen;
     let despawn_cap = despawn_per_frame(cfg!(target_os = "android"));
@@ -544,7 +561,7 @@ pub fn stream(
                 spawn.frames += 1;
                 spawn
             } else {
-                if !interior_ready(&world, &mut s.ahead, id, &s.hide, &mut models) {
+                if !interior_ready(&world, &mut s.ahead, id, &s.hide, &s.base_models, &mut models) {
                     return;
                 }
                 let tile = terrain.settings.tile;
@@ -557,7 +574,7 @@ pub fn stream(
             };
             let (entity, origin) = (spawn.entity, spawn.origin);
             spawn_until(&spawn.refs, &mut spawn.next, Some(deadline), |r| {
-                spawn_ref(&mut commands, &world, entity, origin, r, &mut models, &mut water, &mut trees, &mut emittance, &mut actors, s);
+                spawn_ref(&mut commands, &world, entity, origin, r, &mut models, &mut water, &mut trees, &mut emittance, &mut actors, s, ajar_doors);
             });
             spawn.ms += frame_start.elapsed().as_secs_f64() * 1000.0;
             if spawn.next == spawn.refs.len() {
@@ -579,7 +596,7 @@ pub fn stream(
     let deadline = frame_start + if paced { pace.time(SPAWN_BUDGET) } else { LOADING_SCREEN_FRAME };
     let frame = CellFrame { start: frame_start, deadline, budgeted: paced, behind_screen, pool_start, pool_travel };
     let radius = streamer.radius;
-    stream_cells(&mut commands, &world, &mut streamer, root, (centre, radius), frame, &time, &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors);
+    stream_cells(&mut commands, &world, &mut streamer, root, (centre, radius), frame, &time, &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors, ajar_doors);
     if paced {
         pace.spent(frame_start.elapsed());
     }
@@ -624,6 +641,7 @@ fn stream_cells(
     grass: &mut crate::grass::GrassCtx,
     emittance: &mut crate::emittance::EmittanceState,
     actors: &mut Option<ActorDraw<'_, '_>>,
+    ajar_doors: bool,
 ) {
     let CellFrame { start: frame_start, deadline, budgeted, behind_screen, pool_start, pool_travel } = frame;
     streamer.centre = Some(centre);
@@ -709,7 +727,7 @@ fn stream_cells(
             let _span = info_span!("world::cell_refs").entered();
             let (e, origin) = (sp.entity, sp.origin);
             spawn_until(&sp.refs, &mut sp.next, sliced.then_some(deadline), |r| {
-                spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s)
+                spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s, ajar_doors)
             });
         }
         // All in but its grass, still on a read thread: the cell waits for it.
@@ -770,7 +788,7 @@ fn stream_cells(
         if started {
             let _span = info_span!("world::cell_refs").entered();
             spawn_until(&sp.refs, &mut sp.next, sliced.then_some(deadline), |r| {
-                spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s)
+                spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s, ajar_doors)
             });
         }
         let done = started && sp.next >= sp.refs.len() && sp.grown(commands, grass, models);
@@ -822,7 +840,7 @@ pub fn stream_staged(
     mut grass: crate::grass::GrassCtx,
     mut emittance: ResMut<crate::emittance::EmittanceState>,
     time: Res<Time<Real>>,
-    (actor_world, sim, mut ahead, pace): StreamActors,
+    (actor_world, sim, mut ahead, pace, seamless): StreamActors,
     mut actor_parts: ResMut<ActorParts>,
     loading: Option<Res<nvf_play::loading::Loading>>,
     children: Query<&Children>,
@@ -838,12 +856,13 @@ pub fn stream_staged(
     let deadline = frame_start + if holding { pace.time(SPAWN_BUDGET) } else { pace.time(SPAWN_BUDGET) / 2 };
     let before = (s.stats.actors.equipment_spawns, s.stats.actors.record_spawns);
     let mut actors = actor_world.as_deref().map(|w| (w, &mut *actor_parts, sim.as_deref().map(|s| &s.world), &mut *ahead));
+    let ajar_doors = crate::doors::ajar_drawn(seamless.as_deref());
     match s.interior {
-        Some(id) => stream_staged_interior(&mut commands, &world, s, root, id, (deadline, time.elapsed_secs_f64()), &mut models, &mut terrain, &mut water, &mut trees, &mut emittance, &mut actors),
+        Some(id) => stream_staged_interior(&mut commands, &world, s, root, id, (deadline, time.elapsed_secs_f64()), &mut models, &mut terrain, &mut water, &mut trees, &mut emittance, &mut actors, ajar_doors),
         None => {
             let [x, y, _] = p.link.arrival.0;
             let frame = CellFrame { start: frame_start, deadline, budgeted: true, behind_screen: false, pool_start: false, pool_travel: false };
-            stream_cells(&mut commands, &world, s, root, (cell_of(x, y), STAGED_RADIUS), frame, &time.as_generic(), &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors);
+            stream_cells(&mut commands, &world, s, root, (cell_of(x, y), STAGED_RADIUS), frame, &time.as_generic(), &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors, ajar_doors);
         }
     }
     pace.spent(frame_start.elapsed());
@@ -869,6 +888,7 @@ fn stream_staged_interior(
     trees: &mut crate::tree::TreeCtx,
     emittance: &mut crate::emittance::EmittanceState,
     actors: &mut Option<ActorDraw<'_, '_>>,
+    ajar_doors: bool,
 ) {
     if s.settled {
         return;
@@ -877,7 +897,7 @@ fn stream_staged_interior(
     let mut sp = match s.spawning.remove(&INTERIOR_KEY) {
         Some(sp) => sp,
         None => {
-            let ready = read_ahead_interior(world, &mut s.ahead, id, &s.hide, models);
+            let ready = read_ahead_interior(world, &mut s.ahead, id, &s.hide, &s.base_models, models);
             let since = *s.ahead.waiting.entry(INTERIOR_KEY).or_insert(now);
             let forced = !ready && wait_over(true, now - since, None);
             if !ready && !forced {
@@ -895,7 +915,7 @@ fn stream_staged_interior(
         }
     };
     let (e, origin) = (sp.entity, sp.origin);
-    spawn_until(&sp.refs, &mut sp.next, Some(deadline), |r| spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s));
+    spawn_until(&sp.refs, &mut sp.next, Some(deadline), |r| spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s, ajar_doors));
     sp.ms += t0.elapsed().as_secs_f64() * 1000.0;
     sp.frames += 1;
     if sp.next < sp.refs.len() {
@@ -1214,8 +1234,9 @@ fn despawn_all_dying(commands: &mut Commands, dying: &mut Vec<Entity>) {
 pub struct CellAhead {
     /// (model path, alternate textures) of the references drawn as static models, with
     /// their cache keys made once on the read pool ([`ahead_keys`]): a cell waiting for its
-    /// models asks for them every frame ([`cell_ready`]). The list is fixed when the
-    /// listing is made, so the keys never go stale [design].
+    /// models asks for them every frame ([`cell_ready`]). The list is made with the
+    /// listing; a base form that takes another model later adds it ([`ReadAhead::remodel`])
+    /// [design].
     models: Vec<ReadyKey>,
     terrain: Option<TerrainPrep>,
     /// Its models were found all prepared.
@@ -1357,6 +1378,21 @@ impl ReadAhead {
         !self.listing.is_empty()
     }
 
+    /// Base forms took other models (`instead`: by the model drawn until now, the ones drawn
+    /// in its place): a cell listed with such a model waits for the others too.
+    pub(crate) fn remodel(&mut self, instead: &HashMap<String, BTreeSet<String>>) {
+        for a in self.listed.values_mut() {
+            let more: Vec<ReadyKey> = a
+                .models
+                .iter()
+                .flat_map(|k| instead.get(k.path()).into_iter().flatten().map(move |to| k.with_path(to)))
+                .filter(|k| !a.models.contains(k))
+                .collect();
+            a.ready &= more.is_empty();
+            a.models.extend(more);
+        }
+    }
+
     /// The landscape read ahead for cell `c`, taken (the cell's reading is done with).
     pub(crate) fn take_terrain(&mut self, c: (i32, i32)) -> Option<TerrainPrep> {
         self.waiting.remove(&c);
@@ -1378,14 +1414,14 @@ fn interior_settled(cell: Option<Entity>, mut waiting_cells: impl Iterator<Item 
 }
 
 /// Prepare the interior's models on the same workers as exterior read-ahead.
-fn interior_ready(world: &WorldData, ahead: &mut ReadAhead, id: u32, hide: &[String], models: &mut ModelCtx) -> bool {
+fn interior_ready(world: &WorldData, ahead: &mut ReadAhead, id: u32, hide: &[String], edits: &EditedModels, models: &mut ModelCtx) -> bool {
     let Some(cell) = world.index.cells.get(&id) else { return true };
     let ahead = ahead.interior.get_or_insert_with(|| {
-        let (lo, schema, index, hide, refs) = (world.lo, world.schema, world.index, hide.to_vec(), cell.refs.clone());
+        let (lo, schema, index, hide, refs, edits) = (world.lo, world.schema, world.index, hide.to_vec(), cell.refs.clone(), edits.clone());
         InteriorAhead {
             started: std::time::Instant::now(),
             listing: Some(nvf_assets::read_pool::spawn_at(ReadPriority::NOW, async move {
-                ahead_keys(cell_plan(lo, schema, index, &refs, &hide, None, loaded_models).0)
+                ahead_keys(cell_plan(lo, schema, index, &refs, &hide, None, &edits, loaded_models).0)
             }).0),
             pending: Vec::new(),
             reserved: Vec::new(),
@@ -1408,25 +1444,25 @@ fn interior_ready(world: &WorldData, ahead: &mut ReadAhead, id: u32, hide: &[Str
 /// cells far beyond the ring, giving up what they still wait for. `near`: the loaded
 /// radius, the cells read in the near class ([`cell_priority`]).
 fn read_ahead(world: &WorldData, streamer: &mut Streamer, centre: (i32, i32), (near, ring): (i32, i32), tile: f32, models: &mut ModelCtx) {
-    let Streamer { ahead, loaded, spawning, hide, model_overrides, .. } = streamer;
+    let Streamer { ahead, loaded, spawning, hide, model_overrides, base_models, .. } = streamer;
     let area = AheadArea { centre, inner: 0, ring, near, give_up: true, start: true, deadline: None };
-    read_ahead_cells_with(world, ahead, area, |c| loaded.contains_key(c) || spawning.contains_key(c), hide, Some(model_overrides), loaded_models, tile, models);
+    read_ahead_cells_with(world, ahead, area, |c| loaded.contains_key(c) || spawning.contains_key(c), hide, Some(model_overrides), base_models, loaded_models, tile, models);
 }
 
 /// [design, #5771] [`read_ahead`] for interior `id`, whose one cell a staged place spawns
 /// over frames: its references' models and water textures listed on the read pool under
 /// [`INTERIOR_KEY`], then asked of the worker threads; whether they are all prepared
 /// ([`cell_ready`]). A cell missing from the index has nothing to read.
-pub(crate) fn read_ahead_interior(world: &WorldData, ahead: &mut ReadAhead, id: u32, hide: &[String], models: &mut ModelCtx) -> bool {
+pub(crate) fn read_ahead_interior(world: &WorldData, ahead: &mut ReadAhead, id: u32, hide: &[String], edits: &EditedModels, models: &mut ModelCtx) -> bool {
     if !ahead.listing.contains_key(&INTERIOR_KEY) && !ahead.listed.contains_key(&INTERIOR_KEY) {
         let Some(cell) = world.index.cells.get(&id) else { return true };
         let refs = cell.refs.clone();
-        let (lo, schema, index, hide) = (world.lo, world.schema, world.index, hide.to_vec());
+        let (lo, schema, index, hide, edits) = (world.lo, world.schema, world.index, hide.to_vec(), edits.clone());
         let cell_water = cell.has_water().then_some(cell.water_type).flatten();
         let warmer = models.texture_warmer();
         // The place being entered: needed now.
         let listing = nvf_assets::read_pool::spawn_at(ReadPriority::NOW, async move {
-            let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, None, loaded_models);
+            let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, None, &edits, loaded_models);
             if let Some(w) = cell_water.filter(|w| !waters.contains(w)) {
                 waters.push(w);
             }
@@ -1496,8 +1532,8 @@ fn read_ahead_order(centre: (i32, i32), inner: i32, ring: i32) -> Vec<(i32, i32)
 /// `filter` chooses them; take in the readings done and send their models to be
 /// prepared; forget cells far beyond the ring.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: AheadArea, skip: impl Fn(&(i32, i32)) -> bool, hide: &[String], filter: ModelFilter, tile: f32, models: &mut ModelCtx) {
-    read_ahead_cells_with(world, ahead, area, skip, hide, None, filter, tile, models);
+pub(crate) fn read_ahead_cells(world: &WorldData, ahead: &mut ReadAhead, area: AheadArea, skip: impl Fn(&(i32, i32)) -> bool, hide: &[String], edits: &EditedModels, filter: ModelFilter, tile: f32, models: &mut ModelCtx) {
+    read_ahead_cells_with(world, ahead, area, skip, hide, None, edits, filter, tile, models);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1508,6 +1544,7 @@ fn read_ahead_cells_with(
     skip: impl Fn(&(i32, i32)) -> bool,
     hide: &[String],
     overrides: Option<&HashMap<u32, String>>,
+    edits: &EditedModels,
     filter: ModelFilter,
     tile: f32,
     models: &mut ModelCtx,
@@ -1557,7 +1594,7 @@ fn read_ahead_cells_with(
             let land = cell.land;
             let around = world.land_ids(c);
             let (spec, draw) = (nvf_play::smooth_terrain::spec(), crate::terrain_lod::first_draw());
-            let (lo, schema, index, hide) = (world.lo, world.schema, world.index, hide.to_vec());
+            let (lo, schema, index, hide, edits) = (world.lo, world.schema, world.index, hide.to_vec(), edits.clone());
             // The water type its surface is drawn with (`spawn_water`), before any remap.
             let cell_water = cell.has_water().then(|| cell.water_type.or(world.index.worldspaces.get(&world.world).and_then(|w| w.water))).flatten();
             let warmer = warmer.get_or_insert_with(|| models.texture_warmer()).clone();
@@ -1566,7 +1603,7 @@ fn read_ahead_cells_with(
             // Its ticket kept with it: a cell the streamer comes to wait on moves its listing up
             // (`cell_ready`).
             let listing = nvf_assets::read_pool::spawn_at(priority, async move {
-                let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, cell_overrides.as_deref(), filter);
+                let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, cell_overrides.as_deref(), &edits, filter);
                 if let Some(w) = cell_water.filter(|w| !waters.contains(w)) {
                     waters.push(w);
                 }
@@ -1673,8 +1710,9 @@ fn warm_cell_textures(
 
 /// The distinct models (path, alternate textures) and placed-water (`PWAT`) water types the
 /// references `refs` draw as `filter` chooses them: what a cell's read-ahead prepares.
-/// Respects destroyed-reference `overrides` so replacement models are prepared instead of
-/// unused base models. Runs on a worker thread.
+/// Respects destroyed-reference `overrides` and the base models scripts set (`edits`), so
+/// replacement models are prepared instead of unused base models. Runs on a worker thread.
+#[allow(clippy::too_many_arguments)]
 fn cell_plan(
     lo: &LoadOrder,
     schema: &EsmSchema,
@@ -1682,6 +1720,7 @@ fn cell_plan(
     refs: &[u32],
     hide: &[String],
     overrides: Option<&HashMap<u32, String>>,
+    edits: &EditedModels,
     filter: ModelFilter,
 ) -> (Vec<(String, Vec<AltTexture>)>, Vec<u32>) {
     let mut seen = HashSet::new();
@@ -1692,7 +1731,7 @@ fn cell_plan(
         if !drawn_with_cell(&p) || !enabled(lo, schema, &p, 0) {
             continue;
         }
-        let Some(base) = p.base.and_then(|b| base_object(lo, schema, b)) else { continue };
+        let Some(base) = p.base.and_then(|b| base_object(lo, schema, b)).map(|b| edits.apply(b)) else { continue };
         if !filter(lo, &p, &base) {
             continue;
         }
@@ -2148,7 +2187,7 @@ pub fn read_ahead_under_hold(
     }
     let streamer = &mut *streamer;
     if let Some(id) = streamer.interior {
-        interior_ready(&world, &mut streamer.ahead, id, &streamer.hide, &mut models);
+        interior_ready(&world, &mut streamer.ahead, id, &streamer.hide, &streamer.base_models, &mut models);
         return;
     }
     let (Some(terrain), Ok(cam)) = (terrain, camera.single()) else { return };
@@ -2471,7 +2510,7 @@ pub fn travel(
     script: Option<Res<nvf_play::script::ScriptState>>,
     (seamless, slots, current, children, layered): TravelSlots,
     (mut budget, mut trim, mut limits): TravelMemory,
-    p3b: Option<Res<nvf_play::codemod_p3b::Phase3bBridge>>,
+    p3b: Option<Res<nvf_codemods::codemod_p3b::Phase3bBridge>>,
     mut saved_climate_res: Option<ResMut<ZeroEspClimateBackup>>,
     mut saved_climate_local: Local<Option<SavedZeroEspClimate>>,
 ) {
@@ -2533,7 +2572,7 @@ pub(crate) struct ZeroEspClimateBackup(pub(crate) Option<SavedZeroEspClimate>);
 fn sync_zero_esp_cell_climate(
     world: &WorldData,
     sky: &mut crate::sky::SkyState,
-    p3b: Option<&nvf_play::codemod_p3b::Phase3bBridge>,
+    p3b: Option<&nvf_codemods::codemod_p3b::Phase3bBridge>,
     interior: Option<u32>,
     saved_climate: &mut Option<SavedZeroEspClimate>,
 ) {
@@ -2587,7 +2626,7 @@ pub fn cell_lighting(
     streamer: Res<Streamer>,
     world: Res<WorldData>,
     script: Option<Res<nvf_play::script::ScriptState>>,
-    p3b: Option<Res<nvf_play::codemod_p3b::Phase3bBridge>>,
+    p3b: Option<Res<nvf_codemods::codemod_p3b::Phase3bBridge>>,
     mut sky: ResMut<crate::sky::SkyState>,
     mut saved_climate_res: Option<ResMut<ZeroEspClimateBackup>>,
     mut saved_climate_local: Local<Option<SavedZeroEspClimate>>,
@@ -2676,7 +2715,7 @@ pub struct CellImageSpaceState {
 
 /// SetCellImageSpace (`fnv_game::game::FormChanges::cell_image_spaces`), live
 /// `SetWorldspaceImagespace` (`WRLD INAM/`), and live `SetImageSpaceTrait`
-/// (`fnv_game::nvse_traits::TraitState`):
+/// (`fnv_extender::nvse_traits::TraitState`):
 /// - A cell's `SetCellImageSpace` assignment is bound when the cell loads (on travel,
 ///   cell entry, or when the script runtime with a loaded save's changes becomes ready):
 ///   the original shows a `SetCellImageSpace` change to the cell the player is already
@@ -3173,20 +3212,21 @@ fn spawn_ref(
     emittance: &mut crate::emittance::EmittanceState,
     actors: &mut Option<ActorDraw<'_, '_>>,
     streamer: &mut Streamer,
+    ajar_doors: bool,
 ) {
     // Once the start's cells are in, an actor whose parts are not read yet is drawn when
     // they are (`draw_waiting_actors`). Covered interiors also queue unfinished actors.
     streamer.stats.reference_attempts += 1;
     let waits = streamer.settled || streamer.ahead.interior_deadline.is_some();
     let override_model = streamer.model_overrides.get(&r).cloned();
-    let (hide, light_scale, managed, stats, waiting) = (&streamer.hide, streamer.light_scale, &streamer.managed, &mut streamer.stats, &mut streamer.waiting);
+    let (hide, light_scale, managed, base_models, stats, waiting) = (&streamer.hide, streamer.light_scale, &streamer.managed, &streamer.base_models, &mut streamer.stats, &mut streamer.waiting);
     let manage_actors = streamer.manage_actors;
     let to_cell = Affine3A::from_translation(-origin);
     if managed.contains(&r) {
         return;
     }
     let Some(p) = world.index.placement(world.lo, world.schema, r) else { return };
-    let base: Option<BaseObject> = p.base.and_then(|b| base_object(world.lo, world.schema, b));
+    let base: Option<BaseObject> = p.base.and_then(|b| base_object(world.lo, world.schema, b)).map(|b| base_models.apply(b));
     let skip_type = |stats: &mut StreamStats| {
         stats.refs_skipped_type += 1;
         *stats.skipped_types.entry(base_type_name(base.as_ref())).or_default() += 1;
@@ -3211,7 +3251,7 @@ fn spawn_ref(
             // Enable can show them (actors.rs `SpawnedDisabled`); other models are
             // nvf-play's (`script_draw.rs`).
             if !p.deleted() {
-                spawn_dormant(commands, cell_e, world, &p, r, to_cell, models, actors, light_scale, emittance, stats, waits.then_some(&mut *waiting));
+                spawn_dormant(commands, cell_e, world, &p, r, to_cell, models, actors, light_scale, emittance, base_models, stats, waits.then_some(&mut *waiting));
             }
             stats.refs_skipped_disabled += 1;
             return;
@@ -3279,7 +3319,30 @@ fn spawn_ref(
         None => base,
     };
     // The reference transform replaces the model root's own (world.md §4).
-    spawn_model(commands, cell_e, world, &p, r, &base, to_cell * ref_affine(&p), models, emittance, hide, stats, SpawnMode::Full);
+    spawn_model(commands, cell_e, world, &p, r, &base, to_cell * ref_affine(&p), models, emittance, hide, stats, SpawnMode::Full, ajar_doors);
+}
+
+/// [`spawn_ref`] of a reference that is no actor, for tests of what a cell draws.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_in_cell(
+    commands: &mut Commands,
+    world: &WorldData,
+    cell: Entity,
+    r: u32,
+    models: &mut ModelCtx,
+    water: &mut WaterCtx,
+    trees: &mut crate::tree::TreeCtx,
+    emittance: &mut crate::emittance::EmittanceState,
+    streamer: &mut Streamer,
+) {
+    spawn_ref(commands, world, cell, Vec3::ZERO, r, models, water, trees, emittance, &mut None, streamer, false);
+}
+
+/// The model paths (with their textures) the read-ahead lists for `refs`, for tests.
+#[cfg(test)]
+pub(crate) fn listed_models(world: &WorldData, refs: &[u32], edits: &EditedModels) -> Vec<String> {
+    cell_plan(world.lo, world.schema, world.index, refs, &[], None, edits, loaded_models).0.into_iter().map(|m| m.0).collect()
 }
 
 /// A placeable water reference (PWAT): the shapes of its model (a flat square, e.g.
@@ -3302,14 +3365,9 @@ fn spawn_placed_water(
     water: &mut WaterCtx,
     stats: &mut StreamStats,
 ) -> bool {
-    let Some(wid) = fnv_world::sky::placeable_water_type(world.lo, world.schema, base.form_id) else { return false };
     let Some(path) = base.world_model_path() else { return false };
     let Some(model) = models.model(&path) else { return false };
-    let reflects = fnv_world::sky::placeable_water_reflects(world.lo, world.schema, base.form_id);
-    let Some(mat) = water_material(world, wid, reflects, true, exterior_position, models, water) else { return false };
-    if !reflects {
-        info!("placed water {r:08X}: its PWAT {:08X} does not set Reflects, drawn without reflection", base.form_id);
-    }
+    let Some(mat) = crate::water::placed_water_material(world, r, base.form_id, exterior_position, models, water) else { return false };
     for s in &model.shapes {
         commands.entity(cell_e).with_child((
             Mesh3d(s.mesh.clone()),
@@ -3330,6 +3388,8 @@ pub enum SpawnMode {
     /// As the loaded cells draw it: rigs for what moves, stored poses, emitters, the mesh
     /// terrain blend's census, the error marker for a model that did not load.
     Full,
+    /// A live replacement keeps the old model instead of adding an error marker.
+    Refresh,
     /// Drawn only, for the full-detail ring (full_detail.rs, #2701): the static model's
     /// shapes baked as the file stores them (billboard nodes still turn, damage stages
     /// still follow the game), a moveable static's idle sequence playing, every entity
@@ -3338,11 +3398,19 @@ pub enum SpawnMode {
     Scenery,
 }
 
+fn refresh_drawable(model: &PreparedModel, rig: Option<&nvf_assets::model::Rig>) -> bool {
+    rig.map_or(!model.shapes.is_empty(), |r| !r.shapes.is_empty())
+        || model.particles
+        || model.nodes.iter().any(|n| n.addon.is_some())
+}
+
 /// Draw a reference's model as children of `parent`, `rt` being the reference's
 /// transform in the parent's space: an exterior or interior cell, or the world root for
 /// imposters (`imposters.rs`); `mode`: [`SpawnMode`]. Whether a shape of the model was
 /// spawned (false: no model, hidden, a marker, a model that did not load or has no shape;
-/// the full-detail ring's Scenery mode then spawns nothing at all).
+/// the full-detail ring's Scenery mode then spawns nothing at all). Refresh also counts
+/// particle systems and add-on nodes. `ajar_doors`: whether
+/// every load door with bounds swings as one piece under a holder for the seamless ajar pose (doors.rs).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_model(
     commands: &mut Commands,
@@ -3357,6 +3425,7 @@ pub fn spawn_model(
     hide: &[String],
     stats: &mut StreamStats,
     mode: SpawnMode,
+    ajar_doors: bool,
 ) -> bool {
     let scenery = mode == SpawnMode::Scenery;
     // Armour only ever worn (Non-Playable, no world model): its biped model would hang in
@@ -3384,7 +3453,7 @@ pub fn spawn_model(
     // With the base's alternate textures on the shapes they name (texture-swaps.md §4).
     let Some(model) = models.model_swapped(&path, false, &base.world_alt_textures) else {
         stats.refs_no_model += 1;
-        if !scenery && spawn_error_marker(commands, parent, r, rt, models) {
+        if mode == SpawnMode::Full && spawn_error_marker(commands, parent, r, rt, models) {
             stats.refs_error_marker += 1;
             // Once per model: a broken mod can place hundreds of one missing model.
             static TOLD: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
@@ -3394,15 +3463,18 @@ pub fn spawn_model(
         }
         return false;
     };
-    // A door that opens in place (no XTEL) and has Open/Close sequences: posed from
-    // its state in `nvf_play::doors` (doors.rs). Teleport doors stay static. A container
-    // whose model has them (a locker, a safe) is drawn and timed the same way
-    // (`nvf_play::container_anim`), and so is a terminal whose keyboard and screen come
-    // out (`nvf_play::terminal`, #1532).
-    let door = model.rig.as_ref().filter(|rig| rig.door.is_some() && ((&base.sig == b"DOOR" && !p.teleport) || &base.sig == b"CONT" || &base.sig == b"TERM"));
-    // An activator with Open/Close or an idle (a radio, a jukebox): its on and off
-    // looks follow its state (activators.rs).
-    let activator = model.rig.as_ref().filter(|rig| (rig.door.is_some() || rig.idle.is_some()) && &base.sig == b"ACTI");
+    // A door that opens in place, a container or terminal timed as one, or an activator
+    // with Open/Close or an idle (a radio, a jukebox): the rule script-drawn references
+    // are rigged by too (`nvf_play::script_draw::rig_role`, placed_rigs.rs).
+    let role = model.rig.as_ref().and_then(|rig| nvf_play::script_draw::rig_role(&base.sig, rig, p.teleport));
+    // Every load door with bounds swings as one piece outward while a crossing
+    // takes it (`AjarLeaf`, doors.rs) [design, #8227; the owner, 2026-12-15].
+    // Bounds are the base record's OBND (`base.bounds`, the same source
+    // `fnv_world::doorway::door_frame` is fed in nvf-play), falling back to the
+    // prepared model's own bounds for a door record without OBND. No rig is
+    // required: a model without one (the Goodsprings house doors) still gets the
+    // crack.
+    let ajar_leaf = ajar_doors && &base.sig == b"DOOR" && p.teleport && (base.bounds.is_some() || model.bounds.is_some());
     // A sequence only scripts play (PlayGroup Forward, Left, …): its own node hierarchy
     // too, so a script can play it (object_anims.rs).
     let scripted = model.rig.as_ref().is_some_and(|rig| rig.has_script_groups());
@@ -3426,9 +3498,13 @@ pub fn spawn_model(
     // Drawn only (the full-detail ring): a moveable static's idle alone, nothing else rigged.
     let rigged = |rig: &&nvf_assets::model::Rig| match scenery {
         true => &base.sig == b"MSTT" && rig.idle.is_some() && idle.is_some() && !rig.shapes.is_empty(),
-        false => (rig.idle.is_some() && idle.is_some()) || door.is_some() || activator.is_some() || scripted || jointed || wreck,
+        false => (rig.idle.is_some() && idle.is_some()) || role.is_some() || scripted || jointed || wreck,
     };
-    if let Some(rig) = model.rig.as_ref().filter(rigged) {
+    let rig = model.rig.as_ref().filter(rigged);
+    if mode == SpawnMode::Refresh && !refresh_drawable(&model, rig) {
+        return false;
+    }
+    if let Some(rig) = rig {
         // Animated (Idle sequence): its own node hierarchy per reference.
         // "Random Anim Start" bases start their idle at a phase spread by reference
         // (fnv_actor::anims::random_anim_start; animation.md §8).
@@ -3440,6 +3516,11 @@ pub fn spawn_model(
             commands.entity(*e).insert(RefVisual(r));
             if fixture {
                 commands.entity(*e).insert(crate::light_shadows::LightFixture);
+            }
+        }
+        if let Some(x) = p.emittance {
+            for (e, material) in emittance.rig_materials(world, &mut models.materials, rig, &drawn, x) {
+                commands.entity(e).insert(MeshMaterial3d(material));
             }
         }
         // Drawn only: its idle plays, and that is all (no door, group, emitter, light or
@@ -3463,11 +3544,18 @@ pub fn spawn_model(
                 commands.entity(*e).insert(crate::mesh_terrain_blend::BlendCensus { shape: index, ..census.clone() });
             }
         }
-        if door.is_some() {
-            commands.entity(root).insert(crate::doors::DoorRig::new(r, model.clone(), &path, nodes.clone(), p.open_by_default));
-            stats.refs_doors += 1;
-        } else if activator.is_some() {
-            commands.entity(root).insert(crate::activators::ActivatorRig::new(r, base.form_id, model.clone(), &path, nodes.clone()));
+        if let Some(role) = role {
+            let rigged = crate::placed_rigs::Rigged { role, reference: r, base: base.form_id, model: model.clone(), path: &path, nodes: nodes.clone(), open_by_default: p.open_by_default };
+            crate::placed_rigs::attach(commands, root, rigged);
+            stats.refs_doors += usize::from(role == nvf_play::script_draw::RigRole::Door);
+        }
+        if ajar_leaf {
+            // A load door rigged for another reason (an idle, script groups): its
+            // rig root is the holder, swung as one piece while a crossing takes
+            // it (doors.rs). No `Doors` registration, no stats door count; at
+            // rest until then. The rest is the root's own transform, as
+            // `spawn_nodes` roots it above.
+            commands.entity(root).insert(crate::doors::AjarLeaf::new(r, Transform::from_matrix(Mat4::from(rt)), model.handle));
         }
         // Its particle systems and add-on nodes emit from its own nodes.
         if model.particles {
@@ -3523,17 +3611,54 @@ pub fn spawn_model(
     // Shapes below a billboard node go under an entity for it that turns to the camera
     // (#2549: a torch's glow card, else a flat sheet); a posed model stays as posed. Its
     // holder carries the reference's RefVisual, so moving and redrawing it take them along.
+    // [design, #4698] Keep the identity of room cards for a live Off / High switch.
+    #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+    let survey_rays = crate::room_beam_census::enabled();
+    #[cfg(not(any(test, debug_assertions, feature = "dev-aids")))]
+    let survey_rays = false;
+    let ray_cell = if !scenery && posed.is_none() && (p.emittance.is_some() || survey_rays) {
+        world.index.refs.get(&r).and_then(|reference| {
+            world.index.cells.get(&reference.cell).filter(|cell| cell.is_interior()).map(|cell| cell.form_id)
+        })
+    } else {
+        None
+    };
+    // A load door under FadeAjar (`ajar_leaf`): every shape (billboard boards and
+    // damage-stage holders included) hangs under a holder of its own at `rt`,
+    // carrying `AjarLeaf`, with its transform relative to the holder (`shape`, or
+    // the billboard's `below`), so the whole piece swings outward as one while a
+    // crossing takes it and stands exactly as before at rest (doors.rs)
+    // [design, #8227; the owner, 2026-12-15].
+    let ajar_holder = if ajar_leaf && !scenery {
+        let holder = commands.spawn((Transform::from_matrix(Mat4::from(rt)), Visibility::Inherited, RefVisual(r), ChildOf(parent))).id();
+        commands.entity(holder).insert(crate::doors::AjarLeaf::new(r, Transform::from_matrix(Mat4::from(rt)), model.handle));
+        Some(holder)
+    } else {
+        None
+    };
     let mut boards = nvf_assets::model::BakedBillboards::default();
-    for (index, s) in model.shapes.iter().enumerate() {
-        let shape = nvf_play::clutter_pose::shape_transform(posed.as_ref(), s);
+    let mut skins_posed = 0;
+    let mut spawned = Vec::new();
+    // Without the parts a weapon's holder shows (#10622).
+    for (index, s) in model.shapes_at_rest() {
+        // A skinned shape of a posed reference: baked in its pose, a mesh of its own (#8961).
+        let (mesh, shape) = nvf_play::clutter_pose::shape_mesh(posed.as_ref(), s, &mut models.meshes);
+        skins_posed += usize::from(mesh != s.mesh);
+        // Under the ajar holder the billboard's above-holder is relative to it:
+        // `rt` becomes the identity, the holder carrying `rt` itself.
+        let (board_parent, board_rt) = ajar_holder.map_or((parent, rt), |h| (h, Affine3A::IDENTITY));
         let board = match posed.is_none().then_some(scenery) {
             None => None,
-            Some(false) => boards.place(commands, parent, &model, rt, s, RefVisual(r)),
-            Some(true) => boards.place(commands, parent, &model, rt, s, (RefVisual(r), nvf_play::DrawOnly)),
+            Some(false) => boards.place(commands, board_parent, &model, board_rt, s, RefVisual(r)),
+            Some(true) => boards.place(commands, board_parent, &model, board_rt, s, (RefVisual(r), nvf_play::DrawOnly)),
         };
         let (parent, m, billboard) = match board {
             Some((board, below)) => (board, Mat4::from(below), true),
-            None => (parent, Mat4::from(rt * shape), false),
+            None => (
+                ajar_holder.unwrap_or(parent),
+                Mat4::from(if ajar_holder.is_some() { shape } else { rt * shape }),
+                false,
+            ),
         };
         // External emittance: the reference's XEMI source drives the colour.
         let material = p
@@ -3559,10 +3684,13 @@ pub fn spawn_model(
                 if scenery {
                     commands.entity(holder).insert(nvf_play::DrawOnly);
                 }
-                commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(m), Visibility::Hidden, crate::destroyed::StagedShape::new(r, st), ChildOf(holder))).id()
+                commands.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::from_matrix(m), Visibility::Hidden, crate::destroyed::StagedShape::new(r, st), ChildOf(holder))).id()
             }
-            None => commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(m), RefVisual(r), ChildOf(parent))).id(),
+            None => commands.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::from_matrix(m), RefVisual(r), ChildOf(parent))).id(),
         };
+        if posed.is_some() {
+            spawned.push((e, s));
+        }
         // In the same command as the spawn: no system sees the entity without its mark.
         if scenery {
             commands.entity(e).insert(nvf_play::DrawOnly);
@@ -3570,12 +3698,16 @@ pub fn spawn_model(
         if !scenery {
             commands.entity(e).insert(crate::codemod_visual::ModelExtras::placed(r, &model.extra_data));
         }
-        #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
-        if s.external_emittance && !scenery && !billboard && posed.is_none()
-            && crate::room_beam_census::enabled()
-            && !models.cache.morphs.ids().any(|id| id == s.mesh.id())
-        {
-            commands.entity(e).insert(crate::room_beam_census::RaySource::new(r, p.emittance, &path, s.block, rt * shape));
+        if let Some(cell) = ray_cell.filter(|_| {
+            s.external_emittance && !billboard && stages.is_none()
+                && models.materials.get(&s.material).is_some_and(|m| m.base.unlit && m.base.alpha_mode == AlphaMode::Add)
+                && !models.cache.morphs.ids().any(|id| id == s.mesh.id())
+        }) {
+            commands.entity(e).insert(crate::room_beam::RaySource {
+                #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+                reference: r,
+                cell, xemi: p.emittance, path: path.as_str().into(), block: s.block,
+            });
         }
         if let Some((tracked, original)) = blend {
             if tracked.reasons == 0 {
@@ -3592,15 +3724,25 @@ pub fn spawn_model(
         }
         stats.shapes += 1;
     }
+    // A clutter skeleton lies loose (loose_skeletons.rs, #9288).
+    if let Some((loose, &(e, _))) = posed.as_ref().and_then(|o| nvf_play::clutter_pose::loose_skeleton(&base.sig, p, &path, &model.nodes, o, rt, &spawned)).zip(spawned.first()) {
+        commands.entity(e).insert(loose);
+    }
+    if skins_posed > 0 {
+        info!("clutter pose: 0x{r:08X} {path}: {skins_posed} skinned shape(s) drawn from the posed bones");
+    }
     stats.billboards += boards.len();
     stats.refs_billboards += usize::from(!boards.is_empty());
     if !scenery {
-        spawn_emitters(commands, parent, r, &model, &path, rt);
+        // Under the ajar holder its emitters hang at the identity, relative to it.
+        match ajar_holder {
+            Some(holder) => spawn_emitters(commands, holder, r, &model, &path, Affine3A::IDENTITY),
+            None => spawn_emitters(commands, parent, r, &model, &path, rt),
+        }
     }
-    // A model without shapes draws nothing (counted as drawn by the loaded cells, as
-    // before; not by the full-detail ring).
+    // Refresh already rejected empty models. Scenery never spawns emitters.
     stats.refs_drawn += usize::from(!scenery || !model.shapes.is_empty());
-    !model.shapes.is_empty()
+    mode == SpawnMode::Refresh || !model.shapes.is_empty()
 }
 
 /// [design] The mesh terrain blend's census of a STAT or SCOL reference (#2661;
@@ -3684,7 +3826,7 @@ pub(crate) fn blend_backfill(
     let (mut tracked, mut convertible) = (0, 0);
     for (r, drawn) in by_ref {
         let Some(p) = world.index.placement(world.lo, world.schema, r) else { continue };
-        let Some(base) = p.base.and_then(|b| base_object(world.lo, world.schema, b)) else { continue };
+        let Some(base) = p.base.and_then(|b| base_object(world.lo, world.schema, b)).map(|b| streamer.base_models.apply(b)) else { continue };
         if crate::mesh_terrain_blend::BaseType::of(&base.sig).is_none() {
             continue;
         }
@@ -3765,10 +3907,11 @@ pub(crate) fn spawn_dormant(
     actors: &mut Option<ActorDraw<'_, '_>>,
     light_scale: f32,
     emittance: &mut crate::emittance::EmittanceState,
+    base_models: &EditedModels,
     stats: &mut StreamStats,
     waiting: Option<&mut Vec<WaitingActor>>,
 ) {
-    let Some(base) = p.base.and_then(|b| base_object(world.lo, world.schema, b)) else { return };
+    let Some(base) = p.base.and_then(|b| base_object(world.lo, world.schema, b)).map(|b| base_models.apply(b)) else { return };
     let rt = to_cell * ref_affine(p);
     match (&base.sig, actors.as_mut()) {
         (b"NPC_" | b"CREA", Some((aw, parts, sim, ahead))) => {
@@ -3977,7 +4120,7 @@ fn base_type_name(b: Option<&BaseObject>) -> String {
     b.map_or("none".into(), |b| String::from_utf8_lossy(&b.sig).into_owned())
 }
 
-/// The base forms SetInternalMarker changed (`fnv_game::nvse_jip12`): drawn (false) or
+/// The base forms SetInternalMarker changed (`fnv_extender::nvse_jip12`): drawn (false) or
 /// not (true), for the references drawn from then on. Kept here, filled by
 /// [`script_markers`], because every drawing path reads [`spawn_model`]'s marker test.
 static SCRIPT_MARKERS: std::sync::RwLock<std::collections::BTreeMap<u32, bool>> = std::sync::RwLock::new(std::collections::BTreeMap::new());
@@ -4133,6 +4276,31 @@ pub(crate) mod tests {
         assert!(interior_settled(Some(current), std::iter::once(previous)));
     }
 
+    /// The read-ahead lists the model a script gave a base, and a cell listed before the
+    /// script waits for the new model too; a cell without it does not.
+    #[test]
+    fn the_read_ahead_follows_the_models_scripts_set() {
+        use crate::destroyed::tests::{lamp_app, LAMP, LAMP_REF, OTHER_REF};
+        let (app, _files) = lamp_app();
+        let world = app.world().resource::<WorldData>();
+        let listed = |edits: &EditedModels| listed_models(world, &[LAMP_REF, OTHER_REF], edits);
+        assert_eq!(listed(&EditedModels::default()), ["meshes\\bare.nif"]);
+        assert_eq!(listed(&EditedModels::new(HashMap::from([(LAMP, "Pack.nif".to_string())]))), ["meshes\\pack.nif"]);
+
+        let key = |name: &str| ReadyKey::new(&format!("meshes\\{name}.nif"), Vec::new());
+        let cell = |names: &[&str]| CellAhead { models: names.iter().map(|n| key(n)).collect(), terrain: None, ready: true, warm: None };
+        let mut ahead = ReadAhead::default();
+        ahead.listed.insert((0, 0), cell(&["rock", "bare"]));
+        ahead.listed.insert((1, 0), cell(&["rock"]));
+        let instead = HashMap::from([(key("bare").path().to_string(), BTreeSet::from(["meshes\\pack.nif".to_string()]))]);
+        for _ in 0..2 {
+            ahead.remodel(&instead);
+            assert_eq!(ahead.listed[&(0, 0)].models, [key("rock"), key("bare"), key("pack")]);
+            assert_eq!(ahead.listed[&(1, 0)].models, [key("rock")]);
+            assert_eq!((ahead.listed[&(0, 0)].ready, ahead.listed[&(1, 0)].ready), (false, true));
+        }
+    }
+
     #[test]
     fn same_grid_read_ahead_is_invalidated_on_world_switch() {
         let grid = (-1, -6);
@@ -4161,6 +4329,21 @@ pub(crate) mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn refresh_draws_particle_or_addon_only_models() {
+        let mut model = PreparedModel::default();
+        assert!(!refresh_drawable(&model, None));
+        model.particles = true;
+        assert!(refresh_drawable(&model, None));
+        model.particles = false;
+        model.nodes.push(nvf_assets::model::ModelNode {
+            name: None, parent: None, local: Affine3A::IDENTITY, billboard: None, addon: Some(7), damage_stages: None,
+        });
+        assert!(refresh_drawable(&model, None));
+        model.nodes[0].addon = None;
+        assert!(!refresh_drawable(&model, None));
+    }
 
     /// #7331: a screen still compiling restarts its pipeline cap whenever a pipeline is made
     /// (fewer busy than the frame before), on every platform; more asked, or none made, does not.
@@ -4632,6 +4815,8 @@ pub(crate) mod tests {
             look: nvf_assets::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
             missing_diffuse: None,
             block: 0,
+            skin: None,
+            hidden_at_rest: false,
         };
         let glow = shape(Some(1), Affine3A::from_translation(glow_at) * own);
         let stick = shape(Some(0), Affine3A::IDENTITY);
@@ -4732,12 +4917,14 @@ pub(crate) mod tests {
             centre: Some((1, 2)),
             waiting: Vec::new(),
             model_overrides: HashMap::from([(8, "meshes\\wreck.nif".to_string())]),
+            base_models: EditedModels::new(HashMap::from([(9, "lit.nif".to_string())])),
             coop_areas: Vec::new(),
             travels: 4,
         };
         let mut staged = here.staged_copy();
         assert_eq!((staged.radius, staged.fade_secs, staged.per_frame, staged.light_scale, staged.manage_actors, staged.travels), (3, 0.5, 2, 1.5, true, 4));
         assert_eq!((&staged.hide, &staged.managed, &staged.model_overrides), (&here.hide, &here.managed, &here.model_overrides));
+        assert!(staged.base_models.same(&here.base_models));
         assert!(staged.loaded.is_empty() && staged.fades.is_empty() && staged.dying.is_empty() && staged.waiting.is_empty(), "no place yet");
         assert_eq!((staged.settled, staged.arrival, staged.centre, staged.interior, staged.stats.cells_loaded), (false, None, None, None, 0));
         // The staged place: an interior, drawn; its streamer's own setting changed.
@@ -5182,6 +5369,7 @@ mod late_mesh_tests {
             centre: None,
             waiting: Vec::new(),
             model_overrides: HashMap::new(),
+            base_models: EditedModels::default(),
             coop_areas: Vec::new(),
             travels: 0,
         }
@@ -5628,13 +5816,13 @@ mod late_mesh_tests {
 mod zero_esp_climate_tests {
     use super::*;
     use crate::authored_test_records::{record, sub, tes4, top, z};
-    use nvf_play::codemod_p3b::{EnvironmentKind, EnvironmentSpec, Phase3bBridge};
-    use nvf_play::codemods::host_api::owned_handles::HandleToken;
-    use nvf_play::codemods::host_api::phase2b1::Rgba;
-    use nvf_play::codemods::host_api::phase3b::{
+    use nvf_codemods::codemod_p3b::{EnvironmentKind, EnvironmentSpec, Phase3bBridge};
+    use nvf_codemods::codemods::host_api::owned_handles::HandleToken;
+    use nvf_codemods::codemods::host_api::phase2b1::Rgba;
+    use nvf_codemods::codemods::host_api::phase3b::{
         InteriorCellSpec, Phase3bAction, Phase3bCommand, Phase3bHost, SpawnPoint,
     };
-    use nvf_play::codemods::host_api::modifiers::{
+    use nvf_codemods::codemods::host_api::modifiers::{
         InstanceGeneration, OwnerScope, SessionEpoch, TierKind,
     };
 

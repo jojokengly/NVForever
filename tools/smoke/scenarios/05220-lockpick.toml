@@ -16,6 +16,7 @@ order = [[
   "lockpick: open 0x00105229 Safe: Average lock (Lockpick 55, 3 bobby pins)",
   { re = 'lockpick: help message 0x0000017C "Lockpicking" shown \(first use\): "[^"]+"$', label = "the help message's first line logged" },
   "lockpick view: the lock drawn",
+  { text = "lockpick view: the room behind the lock blurred, radius 3", label = "the room blurred behind the lock (#10563)" },
   "lockpick: help message closed",
   "lockpick: the bobby pin broke, 2 left",
   "lockpick: a new bobby pin is in",
@@ -24,6 +25,7 @@ order = [[
   "lockpick: crime hook: 0x00105229",
   "lockpick: leaving (the game is over)",
   "lockpick: closed (the game is over)",
+  { text = "lockpick view: the room behind the lock sharp again", label = "the blur goes with the menu" },
   "menu: open Container(0x00105229)",
 ]]
 expect = [

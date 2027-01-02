@@ -49,7 +49,8 @@ updater (`crates/nvf-launcher/src/update.rs`):
   - Release metadata is queried from `https://api.github.com/repos/LootJunkieAzza/NVForever/releases?per_page=10`
     (the same `news::RELEASES` endpoint used by the desktop launcher). Draft releases are ignored.
   - Both the selected ARM64 APK and `SHA256SUMS.txt` must have exact URLs under
-    `https://github.com/LootJunkieAzza/NVForever/releases/download/<tag>/<name>` with
+    `https://github.com/LootJunkieAzza/NVForever/releases/download/<tag>/<name>`
+    (or the same under `Forever-Engine/NVForever`, where the repository is to move, #9647) with
     strict ASCII safe-component validation (`repo_asset_url` in `mobile.rs` and
     `UpdatePolicy.isRepoReleaseAssetUrl` in Java).
   - All requests use HTTPS (`HttpsURLConnection` with Android's system trust store) and
@@ -103,7 +104,7 @@ updater (`crates/nvf-launcher/src/update.rs`):
 
 ## Loading and process lifetime
 
-[documented: `engine/nvforever/src/handoff.rs`] The desktop engine starts a new process to
+[documented: `engine/nvf-platform/src/handoff.rs`] The desktop engine starts a new process to
 load a save or return to the main menu, waiting for pending save writes first.
 
 [design] Android has no game executable to spawn. The engine asks a non-exported restart

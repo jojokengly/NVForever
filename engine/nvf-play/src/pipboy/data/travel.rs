@@ -14,6 +14,8 @@
 //!   and the player's teammates
 //!   come along (`fnv_game::Game::bring_teammates`).
 
+use fnv_extender::traits::*;
+use super::marker::Words;
 use super::{read, DataState};
 use crate::hitvol::HitVolumes;
 use crate::loading::TravelRequest;
@@ -28,6 +30,7 @@ use crate::{Location, PlayState, PlayWorld, Travel};
 use bevy::prelude::*;
 use fnv_sim::settings::Setting;
 use fnv_sim::FormId;
+use fnv_util::words::{tr, trf};
 
 /// A click on a map marker of the World Map, or the controller's A on one (or the test
 /// aid's `travel=`): ask to go there.
@@ -60,7 +63,7 @@ pub enum Refusal {
     Encumbered,
     /// The player's No Travel on a Crippled Leg tweak [design: docs/design/tweaks.md].
     CrippledLeg,
-    /// The player's Fast Travel Costs a Nuka-Cola tweak, with no bottle carried [design: docs/design/tweaks.md].
+    /// The player's Fast Travel Costs a Bottle tweak, with no bottle carried [design: docs/design/tweaks.md].
     NoBottle,
 }
 
@@ -89,12 +92,13 @@ impl Refusal {
     /// #2984]; the script one stands in for `sNoFastTravelScriptBlock`, which FalloutNV.esm sets [observed].
     /// The place one is the original's, seen on a click on a World Map marker from inside
     /// the Goodsprings store [observed: screen-strings-observed.md, o40k_travel.050] (the
-    /// original shows it as a HUD notice, not a box).
-    fn own_text(self) -> &'static str {
+    /// original shows it as a HUD notice, not a box). In English, as the log has it; the
+    /// box shows it in the language chosen (`fnv_util::words`, #6511).
+    pub(crate) fn own_text(self) -> &'static str {
         match self {
             Refusal::Undiscovered => "That place has not been found yet.",
-            Refusal::PlayerAway => fnv_util::words::tr("That player cannot be reached right now."),
-            Refusal::PlayerBusy => fnv_util::words::tr("That player is busy: try again in a moment."),
+            Refusal::PlayerAway => "That player cannot be reached right now.",
+            Refusal::PlayerBusy => "That player is busy: try again in a moment.",
             Refusal::Script => "Fast travel is blocked here for now.",
             Refusal::Place => "You cannot fast travel from this location.",
             Refusal::InAir => "Fast travel needs ground under your feet.",
@@ -102,7 +106,9 @@ impl Refusal {
             Refusal::HostilesNear => "Fast travel cannot start with enemies close by.",
             Refusal::Encumbered => "Too much weight to fast travel.",
             Refusal::CrippledLeg => "Fast travel is not possible on a crippled leg.",
-            Refusal::NoBottle => "Fast travel needs a Nuka-Cola Quantum, Quartz or Victory.",
+            // Shown only when the load order has none of the bottles' records; otherwise
+            // [`bottle_refusal`] names them.
+            Refusal::NoBottle => "Fast travel needs a bottle for the trip.",
         }
     }
 }
@@ -127,18 +133,17 @@ pub struct Checks {
     pub encumbered: bool,
     /// A leg is crippled and the tweak refuses travel then.
     pub crippled_leg: bool,
-    /// The Nuka-Cola tweak is on and the player carries none of its bottles.
+    /// The bottle tweak is on and the player carries none of its bottles.
     pub no_bottle: bool,
 }
 
-/// The player's fast-travel tweaks [design: docs/design/tweaks.md]: No Fast Travel
+/// The player's fast-travel tweaks [design: docs/design/tweaks.md], by the rule
+/// GetPCCanFastTravel shares (`fnv_game::fast_travel::Tweakable::apply`): No Fast Travel
 /// refuses as a script's block does; the others drop their refusal.
 pub fn tweak_checks(c: &mut Checks, t: &crate::tweaks::TweakSettings) {
-    c.script_block |= t.disable_fast_travel;
-    c.in_air &= !t.midair_fast_travel;
-    c.hostiles_near &= !t.fast_travel_enemies_nearby;
-    c.encumbered &= !t.fast_travel_overencumbered;
-    c.place &= !t.game.unsafe_fast_travel;
+    let mut k = fnv_game::fast_travel::Tweakable { script_block: c.script_block, place: c.place, in_air: c.in_air, hostiles_near: c.hostiles_near, encumbered: c.encumbered };
+    k.apply(&t.game);
+    (c.script_block, c.place, c.in_air, c.hostiles_near, c.encumbered) = (k.script_block, k.place, k.in_air, k.hostiles_near, k.encumbered);
 }
 
 /// The first refusal that applies, if any.
@@ -159,12 +164,33 @@ pub fn refusal(c: &Checks) -> Option<Refusal> {
     Refusal::ALL.into_iter().find(|&r| applies(r))
 }
 
-/// The bottles the Fast Travel Costs a Nuka-Cola tweak takes, by editor ID: Nuka-Cola
-/// Quantum (`ALCH 000284F9`), Quartz (`000E2F6D`) and Victory (`000E2F6C`) [observed:
+/// The bottles the Fast Travel Costs a Bottle tweak takes, by editor ID (`ALCH 000284F9`,
+/// `000E2F6D` and `000E2F6C`) [observed:
 /// FalloutNV.esm, read from its ALCH records' EDID by the scan of every official master
 /// reported in #9264; no DLC master adds another]
 /// [design: docs/design/tweaks.md].
 const TRAVEL_BOTTLES: [&str; 3] = ["MS05NukaColaQtm", "NVNukaColaQuartz", "NVNukaColaVictory"];
+
+/// The no-bottle refusal: our words around the names the load order's own records give
+/// the bottles (their FULL), so no name of the game's is written here [design: LEGAL.md,
+/// #9668]. `None` when no record of [`TRAVEL_BOTTLES`] has a name. As the box shows it, in
+/// the language chosen, and as the log has it, in English (#6511).
+pub fn bottle_refusal(names: &[String]) -> Option<(String, String)> {
+    match names {
+        [] => None,
+        [one] => Some((trf("Fast travel needs a {one}.", &[("one", one)]), format!("Fast travel needs a {one}."))),
+        [rest @ .., last] => {
+            let others = rest.join(", ");
+            Some((trf("Fast travel needs one of these: {others} or {last}.", &[("others", &others), ("last", last)]), format!("Fast travel needs one of these: {others} or {last}.")))
+        }
+    }
+}
+
+/// The names of the [`TRAVEL_BOTTLES`] the load order holds, in that order.
+fn travel_bottle_names(sim: &mut SimState) -> Vec<String> {
+    let bottles: Vec<FormId> = TRAVEL_BOTTLES.iter().filter_map(|e| sim.forms.by_edid(e)).collect();
+    bottles.into_iter().filter_map(|b| sim.name(b).map(|n| n.into_owned())).filter(|n| !n.is_empty()).collect()
+}
 
 /// One of [`TRAVEL_BOTTLES`] the player carries.
 fn travel_bottle(sim: &mut SimState) -> Option<FormId> {
@@ -186,25 +212,37 @@ pub fn question(template: &str, name: &str) -> String {
     }
 }
 
-/// The trip's game hours: the straight line walked at `walk` units a second at
-/// `time_scale` game seconds a real second [hypothesis, fast-travel.md §4]; none within
-/// a cell's width [design].
-pub fn travel_hours(distance: f32, walk: f32, time_scale: f64) -> f64 {
-    if distance <= super::model::CELL || walk <= 0.0 {
+/// The trip's game hours: the straight line to the arrival spot, run at `speed` units a
+/// second (`fnv_game::Game::travel_speed`) at `time_scale` game seconds a real second. Under
+/// an hour they count as they are, from one hour on only the whole hours [observed: the
+/// original, fast-travel.md §4].
+pub fn travel_hours(distance: f32, speed: f64, time_scale: f64) -> f64 {
+    let hours = distance as f64 / speed * time_scale / 3600.0;
+    if speed <= 0.0 || !hours.is_finite() || hours <= 0.0 {
         return 0.0;
     }
-    distance as f64 / walk as f64 * time_scale / 3600.0
+    if hours < 1.0 { hours } else { hours.floor() }
+}
+
+/// The player's speed on a trip now; the game's own settings without a script runtime. The
+/// player's tweak against a slower run with a weapon drawn counts here too [design].
+fn travel_speed(script: Option<&mut ScriptState>, sim: &mut SimState, tweaks: Option<&crate::tweaks::TweakSettings>) -> f64 {
+    let slows = !tweaks.is_some_and(|t| t.no_weapon_move_penalty);
+    match script.and_then(|s| s.rt.as_mut()) {
+        Some(rt) => crate::script::with_world(rt, sim, |rt| rt.game.travel_speed(FormId::PLAYER_REF, slows)),
+        None => fnv_game::combat::TRAVEL_SPEED,
+    }
 }
 
 /// The game hours a fast travel takes on the clock: [`travel_hours`], but none when the
 /// player's tweak says so, and none in a co-op game (host or guest) [design: one shared
 /// clock for every player, so one player's trip never moves the others' day on; waits and
 /// sleep still do].
-pub fn trip_hours(no_travel_time: bool, co_op: bool, distance: f32, walk: f32, time_scale: f64) -> f64 {
+pub fn trip_hours(no_travel_time: bool, co_op: bool, distance: f32, speed: f64, time_scale: f64) -> f64 {
     if no_travel_time || co_op {
         0.0
     } else {
-        travel_hours(distance, walk, time_scale)
+        travel_hours(distance, speed, time_scale)
     }
 }
 
@@ -235,11 +273,11 @@ pub struct Popup {
 
 impl Popup {
     pub fn travel(marker: u32, text: String) -> Popup {
-        Popup { ask: Ask::Travel(marker), text, buttons: vec!["Yes".into(), "No".into()], selected: 0 }
+        Popup { ask: Ask::Travel(marker), text, buttons: [Words::YES, Words::NO].map(|w| Words::shown(w).to_string()).into(), selected: 0 }
     }
 
     pub fn refused(text: String) -> Popup {
-        Popup { ask: Ask::Refused, text, buttons: vec!["OK".into()], selected: 0 }
+        Popup { ask: Ask::Refused, text, buttons: vec![super::super::labels::built_in_label("sOK").to_string()], selected: 0 }
     }
 
     /// Place Marker's question (`super::marker::Words`), the first answer chosen.
@@ -262,7 +300,7 @@ impl Popup {
 }
 
 fn setting_str(sim: &SimState, name: &str) -> Option<String> {
-    match sim.forms.settings.get(&name.to_ascii_lowercase()) {
+    match sim.world.setting_value(name) {
         Some(Setting::Str(s)) if !s.trim().is_empty() => Some(s.clone()),
         _ => None,
     }
@@ -272,12 +310,12 @@ fn setting_str(sim: &SimState, name: &str) -> Option<String> {
 /// flagged Can Travel To, or made a target by ShowMap or ShowAllMapMarkers.
 fn travel_target(st: &DataState, script: Option<&ScriptState>, m: &read::Marker) -> bool {
     if super::is_codemod_marker(m.form) {
-        return st.discovered.contains(&m.form) && (m.flags & fnv_game::nvse_lu2::MARKER_TRAVEL != 0);
+        return st.discovered.contains(&m.form) && (m.flags & fnv_extender::nvse_lu2::MARKER_TRAVEL != 0);
     }
     if let Some(rt) = script.and_then(|s| s.rt.as_ref()) {
         let id = FormId(m.form);
         if rt.game.marker_flags(id).is_some() {
-            if rt.game.marker_flag_override(id, fnv_game::nvse_lu2::MARKER_TRAVEL) == Some(false) {
+            if rt.game.marker_flag_override(id, fnv_extender::nvse_lu2::MARKER_TRAVEL) == Some(false) {
                 return false;
             }
             return st.discovered.contains(&m.form) || rt.game.marker_travel(id);
@@ -376,18 +414,22 @@ pub fn answer(
     }
     st.popup = Some(match refusal(&checks) {
         Some(r) => {
-            let text = setting_str(&sim, r.setting()).unwrap_or_else(|| r.own_text().to_string());
+            let named = if r == Refusal::NoBottle { bottle_refusal(&travel_bottle_names(&mut sim)) } else { None };
+            let (shown, says) = named.unwrap_or_else(|| match setting_str(&sim, r.setting()) {
+                Some(set) => (set.clone(), set),
+                None => (tr(r.own_text()).to_string(), r.own_text().to_string()),
+            });
             let why = match (r, &hostile) {
                 (Refusal::HostilesNear, Some(n)) => format!("{n} is hostile and within {distance:.0} units"),
                 _ => format!("{r:?}"),
             };
-            info!("fast travel: to {name} ({}) refused ({why}); the box says {text:?}", FormId(marker));
-            Popup::refused(text)
+            info!("fast travel: to {name} ({}) refused ({why}); the box says {says:?}", FormId(marker));
+            Popup::refused(shown)
         }
         None => {
-            let text = question(&setting_str(&sim, "sTravelQuestion").unwrap_or_else(|| OWN_QUESTION.to_string()), &name);
-            info!("fast travel: asks {text:?} ({})", FormId(marker));
-            Popup::travel(marker, text)
+            let set = setting_str(&sim, "sTravelQuestion");
+            info!("fast travel: asks {:?} ({})", question(set.as_deref().unwrap_or(OWN_QUESTION), &name), FormId(marker));
+            Popup::travel(marker, question(set.as_deref().unwrap_or(tr(OWN_QUESTION)), &name))
         }
     });
 }
@@ -515,7 +557,7 @@ pub fn go(
         let feet = landing_beside(x.feet, x.yaw);
         let world = x.interior.is_none().then_some(x.world);
         let cell = x.interior.or_else(|| sim.refs.world_cell_at(FormId(x.world), feet).map(|c| c.0));
-        // The walk is counted only within one worldspace outdoors: coordinates of another place are
+        // The way is counted only within one worldspace outdoors: coordinates of another place are
         // another frame.
         let same_world = location.interior.is_none() && x.interior.is_none() && x.world == location.world;
         // Gone, down or loading since the question was asked: no trip to where it was.
@@ -528,13 +570,14 @@ pub fn go(
             info!("fast travel: {} is busy now: no trip", x.name);
             return;
         }
-        // Into an interior or another worldspace there is no distance to walk [design].
+        // Into an interior or another worldspace there is no distance to go [design].
         let from = if same_world { phys.player.as_ref().map(|c| c.feet) } else { None };
         let distance = from.map_or(0.0, |f| (feet[0] - f[0]).hypot(feet[1] - f[1]));
         let scale = sim.world.time_scale().unwrap_or(OWN_TIME_SCALE);
         // A trip to a player is a co-op trip: no time passes, as for any co-op fast travel (`trip_hours`).
         let co_op = coop.as_ref().is_some_and(|c| c.role != crate::coop_progress::Role::Solo);
-        let hours = trip_hours(tweaks.as_ref().is_some_and(|t| t.no_travel_time), co_op, distance, crate::player::MoveSpeeds::OBSERVED.walk, scale);
+        let speed = travel_speed(script.as_deref_mut(), &mut sim, tweaks.as_deref());
+        let hours = trip_hours(tweaks.as_ref().is_some_and(|t| t.no_travel_time), co_op, distance, speed, scale);
         info!("fast travel: to player {} ({}): arrive beside it at {feet:?} ({}), {distance:.0} units away, {hours:.2} hours on the clock", x.name, FormId(marker), x.interior.map_or("outdoors", |_| "into its interior"));
         let travel = Travel { world, interior: x.interior, feet, heading_deg: x.yaw.to_degrees().rem_euclid(360.0), pitch_deg: None };
         pending.0 = Some(Trip { travel, distance, to: marker, cell, rot: [0.0, 0.0, x.yaw], hours });
@@ -557,7 +600,8 @@ pub fn go(
     // The player's tweak: no time passes on the trip (and so no needs) [design: docs/design/tweaks.md].
     // In a co-op game no time passes either: the clock is every player's (host or guest).
     let co_op = coop.as_ref().is_some_and(|c| c.role != crate::coop_progress::Role::Solo);
-    let hours = trip_hours(tweaks.as_ref().is_some_and(|t| t.no_travel_time), co_op, distance, crate::player::MoveSpeeds::OBSERVED.walk, scale);
+    let speed = travel_speed(script.as_deref_mut(), &mut sim, tweaks.as_deref());
+    let hours = trip_hours(tweaks.as_ref().is_some_and(|t| t.no_travel_time), co_op, distance, speed, scale);
     let travel = Travel { world, interior, feet: dest_pos, heading_deg: crate::activate::outcome::heading_deg(dest_rot), pitch_deg: None };
     info!(
         "fast travel: to {} ({}): arrive at {} {:?}, {:.0} units away, {hours:.2} hours on the clock",
@@ -642,7 +686,7 @@ pub fn depart(
             (p.cell, p.pos, p.rot) = (cell, t.travel.feet, [0.0, 0.0, t.rot[2]]);
         }
         g.player_entered(cell);
-        // GetPCFastTravelled (`fnv_game::nvse_jip12`).
+        // GetPCFastTravelled (`fnv_extender::nvse_jip12`).
         g.note_fast_travel();
         let brought = g.bring_teammates(from);
         info!("fast travel: under way to {}; {} teammate(s) or follower(s) come along", FormId(t.to), brought.len());
@@ -749,7 +793,8 @@ end)"#,
         let mut c = all;
         tweak_checks(&mut c, &crate::tweaks::TweakSettings::default());
         assert_eq!(c, all, "no tweak changes nothing");
-        let t = crate::tweaks::TweakSettings { midair_fast_travel: true, fast_travel_enemies_nearby: true, fast_travel_overencumbered: true, ..Default::default() };
+        let lifts = fnv_game::tweaks::Tweaks { midair_fast_travel: true, fast_travel_enemies_nearby: true, fast_travel_overencumbered: true, ..Default::default() };
+        let t = crate::tweaks::TweakSettings { game: lifts, ..Default::default() };
         tweak_checks(&mut c, &t);
         assert_eq!(refusal(&c), Some(Refusal::Combat), "combat itself still refuses");
         let mut indoors = Checks { target: true, place: true, ..Checks::default() };
@@ -759,7 +804,8 @@ end)"#,
         tweak_checks(&mut indoors, &crate::tweaks::TweakSettings { game: anywhere, ..Default::default() });
         assert_eq!(refusal(&indoors), None, "Fast Travel From Anywhere");
         let mut open = Checks { target: true, ..Checks::default() };
-        tweak_checks(&mut open, &crate::tweaks::TweakSettings { disable_fast_travel: true, ..Default::default() });
+        let none = fnv_game::tweaks::Tweaks { disable_fast_travel: true, ..Default::default() };
+        tweak_checks(&mut open, &crate::tweaks::TweakSettings { game: none, ..Default::default() });
         assert_eq!(refusal(&open), Some(Refusal::Script));
     }
 
@@ -777,29 +823,38 @@ end)"#,
 
     #[test]
     fn the_question_names_the_marker() {
-        assert_eq!(question(OWN_QUESTION, "Goodsprings Cemetery"), "Do you want to travel to Goodsprings Cemetery?");
-        assert_eq!(question("Travel to", "Primm"), "Travel to Primm?");
+        assert_eq!(question(OWN_QUESTION, "Dustyhollow Cemetery"), "Do you want to travel to Dustyhollow Cemetery?");
+        assert_eq!(question("Travel to", "Brack"), "Travel to Brack?");
     }
 
     #[test]
-    fn travel_time_is_the_walk_at_timescale() {
-        // 86.8 units a second for 3600 real seconds is one game hour at TimeScale 1.
-        assert!((travel_hours(86.8 * 3600.0, 86.8, 1.0) - 1.0).abs() < 1e-5);
-        // Co-op (host or guest) and the player's tweak: none; single player: as walked.
-        assert_eq!(trip_hours(false, true, 86.8 * 3600.0, 86.8, 1.0), 0.0);
-        assert_eq!(trip_hours(true, false, 86.8 * 3600.0, 86.8, 1.0), 0.0);
-        assert!((trip_hours(false, false, 86.8 * 3600.0, 86.8, 1.0) - 1.0).abs() < 1e-5);
-        assert!((travel_hours(86.8 * 120.0, 86.8, 30.0) - 1.0).abs() < 1e-5);
-        assert_eq!(travel_hours(1000.0, 86.8, 30.0), 0.0);
+    fn travel_time_is_the_run_at_timescale_in_whole_hours() {
+        // Made-up numbers: 100 units a second, TimeScale 36: an hour is 10,000 units.
+        let hours = |distance: f32| travel_hours(distance, 100.0, 36.0);
+        // Under an hour as it is, however short.
+        assert!((hours(50.0) - 0.005).abs() < 1e-9);
+        assert!((hours(7_500.0) - 0.75).abs() < 1e-9);
+        assert!((hours(9_990.0) - 0.999).abs() < 1e-9);
+        // From an hour on the whole hours alone, never rounded up.
+        assert_eq!(hours(10_000.0), 1.0);
+        assert_eq!(hours(19_900.0), 1.0);
+        assert_eq!(hours(20_100.0), 2.0);
+        // Twice the TimeScale: twice the hours before they are cut; twice the speed: half.
+        assert_eq!(travel_hours(12_600.0, 100.0, 72.0), 2.0);
+        assert!((travel_hours(15_000.0, 200.0, 36.0) - 0.75).abs() < 1e-9);
+        // Nothing to go, or no speed to go at: no time.
+        assert_eq!(hours(0.0), 0.0);
+        assert_eq!(travel_hours(5_000.0, 0.0, 36.0), 0.0);
+        assert_eq!(travel_hours(5_000.0, f64::NAN, 36.0), 0.0);
     }
 
     #[test]
     fn a_trip_to_a_player_moves_no_clock() {
-        // The same far trip: co-op (host or guest) passes none, single player as walked.
-        let far = 86.8 * 3600.0;
-        assert_eq!(trip_hours(false, true, far, 86.8, 1.0), 0.0);
-        assert_eq!(trip_hours(true, false, far, 86.8, 1.0), 0.0);
-        assert!((trip_hours(false, false, far, 86.8, 1.0) - 1.0).abs() < 1e-5);
+        // The same far trip: co-op (host or guest) passes none, single player its hours.
+        let far = 30_000.0;
+        assert_eq!(trip_hours(false, true, far, 100.0, 36.0), 0.0);
+        assert_eq!(trip_hours(true, false, far, 100.0, 36.0), 0.0);
+        assert_eq!(trip_hours(false, false, far, 100.0, 36.0), 3.0);
     }
 
     #[test]
@@ -812,6 +867,18 @@ end)"#,
         assert_eq!(p.take(p.selected), None);
         let r = Popup::refused("No.".into());
         assert_eq!((r.buttons.len(), r.take(0)), (1, None));
+    }
+
+    /// The refusal is our words around whatever names the records give [design: LEGAL.md].
+    #[test]
+    fn the_bottle_refusal_names_the_records_it_is_given() {
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Shown the same in English; the languages' lines: `tests/own_words.rs`.
+        let logged = |v: &[&str]| bottle_refusal(&n(v)).map(|(_, log)| log);
+        assert_eq!(bottle_refusal(&[]), None);
+        assert_eq!(logged(&["Fizz"]), Some("Fast travel needs a Fizz.".into()));
+        assert_eq!(logged(&["Fizz", "Pop"]), Some("Fast travel needs one of these: Fizz or Pop.".into()));
+        assert_eq!(logged(&["Fizz", "Pop", "Zing"]), Some("Fast travel needs one of these: Fizz, Pop or Zing.".into()));
     }
 
     /// A game whose one item, `BOTTLE`, has `edid` for its editor ID.

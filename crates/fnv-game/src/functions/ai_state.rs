@@ -33,6 +33,10 @@ use fnv_sim::FormId;
 /// wakes is not known (od_06 (c): he never lay down).
 pub fn reset_ai(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
+    // Asked for by the end script of the last line of the talk its package carries: the talk
+    // is over, so the package is done first (`crate::package_talk`), then forgotten like any
+    // finished one below.
+    g.finish_talks_of_last_line();
     let e = g.extra.entry(r).or_default();
     // A finished package (its end script ran) that is chosen again begins afresh: its
     // duration, start doors and begin script run again [hypothesis: as a completed re-add,
@@ -259,7 +263,9 @@ pub fn get_current_ai_procedure(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Va
 /// [observed]:
 ///
 /// - getting off furniture 21 GET_UP;
-/// - a package that ends at its goal (Travel, Patrol, Dialogue, Use Item At, Flee Not
+/// - Use Item At 28 USE_ITEM_AT seated on its furniture, never 17 [observed], 17 with
+///   nothing to use;
+/// - a package that ends at its goal (Travel, Patrol, Dialogue, Flee Not
 ///   Combat) 17 DONE once there, seated or in bed too [observed: Travel 17 standing,
 ///   seated and asleep, 0 on the way]; Find, Escort, Ambush and Use Weapon too
 ///   [hypothesis: their goals end as those do; no sample reached one]. Not Sandbox,
@@ -281,10 +287,11 @@ pub fn package_procedure(t: PackageType, phase: Option<AiPhase>, furniture: Opti
     if furniture.is_some_and(|(state, _)| state == 4) {
         return 21;
     }
-    if goal_met && t.has_done_state() {
+    let seated = furniture.filter(|(state, _)| *state == 3);
+    // On its furniture a Use Item At is under way, not done (`Game::package_in_use`).
+    if goal_met && t.has_done_state() && !(t == PackageType::UseItemAt && seated.is_some()) {
         return 17;
     }
-    let seated = furniture.filter(|(state, _)| *state == 3);
     if t == PackageType::Sandbox {
         return match phase {
             Some(AiPhase::Sandbox(p)) => match p {

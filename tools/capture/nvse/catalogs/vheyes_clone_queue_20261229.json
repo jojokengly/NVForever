@@ -1,0 +1,101 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "vheyes-clone-queue-20261229",
+  "description": "Clean-room isolated-staging black-box probe of VHeyes NVSE 2.2 GetRefCloneQueueCount and IsRefMidClone with QueueRef3D, QueueRefCloneHard, DeferRefUpdate3D, and DetachRef3D.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "VHeyes NVSE": "2.2 (22)",
+    "JIP LN NVSE": "57.30 (5730)"
+  },
+  "batches": [
+    {
+      "id": "vheyes_clone_queue_20261229",
+      "title": "VHeyes NVSE 2.2 Clone Queue and Mid-Clone Guards",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30 + VHeyes NVSE 2.2",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "vheyes-nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "vh_cq_01_queue_and_midclone",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9 + JIP LN 57.30 + VHeyes NVSE 2.2",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "vheyes-nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-vheyes.md",
+          "spec_line": 41,
+          "functions_tested": [
+            "GetRefCloneQueueCount",
+            "IsRefMidClone",
+            "QueueRefCloneHard",
+            "QueueRef3D",
+            "DeferRefUpdate3D",
+            "DetachRef3D"
+          ],
+          "claim": "Verify GetRefCloneQueueCount and IsRefMidClone at rest (bare, Player, placed ref), after DeferRefUpdate3D and QueueRefCloneHard (still 0), after QueueRef3D (increments to 1, sets IsRefMidClone=1, blocks DetachRef3D and DeferRefUpdate3D, deduplicates repeat QueueRef3D, increments to 2 on a second ref), and returns to 0 once settled on a later tick.",
+          "expected": "Rest q=0 and mid=0; DeferRefUpdate3D/QueueRefCloneHard leave q=0/mid=0; QueueRef3D sets q=1/mid=1 and blocks DetachRef3D/DeferRefUpdate3D (0); duplicate QueueRef3D keeps q=1; second ref raises q=2; settled tick returns q=0, mid=0, and DetachRef3D=1.",
+          "script_lines": [
+            "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+            "ref rDoor = GetFormFromMod \"FalloutNV.esm\" \"103E61\"",
+            "int iQ0 = GetRefCloneQueueCount",
+            "int iMb = IsRefMidClone",
+            "int iMp = Player.IsRefMidClone",
+            "int iMdr0 = rDoor.IsRefMidClone",
+            "int iQch = rDoor.QueueRefCloneHard",
+            "int iDef0 = rDoor.DeferRefUpdate3D 1",
+            "int iQpre = GetRefCloneQueueCount",
+            "int iMpre = rDoor.IsRefMidClone",
+            "int iQ3d1 = rDoor.QueueRef3D",
+            "int iQ1 = GetRefCloneQueueCount",
+            "int iMdr1 = rDoor.IsRefMidClone",
+            "int iDet1 = rDoor.DetachRef3D",
+            "int iDef1 = rDoor.DeferRefUpdate3D 1",
+            "int iQ3dDup = rDoor.QueueRef3D",
+            "int iQdup = GetRefCloneQueueCount",
+            "int iQ3dDoc = rDoc.QueueRef3D",
+            "int iQ2 = GetRefCloneQueueCount",
+            "int iMdoc2 = rDoc.IsRefMidClone",
+            "PrintToConsole \"PROBE|vh_cq_01_queue_and_midclone|q0=%g|mid=%g,%g,%g|pre=%g,%g,%g,%g|q3d=%g,%g,%g\" iQ0 iMb iMp iMdr0 iQch iDef0 iQpre iMpre iQ3d1 iQ1 iMdr1",
+            "PrintToConsole \"PROBE|vh_cq_01b_midclone_guards|det=%g,def=%g|dup=%g,q=%g|doc=%g,q=%g,mdoc=%g\" iDet1 iDef1 iQ3dDup iQdup iQ3dDoc iQ2 iMdoc2"
+          ],
+          "extra_steps": [
+            {
+              "suffix": "settled",
+              "wait_ticks": 3,
+              "script_lines": [
+                "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+                "ref rDoor = GetFormFromMod \"FalloutNV.esm\" \"103E61\"",
+                "int iQ3 = GetRefCloneQueueCount",
+                "int iMdr3 = rDoor.IsRefMidClone",
+                "int iMdoc3 = rDoc.IsRefMidClone",
+                "int iDet3 = rDoor.DetachRef3D",
+                "PrintToConsole \"PROBE|vh_cq_01c_settled|q=%g|mdr=%g,mdoc=%g|det=%g\" iQ3 iMdr3 iMdoc3 iDet3"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

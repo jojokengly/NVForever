@@ -36,7 +36,7 @@
 
 use crate::menu::model::{Applied, Category, Command, MenuModel, Mode, Row, Side};
 use crate::menu::ActiveMenu;
-use crate::sfx::{PlaySound, Sfx};
+use crate::sfx::{PlaySound, RatedSound, Sfx};
 use crate::world_sounds::WorldSounds;
 use crate::{PlaySet, PlayWorld};
 use bevy::prelude::*;
@@ -50,6 +50,8 @@ use std::time::Duration;
 /// [observed: issue #8383, measured from a recording], and copies asked for within one
 /// output block start on the same sample and add up (#8383 [hypothesis: the block is the
 /// output device's buffer]); 70 ms is longer than both, whatever the frame rate [design].
+/// Where the output takes sound in longer blocks (Linux, 92.9 ms), the gap is one block
+/// ([`HoverSoundGap::block`], #8618).
 pub const HOVER_SOUND_GAP: Duration = Duration::from_millis(70);
 
 /// When the last hover sound started (real time, `Time<Real>`: the menus stop the game
@@ -58,16 +60,19 @@ pub const HOVER_SOUND_GAP: Duration = Duration::from_millis(70);
 #[derive(Resource, Default, Debug)]
 pub struct HoverSoundGap {
     last: Option<Duration>,
+    /// The open output's block where it is known ([`crate::audio_out::AudioOut::start_grid`];
+    /// zero but on Linux): the gap is no shorter (#8618) [design].
+    pub block: Duration,
     /// Hover sounds dropped for coming within the gap.
     pub dropped: u32,
 }
 
 impl HoverSoundGap {
     /// Whether a hover sound asked for at real time `now` may start: the first always, then
-    /// one at least [`HOVER_SOUND_GAP`] after the last that started. One that may not is
+    /// one at least [`HOVER_SOUND_GAP`] (or a block) after the last that started. One that may not is
     /// counted and dropped (never played later).
     pub fn allow(&mut self, now: Duration) -> bool {
-        if self.last.is_some_and(|last| now.saturating_sub(last) < HOVER_SOUND_GAP) {
+        if self.last.is_some_and(|last| now.saturating_sub(last) < HOVER_SOUND_GAP.max(self.block)) {
             self.dropped += 1;
             return false;
         }
@@ -106,7 +111,7 @@ pub enum UiMenu {
     Recipe,
     /// The character creator (the race menu, `crate::creator`).
     Creator,
-    /// The blackjack table (`crate::blackjack`).
+    /// The blackjack table (`nvf_minigames::blackjack`).
     Blackjack,
     /// A vendor's repair services (`crate::repair`).
     Repair,
@@ -262,6 +267,14 @@ impl UiEvent {
 pub struct UiSound {
     pub menu: UiMenu,
     pub event: UiEvent,
+}
+
+/// A menu's event to sound as [`UiSound`], played at `rate` times the record's own speed
+/// (the casino games' sounds at the player's Casino Speed; see [`crate::sfx::RatedSound`]).
+#[derive(Message, Clone, Copy, Debug, PartialEq)]
+pub struct UiSoundRated {
+    pub sound: UiSound,
+    pub rate: f32,
 }
 
 /// The sound an event makes.
@@ -495,6 +508,10 @@ fn act(after: &MenuModel, before: &MenuBefore, a: &Applied) -> Option<UiEvent> {
             if let Some(item) = a.used {
                 return Some(UiEvent::Used { item });
             }
+            // Ammo loaded into the weapon in hand sounds as an item put on [design].
+            if let Some(item) = a.load_ammo {
+                return Some(UiEvent::Equipped { item, on: true });
+            }
             let row = before.row.as_ref()?;
             // Put on or taken off when its row says so now; else refused (ammunition, a
             // misc item: "Cannot equip or use").
@@ -688,8 +705,9 @@ fn play(
     mut world: Option<ResMut<WorldSounds>>,
     (real, mut gap): (Option<Res<Time<Real>>>, Option<ResMut<HoverSoundGap>>),
     mut music: Option<ResMut<crate::music::MusicCues>>,
-    mut out: MessageWriter<PlaySound>,
+    (mut out, mut rated_out): (MessageWriter<PlaySound>, MessageWriter<RatedSound>),
     mut loops: MessageWriter<crate::sfx::LoopSound>,
+    mut rated_in: MessageReader<UiSoundRated>,
 ) {
     let ui = &mut *ui;
     let t0 = crate::hud_probe::start();
@@ -710,8 +728,12 @@ fn play(
     events.extend(sent.read().copied());
     let hidden = pip.is_some_and(|p| p.frame == crate::pipboy::Frame::Device && (p.warming.is_some() || p.pose_hidden));
     inventory_access(&mut events, &mut ui.pending_inventory_open, ui.seen.menu == Some(Mode::Inventory), hidden);
-    let Some(sfx) = sfx.as_deref() else { return };
-    for UiSound { menu, event } in events {
+    let Some(sfx) = sfx.as_deref() else {
+        rated_in.clear();
+        return;
+    };
+    let events = events.into_iter().map(|e| (e, 1.0)).chain(rated_in.read().map(|r| (r.sound, r.rate)));
+    for (UiSound { menu, event }, rate) in events {
         *ui.stats.by_menu.entry(menu).or_default() += 1;
         let mut choice = sound_for(menu, event);
         // One fanfare per level: the default objects' Level Up Music already played for
@@ -759,7 +781,11 @@ fn play(
             }
             (Some(sound), Some(name)) => {
                 *ui.stats.played.entry(name).or_default() += 1;
-                out.write(PlaySound { sound, at: None });
+                if rate == 1.0 {
+                    out.write(PlaySound { sound, at: None });
+                } else {
+                    rated_out.write(RatedSound { sound, at: None, rate });
+                }
             }
             _ => ui.stats.missing += 1,
         }
@@ -788,11 +814,19 @@ fn report(mut exit: MessageReader<AppExit>, ui: Option<Res<UiSounds>>, world: Op
     );
 }
 
+/// The hover gap follows the open output's block (#8618).
+fn follow_output(out: Option<Res<crate::audio_out::AudioOut>>, mut gap: ResMut<HoverSoundGap>) {
+    let block = out.map_or(Duration::ZERO, |o| o.start_grid());
+    if gap.block != block {
+        gap.block = block;
+    }
+}
+
 pub struct UiSoundsPlugin;
 
 impl Plugin for UiSoundsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<HoverSoundGap>().add_systems(Startup, init).add_systems(Update, play.run_if(resource_exists::<UiSounds>).after(PlaySet::Ui).before(PlaySet::Sync)).add_systems(Last, report);
+        app.init_resource::<HoverSoundGap>().add_message::<UiSoundRated>().add_message::<RatedSound>().add_systems(Startup, init).add_systems(PreUpdate, follow_output).add_systems(Update, play.run_if(resource_exists::<UiSounds>).after(PlaySet::Ui).before(PlaySet::Sync)).add_systems(Last, report);
     }
 }
 
@@ -963,6 +997,8 @@ mod tests {
             .init_resource::<HoverSoundGap>()
             .add_message::<UiSound>()
             .add_message::<PlaySound>()
+            .add_message::<UiSoundRated>()
+            .add_message::<RatedSound>()
             .add_message::<crate::sfx::LoopSound>()
             .add_systems(Update, play);
         app
@@ -976,6 +1012,30 @@ mod tests {
         }
         app.update();
         app.world_mut().resource_mut::<bevy::ecs::message::Messages<PlaySound>>().drain().map(|m| m.sound).collect()
+    }
+
+    #[test]
+    fn the_level_up_fanfare_is_suppressed_once_without_suppressing_rated_cards() {
+        use fnv_combat::fx::Sound;
+
+        let mut app = gap_app();
+        let fanfare = FormId(0x20);
+        let card_deal = FormId(0x21);
+        app.init_resource::<crate::music::MusicCues>();
+        let world = app.world_mut();
+        world.resource_mut::<crate::music::MusicCues>().level_up_heard = true;
+        let mut sfx = world.resource_mut::<Sfx>();
+        for (id, edid) in [(fanfare, "MUSSuccess"), (card_deal, "GAMEBlackJackCardDeal")] {
+            sfx.forms.sounds.insert(id, Sound { edid: Some(edid.into()), ..default() });
+        }
+
+        let opened = UiSound { menu: UiMenu::LevelUp, event: UiEvent::Opened };
+        app.world_mut().write_message(crate::casino_speed::CasinoSpeed::X3.ui_sound(UiMenu::Blackjack, UiEvent::CardDealt));
+        assert!(frame(&mut app, Duration::ZERO, &[opened]).is_empty());
+        let mut rated = app.world_mut().resource_mut::<bevy::ecs::message::Messages<RatedSound>>();
+        let got: Vec<_> = rated.drain().map(|s| (s.sound, s.at, s.rate)).collect();
+        assert_eq!(got, vec![(card_deal, None, 3.0)]);
+        assert_eq!(frame(&mut app, Duration::ZERO, &[opened]), vec![fanfare]);
     }
 
     fn focus(menu: UiMenu) -> UiSound {
@@ -1051,5 +1111,18 @@ mod tests {
         assert!(!g.allow(ms(171)));
         assert_eq!(g.dropped, 2);
         assert_eq!(HOVER_SOUND_GAP, crate::terminal::HOVER_SOUND_GAP);
+    }
+
+    /// #8618: a longer output block lengthens the gap, a shorter one changes nothing.
+    #[test]
+    fn the_gap_is_no_shorter_than_the_outputs_block() {
+        let ms = Duration::from_millis;
+        let mut g = HoverSoundGap { block: ms(93), ..default() };
+        assert!(g.allow(ms(100)));
+        assert!(!g.allow(ms(170)), "70 ms: within the same block");
+        assert!(g.allow(ms(193)));
+        g.block = ms(46);
+        assert!(!g.allow(ms(262)));
+        assert!(g.allow(ms(263)), "70 ms again");
     }
 }

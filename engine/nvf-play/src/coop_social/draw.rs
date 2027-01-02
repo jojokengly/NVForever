@@ -192,6 +192,8 @@ enum Lower {
     /// "[Y] Accept" and "[N] Decline", side by side (the key hints' shape, #4495).
     Keys,
     Line(String),
+    /// The story offer's key ([`teleport`]).
+    Teleport,
 }
 
 /// The invitation's keys, as the input reads them (`super::answer`): Y and N, or on a
@@ -199,6 +201,11 @@ enum Lower {
 fn accept(pad: bool) -> String {
     let key = if pad { crate::pad::pad_label(crate::pad::PadInput::Button(GamepadButton::North), crate::pad::pad_labels()) } else { "Y" };
     trf("[{key}] Accept", &[("key", &key)])
+}
+/// The story offer's key: the invitation's accept key.
+fn teleport(pad: bool) -> String {
+    let key = if pad { crate::pad::pad_label(crate::pad::PadInput::Button(GamepadButton::North), crate::pad::pad_labels()) } else { "Y" };
+    trf("[Hold {key}] Teleport to the host", &[("key", &key)])
 }
 fn decline(pad: bool) -> String {
     let key = if pad { crate::pad::pad_label(crate::pad::PadInput::Button(GamepadButton::West), crate::pad::pad_labels()) } else { "N" };
@@ -230,9 +237,17 @@ const HUD_FONT: &str = crate::interface::FONT_FILES[6];
 /// The line under the crosshair: the invitation first, then the duel's direction, then
 /// the last thing said.
 fn banner(social: &Social, mates: &SocialMates, now: f32) -> Option<BannerShown> {
+    // Listening in on a conversation: its menu is the screen; a question waits until it ends
+    // (`crate::coop_listen`).
+    if crate::coop_listen::holds_input() {
+        return None;
+    }
     if let Some(i) = social.invites.shown() {
         let name = super::name_of(mates, i.with);
         return Some(BannerShown { title: super::invite::invite_line(&name, i.kind), lower: Lower::Keys });
+    }
+    if let Some(host) = &social.story {
+        return Some(BannerShown { title: trf("{host} IS WAITING FOR YOU", &[("host", &host.to_uppercase())]), lower: Lower::Teleport });
     }
     let said = social.banner.as_ref().filter(|(_, until)| now < *until).map(|(l, _)| l.clone());
     if let Some(d) = social.duel.as_ref() {
@@ -319,6 +334,7 @@ fn draw_banner(
         Lower::None => 0.0,
         Lower::Keys => kit.hud.font.width(&accept(pad)) + KEY_GAP + kit.hud.font.width(&decline(pad)),
         Lower::Line(l) => kit.hud.font.width(l),
+        Lower::Teleport => kit.hud.font.width(&teleport(pad)),
     };
     let widest = title.width.max(lower_w);
     let (cx, cy) = (width / 2.0, 480.0);
@@ -364,6 +380,7 @@ fn draw_banner(
                 lower(r, &no, left + kit.hud.font.width(&yes) + KEY_GAP, DECLINE_DIM);
             }
             Lower::Line(l) => lower(r, l, cx - lower_w / 2.0, 1.0),
+            Lower::Teleport => lower(r, &teleport(pad), cx - lower_w / 2.0, 1.0),
             Lower::None => {}
         }
     });
@@ -376,7 +393,7 @@ mod tests {
     use crate::coop_social::{Mate, SocialMates};
 
     fn mates() -> SocialMates {
-        SocialMates { me: Some(0), interior: false, mates: vec![Mate { id: 1, name: "Veronica".into(), reference: 1, here: true, feet: [0.0; 3], yaw: 0.0, down: false, lost: false, ..Mate::default() }] }
+        SocialMates { me: Some(0), interior: false, mates: vec![Mate { id: 1, name: "Valentia".into(), reference: 1, here: true, feet: [0.0; 3], yaw: 0.0, down: false, lost: false, ..Mate::default() }] }
     }
 
     #[test]
@@ -385,15 +402,29 @@ mod tests {
         let mut s = Social::default();
         let mut sink = Vec::new();
         s.invites.heard(0, 1, Kind::Trade, 1 << 12 | 1, 0.0, false, &mut sink);
-        assert_eq!(banner(&s, &m, 0.0), Some(BannerShown { title: "Veronica would like to trade".into(), lower: Lower::Keys }));
+        assert_eq!(banner(&s, &m, 0.0), Some(BannerShown { title: "Valentia would like to trade".into(), lower: Lower::Keys }));
         s.invites.asked.clear();
         let mut d = Duel::new(0, 1, 1, true, 0.0);
-        d.step(0.0, Stance::Facing, "Veronica", 0);
+        d.step(0.0, Stance::Facing, "Valentia", 0);
         s.duel = Some(d);
-        assert_eq!(banner(&s, &m, 0.0), Some(BannerShown { title: "DUEL WITH VERONICA".into(), lower: Lower::Line("Turn your back to Veronica".into()) }));
+        assert_eq!(banner(&s, &m, 0.0), Some(BannerShown { title: "DUEL WITH VALENTIA".into(), lower: Lower::Line("Turn your back to Valentia".into()) }));
         s.duel.as_mut().unwrap().phase = Phase::Countdown { draw_at: 3.0 };
         s.banner = Some(("anything".into(), 99.0));
         assert_eq!(banner(&s, &m, 1.0), None, "the countdown is never shown");
+    }
+
+    #[test]
+    fn the_story_offer_names_the_host_and_goes_under_an_invitation() {
+        let m = mates();
+        let mut s = Social { story: Some("Courier".into()), ..Social::default() };
+        assert_eq!(banner(&s, &m, 0.0), Some(BannerShown { title: "COURIER IS WAITING FOR YOU".into(), lower: Lower::Teleport }));
+        let mut sink = Vec::new();
+        s.invites.heard(0, 1, Kind::Trade, 1 << 12 | 1, 0.0, false, &mut sink);
+        assert_eq!(banner(&s, &m, 0.0).map(|b| b.lower), Some(Lower::Keys), "an invitation goes first");
+        s.invites.asked.clear();
+        s.story = None;
+        assert_eq!(banner(&s, &m, 0.0), None, "cleared with the wait");
+        assert_eq!((teleport(false), teleport(true)), ("[Hold Y] Teleport to the host".to_string(), "[Hold Y] Teleport to the host".to_string()));
     }
 
     #[test]

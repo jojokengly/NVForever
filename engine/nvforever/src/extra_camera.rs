@@ -1,5 +1,5 @@
 //! Clean-room JIP LN `AttachExtraCamera` / `ProjectExtraCamera` consumer
-//! (`fnv_game::nvse_jip14`, `docs/spec-notes/jip-last-14.md`).
+//! (`fnv_extender::nvse_jip14`, `docs/spec-notes/jip-last-14.md`).
 //!
 //! Spawns a bounded secondary Bevy `Camera3d` rendering the world (excluding first-person
 //! arms) into an `Rgba16Float` `Image` render target and binds that image onto a private
@@ -7,6 +7,7 @@
 //! registered in `Game::extra_cameras`, the system exits immediately with zero queries or
 //! allocations [design].
 
+use fnv_extender::traits::*;
 use crate::nif_mirror::{rig_names, root_of_cached, MirrorSystems, RenamedNifNode, RigNames, Rigs, VisualRootCache, Visuals};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::{RenderLayers, VisibilitySystems};
@@ -17,7 +18,7 @@ use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use fnv_game::nif_blocks::ModelView;
-use fnv_game::nvse_jip14::{ExtraCameraTarget, EXTRA_CAMERA_MAX};
+use fnv_extender::nvse_jip14::{ExtraCamera, ExtraCameraTarget, EXTRA_CAMERA_MAX};
 use fnv_sim::FormId;
 use nvf_assets::actor::ShapeName;
 use nvf_assets::NifMaterial;
@@ -27,8 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 
-/// Base render order for extra cameras (well before the main camera `0` and 3D scope
-/// lens `-4`, so projected textures are up to date before the main pass draws them) [design].
+/// Base render order for extra cameras (well before the main camera `0`, so projected textures are up to date before the main pass draws them) [design].
 const EXTRA_CAMERA_BASE_ORDER: isize = -10;
 
 /// Align an anchor node's world rotation to Bevy `Camera3d`'s local `(-Z, +Y, +X)`
@@ -112,8 +112,68 @@ struct CachedExtraNodes {
     target: CachedNode,
 }
 
+/// How a script's extra camera stands, for the log (#10156: a player's log said nothing of
+/// why a scope showed no picture).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Drawn,
+    Hidden,
+    NotProjected,
+    OnTheUi,
+    NoAnchor,
+    BadAnchor,
+    NoScreen,
+}
+
+/// Lines a session writes about its extra cameras, so a script that keeps changing one
+/// cannot fill the log [design].
+const TOLD_MAX: usize = 40;
+
+/// What the log has said of one camera: each [`Standing`] once per pair of nodes.
+#[derive(Default)]
+struct Told {
+    parent: Option<String>,
+    screen: Option<String>,
+    said: Vec<Standing>,
+}
+
+impl Told {
+    /// The line for `cam` standing so, the first time for its nodes.
+    fn line(&mut self, cam: &ExtraCamera, now: Standing) -> Option<String> {
+        let screen = cam.projection.as_ref().map(|p| match &p.target {
+            ExtraCameraTarget::Geometry { node, .. } => node.as_str(),
+            ExtraCameraTarget::UiTile { path } => path.as_str(),
+        });
+        if self.parent != cam.parent_node || self.screen.as_deref() != screen {
+            *self = Told { parent: cam.parent_node.clone(), screen: screen.map(str::to_owned), said: Vec::new() };
+        }
+        if self.said.contains(&now) {
+            return None;
+        }
+        self.said.push(now);
+        let parent = cam.parent_node.as_deref().unwrap_or("the model's root");
+        let (on, screen) = (cam.reference, screen.unwrap_or("?"));
+        let what = match now {
+            Standing::Drawn => {
+                let (fov, px) = cam.projection.as_ref().map_or((0.0, 0), |p| (p.fov_deg, p.pixel_size));
+                format!("drawn on \"{screen}\", FOV {fov:.1}°, {px} pixels")
+            }
+            Standing::Hidden => format!("\"{screen}\" is hidden, so nothing is drawn until it shows"),
+            Standing::NotProjected => "attached, not projected on anything yet".into(),
+            Standing::OnTheUi => format!("projected on the UI tile \"{screen}\", which NVForever does not draw"),
+            Standing::NoAnchor => "not drawn: the node it is attached to is not in the drawn model".into(),
+            Standing::BadAnchor => "not drawn: the node it is attached to has no usable place (a scale of 0?)".into(),
+            Standing::NoScreen => format!("not drawn: no shape \"{screen}\" in the drawn model"),
+        };
+        Some(format!("extra camera \"{}\" ({on}, at \"{parent}\"): {what}", cam.name))
+    }
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct ExtraCameraState {
+    /// What the log has said, by camera key, and how many lines this session.
+    told: HashMap<String, Told>,
+    told_lines: usize,
     session: Option<Arc<()>>,
     active: HashMap<String, LiveExtraCamera>,
     /// Cached anchor/target entity resolution per camera key to avoid walking NIF trees every frame [design].
@@ -124,6 +184,21 @@ pub(crate) struct ExtraCameraState {
     /// registered; read by tests to verify zero-work idle control) [design].
     #[cfg(test)]
     pub(crate) sync_work_count: u64,
+}
+
+impl ExtraCameraState {
+    fn tell(&mut self, key: &str, cam: &ExtraCamera, now: Standing) {
+        if self.told_lines >= TOLD_MAX {
+            return;
+        }
+        if !self.told.contains_key(key) {
+            self.told.insert(key.to_owned(), Told::default());
+        }
+        if let Some(line) = self.told.get_mut(key).and_then(|t| t.line(cam, now)) {
+            info!("{line}");
+            self.told_lines += 1;
+        }
+    }
 }
 
 pub struct ExtraCameraPlugin;
@@ -634,6 +709,8 @@ fn sync_game_with_cache(
     if state.session.as_ref().is_none_or(|prev| !Arc::ptr_eq(prev, &cur_session)) {
         teardown_all(&mut state.active, &mut state.bound_targets, &mut commands, drawn);
         state.cached_nodes.clear();
+        state.told.clear();
+        state.told_lines = 0;
         state.session = Some(cur_session);
     }
 
@@ -669,8 +746,12 @@ fn sync_game_with_cache(
     let mut target_winners: HashMap<Entity, (u64, String, Handle<Image>)> = HashMap::new();
 
     for (idx, (key, cam)) in game.extra_cameras().iter().take(EXTRA_CAMERA_MAX).enumerate() {
-        let Some(proj) = cam.projection.as_ref() else { continue };
+        let Some(proj) = cam.projection.as_ref() else {
+            state.tell(key, cam, Standing::NotProjected);
+            continue;
+        };
         let ExtraCameraTarget::Geometry { reference: target_ref, node: target_node } = &proj.target else {
+            state.tell(key, cam, Standing::OnTheUi);
             continue;
         };
         let order = EXTRA_CAMERA_BASE_ORDER - idx as isize;
@@ -684,6 +765,11 @@ fn sync_game_with_cache(
         let cam_tf = anchor_entity.and_then(|e| globals.get(e).ok()).and_then(safe_camera_transform);
 
         let (Some(cam_tf), Some(target_entity)) = (cam_tf, target_entity) else {
+            state.tell(key, cam, match (anchor_entity, cam_tf) {
+                (None, _) => Standing::NoAnchor,
+                (_, None) => Standing::BadAnchor,
+                _ => Standing::NoScreen,
+            });
             if let Some(live) = state.active.get_mut(key) {
                 if let Ok((mut camera, ..)) = live_cams.get_mut(live.camera_entity) {
                     if camera.is_active {
@@ -698,6 +784,7 @@ fn sync_game_with_cache(
         // holstering), preserving any already-bound material so first-frame ADS reveal has zero
         // material-clone churn [design].
         if is_target_hidden(target_entity, nodes) {
+            state.tell(key, cam, Standing::Hidden);
             if let Some(live) = state.active.get(key) {
                 if let Ok((mut camera, ..)) = live_cams.get_mut(live.camera_entity) {
                     if camera.is_active {
@@ -714,6 +801,7 @@ fn sync_game_with_cache(
             continue;
         }
 
+        state.tell(key, cam, Standing::Drawn);
         let cam_global = GlobalTransform::from(cam_tf);
         let fov_rad = proj.fov_deg.to_radians();
 
@@ -778,7 +866,7 @@ fn sync_game_with_cache(
                     // Render world and water only; exclude `ARMS_LAYER` and `DECAL_LAYER`
                     // (avoiding a per-PiP-camera `DepthPrepass` requirement for ForwardDecal) [design].
                     // The weather's flat clouds too while the volumetric clouds take their place in
-                    // the main view, as the mirror and the scope's lens (the layer is empty otherwise).
+                    // the main view, as the mirror (the layer is empty otherwise).
                     RenderLayers::from_layers(&[0, crate::reflection::WATER_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER]),
                     // On the current seamless doors place's slot (place_layers.rs).
                     crate::place_layers::SlotAware,
@@ -912,7 +1000,7 @@ mod tests {
 
         fn game(&self) -> Game<'_> {
             let world = World::new(&self.forms, &self.refs, SimConfig::default());
-            let mut g = Game::new(&self.data, world, GameConfig::default());
+            let mut g = fnv_extender::new_game(&self.data, world, GameConfig::default());
             g.player_entered(Some(FormId(CELL_ID)));
             g
         }
@@ -1058,6 +1146,51 @@ mod tests {
             let material = world.resource::<Assets<NifMaterial>>().get(projected).unwrap();
             assert_eq!(material.base.base_color_texture.as_ref().map(Handle::id), Some(target.handle.id()));
         }
+    }
+
+    #[test]
+    fn the_log_says_once_how_each_camera_stands() {
+        let tw = TestWorld::build();
+        let mut game = tw.game();
+        let (mut app, _, lens, _) = base_app();
+        let said = |app: &App| app.world().resource::<ExtraCameraState>().told["optic"].said.clone();
+
+        run_script(&mut game, "OpticRef.AttachExtraCamera \"Optic\" 1 \"NoSuchNode\"");
+        run_sync(&mut app, &game);
+        assert_eq!(said(&app), [Standing::NotProjected]);
+        run_script(&mut game, "OpticRef.ProjectExtraCamera \"Optic\" \"ScopeLens\" 12 256");
+        run_sync(&mut app, &game);
+        assert_eq!(said(&app), [Standing::NoAnchor]);
+
+        run_script(&mut game, "OpticRef.AttachExtraCamera \"Optic\" 1 \"ScopeAnchor\"");
+        run_script(&mut game, "OpticRef.ProjectExtraCamera \"Optic\" \"NoSuchLens\" 12 256");
+        run_sync(&mut app, &game);
+        assert_eq!(said(&app), [Standing::NoScreen]);
+
+        run_script(&mut game, "OpticRef.ProjectExtraCamera \"Optic\" \"ScopeLens\" 12 256");
+        for shown in [Visibility::Hidden, Visibility::Inherited, Visibility::Hidden, Visibility::Inherited] {
+            app.world_mut().entity_mut(lens).insert(shown);
+            run_sync(&mut app, &game);
+        }
+        assert_eq!(said(&app), [Standing::Hidden, Standing::Drawn], "each once, however often it is raised");
+        assert_eq!(app.world().resource::<ExtraCameraState>().told_lines, 5);
+
+        let cam = &game.extra_cameras()["optic"];
+        let line = Told::default().line(cam, Standing::Drawn).unwrap();
+        assert!(line.contains("\"Optic\"") && line.contains("\"ScopeAnchor\"") && line.contains("drawn on \"ScopeLens\", FOV 12.0°, 256 pixels"), "{line}");
+    }
+
+    #[test]
+    fn a_script_that_keeps_renaming_the_screen_does_not_fill_the_log() {
+        let tw = TestWorld::build();
+        let mut game = tw.game();
+        let (mut app, ..) = base_app();
+        run_script(&mut game, "OpticRef.AttachExtraCamera \"Optic\" 1 \"ScopeAnchor\"");
+        for i in 0..TOLD_MAX + 10 {
+            run_script(&mut game, &format!("OpticRef.ProjectExtraCamera \"Optic\" \"Lens{i}\" 12 256"));
+            run_sync(&mut app, &game);
+        }
+        assert_eq!(app.world().resource::<ExtraCameraState>().told_lines, TOLD_MAX);
     }
 
     #[test]

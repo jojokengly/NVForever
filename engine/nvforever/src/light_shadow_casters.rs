@@ -15,6 +15,12 @@
 //!   one that becomes a caster later without moving is in the grid.
 //! - Kept up to date from the meshes that moved, had their bounds or culling changed, or
 //!   went this frame; built anew from every mesh when the lamp shadows are switched on.
+//! - **A lamp of any range ends its search** (#9544): its range is the data's (the LIGH
+//!   record's radius and the reference's own, not capped), and the cells of its box grow with
+//!   the cube of it: 1e6 units are 7.5 thousand million cells, minutes for one lamp in one
+//!   frame, with no line in the log. When the box holds more cells than have a mesh, the
+//!   cells that have one are gone over instead, so a search costs at most a look at each.
+//!   Such a lamp ([`FAR_RANGE`]) is named in the log once.
 //! - Serves the game's slotted lamps (`HoldLightShadowMaps`) and active shadowed player /
 //!   co-op flashlights (`PlayerFlashlight`, `PeerFlashlight`, #6218); menu scenes' lights
 //!   keep Bevy's search.
@@ -45,6 +51,10 @@ pub const CELL: f32 = 1024.0;
 /// a smaller one only in the cell its centre is in, which lights reaching within this of the
 /// cell look at [engineering choice: nearly every placed shape is smaller].
 pub const MARGIN: f32 = 512.0;
+
+/// A lamp reaching further than this (game units) is named in the log [design: the far clip
+/// of an interior and far more than any room; a lamp shadow's reach is some thousand].
+const FAR_RANGE: f32 = 100_000.0;
 
 /// Where a mesh is filed: a cell, or the list for every light.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +120,15 @@ impl CasterGrid {
         out.extend(self.everywhere.iter().copied());
         let reach = range + MARGIN;
         let (lo, hi) = (cell_of(centre - reach), cell_of(centre + reach));
+        let side = |lo: i32, hi: i32| (f64::from(hi) - f64::from(lo) + 1.0).max(0.0);
+        if side(lo.x, hi.x) * side(lo.y, hi.y) * side(lo.z, hi.z) > self.cells.len() as f64 {
+            for (c, v) in &self.cells {
+                if c.cmpge(lo).all() && c.cmple(hi).all() {
+                    out.extend_from_slice(v);
+                }
+            }
+            return;
+        }
         for x in lo.x..=hi.x {
             for y in lo.y..=hi.y {
                 for z in lo.z..=hi.z {
@@ -225,6 +244,8 @@ fn caster_candidates(
     (mut gone, mut unbounded, mut culled): (RemovedComponents<Mesh3d>, RemovedComponents<Aabb>, RemovedComponents<NoFrustumCulling>),
     lights: Query<(&GlobalTransform, Option<&PointLight>, Option<&SpotLight>)>,
     flashlights: Query<FlashlightLights, FlashlightFilter>,
+    refs: Query<&nvf_play::RefVisual>,
+    mut far_named: Local<std::collections::BTreeSet<u32>>,
 ) {
     let shadowed_flashlight = flashlights
         .iter()
@@ -287,6 +308,12 @@ fn caster_candidates(
             };
             if !on {
                 continue;
+            }
+            if range > FAR_RANGE {
+                let id = refs.get(e).map_or(0, |r| r.0);
+                if far_named.insert(id) {
+                    warn!("light shadows: the lamp 0x{id:08X} reaches {range:.0} units (its data's radius); every shadow caster around is in its light");
+                }
             }
             let mut list = Vec::new();
             grid.candidates(t.translation(), range, &mut list);
@@ -360,6 +387,39 @@ mod tests {
             assert_eq!(unique.len(), list.len(), "each once");
             assert!(list.len() < meshes.len() / 4, "only the cells around: {} of {}", list.len(), meshes.len());
         }
+    }
+
+    /// A lamp's range comes from the data and is not capped: a box of cells round a huge one
+    /// was gone over cell by cell, which did not end in a player's patience (#9544). With the
+    /// old search this test runs for years.
+    #[test]
+    fn a_lamp_of_any_range_ends_its_search_with_every_mesh_it_reaches() {
+        let mut g = CasterGrid::default();
+        for n in 0..500u32 {
+            g.place(e(n + 1), Vec3::new(n as f32 * 700.0 - 100_000.0, (n % 7) as f32 * 900.0, (n % 11) as f32 * -800.0), 20.0, true);
+        }
+        g.place(e(9_000), Vec3::ZERO, 0.0, false);
+        let all = |list: &[Entity]| list.iter().copied().collect::<EntityHashSet>().len();
+        for range in [1e6, 1e9, 1e20, f32::MAX, f32::INFINITY] {
+            let mut list = Vec::new();
+            g.candidates(Vec3::new(50.0, 60.0, 70.0), range, &mut list);
+            assert_eq!((list.len(), all(&list)), (501, 501), "range {range}: every mesh, each once");
+        }
+        // Both ways round the change of search give the same meshes.
+        for range in (0..60).map(|i| i as f32 * 2_000.0) {
+            let at = Vec3::new(-30_000.0, 500.0, -400.0);
+            let mut list = Vec::new();
+            g.candidates(at, range, &mut list);
+            let (lo, hi) = (cell_of(at - range - MARGIN), cell_of(at + range + MARGIN));
+            let want = g.at.values().filter(|p| match p {
+                Place::Cell(c) => c.cmpge(lo).all() && c.cmple(hi).all(),
+                Place::Everywhere => true,
+            });
+            assert_eq!((list.len(), all(&list)), (want.count(), list.len()), "range {range}");
+        }
+        let mut list = Vec::new();
+        g.candidates(Vec3::ZERO, f32::NAN, &mut list);
+        assert!(all(&list) == list.len(), "a range that is no number ends too");
     }
 
     #[test]

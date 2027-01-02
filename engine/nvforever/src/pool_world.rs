@@ -20,7 +20,7 @@
 //!   The solids' UVs (balls 1 to 8) are drawn in towards their cell's middle by
 //!   [`UV_INSET`] texels, so they never sample outside the cell [design].
 //! - **Watchers**: a co-op player near a table another player plays sees its balls too, as
-//!   replayed from each shot's strike (`nvf_play::pool::PoolWatch`).
+//!   replayed from each shot's strike (`nvf_minigames::pool::PoolWatch`).
 //! - **The lamp** ([`table_light`]): a soft warm downlight over the cloth while a table is
 //!   played (one's own or one watched), fading in as the game starts and out after, so the
 //!   balls read in dim rooms [design].
@@ -30,7 +30,7 @@ use bevy::prelude::*;
 use fnv_game::pool;
 use nvf_assets::model::{ModelCtx, PreparedModel};
 use nvf_play::control::{PlayerControl, Pov};
-use nvf_play::pool::{PoolScreen, PoolWatch, TableFrame};
+use nvf_minigames::pool::{PoolScreen, PoolWatch, TableFrame};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -160,7 +160,7 @@ struct TableLamp {
 /// The tables being played here: one's own (its play page) and those watched.
 fn played_tables(screen: &PoolScreen, watch: &PoolWatch) -> Vec<(u32, TableFrame)> {
     let mut live: Vec<(u32, TableFrame)> = Vec::new();
-    if let Some(p) = screen.0.as_ref().filter(|p| p.page == nvf_play::pool::Page::Play) {
+    if let Some(p) = screen.0.as_ref().filter(|p| p.page == nvf_minigames::pool::Page::Play) {
         if let Some(f) = p.frame {
             live.push((p.table_ref, f));
         }
@@ -305,7 +305,7 @@ fn place(
             want.push((CUE, cue_at(f, t.balls[0].pos, dir, power)));
         }
     };
-    let own = screen.0.as_ref().filter(|p| p.page == nvf_play::pool::Page::Play || p.joined.is_some());
+    let own = screen.0.as_ref().filter(|p| p.page == nvf_minigames::pool::Page::Play || p.joined.is_some());
     if let Some(p) = own {
         if let Some(f) = p.frame {
             let mut t = p.table.clone();

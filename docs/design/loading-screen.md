@@ -42,12 +42,20 @@ behind the screen).
    until every texel of their picture has been cast (`Loading::clouds_busy`, nvforever `medium.rs`
    `clouds_wait`: drawn from nine casts since the last history cut, three frames in a row), but never
    past 1 s from when all else was in (`CLOUDS_HOLD_SECS`, the settle time counted) [design]:
-   volumetric-medium.md "Under a loading screen". `PlayState` returns to `Playing`, the clock
+   volumetric-medium.md "Under a loading screen". With Texture streaming on, the textures in
+   view are reloaded sharper as the screen's last wait, once it waits for nothing else
+   (`Loading::textures_turn`; never under a cover; before it the world's shapes were measured hidden), and
+   the screen waits for them (`Loading::textures_busy`, "textures to sharpen"), 3 s at most (nvforever
+   `texture_streaming.rs` `TEXTURES_HOLD_SECS`, #9020) [design]. `PlayState` returns to `Playing`, the clock
    runs again.
 6. If loading has not finished after 120 s (`TIMEOUT_SECS`) the screen comes down with a
    warning, so an unattended run cannot hang there.
    Pipelines have a shorter limit of their own: 15 s (`PIPELINE_CAP_SECS`) once they alone
-   are waited for, with a warning naming those still waiting. One that has failed for good,
+   are waited for and none has become ready, with a warning naming those still waiting. The
+   start's screen, which a loaded save comes up behind, gives them 60 s
+   (`START_PIPELINE_CAP_SECS`), as the opening after New Game does: everything the view needs
+   may still be to compile there, and on DX12 none became ready for over 15 s while all were
+   compiling, so a loaded save came up flat brown [observed: #10203, #7294]. One that has failed for good,
    or is still being retried 15 s after it was asked for, is logged with its label and not
    waited for again.
 
@@ -282,10 +290,31 @@ cancellation and a cold New Game gift at 16:9 and 4:3 after this review revision
   arrival square in its worldspace) and screens for anywhere are both allowed; when the
   destination has its own, one of them is taken every other time. Both rules are
   hypotheses (spec note §3).
-- The picture: the record's ICON, read through the texture cache like any other
+- For a travel into an interior there is no record: the emblem alone on black. On any other
+  (a travel outside; a save or a start, inside too: `loading::Up`) a second record, with another picture, takes over once after 0.3 s (`CHANGE_SECS`; drawn
+  hidden from the start, so that the change waits for nothing), and as the screen goes its
+  black stays over the world and clears in 0.25 s (`give_way`, `black_fade`), the game going on
+  under it. All as in the original but where the spec note says [design] (spec note §4b). A
+  save's new run is told the record shown (`NVF_LOADING_SCREEN`, `handoff.rs` `hand_screen`) and
+  does not change it again.
+- The picture: the record's ICON, or the path a script gave it (SetLoadScreenTexture, spec
+  note §3.1), read through the texture cache like any other
   texture. Stretched to the window, as the original's (spec note §4). A record without a
   picture, or one whose texture is missing, gives a black screen with the rest. The whole
   screen is over black from its first frame.
+- With the Loading screen fade-in row on (`loading-screen-fade`, off by default: the original
+  cuts to its screens, spec note §4) the screen comes up out of black (`loading::screen_fade`):
+  a black cover over picture, tip and emblem clears over `SCREEN_FADE_IN` (0.6 s) of real time, the picture's light rising
+  with the square of the time [design]. The cut from a dark view to the full picture was
+  blinding with HDR output [observed 2026-12-09, macOS, paper white 200: night views
+  averaged 0.03-0.2 of SDR white, the pictures 0.17-0.74 from their first frame]. The travel
+  does not wait for it: a long frame under the screen steps the fade on, and a screen that
+  comes down sooner takes its cover with it. Not in a run that takes over from another (a save
+  loaded while playing) while its window is hidden (`Loading::unseen`): the window would come
+  up in the middle of it, a dip to dark in a screen that stays up. Not under `NVF_PLAY_TEST_LOADING_SHOT`, whose
+  shot is of the screen as it looks. The one change of picture waits for it: `CHANGE_SECS`
+  count from the black's end, as the first picture would hardly be seen before. Logged once clear: `loading screen: up out of black after
+  <s> s, <n>% of its light` (smoke `loading-screen-fade`).
 - The tip (`loading_look::fit_tip`): the record's DESC at the top, set by the LSCT its WMI1
   names: box, font, colour and alignment (`fnv_world::loadscreen::TipStyle`; without an LSCT
   of the tip type, the values of the base game's one). x and width follow the window's width
@@ -325,7 +354,9 @@ cancellation and a cold New Game gift at 16:9 and 4:3 after this review revision
 
 - `fnv-world`: `loadscreen::tests` (locations, choice), `tests/load_screen_type.rs` (LSCT
   on a plugin written for the test).
-- `nvf-play`: `loading::tests` (cover, destination, a tip only with text, and the sequence:
+- `nvf-play`: `loading::tests` (cover, destination, a tip only with text, a picture a script
+  set, the emblem alone for a travel into an interior, the one change, the world's fade, and the
+  sequence:
   screen up and clock paused before the travel goes out, held while the renderer is busy,
   down and playing again after; held while actors are read; the start's screen and its
   clock; a travel under the start's screen; the start held while residents in view are to
@@ -334,7 +365,7 @@ cancellation and a cold New Game gift at 16:9 and 4:3 after this review revision
   and the emblem's place at 1280x720 and 1280x1024, its turning).
 - `nvforever`: `residents::tests` (the start's residents drawn where the AI takes them up,
   the frame's budget, the aid).
-- Smoke: `loading-screen-look`; `start-residents-under-screen` and its twin with the aid,
+- Smoke: `loading-screen-look`; `loading-screens-in-and-out`; `start-residents-under-screen` and its twin with the aid,
   `start-residents-after-screen-aid`.
 - In the game (owner's data): Doc Mitchell's front door, both ways; see the pull request.
 - Where a start's first seconds go (`engine/nvforever/src/start_times.rs`, every run): `start:

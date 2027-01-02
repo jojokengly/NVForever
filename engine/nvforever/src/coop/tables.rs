@@ -1,4 +1,4 @@
-//! The host's checks on the guests' blackjack asks (`nvf_play::coop_tables::blackjack`,
+//! The host's checks on the guests' blackjack asks (`nvf_minigames::coop_tables::blackjack`,
 //! docs/spec-notes/coop-shared-tables.md). The guard has parsed the action and kept its
 //! size and rate; this adds what only the game knows, as the duels' checks do
 //! (`super::social`):
@@ -15,7 +15,7 @@
 use nvf_coop::action::GameRule;
 use nvf_coop::guard::{Ctx, Rate, Reason, Verdict};
 use nvf_coop::net::MAX_GUESTS;
-use nvf_play::coop_tables::blackjack::Intent;
+use nvf_minigames::coop_tables::blackjack::Intent;
 use nvf_play::coop_tables::game;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
@@ -73,7 +73,7 @@ mod tests {
     use fnv_game::blackjack::Action as Move;
     use nvf_coop::action::{Action, Actions, ANYONE};
     use nvf_coop::guard::{Rule, Subject};
-    use nvf_play::coop_tables::blackjack::{Tell, Why};
+    use nvf_minigames::coop_tables::blackjack::{Tell, Why};
     use std::time::{Duration, Instant};
 
     fn rules() -> Actions {
