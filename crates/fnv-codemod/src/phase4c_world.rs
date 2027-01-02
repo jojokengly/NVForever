@@ -514,6 +514,24 @@ pub fn validate_asset_path(label: &str, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates a world-builder visual asset path. From API `0.4.1` on, enforces
+/// [`crate::phase2a::validate_model_asset_path`] (package `assets/*.glb`/`*.gltf`
+/// or `game:/...` incl. `.nif`, #8779). Below API `0.4.1`, preserves `main`'s
+/// mod-relative path check with a warning for non-`game:/` paths while keeping
+/// `game:/` rejected until `0.4.1`.
+fn validate_world_visual_asset_path(label: &str, path: &str) -> Result<(), String> {
+    let legacy_api = crate::phase2a::current_asset_api()
+        .is_none_or(|api| api < crate::ApiVersion::V041);
+    if legacy_api && !crate::phase2a::is_game_asset_path(path) {
+        validate_asset_path(label, path)?;
+        tracing::warn!(
+            "codemod: non-`game:/` {label} path `{path}` is deprecated below API 0.4.1 and uses strict validation from API 0.4.1 on (#8779)"
+        );
+        return Ok(());
+    }
+    crate::phase2a::validate_model_asset_path(path, &[".glb", ".gltf"], false, label)
+}
+
 pub fn validate_worldspace_spec(spec: &WorldspaceSpec) -> Result<(), String> {
     validate_key("worldspace.key", &spec.key)?;
     if spec.name.trim().is_empty() || spec.name.len() > MAX_NAME_LEN {
@@ -555,7 +573,7 @@ pub fn validate_static_chunk_spec(spec: &StaticChunkSpec) -> Result<(), String> 
     validate_key("chunk.cell_key", &spec.cell_key)?;
     validate_key("chunk.chunk_key", &spec.chunk_key)?;
     validate_key("chunk.placement_key", &spec.placement_key)?;
-    validate_asset_path("chunk.visual_asset", &spec.visual_asset)?;
+    validate_world_visual_asset_path("chunk.visual_asset", &spec.visual_asset)?;
     if let Some(col) = &spec.collision_asset {
         validate_asset_path("chunk.collision_asset", col)?;
     }
@@ -700,7 +718,7 @@ pub fn validate_lighting_volume_spec(spec: &LightingVolumeSpec) -> Result<(), St
 
 pub fn validate_static_batch_spec(spec: &StaticBatchSpec) -> Result<(), String> {
     validate_key("static_batch.key", &spec.key)?;
-    validate_asset_path("static_batch.asset", &spec.asset)?;
+    validate_world_visual_asset_path("static_batch.asset", &spec.asset)?;
     if spec.instances.is_empty() || spec.instances.len() > MAX_STATIC_BATCH_INSTANCES {
         return Err(format!(
             "static_batch.instances must have 1..={MAX_STATIC_BATCH_INSTANCES} entries"
@@ -935,5 +953,117 @@ mod tests {
         assert_eq!(vol.weight_at([101.0, 0.0, 0.0]), 0.0);
         let mid = vol.weight_at([90.0, 0.0, 0.0]);
         assert!((mid - 0.5).abs() < 1e-4, "expected 0.5 at mid-feather, got {mid}");
+    }
+
+    #[test]
+    fn static_chunk_and_batch_gate_game_nif_visuals_on_api_041() {
+        use crate::phase2a::with_asset_api;
+        use crate::ApiVersion::{V02, V03, V031, V04, V041};
+
+        let chunk = |visual: &str, col: Option<&str>| StaticChunkSpec {
+            world_key: "world_a".into(),
+            cell_key: "cell_a".into(),
+            chunk_key: "chunk_0".into(),
+            placement_key: "place_0".into(),
+            visual_asset: visual.into(),
+            collision_asset: col.map(str::to_owned),
+            position: [0.0; 3],
+            rotation_deg: [0.0; 3],
+            scale: 1.0,
+            stream_radius: 500.0,
+        };
+        let batch = |asset: &str| StaticBatchSpec {
+            key: "batch_0".into(),
+            asset: asset.into(),
+            instances: vec![BatchInstance {
+                position: [0.0; 3],
+                rotation_deg: [0.0; 3],
+                scale: 1.0,
+            }],
+            cast_shadows: false,
+            max_draw_distance: 1000.0,
+        };
+
+        for good in [
+            "game:/meshes/synthetic_prop.nif",
+            "game:/meshes/part..v2.nif",
+            "assets/meshes/prop.glb",
+            "game:/meshes/prop.gltf",
+        ] {
+            assert!(
+                with_asset_api(V041, || validate_static_chunk_spec(&chunk(good, None))).is_ok(),
+                "expected chunk accept for {good}"
+            );
+            assert!(
+                with_asset_api(V041, || validate_static_batch_spec(&batch(good))).is_ok(),
+                "expected batch accept for {good}"
+            );
+        }
+
+        for old in [V02, V03, V031, V04] {
+            let ce = with_asset_api(old, || {
+                validate_static_chunk_spec(&chunk("game:/meshes/synthetic_prop.nif", None))
+            })
+            .unwrap_err();
+            assert!(ce.contains("0.4.1"), "chunk {old:?}: {ce}");
+            let be = with_asset_api(old, || {
+                validate_static_batch_spec(&batch("game:/meshes/synthetic_prop.nif"))
+            })
+            .unwrap_err();
+            assert!(be.contains("0.4.1"), "batch {old:?}: {be}");
+        }
+
+        // Below API 0.4.1, non-`game:/` mod-relative paths remain accepted (with a warning)
+        // for backward compatibility with `main`; API 0.4.1 rejects them strictly.
+        for legacy_rel in ["meshes/room.glb", "assets/room.nif"] {
+            assert!(
+                with_asset_api(V04, || validate_static_chunk_spec(&chunk(legacy_rel, None))).is_ok(),
+                "expected API 0.4 chunk compat accept for {legacy_rel}"
+            );
+            assert!(
+                with_asset_api(V04, || validate_static_batch_spec(&batch(legacy_rel))).is_ok(),
+                "expected API 0.4 batch compat accept for {legacy_rel}"
+            );
+            assert!(
+                with_asset_api(V041, || validate_static_chunk_spec(&chunk(legacy_rel, None))).is_err(),
+                "expected API 0.4.1 chunk strict reject for {legacy_rel}"
+            );
+            assert!(
+                with_asset_api(V041, || validate_static_batch_spec(&batch(legacy_rel))).is_err(),
+                "expected API 0.4.1 batch strict reject for {legacy_rel}"
+            );
+        }
+
+        for bad in [
+            "assets/meshes/prop.nif",
+            "meshes/synthetic_prop.nif",
+            "game:/../escape.nif",
+            "game:/C:/meshes/bad.nif",
+        ] {
+            assert!(
+                with_asset_api(V041, || validate_static_chunk_spec(&chunk(bad, None))).is_err(),
+                "expected chunk reject for {bad}"
+            );
+            assert!(
+                with_asset_api(V041, || validate_static_batch_spec(&batch(bad))).is_err(),
+                "expected batch reject for {bad}"
+            );
+        }
+
+        // Collision asset validation stays unchanged (no game:/ prefix).
+        assert!(with_asset_api(V041, || {
+            validate_static_chunk_spec(&chunk(
+                "game:/meshes/synthetic_prop.nif",
+                Some("assets/col/prop.glb"),
+            ))
+        })
+        .is_ok());
+        assert!(with_asset_api(V041, || {
+            validate_static_chunk_spec(&chunk(
+                "game:/meshes/synthetic_prop.nif",
+                Some("game:/meshes/synthetic_prop.nif"),
+            ))
+        })
+        .is_err());
     }
 }

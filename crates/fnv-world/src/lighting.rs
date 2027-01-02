@@ -182,8 +182,9 @@ pub enum Emittance {
     /// has warm sunlight by day and black at night, the saloon's window rays name it].
     /// Which weather that is: [`RegionEmittance::shown`].
     Weather(RegionEmittance),
-    /// A light: its colour and its fade (brightness) [documented: the GECK tutorials say
-    /// emittance takes the light's colour and brightness, level-design.md §2].
+    /// A light: its colour and its fade (brightness). The GECK tutorials say that emittance
+    /// takes both (level-design.md §2); in the original a surface takes the colour alone
+    /// [observed: world.md §8 "A light as the source"].
     Light { color: [u8; 3], fade: f32 },
 }
 

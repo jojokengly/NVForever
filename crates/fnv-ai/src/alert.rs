@@ -311,6 +311,60 @@ pub fn chase_speed(speed: f32, away: f32, stop: f32, drift: [f32; 2]) -> f32 {
     if away > stop || target < CHASE_LEAD_MIN_SPEED { speed } else { speed.min(target) }
 }
 
+/// How far beyond where it stops a target must be for a creature to set off after it at a
+/// run, units; nearer, it walks up. In the original, eight creatures setting off again
+/// after a blow that had pushed the standing player back chose so 569 times of 630:
+/// geckos and giant rats, never pushed out farther, only ever walked, the night stalker ran
+/// from nearer too [observed: campaigns `creature_blows` and `creature_idles`, 2026-12-28,
+/// combat-rules.md §10.2; the one distance for all is fitted].
+pub const CREATURE_RUN_BEYOND: f32 = 100.0;
+
+/// How fast a creature in Combat closes in on a target it sees `away` units off, stopping
+/// within `stop`: at its `walk` up to [`CREATURE_RUN_BEYOND`] beyond that, else at its
+/// `run`; one already `running` runs on until it is there, and so does one whose target
+/// keeps `leaving` ([`Leaving`]). One that has no walk runs.
+pub fn creature_pace(walk: f32, run: f32, away: f32, stop: f32, running: bool, leaving: bool) -> f32 {
+    if walk <= 0.0 || running || leaving || away - stop > CREATURE_RUN_BEYOND { run } else { walk.min(run) }
+}
+
+/// How long a target must have moved away without a stop to be leaving, seconds: longer
+/// than a blow pushes a standing one back, about a second [design, #9452].
+pub const LEAVING_SECONDS: f64 = 1.25;
+/// The share of the creature's walk at which a target moving away counts as doing so:
+/// from there on walking after it gains too little [design].
+pub const LEAVING_SHARE: f32 = 0.5;
+
+/// Whether a creature's target keeps moving away from it, measured through its blows and
+/// pauses too. The original's walk after a blow was only recorded at a player who stood
+/// still ([`CREATURE_RUN_BEYOND`]); behind one who walked backwards a creature that
+/// walked trailed for up to 6 s between blows [observed in NVForever, 2026-12-30].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Leaving {
+    pub target: FormId,
+    pub drift: Drift,
+    /// Since when it has moved away without a stop.
+    pub since: Option<f64>,
+}
+
+impl Leaving {
+    /// Measured again: `before`, the `target` now at `at`, seen from `from` by a creature
+    /// that walks at `walk` units/s.
+    pub fn on(before: Option<Leaving>, target: FormId, from: [f32; 3], at: [f32; 3], walk: f32, now: f64) -> Leaving {
+        let Some(b) = before.filter(|b| b.target == target) else {
+            return Leaving { target, drift: Drift::begin(at, now), since: None };
+        };
+        let drift = b.drift.on(at, now);
+        let (x, y) = (at[0] - from[0], at[1] - from[1]);
+        let away = (drift.speed[0] * x + drift.speed[1] * y) / x.hypot(y).max(1.0);
+        let moves = away > walk * LEAVING_SHARE;
+        Leaving { target, drift, since: if moves { b.since.or(Some(now)) } else { None } }
+    }
+
+    pub fn keeps_on(&self, now: f64) -> bool {
+        self.since.is_some_and(|s| now - s >= LEAVING_SECONDS)
+    }
+}
+
 /// Whether a fighter at `feet` that attacks from `stop` units has a way to a target
 /// standing at `at` (not led) that reaches it (docs/design/combat-ai.md §24): to the
 /// navmesh point nearest its chase's aim ([`chase_goal`]), ending within reach
@@ -750,6 +804,8 @@ impl Ai {
                 || engage.is_some_and(|(stop, resume)| away > if holding { resume } else if keeps_pace { stop * STOP_SHORT } else { stop });
             let stop = if sees { engage.map_or(0.0, |e| e.0) } else { away * BLIND_CLOSE_SHARE };
             let going = a.activity == Activity::Travelling;
+            // On its way at a run already ([`creature_pace`]), before the way is planned again.
+            let running = going && matches!(a.search, Some(Search::Closing { target: t, .. }) if t == target) && a.walker.speed > self.alert_speeds(actor).walk;
             match (close_in, a.search) {
                 // On its way, and the way still leads to the target.
                 (true, Some(Search::Closing { target: t, to, since, .. })) if t == target && going && keeps_way(to, since, at, away, stop, now) => {}
@@ -775,16 +831,24 @@ impl Ai {
             let aiming = game.awareness.aiming.contains(&actor);
             let own = self.alert_speeds(actor);
             let (walk, run) = (own.walk, own.run * game.awareness.pace_of(actor));
+            let is_creature = creature(game, actor);
             let a = self.agents.get_mut(&actor).expect("listed");
+            a.leaving = (is_creature && sees).then(|| Leaving::on(a.leaving, target, a.walker.feet, at, walk, now));
+            let leaving = a.leaving.is_some_and(|l| l.keeps_on(now));
             if let Some(Search::Closing { target, drift, .. }) = a.search {
-                let speed = if aiming { walk } else { run };
+                let speed = match (aiming, is_creature && sees) {
+                    (true, _) => walk,
+                    (_, true) => creature_pace(walk, run, away, stop, running, leaving),
+                    _ => run,
+                };
                 // One with a distance to keep off (`Awareness::keep_off`) keeps its
                 // target's pace once within its own, and comes no nearer than that.
                 let keep_off = game.awareness.keep_off.get(&actor).copied().filter(|k| *k > 0.0);
                 let speed = keep_off.map_or(speed, |_| chase_speed(speed, away, stop, drift.on(at, now).speed));
                 if a.walker.speed != speed {
                     (a.walker.speed, a.walk_pace) = (speed, None);
-                    if keep_off.is_none() {
+                    // (A creature's walk and run are not the sights'.)
+                    if keep_off.is_none() && (aiming || !is_creature) {
                         self.log(game, actor, AiEvent::Pace { target, aiming });
                     }
                 }
