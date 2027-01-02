@@ -668,17 +668,210 @@ fn destructible_meshes_are_gltf_only_and_take_game_paths() {
     phase4b::validate_destructible(&spec("game:/meshes/a.glb", "assets/m/c.GLB")).unwrap();
     for (r, c) in [
         ("assets/m/a.nif", "assets/m/c.glb"),
-        ("game:/meshes/a.nif", "assets/m/c.glb"),
-        ("assets/m/a.glb", "game:/meshes/c.nif"),
         ("assets/m/a.glb", "assets/m/c.nif"),
-        // Not under `assets/` or `game:/`: the glTF loader reads neither.
+        ("game:/../escape.nif", "assets/m/c.glb"),
+        ("assets/m/a.glb", "game:/../escape.nif"),
+        // Not under `assets/` or `game:/`: the loader reads neither.
         ("m/a.glb", "assets/m/c.glb"),
         ("assets/m/a.glb", "m/c.glb"),
     ] {
-        assert!(phase4b::validate_destructible(&spec(r, c)).is_err(), "{r} {c}");
+        assert!(
+            crate::phase2a::with_asset_api(crate::ApiVersion::V041, || {
+                phase4b::validate_destructible(&spec(r, c))
+            })
+            .is_err(),
+            "{r} {c}"
+        );
     }
-    let e = phase4b::validate_destructible(&spec("game:/meshes/a.nif", "assets/m/c.glb")).unwrap_err();
-    assert!(e.contains("8779"), "{e}");
+    for (r, c) in [
+        ("game:/meshes/synthetic_prop.nif", "assets/m/c.glb"),
+        ("assets/m/a.glb", "game:/meshes/synthetic_prop.nif"),
+    ] {
+        let e = crate::phase2a::with_asset_api(crate::ApiVersion::V04, || {
+            phase4b::validate_destructible(&spec(r, c))
+        })
+        .unwrap_err();
+        assert!(e.contains("0.4.1"), "{r} {c}: {e}");
+        crate::phase2a::with_asset_api(crate::ApiVersion::V041, || {
+            phase4b::validate_destructible(&spec(r, c))
+        })
+        .unwrap_or_else(|err| panic!("{r} {c}: {err}"));
+    }
+}
+
+#[test]
+fn game_nif_models_across_all_six_apis_gate_on_api_041() {
+    use crate::ApiVersion::{V02, V03, V031, V04, V041};
+    use crate::{phase2a, phase2b, phase2b1, phase2c, phase2d, phase3b, phase3f};
+
+    let good = "game:/meshes/synthetic_prop.nif";
+    let traversal = "game:/../escape.nif";
+    let xform = phase2a::MeshTransform {
+        translation: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: 1.0,
+    };
+    let rgba = phase2b1::Rgba { r: 0.2, g: 0.2, b: 0.2, a: 1.0 };
+
+    type Check = Box<dyn Fn(&str) -> Result<(), String>>;
+    let checks: Vec<(&str, Check)> = vec![
+        (
+            "vfx-render.spawn-mesh-instance",
+            Box::new(move |path| {
+                phase2a::validate_mesh_instance_spec(&phase2a::MeshInstanceSpec {
+                    asset: path.into(),
+                    transform: xform,
+                    tint: None,
+                    visible: true,
+                })
+            }),
+        ),
+        (
+            "content.model",
+            Box::new(|path| phase2c::validate_optional_model_path(Some(path))),
+        ),
+        (
+            "vehicles.define",
+            Box::new(|path| {
+                phase2d::validate_vehicle_spec(&phase2d::VehicleSpec {
+                    vehicle_key: "veh".into(),
+                    name: "Vehicle".into(),
+                    asset: path.into(),
+                    drive_kind: phase2d::DriveKind::Wheeled,
+                    mass: 1000.0,
+                    half_extents: [10.0, 20.0, 5.0],
+                    com_offset: [0.0; 3],
+                    wheels: vec![],
+                    seats: vec![phase2d::SeatSpec {
+                        role: phase2d::SeatRole::Driver,
+                        local_pos: [0.0; 3],
+                        exit_offset: [1.0, 0.0, 0.0],
+                    }],
+                    trunk_capacity: None,
+                    tuning: None,
+                })
+            }),
+        ),
+        (
+            "world-builder.shell-asset",
+            Box::new(move |path| {
+                phase3b::validate_interior_cell_spec(&phase3b::InteriorCellSpec {
+                    cell_key: "cell_01".into(),
+                    name: "Cell".into(),
+                    bounds_min: [-64.0, -64.0, -16.0],
+                    bounds_max: [64.0, 64.0, 64.0],
+                    ambient_color: rgba,
+                    ambient_intensity: 1.0,
+                    fog_color: rgba,
+                    fog_near: 10.0,
+                    fog_far: 100.0,
+                    ambient_audio: None,
+                    default_spawn: phase3b::SpawnPoint { pos: [0.0, 0.0, 4.0], yaw: 0.0 },
+                    shell_asset: Some(path.into()),
+                    allow_fast_travel: false,
+                })
+                .map(|_| ())
+            }),
+        ),
+        (
+            "world-builder.visual-asset",
+            Box::new(|path| {
+                phase3b::validate_door_portal_spec(&phase3b::DoorPortalSpec {
+                    portal_key: "portal_01".into(),
+                    src_cell: None,
+                    src_pos: [0.0; 3],
+                    src_radius: 64.0,
+                    src_ref: None,
+                    dst_cell: None,
+                    dst_pos: [0.0; 3],
+                    dst_yaw: 0.0,
+                    prompt_text: "Enter".into(),
+                    visual_asset: Some(path.into()),
+                })
+                .map(|_| ())
+            }),
+        ),
+        (
+            "ui-menus.preview-3d",
+            Box::new(move |path| {
+                phase3f::validate_widget_spec(&phase3f::UiWidgetSpec {
+                    widget_id: "prev".into(),
+                    kind: phase3f::UiWidgetKind::Preview3d(phase3f::UiPreview3dSpec {
+                        asset_path: path.into(),
+                        width_px: 256,
+                        height_px: 256,
+                        yaw_deg: 0.0,
+                        pitch_deg: 0.0,
+                        zoom: 1.0,
+                        auto_spin_deg_per_sec: 0.0,
+                        bg_color: rgba,
+                    }),
+                    parent_tab: None,
+                    order: 0,
+                    grid_span: 1,
+                })
+                .map(|_| ())
+            }),
+        ),
+        (
+            "world.destruct.replacement-asset",
+            Box::new(|path| {
+                phase4b::validate_destructible(&DestructibleSpec {
+                    max_hp: 10.0,
+                    stages: vec![FractureStage {
+                        hp_threshold: 0.0,
+                        replacement_asset: Some(path.into()),
+                        sound_asset: None,
+                        vfx_id: None,
+                    }],
+                    debris: None,
+                    invalidate_navmesh: false,
+                    disable_collision_on_breach: false,
+                })
+            }),
+        ),
+        (
+            "world.destruct.chunk-asset",
+            Box::new(|path| {
+                phase4b::validate_destructible(&DestructibleSpec {
+                    max_hp: 10.0,
+                    stages: vec![],
+                    debris: Some(DebrisSpec {
+                        chunk_count: 2,
+                        chunk_asset: Some(path.into()),
+                        impulse_scale: 1.0,
+                        lifetime_secs: 2.0,
+                    }),
+                    invalidate_navmesh: false,
+                    disable_collision_on_breach: false,
+                })
+            }),
+        ),
+    ];
+
+    for (name, check) in &checks {
+        phase2a::with_asset_api(V041, || check(good))
+            .unwrap_or_else(|e| panic!("{name} rejected {good} on 0.4.1: {e}"));
+        for old in [V02, V03, V031, V04] {
+            let err = phase2a::with_asset_api(old, || check(good))
+                .expect_err(&format!("{name} accepted {good} on {old:?}"));
+            assert!(err.contains("0.4.1"), "{name} ({old:?}): {err}");
+        }
+        assert!(
+            phase2a::with_asset_api(V041, || check(traversal)).is_err(),
+            "{name} accepted traversal {traversal}"
+        );
+    }
+
+    // #7980 boundary: bone-prop meshes stay strictly package-only even on api >= 0.4.1.
+    assert!(phase2a::with_asset_api(V041, || {
+        phase2b::validate_attach_prop(0x14, "Weapon", good, xform)
+    })
+    .is_err());
+    assert!(phase2a::with_asset_api(V041, || {
+        phase2b::validate_attach_prop(0x14, "Weapon", "assets/meshes/synthetic_prop.nif", xform)
+    })
+    .is_ok());
 }
 
 /// #8192: the `game:/` gate holds at the real host boundaries (a loaded mod's

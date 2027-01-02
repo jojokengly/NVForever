@@ -3570,8 +3570,8 @@ pub fn spawn_model(
         // A light whose model's sequences drive it: the reference's light hangs from the
         // node holding it and takes its keys (lights.rs, docs/spec-notes/model-lights.md).
         if let Some(l) = model.light.as_ref().filter(|_| &base.sig == b"LIGH") {
-            let anchor = l.parent.as_ref().and_then(|n| nodes.get(n)).copied().unwrap_or(root);
-            commands.entity(root).insert(crate::lights::LightRig { reference: r, anchor });
+            let anchor = crate::lights::light_anchor(l, &nodes, root);
+            commands.entity(root).insert(crate::lights::LightRig { reference: r, anchor, run_time: false });
         }
         if jointed {
             commands.entity(root).insert(crate::swing_traps::TrapRig { form_id: r, path: path.clone(), nodes: nodes.clone() });

@@ -184,11 +184,13 @@ fn has_shadowed_flashlight(flashlights: &Query<(Option<&PointLight>, Option<&Spo
 /// or build the grid.
 fn casters_needed(
     settings: Res<LightShadows>,
+    streamer: Option<Res<crate::world::Streamer>>,
+    sky: Option<Res<crate::sky::SkyState>>,
     idle: Res<LightShadowsIdle>,
     flashlights: Query<(Option<&PointLight>, Option<&SpotLight>), FlashlightFilter>,
     out: Res<NvfShadowCasterCandidates>,
 ) -> bool {
-    crate::light_shadows::live(settings, idle) || has_shadowed_flashlight(&flashlights) || !out.lights.is_empty()
+    crate::light_shadows::live(settings, streamer, sky, idle) || has_shadowed_flashlight(&flashlights) || !out.lights.is_empty()
 }
 
 pub struct LightShadowCastersPlugin;
@@ -236,6 +238,7 @@ fn bounds(t: &GlobalTransform, aabb: Option<&Aabb>, no_culling: bool) -> (Vec3, 
 #[allow(clippy::too_many_arguments)]
 fn caster_candidates(
     settings: Res<LightShadows>,
+    (streamer, sky): (Option<Res<crate::world::Streamer>>, Option<Res<crate::sky::SkyState>>),
     hold: Res<HoldLightShadowMaps>,
     mut out: ResMut<NvfShadowCasterCandidates>,
     mut grid: Local<Option<CasterGrid>>,
@@ -250,7 +253,8 @@ fn caster_candidates(
     let shadowed_flashlight = flashlights
         .iter()
         .any(|(_, _, p, s)| p.is_some_and(|l| l.shadow_maps_enabled) || s.is_some_and(|l| l.shadow_maps_enabled));
-    let want_grid = (settings.choice != 0 || shadowed_flashlight) && grid_on();
+    let alcs_choice = settings.active_choice(crate::sky::indoors(streamer.as_deref(), sky.as_deref()));
+    let want_grid = (alcs_choice != 0 || shadowed_flashlight) && grid_on();
     if !want_grid {
         // Off: no grid; switched on again it is built anew.
         *grid = None;
@@ -296,7 +300,7 @@ fn caster_candidates(
     // the slots (a few dozen), not by going over every entity with a place.
     let out = &mut *out;
     out.lights.clear();
-    if settings.choice != 0 {
+    if alcs_choice != 0 {
         // (The far texture's lamps too: left out until 2026-11-25, they fell back to the search
         // of every caster on each draw.)
         for &e in hold.slots.keys().chain(hold.far_slots.keys()).chain(hold.spot_slots.keys()) {
@@ -455,7 +459,7 @@ mod tests {
     #[test]
     fn flashlight_gets_grid_candidates_even_with_lamp_shadows_off() {
         let mut app = App::new();
-        app.insert_resource(LightShadows { choice: 0 });
+        app.insert_resource(LightShadows { choice: 0, interior_only: false });
         app.init_resource::<LightShadowsIdle>();
         app.init_resource::<HoldLightShadowMaps>();
         app.init_resource::<NvfShadowCasterCandidates>();
@@ -498,7 +502,7 @@ mod tests {
     #[test]
     fn grass_chunks_are_excluded_from_local_lamp_caster_candidates() {
         let mut app = App::new();
-        app.insert_resource(LightShadows { choice: 1 });
+        app.insert_resource(LightShadows { choice: 1, interior_only: false });
         let mut hold = HoldLightShadowMaps::default();
         let lamp = app
             .world_mut()
