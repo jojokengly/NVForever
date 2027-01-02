@@ -96,7 +96,7 @@ fn selected_appearance_note_and_real_unavailable_reason_keep_the_visible_uncut_w
         let choices=settings.choices(row).expect("actual theme ChoiceList must be installed, not an ordinary same-key row");let names=(choices.names)(app.world());let chosen=(choices.chosen)(app.world());
         assert_eq!(names,["Normal","Classic","Field Notes","Retro Console","Wrist Terminal"]);
         assert_eq!(chosen,"Field Notes");
-        let looks=ListLooks{labels:names.clone(),reasons:names.iter().map(|name|settings.choice_unavailable(app.world(),row,name)).collect(),chosen:(chosen.clone(),settings.choice_unavailable(app.world(),row,&chosen))};
+        let looks=ListLooks{labels:names.clone(),reasons:names.iter().map(|name|settings.choice_unavailable(app.world(),row,name)).collect(),chosen:(chosen.clone(),settings.choice_unavailable(app.world(),row,&chosen)),typed:false};
         let mut entries:Vec<_>=(0..settings.list().len()).filter(|i|*i!=row).map(|i|ViewEntry::Row(RowId::Setting(i))).collect();entries.push(ViewEntry::Row(RowId::Setting(row)));
         assert_eq!(entries.len(),12);
         let d=Drawn{page:Page::Settings{selected:Some(RowId::Setting(row))},entries,lines:12,lists:vec![(row,names,chosen)],looks:vec![(row,looks)],dropdown:required_reason.then_some(Dropdown{row,at:0,first:0}),..default()};
