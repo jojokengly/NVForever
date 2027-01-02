@@ -1482,11 +1482,11 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // GetAvailableRecipes].
         "getavailablerecipes" => {
             let cat = form(args, 0).filter(|c| g.data.recipe_categories.contains_key(c));
-            let mut ids: Vec<FormId> = g.data.recipes.iter().filter(|(_, r)| cat.is_none_or(|c| r.listed_under(c))).map(|(&id, _)| id).collect();
+            let mut ids: Vec<FormId> = g.data.recipes.keys().copied().filter(|&id| cat.is_none_or(|c| crate::nvse_lutana::recipe(g, id).is_some_and(|r| r.listed_under(c)))).collect();
             ids.sort();
             let mut out = Vec::new();
             for id in ids {
-                let r = g.data.recipes[&id].clone();
+                let Some(r) = crate::nvse_lutana::recipe(g, id).cloned() else { continue };
                 let conds = g.condition_list(crate::nvse_one111::ListKey::One(id), &r.conditions);
                 if !g.conditions_pass(&conds, Some(FormId::PLAYER_REF), None, "GetAvailableRecipes") {
                     continue;

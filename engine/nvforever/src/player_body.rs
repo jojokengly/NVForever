@@ -2656,6 +2656,9 @@ pub struct PlayerBody {
     /// Camera Motion: the first-person view bobs, breathes, gets out of breath and jolts when
     /// hit (`head_bob.rs`; off with `--no-head-bob`, the settings page).
     pub head_bob: bool,
+    /// Walking/running and sprinting first-person head bob multipliers (`head_bob.rs`;
+    /// 100% by default, Gameplay › Camera sliders).
+    pub head_bob_strength: crate::head_bob::HeadBobStrength,
     /// Lower the first-person weapon against a wall or a friendly actor close ahead
     /// (`weapon_lower.rs`; off with `--no-weapon-lower`, the settings page).
     pub weapon_lower: bool,
@@ -7064,12 +7067,10 @@ fn show_rigs(body: &mut Body, commands: &mut Commands, visibility: &mut Query<&m
 /// Apply the conversation's visibility to the arms and weapon together, after both
 /// activation and NPC packages have run. `show_rigs` still drives the rig root's
 /// visibility for the current pose and camera.
-fn sync_dialogue_rig_visibility(body: Res<PlayerBody>, script: Option<Res<ScriptState>>, terminal: Option<Res<nvf_play::terminal::WorldScreen>>, mut visibility: Query<&mut Visibility>) {
+fn sync_dialogue_rig_visibility(body: Res<PlayerBody>, script: Option<Res<ScriptState>>, mut visibility: Query<&mut Visibility>) {
     let Some([lens, _]) = body.body.as_ref().and_then(|b| b.first.as_ref()).and_then(|f| f.lens) else { return };
     let Ok(mut visible) = visibility.get_mut(lens) else { return };
-    let talking = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.dialogue.is_some())
-        // [design] The arms would stand before a terminal used on its own screen.
-        || terminal.is_some_and(|t| t.on());
+    let talking = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.dialogue.is_some());
     if visible.set_if_neq(if talking { Visibility::Hidden } else { Visibility::Inherited }) {
         debug!("player body: dialogue {} first-person rig (weapon {:?})", if talking { "hides" } else { "releases" }, body.motion.hands.phase);
     }
@@ -8308,6 +8309,8 @@ fn drive_body(
             // Sprint's bob and its out of breath, Camera Motion's (`sprint_view.rs`).
             sprint: sprint_share,
             winded: if advanced && state.head_bob { winded } else { 0.0 },
+            walk_scale: state.head_bob_strength.walk,
+            sprint_scale: state.head_bob_strength.sprint,
         });
         at = [at[0] + o.x, at[1] + o.y, at[2] + o.z];
         moved[1] = o != Vec3::ZERO;
@@ -8604,7 +8607,7 @@ fn drive_body(
     let stride = stride_phase.unwrap_or(0.0);
     // None started in a conversation's close-up, whose view is upright ([`TalkZoom::view`]).
     let roll_on = advanced && state.head_bob && !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none() && !talk.aim;
-    let roll = m.sprint.roll(stride, sprint_share, roll_on, dt) + mod_view.map_or(0.0, |[_, r]| r);
+    let roll = m.sprint.roll(stride, sprint_share, state.head_bob_strength.sprint, roll_on, dt) + mod_view.map_or(0.0, |[_, r]| r);
     if roll != 0.0 && player.body_view.is_none() && !third_view {
         player.body_view = Some(crate::sprint_view::rolled_view(player.heading, player.pitch, roll));
     }
@@ -10186,7 +10189,7 @@ mod tests {
         let walking = |i: usize| SwayInput { dt: 1.0 / 60.0, heading: i as f32 * 0.03, pitch: 0.4, velocity: Vec2::new(0.0, 250.0), phase: (i as f32 / 60.0).fract(), on: true, ..SwayInput::default() };
         for i in 0..60 {
             sway.update(walking(i));
-            bob.first_person(crate::head_bob::BobInput { dt: 1.0 / 60.0, speed: 250.0, phase: (i as f32 / 60.0).fract(), heading: 0.0, sights: false, sneaking: false, airborne: false, velocity: Vec2::new(0.0, 250.0), vertical: 0.0, out_of_breath: true, hard_landings: true, landing: true, on: true, breathing: false, kick: 0.0, punch: Vec3::ZERO, sprint: 0.0, winded: 0.0 });
+            bob.first_person(crate::head_bob::BobInput { dt: 1.0 / 60.0, speed: 250.0, phase: (i as f32 / 60.0).fract(), heading: 0.0, sights: false, sneaking: false, airborne: false, velocity: Vec2::new(0.0, 250.0), vertical: 0.0, out_of_breath: true, hard_landings: true, landing: true, on: true, breathing: false, kick: 0.0, punch: Vec3::ZERO, sprint: 0.0, winded: 0.0, walk_scale: 1.0, sprint_scale: 1.0 });
         }
         assert_ne!(sway.update(walking(60)), SwayPose::NONE, "the arms sway before");
         // The full Pip-Boy comes up and the picture stands still: the game's dt is 0.
@@ -10194,7 +10197,7 @@ mod tests {
         let (mut p, mut o) = (SwayPose::NONE, Vec3::ONE);
         for _ in 0..(1.5 * 60.0) as usize {
             p = sway.update(SwayInput { dt, on: false, ..walking(60) });
-            o = bob.first_person(crate::head_bob::BobInput { dt, speed: 250.0, phase: 0.0, heading: 0.0, sights: false, sneaking: false, airborne: false, velocity: Vec2::new(0.0, 250.0), vertical: 0.0, out_of_breath: true, hard_landings: true, landing: false, on: false, breathing: false, kick: 0.0, punch: Vec3::ZERO, sprint: 0.0, winded: 0.0 });
+            o = bob.first_person(crate::head_bob::BobInput { dt, speed: 250.0, phase: 0.0, heading: 0.0, sights: false, sneaking: false, airborne: false, velocity: Vec2::new(0.0, 250.0), vertical: 0.0, out_of_breath: true, hard_landings: true, landing: false, on: false, breathing: false, kick: 0.0, punch: Vec3::ZERO, sprint: 0.0, winded: 0.0, walk_scale: 1.0, sprint_scale: 1.0 });
         }
         assert_eq!(p, SwayPose::NONE);
         assert_eq!(o, Vec3::ZERO);

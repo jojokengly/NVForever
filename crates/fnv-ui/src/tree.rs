@@ -1445,7 +1445,7 @@ impl Ui {
                 self.put_trait(src, tile, e);
             }
         }
-        crate::input::init_drag_traits(self, tile);
+        crate::input::init_named_traits(self, tile);
     }
 
     /// What a text's `zoom` makes of its size: a percentage with UIO installed, whichever
@@ -2751,7 +2751,7 @@ impl Ui {
                 CompiledNode::Trait(compiled) => self.write_compiled_trait(parent, compiled),
             }
         }
-        crate::input::init_drag_traits(self, parent);
+        crate::input::init_named_traits(self, parent);
     }
 
     fn add_template_under(&mut self, src: &dyn Source, parent: TileId, template: &str, name: Option<&str>, origin: Origin) -> Option<TileId> {

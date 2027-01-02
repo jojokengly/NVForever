@@ -1058,6 +1058,9 @@ pub struct NifSurface {
     /// An unlit source with neither a material nor an alpha property. Only a
     /// first-person display binding uses this hint. World geometry is unchanged.
     pub unbacked: bool,
+    /// A shape the game does not draw, by its stored alpha (`nif_spawn::Props::stored_unseen`,
+    /// #8838): blended at alpha 0 where it would be opaque, until a script raises the alpha.
+    pub unseen: bool,
     /// The Pip-Boy's screen (nvforever `pipboy_arm.rs`): red stops at a ceiling after the
     /// tint, so the scanlines dim green and blue and leave bright red where it is, and its
     /// pixels are marked in alpha so the image-space grade leaves them alone
@@ -1433,6 +1436,7 @@ impl Default for NifSurface {
             first_person: false,
             add_linear: false,
             unbacked: false,
+            unseen: false,
             pipboy_screen: false,
             pipboy_a: Vec4::ZERO,
             pipboy_b: Vec4::ZERO,

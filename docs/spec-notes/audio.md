@@ -824,41 +824,40 @@ Counts are of FalloutNV.esm alone [observed] unless they say otherwise.
    [hypothesis].
 8. Intro, outro and incidental sounds go through `crate::sfx` at the listener (the
    effects volume) and are not played with music off [design].
-9. **The Pip-Boy radio** (#3311): while it plays its station the place's music (its
-   marker's set, else the cell's or worldspace's type) and battle music (a battle set's
-   loop, a dungeon set's battle stem), and their outgoing crossfades, are turned down to
-   silence over 0.5 s, so the radio is the only music heard, in a fight too; they play on
-   unheard, so when the radio stops they fade back in over 3 s where they have got to.
-   Intro, outro and incidental sounds (items 6 and 8) do not start meanwhile. "Plays its
-   station"
-   (`radio::pipboy_holds_music`, `radio::pipboy_line_seen`): on, tuned to a station
-   received here, sound on and the player's Radio volume above 0, not at the poker
-   table, not behind a loading screen (but a travel's, radio.md §8), and one of that
-   station's lines or songs heard now or within the last 8 s (the gaps between lines, a
-   file still being read) of the radios' clock. The Esc menu stops that clock, so a radio
-   it has only paused still counts, and the music stays down in the menu and as it
-   closes. Heard means played at a level above 0 after the volumes, the
-   Radio While Talking tweak and reception's static; a line at no level, or the
-   programme muted outright even between lines (a volume or that tweak at 0, the station
-   all static), lets the music back at once, and retuning or switching off forgets the
-   last station's line, which only counts for the station tuned. Static
-   alone (a station saying nothing, one whose lines have no file, a station all static
-   at the edge of its range) and a station out of reception leave the music alone. Only the level the mixer
-   is given changes: the player's Music volume, SetMusicState's pause and the layers
-   stay as they were. A world receiver (a placed radio, a jukebox, an actor made a
-   radio) does not turn the music down. Script music (item 7) and the death and level-up
-   music keep their level.
-   - Under the radio the original plays neither the place's music nor a battle set's loop,
-     intro and outro, and the Esc menu does not bring them back [observed: p320,
-     Goodsprings, two rounds with the radio on against two with it off; #10983].
-   - With the radio off the original starts the place's track again from its beginning,
-     about 3 s later [observed: p320, seen once: the track was at 4 s, where it would have
-     been at about 34 s]. Ours fades it back in where it has got to: not yet as the
-     original.
-   - A dungeon set's battle stem, incidental sounds, script, death and level-up music, and
-     static or out of range [hypothesis: observer check 266].
-   - The 0.5 s fade out (not measured; a player remembers the original's as much faster
-     than the 3 s ours took before), the 3 s back in and the 8 s hold [design].
+9. **The Pip-Boy radio** (#3311, #11473).
+   - The original [observed: own run p320, Goodsprings]: with the Pip-Boy radio on and
+     tuned neither the place's music nor a battle's is heard, before, in and after a
+     fight, in the Esc menu and after it; the station goes on in the Esc menu. With the
+     radio switched off the place's track starts from its beginning about 3 s later (seen
+     once).
+   - Ours (`radio::Radio::quiets_music`, `music::play`): on and tuned to a station received
+     here, no set, battle loop or music type plays. What played is let go and fades out
+     over 3 s at most, as the switching on was not timed [design]; after the radio the
+     music waits 3 s (`RADIO_BACK`) and starts anew, fading in over its own crossfade time.
+     In co-op it starts at the shared clock's point as ever [design].
+   - A battle goes on being counted under the radio, but its intro, loop and outro are not
+     played; a radio switched off in a battle brings the loop after the same 3 s [design].
+     Incidental phrases (item 6) wait too [design]. IsMusicPlaying then answers by a
+     script's music alone [design].
+   - Script music (item 7), the death's and the level-up music are played over the radio
+     as before [design: not seen in the original].
+   - On and tuned is enough [design]: a gap between two lines, a station that says
+     nothing (static), one all static at the edge of its range, the Radio While Talking
+     tweak and the poker table do not bring the music back, so it does not start anew
+     after each. Out of reception, or with the sound or the Radio volume at 0, the radio
+     is not heard and the music plays.
+   - A save loaded with the radio on: until the stations are read, the station counts as
+     received, so no music starts under it [design].
+   - Split screen: each player's game goes by its own Pip-Boy. While the players are
+     together player 1's game plays the music, so player 2's radio does not quiet it
+     [design].
+   - A Code Mod's station tuned on the Pip-Boy counts as the Pip-Boy radio [design].
+   - A mod's radio source heard from inside it (radio.md) is not the Pip-Boy: it turns the
+     place's music down to silence over 3 s, in the Esc menu too; the music plays on
+     unheard and fades back in where it has got to. A battle set's loop and a dungeon set's
+     battle stem keep their level over it, also with the Pip-Boy radio on, which is not
+     heard there [design]. A world receiver (a placed radio, a
+     jukebox, an actor made a radio) does not turn the music down [design].
 
 Seen [observed 2026-10-11, `nvforever --play`, the owner's load order]:
 - Standing next to Violet (`--cell Goodsprings --pos=-46800,65000,4600 --hour 12`):
@@ -888,10 +887,9 @@ Seen [observed 2026-10-11, `nvforever --play`, the owner's load order]:
   a group, and whether the original plays the intro before the loop or over it.
 - What a dungeon set's "suspense" answers to, and how a controller with both dungeon
   sets and a battle list chooses.
-- What the Pip-Boy radio does to the music (§13.2 item 9): how fast the music goes as the
-  radio comes on, what turning the radio off in the middle of a fight does, and what
-  static at the edge of a station's radius, a station out of reception or the Radio volume
-  at 0 does (observer check 266).
+- The rest of the Pip-Boy radio and the music (§13.2 item 9): whether the place's music
+  fades or cuts when the radio is switched on, and what static at the edge of a station's
+  radius or a station out of reception does (observer check 266).
 
 ### 13.5 Fallout 3 music (owner, list 5 item 69)
 

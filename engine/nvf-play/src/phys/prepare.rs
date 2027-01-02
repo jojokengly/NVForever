@@ -183,7 +183,7 @@ fn read_model_unguarded(data: &GameData, path: &str, times: &mut LoadTimes) -> M
     let anim = (sequenced && solid.iter().any(|o| o.motion != fnv_collide::Motion::Dynamic)).then(|| ModelAnim::new(&file, &dec));
     let anim = anim.filter(|a| a.door().is_some() || solid.iter().any(|o| moved_by(a, o))).map(Arc::new);
     // Only what can be stood on needs its drawn floors.
-    let drawn = if solid.is_empty() { None } else { DrawnFloors::from_nif(&file, &dec).map(Arc::new) };
+    let drawn = if solid.is_empty() { None } else { DrawnFloors::from_nif(&file, &dec, path).map(Arc::new) };
     let tree = (!solid.is_empty()).then(|| Arc::new(NodeTree::new(&file, &dec)));
     times.convert += ms_since(t);
     Ok((Arc::new(solid), Arc::new(water), anim, drawn, tree, Arc::new(triggers)))

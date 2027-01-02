@@ -48,7 +48,12 @@ fn play_dispatches_frames_and_syncs_modal_and_combat_bridges() {
     let combat = app.world().resource::<Phase4bBridge>().clone();
     let menus = app.world().resource::<Phase3fBridge>().clone();
     let tools = app.world().resource::<Phase3gBridge>().clone();
+    // The table the residents were built over (main.rs) is the simulation's too: a second one
+    // takes hundreds of megabytes with a big load order.
+    let refs: &'static fnv_sim::RefTable = Box::leak(Box::default());
+    app.insert_resource(nvf_play::sim::PlacedTable(refs));
     compose_play(&mut app);
+    assert!(std::ptr::eq(app.world().resource::<nvf_play::sim::SimState>().refs, refs));
     let mut script = ScriptState::over_no_plugins();
     let rt = script.rt.as_mut().unwrap();
     rt.codemods = app.world().resource::<CodemodLaunchHooks>().0.start_session(default(), &mut rt.game);

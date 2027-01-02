@@ -43,6 +43,11 @@ pub(crate) struct Browser {
     remove_aid: Option<Repo>,
     removal: Option<Removal>,
     operation: Option<Receiver<Result<Done, String>>>,
+    install_progress: Option<Arc<install::InstallProgress>>,
+    install_cancel: Option<Arc<AtomicBool>>,
+    install_label: Option<String>,
+    keep_downloads: bool,
+    keep_downloads_loaded: bool,
     /// A game or benchmark the launcher started runs; shared with the worker thread.
     running: Arc<AtomicBool>,
     /// That game was started with Developer mode, so it can refresh code mods.
@@ -77,6 +82,8 @@ pub(crate) struct Browser {
     /// Screenshot aid: the mod whose details open once a source lists it.
     open_id: Option<String>,
     rollback: Option<String>,
+    /// Whether an ordinary mod install is currently running in the launcher (`app.rs`).
+    mod_install_running: bool,
     developer: developer::Options,
     developer_popup: Option<DeveloperPopup>,
 }
@@ -266,6 +273,17 @@ struct Removal {
 
 enum Confirm {
     Uninstall(String, Receipt),
+    LargeInstall {
+        repo: Repo,
+        id: String,
+        name: String,
+        release: Box<Release>,
+        installed: Option<Receipt>,
+        pin: bool,
+        keep_downloads: bool,
+        needed_bytes: u64,
+        available_bytes: Result<u64, String>,
+    },
 }
 
 enum Action {
@@ -335,6 +353,74 @@ impl Browser {
     pub(crate) fn open(&mut self) {
         // Re-read the plugin list and installed mods when returning to the page.
         self.local = None;
+    }
+
+    pub(crate) fn poll_background(&mut self) -> bool {
+        let Some(receiver) = &self.operation else {
+            return false;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("Code-mod operation stopped unexpectedly.".into())
+            }
+        };
+        self.finish_operation(result);
+        true
+    }
+
+    pub(crate) fn set_mod_install_running(&mut self, busy: bool) {
+        self.mod_install_running = busy;
+    }
+
+    pub(crate) fn install_running(&self) -> bool {
+        self.operation.is_some() && self.install_progress.is_some()
+    }
+
+    pub(crate) fn install_summary(&self) -> Option<String> {
+        let progress = self.install_progress.as_ref()?;
+        let (phase, part_idx, part_count, done, total) = progress.snapshot();
+        let label = self.install_label.as_deref().unwrap_or("Installing code mod…");
+        let part = if part_count > 1 {
+            format!(" (part {part_idx}/{part_count})")
+        } else {
+            String::new()
+        };
+        if total > 0 {
+            Some(format!(
+                "{label} {} {}/{}{part}",
+                phase.label(),
+                format_bytes(done.min(total)),
+                format_bytes(total),
+            ))
+        } else {
+            Some(format!("{label} {}{part}", phase.label()))
+        }
+    }
+
+    pub(crate) fn stop_install(&mut self) {
+        if let Some(cancel) = &self.install_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn finish_operation(&mut self, result: Result<Done, String>) {
+        self.operation = None;
+        self.install_progress = None;
+        self.install_cancel = None;
+        self.install_label = None;
+        self.local = None;
+        self.note = Some(match result {
+            Ok(done) => {
+                self.review = done.review;
+                if done.sources_changed {
+                    self.ready = false;
+                }
+                (done.note, false)
+            }
+            Err(error) => (error, true),
+        });
     }
 
     fn set_developer_mode(&mut self, home: &EngineHome, on: bool) {
@@ -536,6 +622,10 @@ impl Browser {
             ui.label("NVForever needs a home folder before it can manage code mods.");
             return;
         };
+        if !self.keep_downloads_loaded {
+            self.keep_downloads = install::keep_downloads(home);
+            self.keep_downloads_loaded = true;
+        }
         self.pictures.begin_frame();
         self.poll(ui);
         if self.local.is_none() {
@@ -611,7 +701,65 @@ impl Browser {
                 self.panel.get_or_insert_with(Panel::default);
             }
             self.developer_row(ui, home);
+            let mut keep = self.keep_downloads;
+            if ui
+                .checkbox(&mut keep, "Keep downloaded archives")
+                .on_hover_text(
+                    "Save verified .zip parts under downloads/codemods/ so re-installs and rollbacks skip re-downloading.",
+                )
+                .changed()
+            {
+                match install::set_keep_downloads(home, keep) {
+                    Ok(()) => self.keep_downloads = keep,
+                    Err(error) => self.note = Some((error, true)),
+                }
+            }
         });
+        if self.operation.is_some() {
+            if let Some(progress) = self.install_progress.clone() {
+                let (phase, part_idx, part_count, done, total) = progress.snapshot();
+                let label = self
+                    .install_label
+                    .as_deref()
+                    .unwrap_or("Installing code mod…");
+                let part = if part_count > 1 {
+                    format!(" · Part {part_idx}/{part_count}")
+                } else {
+                    String::new()
+                };
+                let mut stop = false;
+                ui.horizontal(|ui| {
+                    let text = if total > 0 {
+                        format!(
+                            "{label} — {}{part} ({} / {})",
+                            phase.label(),
+                            format_bytes(done.min(total)),
+                            format_bytes(total),
+                        )
+                    } else {
+                        format!("{label} — {}{part}", phase.label())
+                    };
+                    ui.label(RichText::new(text).small());
+                    if ui
+                        .add(theme::button(theme::Kind::Regular, "Stop").small())
+                        .clicked()
+                    {
+                        stop = true;
+                    }
+                });
+                if stop {
+                    self.stop_install();
+                }
+                let fraction = if total > 0 {
+                    (done.min(total) as f64 / total as f64) as f32
+                } else {
+                    0.0
+                };
+                ui.add(egui::ProgressBar::new(fraction).desired_height(6.0));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
         if let Some((note, error)) = &self.note {
             ui.colored_label(
                 if *error {
@@ -648,7 +796,49 @@ impl Browser {
         };
         self.pictures.end_frame();
         if let Some(action) = action {
-            self.run(home.clone(), ui.ctx().clone(), ini, action);
+            match action {
+                Action::Install {
+                    repo,
+                    id,
+                    release,
+                    installed,
+                    pin,
+                } => {
+                    if install::needs_large_confirm(&release) {
+                        let keep = self.keep_downloads;
+                        let needed_bytes =
+                            install::required_free_space(home, &repo, &id, &release, keep);
+                        let available_bytes =
+                            install::available_space(&home.root).map_err(|e| e.to_string());
+                        self.confirmation = Some(Confirm::LargeInstall {
+                            repo,
+                            id,
+                            name: release.info.name.clone(),
+                            release,
+                            installed,
+                            pin,
+                            keep_downloads: keep,
+                            needed_bytes,
+                            available_bytes,
+                        });
+                    } else {
+                        self.run(
+                            home.clone(),
+                            ui.ctx().clone(),
+                            ini,
+                            Action::Install {
+                                repo,
+                                id,
+                                release,
+                                installed,
+                                pin,
+                            },
+                            self.keep_downloads,
+                        );
+                    }
+                }
+                other => self.run(home.clone(), ui.ctx().clone(), ini, other, self.keep_downloads),
+            }
         }
         self.switch_asked(home, ini);
         self.switch_dialog(ui.ctx(), home, ini);
@@ -691,26 +881,7 @@ impl Browser {
                 self.catalogs.push((fetched.repo, fetched.catalog));
             }
         }
-        if let Some(receiver) = &self.operation {
-            let result = match receiver.try_recv() {
-                Ok(result) => result,
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Err("Code-mod operation stopped unexpectedly.".into())
-                }
-            };
-            self.operation = None;
-            self.local = None;
-            self.note = Some(match result {
-                Ok(done) => {
-                    self.review = done.review;
-                    if done.sources_changed {
-                        self.ready = false;
-                    }
-                    (done.note, false)
-                }
-                Err(error) => (error, true),
-            });
+        if self.poll_background() {
             ui.ctx().request_repaint();
         }
     }
@@ -997,24 +1168,26 @@ impl Browser {
     }
 
     fn source_dialog(&mut self, ctx: &egui::Context, home: &EngineHome, ini: &str) {
-        let Some(confirm) = &self.confirmation else {
+        let Some(confirm) = self.confirmation.take() else {
             return;
         };
-        let mut apply = false;
-        let dependents = match (confirm, &self.local) {
+        let mut apply_now = false;
+        let mut close = false;
+        let mut confirm = confirm;
+        let dependents = match (&confirm, &self.local) {
             (Confirm::Uninstall(id, _), Some(local)) => local.dependents(id),
             _ => Vec::new(),
         };
-        let allowed = !matches!(confirm, Confirm::Uninstall(..)) || self.can_change();
+        let can_change = self.can_change();
         let local = self.local.as_ref();
         let response = egui::Modal::new(egui::Id::unique("confirm-codemod-action")).show(ctx, |ui| {
-            ui.set_max_width(400.0);
-            let label = match confirm {
+            ui.set_max_width(420.0);
+            let (label, allowed) = match &mut confirm {
                 Confirm::Uninstall(id, _) => {
                     skin_paint::heading(ui, "Uninstall code mod");
-                    ui.label(id);
+                    ui.label(id.as_str());
                     ui.label("The mod's local package will be removed. Its storage stays in your saves.");
-                    if dependents.is_empty() {
+                    let label = if dependents.is_empty() {
                         "Uninstall"
                     } else {
                         ui.label("These code mods need it and are on:");
@@ -1022,29 +1195,130 @@ impl Browser {
                             ui.label(format!("• {}", local.map_or(other.as_str(), |l| l.name(other))));
                         }
                         "Turn off all"
+                    };
+                    (label, can_change)
+                }
+                Confirm::LargeInstall {
+                    repo,
+                    id,
+                    name,
+                    release,
+                    keep_downloads,
+                    needed_bytes,
+                    available_bytes,
+                    ..
+                } => {
+                    skin_paint::heading(ui, "Large code mod install");
+                    ui.label(format!("{name} ({})", release.info.version));
+                    let download = release.total_download_bytes();
+                    let expanded = release.expanded_bytes.unwrap_or(download);
+                    let part_count = 1 + release.parts.len();
+                    if part_count > 1 {
+                        ui.label(format!("Download: {} across {part_count} parts", format_bytes(download)));
+                    } else {
+                        ui.label(format!("Download: {}", format_bytes(download)));
                     }
+                    ui.label(format!("Unpacked size: {}", format_bytes(expanded)));
+                    if ui
+                        .checkbox(keep_downloads, "Keep downloaded archives")
+                        .on_hover_text(
+                            "Saves verified .zip parts under downloads/codemods/ for faster re-installs and rollbacks.",
+                        )
+                        .changed()
+                    {
+                        *needed_bytes =
+                            install::required_free_space(home, repo, id, release, *keep_downloads);
+                    }
+                    let space_ok = match available_bytes {
+                        Ok(avail) if *avail >= *needed_bytes => {
+                            ui.colored_label(
+                                theme::p().good,
+                                format!(
+                                    "Disk space: {} required, {} available",
+                                    format_bytes(*needed_bytes),
+                                    format_bytes(*avail),
+                                ),
+                            );
+                            true
+                        }
+                        Ok(avail) => {
+                            ui.colored_label(
+                                theme::p().bad,
+                                format!(
+                                    "Needs {} free, only {} available.",
+                                    format_bytes(*needed_bytes),
+                                    format_bytes(*avail),
+                                ),
+                            );
+                            false
+                        }
+                        Err(err) => {
+                            ui.colored_label(
+                                theme::p().bad,
+                                format!("Could not check free disk space: {err}"),
+                            );
+                            false
+                        }
+                    };
+                    ("Install", can_change && space_ok)
                 }
             };
             ui.horizontal(|ui| {
-                apply = ui.add_enabled(allowed, theme::button(theme::Kind::Regular, label)).clicked();
-                ui.add(theme::button(theme::Kind::Regular, "Cancel")).clicked()
-            }).inner
+                apply_now = ui.add_enabled(allowed, theme::button(theme::Kind::Regular, label)).clicked();
+                close = ui.add(theme::button(theme::Kind::Regular, "Cancel")).clicked();
+            });
         });
-        if apply {
-            match self.confirmation.take().expect("confirmation is open") {
+        if apply_now {
+            match confirm {
                 Confirm::Uninstall(id, receipt) => self.run(
                     home.clone(),
                     ctx.clone(),
                     ini,
                     Action::Uninstall(id, receipt, dependents),
+                    self.keep_downloads,
+                ),
+                Confirm::LargeInstall {
+                    repo,
+                    id,
+                    release,
+                    installed,
+                    pin,
+                    keep_downloads,
+                    ..
+                } => self.run(
+                    home.clone(),
+                    ctx.clone(),
+                    ini,
+                    Action::Install {
+                        repo,
+                        id,
+                        release,
+                        installed,
+                        pin,
+                    },
+                    keep_downloads,
                 ),
             }
-        } else if response.inner || response.should_close() {
-            self.confirmation = None;
+        } else if !close && !response.should_close() {
+            self.confirmation = Some(confirm);
         }
     }
 
-    fn run(&mut self, home: EngineHome, ctx: egui::Context, ini: &str, action: Action) {
+    fn run(
+        &mut self,
+        home: EngineHome,
+        ctx: egui::Context,
+        ini: &str,
+        action: Action,
+        keep_downloads: bool,
+    ) {
+        if self.operation.is_some() {
+            return;
+        }
+        if self.mod_install_running && matches!(action, Action::Install { .. }) {
+            self.note = Some(("Wait for the current mod install to finish before installing a Code Mod.".into(), true));
+            return;
+        }
         let ticked = self.developer.mode;
         // Checked when the change is made, not only when its button was drawn.
         if let Err(error) = toggle::unless_running(&self.running, self.developer_game(), ticked) {
@@ -1053,6 +1327,19 @@ impl Browser {
         }
         let (send, receive) = mpsc::channel();
         self.operation = Some(receive);
+        let (progress, cancel) = if let Action::Install { release, .. } = &action {
+            let p = Arc::new(install::InstallProgress::new(1 + release.parts.len()));
+            let c = Arc::new(AtomicBool::new(false));
+            self.install_progress = Some(Arc::clone(&p));
+            self.install_cancel = Some(Arc::clone(&c));
+            self.install_label = Some(format!("Installing {}…", release.info.name));
+            (Some(p), Some(c))
+        } else {
+            self.install_progress = None;
+            self.install_cancel = None;
+            self.install_label = None;
+            (None, None)
+        };
         self.note = None;
         self.review = None;
         let running = Arc::clone(&self.running);
@@ -1063,7 +1350,15 @@ impl Browser {
             // Read when asked: a game may have started during the download.
             let may_change =
                 || toggle::unless_running(&running, aid || started.load(Ordering::Relaxed), ticked);
-            let result = apply(&home, &ini, action, &may_change);
+            let result = apply(
+                &home,
+                &ini,
+                action,
+                keep_downloads,
+                cancel.as_deref(),
+                progress.as_ref(),
+                &may_change,
+            );
             let _ = send.send(result);
             ctx.request_repaint();
         });
@@ -1131,6 +1426,9 @@ fn apply(
     home: &EngineHome,
     ini: &str,
     action: Action,
+    keep_downloads: bool,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&Arc<install::InstallProgress>>,
     may_change: &dyn Fn() -> Result<(), String>,
 ) -> Result<Done, String> {
     let done = |note| Done {
@@ -1150,6 +1448,8 @@ fn apply(
         } => {
             let before = Local::read(home, BTreeSet::new(), data)?;
             let updating = installed.is_some();
+            let fallback_cancel = AtomicBool::new(false);
+            let fallback_progress = Arc::new(install::InstallProgress::new(1 + release.parts.len()));
             let result = install::install(
                 home,
                 &repo,
@@ -1158,6 +1458,9 @@ fn apply(
                 installed.as_ref(),
                 pin,
                 &needs::taken_down(&before, &id),
+                keep_downloads,
+                cancel.unwrap_or(&fallback_cancel),
+                progress.unwrap_or(&fallback_progress),
                 may_change,
             );
             after_install(home, data, &before, &id, &release.info, updating, result)

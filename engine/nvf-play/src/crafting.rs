@@ -71,6 +71,7 @@ use bevy::image::CompressedImageFormatSupport;
 use bevy::input::mouse::AccumulatedMouseScroll;
 use bevy::prelude::*;
 use crate::ui_pointer::{Button, PointerState};
+use fnv_game::live_reads::any_recipe;
 use fnv_game::crafting::{missing, recipe_count, skill_name, RecipeDef, RECIPE_MENU};
 use fnv_sim::FormId;
 use nvf_assets::GameData;
@@ -326,12 +327,10 @@ impl Open {
 /// How many times the player can make `r` with what it has: the fewest of each
 /// ingredient's count over what one making takes (no positive ingredients: once).
 pub fn times_possible(r: &RecipeDef, have: impl Fn(FormId) -> i64) -> u32 {
-    r.ingredients
-        .iter()
-        .filter_map(|&(i, n)| {
-            let need = recipe_count(n);
-            (need > 0).then(|| (have(i).max(0) as u64 / u64::from(need)).min(u64::from(u32::MAX)) as u32)
-        })
+    r.needs()
+        .into_iter()
+        .filter(|&(_, need)| need > 0)
+        .map(|(i, need)| (have(i).max(0) as u64 / u64::from(need)).min(u64::from(u32::MAX)) as u32)
         .min()
         .unwrap_or(1)
 }
@@ -479,8 +478,8 @@ fn label(r: &RecipeDef) -> String {
 /// The recipes a category lists for the player now: its own or its subcategory's, their
 /// conditions passing, by name.
 fn listed(rt: &mut crate::script::Runtime, category: FormId) -> Vec<std::borrow::Cow<'static, RecipeDef>> {
-    let data: &'static fnv_game::data::GameData = rt.game.data;
-    let mut out: Vec<std::borrow::Cow<'static, RecipeDef>> = data.recipes_in_category(category);
+    // As scripts changed them this session: items, counts, skill and category.
+    let mut out: Vec<std::borrow::Cow<'static, RecipeDef>> = fnv_game::live_reads::recipes_in_category(&rt.game, category);
     // The record's conditions (or a script's changed copy, One111) and AddRecipeCondition's.
     out.retain(|r| rt.game.recipe_shown(r));
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.form.0.cmp(&b.form.0)));
@@ -524,7 +523,7 @@ pub(crate) fn refresh_open(rt: &mut crate::script::Runtime, sim: &mut SimState, 
         let now_recipe = v.rows.get(open.selected).map(|r| r.recipe);
         let max_make = now_recipe
             .filter(|&id| keep.is_none() || Some(id) == keep)
-            .and_then(|id| rt.game.data.recipe(id))
+            .and_then(|id| any_recipe(&rt.game, id))
             .map(|r| {
                 if free_crafting(rt) {
                     u32::MAX
@@ -602,7 +601,7 @@ pub(crate) fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, open: &O
         let made_at = chosen.and_then(|r| r.category).and_then(|c| data.recipe_categories.get(&c)).map_or_else(String::new, |c| c.name.clone());
         let skill = chosen.and_then(|r| r.skill).map(|(av, level)| (skill_name(av).to_string(), fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, av).max(0.0).floor() as u32, level));
         let skill_record = chosen.and_then(|r| r.skill).map(|(av, _)| fnv_game::chargen::skill_name(&rt.game, av));
-        let ingredients: Vec<(FormId, String, u32, u32)> = chosen.map(|r| r.ingredients.iter().map(|&(i, n)| (i, name(rt, i), have(rt, i).max(0) as u32, recipe_count(n))).collect()).unwrap_or_default();
+        let ingredients: Vec<(FormId, String, u32, u32)> = chosen.map(|r| r.needs().into_iter().map(|(i, n)| (i, name(rt, i), have(rt, i).max(0) as u32, n)).collect()).unwrap_or_default();
         let ingredient_ysi = if ysi_on {
             ingredients.iter().map(|(id, _, _, _)| rt.game.ysi_item_display(*id)).collect()
         } else {
@@ -809,7 +808,7 @@ fn keys(
         if keys.any_just_pressed(qty_accept.iter().copied()) || make || act("accept") {
             open.quantity = None;
             let chosen = v.rows.get(open.selected.min(v.rows.len().saturating_sub(1))).map(|r| r.recipe);
-            if let Some(recipe) = chosen.and_then(|f| rt.game.data.recipe(f)) {
+            if let Some(recipe) = chosen.and_then(|f| any_recipe(&rt.game, f)) {
                 crate::script::with_world(rt, &mut sim, |rt| {
                     dispatch_quantity_ok_click(&mut rt.game, open.category, recipe.form, to, most);
                 });
@@ -917,7 +916,7 @@ fn keys(
     };
     if keys.any_just_pressed(accept_keys.iter().copied()) || clicked == Some(RecipeButton::Accept) || act("accept") {
         let chosen = v.rows.get(open.selected.min(n.saturating_sub(1))).map(|r| r.recipe);
-        let Some(recipe) = chosen.and_then(|f| rt.game.data.recipe(f)) else { return };
+        let Some(recipe) = chosen.and_then(|f| any_recipe(&rt.game, f)) else { return };
         // Any can be made: how many? (module notes)
         let most = crate::script::with_world(rt, &mut sim, |rt| {
             if !lacks(rt, &recipe).is_empty() {
@@ -1061,9 +1060,9 @@ fn make_recipe(
         if !lack.is_empty() && !free {
             return Err(format!("{lack:?}"));
         }
-        for &(i, k) in &recipe.ingredients {
+        for (i, k) in recipe.needs() {
             // Free crafting takes what there is of each part.
-            let want = i64::from(recipe_count(k)) * i64::from(times);
+            let want = i64::from(k) * i64::from(times);
             let n = if free { want.min(counts.iter().find(|c| c.0 == i).map_or(0, |c| c.1)) } else { want };
             let n = n.min(i64::from(i32::MAX)) as i32;
             if n > 0 {
@@ -1101,7 +1100,7 @@ fn make_recipe(
     match made {
         Ok(added) => {
             rt.game.count_stat(fnv_game::misc_stats::ITEMS_CRAFTED, times as f64);
-            let ingredients: Vec<FormId> = recipe.ingredients.iter().map(|&(i, _)| i).collect();
+            let ingredients: Vec<FormId> = recipe.needs().into_iter().map(|(i, _)| i).collect();
             rt.game.challenge_crafted(&ingredients, times);
             // JIP's crafting event, once per output (`fnv_game::jip_events`).
             crate::script::with_world(rt, sim, |rt| {
@@ -1621,7 +1620,7 @@ fn spawn_prompt(root: &mut ChildSpawnerCommands, (amount, most): (i32, i32), wor
 /// [`view`] with the selected output's effects (`forms`: where they are read from).
 pub(crate) fn view_with_effects(rt: &mut crate::script::Runtime, sim: &mut SimState, open: &Open, forms: Option<&mut EffectForms>) -> View {
     let mut v = view(rt, sim, open);
-    let output = v.rows.get(v.selected).and_then(|r| rt.game.data.recipe(r.recipe)).and_then(|r| r.outputs.first().copied()).map(|o| o.0);
+    let output = v.rows.get(v.selected).and_then(|r| any_recipe(&rt.game, r.recipe)).and_then(|r| r.outputs.first().copied()).map(|o| o.0);
     v.effects = output.zip(forms).and_then(|(o, f)| effects_of(sim, &rt.game, f, o));
     v
 }
@@ -2182,6 +2181,86 @@ mod tests {
         assert_eq!(sim.world.item_count(FormId::PLAYER_REF, FormId(ING_POS)).unwrap(), 1, "+2 ingredient x2 removes 4 of 5");
         assert_eq!(sim.world.item_count(FormId::PLAYER_REF, FormId(OUT_NEG)).unwrap(), 0, "-5 output adds 0 items");
         assert_eq!(sim.world.item_count(FormId::PLAYER_REF, FormId(OUT_POS)).unwrap(), 6, "+3 output x2 adds 6 items");
+    }
+
+    /// The setters reach the menu: what it lists, what a recipe needs, and what making it
+    /// takes and gives.
+    #[test]
+    fn a_recipe_a_script_changed_is_listed_and_made_as_it_is_now() {
+        fn sub(sig: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            [sig.as_slice(), &(data.len() as u16).to_le_bytes(), data].concat()
+        }
+        fn rec(sig: &[u8; 4], id: u32, subs: &[Vec<u8>]) -> Vec<u8> {
+            let body = subs.concat();
+            [sig.as_slice(), &(body.len() as u32).to_le_bytes(), &[0; 4], &id.to_le_bytes(), &[0; 8], &body].concat()
+        }
+        fn top(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            [b"GRUP".as_slice(), &((24 + body.len()) as u32).to_le_bytes(), sig, &[0; 12], body].concat()
+        }
+        const BENCH: u32 = 0x800;
+        const CAMP: u32 = 0x801;
+        const SCRAP: u32 = 0x802;
+        const GLUE: u32 = 0x803;
+        const WIDGET: u32 = 0x804;
+        const RCPE: u32 = 0x810;
+        const OTHER: u32 = 0x811;
+        let misc = |id: u32, edid: &[u8]| rec(b"MISC", id, &[sub(b"EDID", edid), sub(b"FULL", edid), sub(b"DATA", &[1, 0, 0, 0, 0, 0, 0, 0])]);
+        let recipe = |id: u32, edid: &[u8]| {
+            let data = [(-1i32).to_le_bytes(), 0u32.to_le_bytes(), BENCH.to_le_bytes(), 0u32.to_le_bytes()].concat();
+            rec(b"RCPE", id, &[sub(b"EDID", edid), sub(b"FULL", edid), sub(b"DATA", &data), sub(b"RCIL", &SCRAP.to_le_bytes()), sub(b"RCQY", &4u32.to_le_bytes()), sub(b"RCOD", &WIDGET.to_le_bytes()), sub(b"RCQY", &1u32.to_le_bytes())])
+        };
+        let bytes = [
+            rec(b"TES4", 0, &[sub(b"HEDR", &[0, 0, 0x80, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0])]),
+            top(b"NPC_", &rec(b"NPC_", 0x7, &[sub(b"EDID", b"Player\0")])),
+            top(b"MISC", &[misc(SCRAP, b"Scrap\0"), misc(GLUE, b"Glue\0"), misc(WIDGET, b"Widget\0")].concat()),
+            top(b"RCCT", &[rec(b"RCCT", BENCH, &[sub(b"EDID", b"TestBench\0")]), rec(b"RCCT", CAMP, &[sub(b"EDID", b"TestCamp\0")])].concat()),
+            top(b"RCPE", &[recipe(RCPE, b"Changed\0"), recipe(OTHER, b"Other\0")].concat()),
+        ]
+        .concat();
+        let plugin = fnv_esm::Plugin::parse(&bytes, "ScriptCraft.esm".into()).unwrap();
+        let mut script = ScriptState::over_plugins(&[plugin]);
+        let rt = script.rt.as_mut().unwrap();
+        let mut sim = SimState { forms: rt.game.world.forms, refs: rt.game.world.placed, world: fnv_sim::World::new(rt.game.world.forms, rt.game.world.placed, fnv_sim::SimConfig::default()) };
+        sim.world.add_item(FormId::PLAYER_REF, FormId(SCRAP), 3).unwrap();
+        sim.world.add_item(FormId::PLAYER_REF, FormId(GLUE), 9).unwrap();
+        let run = |rt: &mut crate::script::Runtime, body: &str| {
+            rt.game.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), fnv_game::game::RunCtx::default()).unwrap();
+        };
+        let at = |c: u32| Open { category: FormId(c), station: None, filter: 0, selected: 0, first: 0, drawn: None, quantity: None, pointer_pick: false, navigated: 0, bar_drag: None };
+        let rows = |v: &View| v.rows.iter().map(|r| (r.recipe.0, r.label.clone(), r.ready)).collect::<Vec<_>>();
+        let needs = |v: &View| v.ingredients.iter().map(|i| (i.0 .0, i.2, i.3)).collect::<Vec<_>>();
+
+        // As the plugin has it: 4 Scrap for 1 Widget, and the player has 3.
+        let v = view(rt, &mut sim, &at(BENCH));
+        assert_eq!(rows(&v), vec![(RCPE, "Changed".into(), false), (OTHER, "Other".into(), false)]);
+        assert_eq!(needs(&v), vec![(SCRAP, 3, 4)]);
+
+        run(rt, "SetRecipeInputCount Changed Scrap 1\nAddRecipeInputForm Changed Glue 2\nAddRecipeInputForm Changed Glue 1\nSetRecipeOutputCount Changed Widget 5");
+        let v = view(rt, &mut sim, &at(BENCH));
+        assert_eq!(rows(&v), vec![(RCPE, "Changed (5)".into(), true), (OTHER, "Other".into(), false)]);
+        assert_eq!(needs(&v), vec![(GLUE, 9, 3), (SCRAP, 3, 1)], "an item listed twice is shown once, with what both take");
+
+        // A skill, then the recipe is moved to another station.
+        run(rt, "SetRecipeRequiredSkill Changed 40\nSetRecipeRequiredSkillLevel Changed 90");
+        let v = view(rt, &mut sim, &at(BENCH));
+        assert!(v.rows.iter().all(|r| !r.ready), "the skill is missing now");
+        assert_eq!(v.skill.as_ref().map(|s| s.2), Some(90));
+        run(rt, "SetRecipeRequiredSkill Changed -1\nSetRecipeCategory Changed TestCamp");
+        assert_eq!(rows(&view(rt, &mut sim, &at(BENCH))), vec![(OTHER, "Other".into(), false)]);
+        assert_eq!(rows(&view(rt, &mut sim, &at(CAMP))), vec![(RCPE, "Changed (5)".into(), true)]);
+
+        let recipe = any_recipe(&rt.game, FormId(RCPE)).unwrap();
+        let mut app = App::new();
+        app.add_message::<UiSound>();
+        app.insert_resource(script);
+        app.insert_resource(sim);
+        app.add_systems(Update, move |mut script: ResMut<ScriptState>, mut sim: ResMut<SimState>, mut sounds: MessageWriter<UiSound>| {
+            make_recipe(script.rt.as_mut().unwrap(), &mut sim, &recipe, 2, &mut sounds, None, None);
+        });
+        app.update();
+        let mut sim = app.world_mut().resource_mut::<SimState>();
+        let mut count = |i: u32| sim.world.item_count(FormId::PLAYER_REF, FormId(i)).unwrap();
+        assert_eq!((count(SCRAP), count(GLUE), count(WIDGET)), (1, 3, 10));
     }
 
     #[test]

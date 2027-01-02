@@ -67,6 +67,7 @@ The pilot's performance options can be used independently.
 | `kill` | a fight with the player's own weapon (a 9mm pistol is given once, god mode on by default); a foe no walk reaches is shot at once with a clear line, else from the first of eight places round the player that has one (500 units off, away from the foe first), else it is a `target_unreachable` finding and killed as the headless run kills it [design, #5177]; the body is searched for quest items and keys |
 | `terminal` | walk there, activate, the screen's own input: password on the hacking page, into the sub menu, the entry |
 | `add_item` to the player (campaign) | taken from whoever holds it in the loaded cells, or where it lies; `item_not_found` and the headless gift otherwise |
+| `trigger_enter` of a teammate | waits until it stands in the trigger; one that has stopped beside the player, short of it, is led in: after 5 s the player walks on 200 units past the trigger, in line with the two, and again from where the teammate then stands (#11403: Christine at the Puesta del Sol's entry) |
 | `X.MoveTo marker` (campaign) | the player goes to the marker and waits there on the Wait menu, an hour at a time, up to 24 hours (the actor counts as there only in the marker's own space: two interiors share coordinates, Dad was taken as at MQ05ControlRoomMarker in PPurity01 from PPurity02); `never_came` otherwise |
 | `package`, `patrol_point`, `dialogue_package` | not carried out: the AI has to do it. A `patrol_point`, and an actor's `trigger_enter`, is checked afterwards: the actor within 256 units of the point or the trigger's reference within 180 s, else an `ai_not_done` finding (also when the chain ends first) |
 | `get_ref` | reads the live reference. With no field list, shares the headless summary of `disabled`, `cell`, `pos`, `dead`, and `destroyed` [design, #5301] |
@@ -98,6 +99,16 @@ gives a step up when the run shows no progress for 90 s (the stall watchdog: pro
 not take the player: a vault door "activated elsewhere") tries the door's switch (one of its activate parents first, XAPR: Vault 112's floor hatch opens only from them, the XAPD flag [observed]; then a script that
 names the door), a talking activator beside it, any other scripted activator beside it, a terminal entry
 that names the door, then another way round (a load door that is not locked but turns the player away too: Paradise Falls' sewer grate).
+
+In the range of a radio or speaker that sets the collar counting (Dead Money) and that nobody
+can switch off, the pilot waits 1 s at a door that stays shut instead of 8, and after 5 s in the
+range, 3 of them standing still, goes back the way it came to the last place where nothing
+beeped (#5176). The collar leaves some 20 s with Christine along, 10 alone. What it
+came to use (a terminal, a holotape) it uses there as soon as that is within the crosshair's
+reach with nothing between, not only from 100 units. The way back out is never one across a
+range it has already crossed: a door behind it may have been locked since. It ends
+at least 16 units outside the range, and when the speaker still counts the player in there,
+the pilot goes on.
 
 [design, #5319] A message box stays open for a button press or dismissal within
 the next 24 actions if only time advances, frame waits, notes, or quest and reference

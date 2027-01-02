@@ -5,7 +5,7 @@
 
 use crate::modifiers::{LayerName, OwnerScope};
 use crate::owned_handles::HandleToken;
-use crate::phase2a::{validate_asset_path, validate_vec3};
+use crate::phase2a::{validate_asset_path, validate_model_asset_path, validate_vec3};
 use crate::phase2b1::Rgba;
 use crate::ScopeEvent;
 
@@ -70,7 +70,8 @@ pub const MAX_TERRAIN_SCULPT_LAYERS_PER_MOD: usize = 32;
 pub const MAX_WORLD_KEY_BYTES: usize = 64;
 pub const MAX_WORLD_TEXT_BYTES: usize = 128;
 
-/// Allowed extensions for `.glb`/`.gltf` shells and door visuals (leading dots required).
+/// Allowed package extensions for `.glb`/`.gltf` shells and door visuals (leading dots required).
+/// `game:/` paths additionally accept `.nif` on `api >= 0.4.1` (#8779).
 pub const ALLOWED_MESH_EXTENSIONS: &[&str] = &[".glb", ".gltf"];
 /// Allowed extensions for interior ambient audio (leading dots required).
 pub const ALLOWED_AUDIO_EXTENSIONS: &[&str] = &[".wav", ".ogg"];
@@ -453,7 +454,7 @@ pub fn validate_interior_cell_spec(spec: &InteriorCellSpec) -> Result<InteriorCe
         return Err("default-spawn.yaw must be finite".to_string());
     }
     if let Some(ref shell) = spec.shell_asset {
-        validate_asset_path(shell, ALLOWED_MESH_EXTENSIONS, false, "shell-asset")?;
+        validate_model_asset_path(shell, ALLOWED_MESH_EXTENSIONS, false, "shell-asset")?;
     }
     Ok(InteriorCellSpec {
         cell_key: spec.cell_key.clone(),
@@ -492,7 +493,7 @@ pub fn validate_door_portal_spec(spec: &DoorPortalSpec) -> Result<DoorPortalSpec
     }
     validate_world_text("prompt-text", &spec.prompt_text)?;
     if let Some(ref visual) = spec.visual_asset {
-        validate_asset_path(visual, ALLOWED_MESH_EXTENSIONS, false, "visual-asset")?;
+        validate_model_asset_path(visual, ALLOWED_MESH_EXTENSIONS, false, "visual-asset")?;
     }
     Ok(DoorPortalSpec {
         portal_key: spec.portal_key.clone(),
@@ -590,6 +591,55 @@ mod tests {
         spec.shell_asset = Some("assets/bunker_room.glb".into());
         spec.ambient_audio = Some("assets/bunker_hum.mp3".into());
         assert!(validate_interior_cell_spec(&spec).is_err());
+
+        // #8779: game:/ .nif allowed on api >= 0.4.1, refused below, package .nif still refused.
+        spec.ambient_audio = Some("assets/bunker_hum.ogg".into());
+        spec.shell_asset = Some("game:/meshes/synthetic_prop.nif".into());
+        assert!(crate::phase2a::with_asset_api(crate::ApiVersion::V041, || {
+            validate_interior_cell_spec(&spec)
+        })
+        .is_ok());
+        assert!(crate::phase2a::with_asset_api(crate::ApiVersion::V04, || {
+            validate_interior_cell_spec(&spec)
+        })
+        .unwrap_err()
+        .contains("0.4.1"));
+        spec.shell_asset = Some("assets/bunker_room.nif".into());
+        assert!(validate_interior_cell_spec(&spec).is_err());
+        spec.shell_asset = Some("game:/../escape.nif".into());
+        assert!(crate::phase2a::with_asset_api(crate::ApiVersion::V041, || {
+            validate_interior_cell_spec(&spec)
+        })
+        .is_err());
+
+        let mut portal = DoorPortalSpec {
+            portal_key: "door_01".into(),
+            src_cell: None,
+            src_pos: [0.0, 0.0, 0.0],
+            src_radius: 64.0,
+            src_ref: None,
+            dst_cell: Some("bunker_01".into()),
+            dst_pos: [0.0, 0.0, 4.0],
+            dst_yaw: 0.0,
+            prompt_text: "Enter".into(),
+            visual_asset: Some("game:/meshes/synthetic_prop.nif".into()),
+        };
+        assert!(crate::phase2a::with_asset_api(crate::ApiVersion::V041, || {
+            validate_door_portal_spec(&portal)
+        })
+        .is_ok());
+        assert!(crate::phase2a::with_asset_api(crate::ApiVersion::V04, || {
+            validate_door_portal_spec(&portal)
+        })
+        .unwrap_err()
+        .contains("0.4.1"));
+        portal.visual_asset = Some("assets/door.nif".into());
+        assert!(validate_door_portal_spec(&portal).is_err());
+        portal.visual_asset = Some("game:/../escape.nif".into());
+        assert!(crate::phase2a::with_asset_api(crate::ApiVersion::V041, || {
+            validate_door_portal_spec(&portal)
+        })
+        .is_err());
     }
 
     #[test]

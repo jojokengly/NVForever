@@ -9,7 +9,7 @@ args = ["--cell", "Goodsprings", "--pos=39511,-116487,6180", "--play", "--hour",
 run_seconds = 18
 expect = [
   { text = "test aid: movement keys forward -1 right 0", label = "the player backs away" },
-  { re = 'npc combat summary.*?(?P<n>\d+) blows', range = [7, 16], label = "the ghoul strikes about once a second while the player walks backwards (10 on main and with the change)" },
-  { re = 'npc combat summary.*the player was hit (?P<n>\d+) times', range = [7, 16], label = "and its blows land (9 on main, 10 with the change)" },
+  { re = 'npc combat summary.*?(?P<n>\d+) blows', range = [5, 16], label = "the ghoul keeps striking while the player walks backwards (10 on main and with the change; 8 before creatures seldom chained, #9452; 6 or 7 in 8 runs since)" },
+  { re = 'npc combat summary.*the player was hit (?P<n>\d+) times', range = [4, 16], label = "and its blows land (9 on main, 10 with the change; 7 or 8 before #9452; 6 in 8 runs since)" },
   { re = 'VCrTier1FeralGhoul1A 0xFF000000: (runs at|stops and faces) the player', max = 12, label = "it keeps the walking player's pace instead of stopping and setting off again (47 on main, 3 with the change)" },
 ]

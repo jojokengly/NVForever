@@ -2357,6 +2357,29 @@ impl Combat {
         c.melee = false;
         c
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_unarmed(fists: FormId) -> Self {
+        let mut forms = CombatForms::default();
+        forms.weapons.insert(fists, WeaponStats::default());
+        let mut c = Self::from_forms(forms);
+        c.fists = Some(fists);
+        c.weapon = Some(fists);
+        c.equipped = Some(None);
+        c.melee = true;
+        c
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_melee(weapon: FormId) -> Self {
+        let mut forms = CombatForms::default();
+        forms.weapons.insert(weapon, WeaponStats::default());
+        let mut c = Self::from_forms(forms);
+        c.weapon = Some(weapon);
+        c.equipped = Some(Some(weapon));
+        c.melee = true;
+        c
+    }
 }
 
 impl Combat {
@@ -2644,6 +2667,14 @@ impl Combat {
     /// The weapon the player fights with now: the equipped one, else the Fists.
     pub fn player_weapon(&self) -> Option<FormId> {
         self.weapon
+    }
+
+    /// Whether the player currently has a weapon equipped (false when unarmed / bare fists).
+    pub fn has_equipped_weapon(&self) -> bool {
+        match self.equipped {
+            Some(equipped) => equipped.is_some(),
+            None => self.weapon.is_some() && self.weapon != self.fists,
+        }
     }
 
     /// Whether the equipped weapon's firing cycle will accept a fresh trigger pull.
@@ -7086,8 +7117,8 @@ fn remote_hits(
         let mut through = 0.0;
         let mut guard_broken = false;
         // A hit on this player in the host's world, dealt against an actor that wears
-        // nothing there: this player's armour takes its part here, a shot or a blow in the
-        // order of `damage::hit`, a blast in that of `damage::blast_hit`.
+        // nothing there: this player's armour takes its part here, a shot, a blow or a blast
+        // in the order of `damage::hit` and `damage::blast_hit`.
         if let (FormId::PLAYER_REF, Some(c)) = (hit.target, combat.as_deref()) {
             // Of the place struck where DT and DR are localized, as a hit of this game's own.
             let zone = relayed_zone(&hit);
@@ -7103,15 +7134,10 @@ fn remote_hits(
                 dealt = through * mult;
             } else {
                 let dr = dr.clamp(0.0, c.rules.max_armor_rating);
+                // DR first, then DT, and DR does not cut the floor.
                 let mitigate = |damage: f32| {
-                    if hit.more.blast.is_some() {
-                        // As `damage::blast_hit`: DT first, and DR cuts the floor too [design].
-                        (damage - dt).max(damage * c.tuning.dt_floor) * (1.0 - dr / 100.0)
-                    } else {
-                        // As `damage::hit`: DR first, then DT, and DR does not cut the floor.
-                        let (left, floor) = damage::dr_then_dt(damage, damage, dt, dr, c.tuning.dt_floor);
-                        left.max(floor)
-                    }
+                    let (left, floor) = damage::dr_then_dt(damage, damage, dt, dr, c.tuning.dt_floor);
+                    left.max(floor)
                 };
                 dealt = mitigate(hit.dealt);
                 through = mitigate(hit.dealt / mult);

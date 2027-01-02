@@ -164,8 +164,11 @@ pub(super) fn entries(s: &HostStory) -> Vec<StoryEntry> {
 }
 
 /// The host's texture swaps as entries for the link: every reference's last swap per shape.
+/// The player's own are left out: that reference is each game's own player, whose scripts
+/// swap it there too (a readout mod's digits on the Pip-Boy show each player's own needs)
+/// [design].
 pub(super) fn swap_entries(swaps: &fnv_game::functions::misc::TextureSwaps) -> Vec<StoryEntry> {
-    swaps.by_ref.iter().flat_map(|(r, l)| l.iter().map(move |(shape, texture)| StoryEntry::Swap { reference: r.0, shape: shape.clone(), texture: texture.clone() })).collect()
+    swaps.by_ref.iter().filter(|(r, _)| **r != FormId::PLAYER_REF).flat_map(|(r, l)| l.iter().map(move |(shape, texture)| StoryEntry::Swap { reference: r.0, shape: shape.clone(), texture: texture.clone() })).collect()
 }
 
 /// A guest takes entries heard into its game's story, and the host's texture swaps into
@@ -202,6 +205,8 @@ pub(super) fn take(story: &mut HostStory, swaps: &mut fnv_game::functions::misc:
             StoryEntry::Dead { base, count } => {
                 story.dead.insert(FormId(base), count);
             }
+            // The host's player is not this one ([`swap_entries`]); an older host sends it.
+            StoryEntry::Swap { reference, .. } if FormId(reference) == FormId::PLAYER_REF => {}
             StoryEntry::Swap { reference, shape, texture } => {
                 if swaps.follow_host(FormId(reference), shape, texture.clone()) {
                     new.push((reference, texture));
@@ -481,6 +486,23 @@ mod tests {
         let mut swaps = Default::default();
         assert!(take(&mut back, &mut swaps, entries(&s), &mut Vec::new()).is_empty());
         assert_eq!(back, s);
+    }
+
+    /// A readout mod's digits on the host's own Pip-Boy (`SwapTexture` on the player) stay
+    /// on the host's: the guest's show its own, also with a host that sends them.
+    #[test]
+    fn the_hosts_own_pip_boy_textures_stay_on_the_host() {
+        let mut host = fnv_game::functions::misc::TextureSwaps::default();
+        host.follow_host(FormId::PLAYER_REF, "readout".into(), "textures\\made_up\\seven.dds".into());
+        host.follow_host(FormId(0x1234), "screen".into(), "textures\\slide.dds".into());
+        let sent = swap_entries(&host);
+        assert_eq!(sent, vec![StoryEntry::Swap { reference: 0x1234, shape: "screen".into(), texture: "textures\\slide.dds".into() }]);
+
+        let mut own = fnv_game::functions::misc::TextureSwaps::default();
+        own.follow_host(FormId::PLAYER_REF, "readout".into(), "textures\\made_up\\two.dds".into());
+        let heard = StoryEntry::Swap { reference: FormId::PLAYER_REF.0, shape: "readout".into(), texture: "textures\\made_up\\seven.dds".into() };
+        assert!(take(&mut HostStory::default(), &mut own, [heard], &mut Vec::new()).is_empty());
+        assert_eq!(own.by_ref[&FormId::PLAYER_REF], [("readout".to_string(), "textures\\made_up\\two.dds".to_string())]);
     }
 
     #[test]

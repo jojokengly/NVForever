@@ -105,6 +105,15 @@ fn set_ref_name_isolates_reference_and_clears_on_empty_or_omitted() {
     assert_eq!(str_val(&mut g, "CrateRefB.LNGetName"), "Wooden Crate");
     assert_eq!(str_val(&mut g, "CrateRefA.GetName"), "Wooden Crate");
 
+    // A text is no form: no name, and the line goes on [observed: #11418]. A sort that
+    // compares by it, as a mod sorts its file names, keeps every entry.
+    assert_eq!(str_val(&mut g, "LNGetName \"some file.ini\""), "");
+    let sorted = run(
+        &mut g,
+        "array_var aOut\nlet aOut := Ar_CustomSort (Ar_List \"b\", \"a\", \"c\") ({array_var x, array_var y} => (LNGetName (*x)) < (LNGetName (*y)))\nSetFunctionValue (Ar_Size aOut)",
+    );
+    assert!(matches!(sorted, XVal::Num(n) if n == 3.0), "{sorted:?}");
+
     // Rename only CrateRefA: LNGetName and World::renamed see it; sibling CrateRefB and GetName do not.
     run(&mut g, "CrateRefA.SetRefName \"Locked Supply Crate\"");
     g.sync_world_names();

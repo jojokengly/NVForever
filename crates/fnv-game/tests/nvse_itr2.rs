@@ -496,6 +496,10 @@ fn recipes_containers_duplicates_races_and_menus() {
     query(&mut g, "player.AddItem Scrap 2");
     assert_eq!(values(&mut g, "GetAvailableRecipes Bench"), vec![XVal::Ref(RCPE)]);
     assert_eq!(values(&mut g, "GetAvailableRecipes TestNpc"), vec![XVal::Ref(RCPE)]);
+    // As a script left it: one Scrap more than the player has.
+    query(&mut g, "SetRecipeInputCount ScrapRecipe Scrap 3");
+    assert_eq!(num(&mut g, "Ar_Size (GetAvailableRecipes)"), 0.0);
+    query(&mut g, "SetRecipeInputCount ScrapRecipe Scrap 2");
     assert_eq!(num(&mut g, "player.GetVisibleContainerInventoryCount"), 1.0);
     let copy = form(&mut g, "TestBeastRef.Duplicate");
     assert!(copy != 0 && copy != CREA_REF);

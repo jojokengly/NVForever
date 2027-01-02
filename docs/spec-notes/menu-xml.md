@@ -1131,6 +1131,20 @@ Stock XML trait omissions were verified with `fnvtool bsa extract` on
 - `screen`, `strings`, `globals`: all absent (`-999` -> `0`) [observed:
   `wave4_ui_trait_defaults.json`].
 
+**Named but not written.** A name of the file's own (`_x`) that a tile's operators read from
+the tile itself (`me()`, or no `src`) and no file gives is there at 0 for a script, not
+missing at -999 (`input::init_named_traits`, #11230) [hypothesis, from two facts:
+- [observed: observer check 90(f), §3.2] the stock scroll bar's marker names `dragy` and
+  `dragoffsety` in its `y` and writes neither, and both read 0 before any drag, while
+  `mousedown`, which the marker does not name, read -999;
+- [documented: The HUD Editor 2.7.3, `hudtemplates.xml` and its script
+  `FunctionElementPosition`] the bars' pictures add `_x` and `_y` of their own to their place
+  and no file writes them; the script moves a bar by reading them with GetUIFloat, adding
+  the move and writing the sum back, with no test for -999, where its other scripts test
+  for it. At -999 every bar a player moved would leave the screen].
+A trailing `_` (§4.4) makes no trait, the interface's own names (`zoom`) stay missing, and so
+does a name only another tile reads: what those give is not known.
+
 When `sibling(name)` names the tile's own case-insensitive name, NVForever searches only
 preceding siblings in reverse child order (so the first tile of that name resolves to
 `None` / `0`, and each later tile resolves to the nearest preceding sibling of the same

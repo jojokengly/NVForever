@@ -1387,6 +1387,22 @@ interface crosshair {
     discard-prompt: func();
 }
 
+interface vfs-config {
+    use nvforever:api/types@0.1.0.{error};
+
+    /// Read a UTF-8 text file under `Data/config/` through NVForever's layered VFS
+    /// (respecting active mod layers and load order). `rel-path` is relative to `Data/config/`
+    /// (e.g. `"MyMod.ini"` or `"MyMod/addons/pack1/pack.ini"`).
+    /// Rejects empty paths, absolute paths, `..`, drive prefixes, null bytes, control chars,
+    /// or files larger than 1 MiB.
+    read-text: func(rel-path: string) -> result<string, error>;
+
+    /// List relative file paths under `Data/config/<rel-dir>` (empty string `""` lists
+    /// `Data/config/`). Returns sorted, deduplicated forward-slash paths relative to `Data/config/`,
+    /// capped at 1024 entries.
+    list-files: func(rel-dir: string, recursive: bool) -> result<list<string>, error>;
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
@@ -1402,6 +1418,7 @@ world code-mod-host-v04 {
     import radio-audio;
     import vehicle-motion;
     import vehicle-shot-boxes;
+    import vfs-config;
     import combat-vats;
     import camera-cinematic;
     import world-destruct;
@@ -1440,6 +1457,7 @@ world code-mod-v04 {
     import radio-audio;
     import vehicle-motion;
     import vehicle-shot-boxes;
+    import vfs-config;
     import combat-vats;
     import camera-cinematic;
     import world-destruct;

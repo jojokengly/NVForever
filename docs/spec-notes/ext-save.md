@@ -190,7 +190,9 @@ the missing-plugins warning [documented: NVSE Event Handling]; ext-events.md §2
 - **Still lost at a load during play** (#11228), none of it used in those two lists: entries
   added to or taken from a perk or an effect list (a perk with one is left out whole), a
   perk entry's form, function and text, a package's location, dialogue
-  records, destruction data. They are kept at a load within one
+  records, destruction data. The recipes scripts changed (crafting.md §1) are lost there too;
+  one of the two lists sets a recipe's subcategory once [observed:
+  docs/handoff/modlist-function-counts.json]. All of these are kept at a load within one
   process.
 
 ## 6. Open (to observe), collected

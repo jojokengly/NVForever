@@ -308,6 +308,40 @@ Graphics, the launcher on High performance [design].
   The entry is greyed only when no release is readable. A bad value in any release (a bad
   hash, a foreign URL, a version that doesn't parse) still rejects the whole source, and `js`
   stays refused. A too-new release is never installable.
+  **Large and multi-part packages** (#8481; `src/codemods.rs`, `src/codemods/install.rs`,
+  `view.rs`) [design]: `codemods-index.json` stays at `schema_version: 1` with optional
+  `expanded_bytes` and `parts` (additional part files beyond Part 1, each with `filename`,
+  `sha256`, and `size_bytes`). Part 1 metadata stays in the top-level release fields and
+  within 32 MiB so older launchers grey out only the multi-part release rather than rejecting
+  the whole source.
+  - **Limits and why each number was chosen:**
+    - *Legacy releases without `expanded_bytes`:* 64 MiB expanded and 1,024 files, with no
+      compression-ratio check, preserving compatibility with previously published deflated
+      packages that contain highly compressible files.
+    - *Releases with `expanded_bytes`:* no fixed total byte cap (bounded by exact
+      `expanded_bytes` match and available disk space), up to **100,000 paths** (bounds
+      central-directory memory while fitting large asset packs), up to **128 parts** (well
+      under GitHub's 1,000-asset release limit; `generate_index.py` defaults Parts 2+ to
+      **1.9 GiB** so each stays below GitHub's 2 GiB single-asset limit), and a **100×**
+      compression-ratio cap with a **4 KiB floor** (stops zip bombs while exempting tiny
+      text files; enforced per entry and archive-wide alongside header `compressed_size`
+      bounds against the real file length).
+    - *Confirmation and free space:* packages whose download or expanded size exceeds
+      **256 MiB** ask for confirmation with disk-space status and the keep-downloads toggle
+      (avoids prompts on small mods while warning before heavy asset packs), reserving
+      **64 MiB headroom** above the working footprint (prevents hitting zero bytes during
+      atomic writes and receipts). If free disk space cannot be queried, only packages over
+      256 MiB are blocked.
+  - **Kept downloads** (`.codemod-browser/keep-downloads.json`, off by default): when
+    enabled, downloaded parts are kept under `downloads/codemods/<id>/<version>/<filename>`
+    and re-verified by size and SHA-256 before reuse.
+  - **Streaming, locks, and recovery:** downloads stream through `STREAM_AGENT` with
+    per-phase/per-read timeouts (15 s connect/send/per-read, 30 s response headers) and no
+    total body cap so multi-GiB parts never trip the 35 s metadata timeout. Staging,
+    download, and unpack hold `.codemod-browser/install.lock` while `lock(home)` is taken
+    only for the commit swap (never blocking Settings saves or the game during downloads).
+    `recover_pending` acquires `install.lock` non-blockingly before `home.lock` and skips
+    cleanup whenever another launcher window holds an active install lock.
   **On and off** (`src/codemods/needs.rs`, `view/toggle.rs`) [design]: a button on the card of
   the Installed tab and in the details. It writes `codemods.ini` as the game does (switch `1`,
   approval the sorted permissions joined by `", "`, or switch `0`) by the game's own reading

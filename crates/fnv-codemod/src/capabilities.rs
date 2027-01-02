@@ -113,6 +113,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
             "forms-v04",
             "coop-revive-v04",
             "world-read-v04",
+            "vfs-config",
         ],
     ),
     v01(
@@ -463,6 +464,7 @@ const V04_GATED: &[&str] = &[
     "coop-revive-v04",
     "second-action-v04",
     "world-read-v04",
+    "vfs-config",
     "split-premades-v04",
     "actor-control-v04",
     "container-rules",
@@ -679,6 +681,7 @@ pub(crate) fn import_any_permissions(
         "water" => &["game.read"],
         "coop-players" => &["net.sync"],
         "world-read-v04" => &["game.read"],
+        "vfs-config" => &["game.read"],
         "coop-revive-v04" => match function {
             Some("set-revive-item") => &["game.write"],
             Some("subscribe" | "unsubscribe") => &["events"],

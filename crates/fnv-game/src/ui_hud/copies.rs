@@ -149,6 +149,21 @@ fn mark_meter_wrapper_rects(ui: &mut Ui, root: TileId) {
     }
 }
 
+/// A copy whose template is a box (a `<rect>`) round the text or picture drawn, the picture
+/// taking the box's `brightness`, gets the full 255 when the template gives the box none:
+/// a box has no brightness of its own [observed: menu-xml.md §4.2], the picture would take
+/// 0 and be black (#11230). The HUD Editor's templates are built so, and its own pictures
+/// of these texts in its editor are at full brightness, those of the bars at the 175 the
+/// original's read [documented: its `Supported/Vanilla.xml`; hypothesis: the original gives
+/// the copy a brightness; hud.md §14.6]. A template's own value stays, and a later write.
+pub fn give_box_brightness(ui: &mut Ui, tile: TileId) {
+    let t = ui.tile(tile);
+    let plain_box = t.kind.eq_ignore_ascii_case("rect") && t.trait_index("brightness").is_none();
+    if plain_box && t.children.iter().any(|&child| trait_copies_parent(ui, child, "brightness")) {
+        num(ui, tile, "brightness", 255.0);
+    }
+}
+
 /// All HUD code-copy creation goes here [design]. The copies are `Origin::Code`, so
 /// the tile renderer does not draw them as mod tiles.
 /// Includes are already expanded in loaded templates [documented:
@@ -162,6 +177,7 @@ fn code_copy(ui: &mut Ui, at: &str, template: &str, name: &str) -> Option<TileId
     if template == "template_meter" {
         mark_meter_wrapper_rects(ui, tile);
     }
+    give_box_brightness(ui, tile);
     Some(tile)
 }
 
@@ -213,7 +229,9 @@ pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
     for (parent, template, name) in [
         ("HitPoints", "template_left_bracket", "left_bracket"),
         ("HitPoints", "template_meter", "meter"),
-        ("HitPoints", "template_justify_left_text", "justify_left_text"),
+        // "HP" is a right-justified text, as "AP" is [documented: The HUD Editor 2.7.3's
+        // `Supported/Vanilla.xml` and templates name it `HitPoints/justify_right_text:0`].
+        ("HitPoints", "template_justify_right_text", "justify_right_text"),
         ("HitPoints", "template_compass_window", "compass_window"),
         ("ActionPoints", "template_right_bracket", "right_bracket"),
         ("ActionPoints", "template_meter", "meter"),
@@ -291,7 +309,7 @@ pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
     // for, are the original's [observed: its HUD's texts read in the running game,
     // docs/spec-notes/hud.md §14.2, 2026-10-29].
     for (path, setting, text) in [
-        ("HitPoints/justify_left_text", "sHitPointsShort", "HP"),
+        ("HitPoints/justify_right_text", "sHitPointsShort", "HP"),
         ("ActionPoints/justify_right_text:0", "sStatsCNDAbbrev", "CND"),
         ("ActionPoints/justify_right_text:2", "sActionPointsShort", "AP"),
         ("Info/justify_left_text:0", "", "VAL"),
@@ -316,9 +334,9 @@ pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
             num(ui, tile, "alpha", 255.0);
         }
     }
-    if let Some(tile) = find(ui, "HitPoints/justify_left_text") {
-        // The left-text template starts hidden [documented: hudtemplates.xml];
-        // showing this label through alpha/visible is a hypothesis [hypothesis: hud.md §14.6].
+    if let Some(tile) = find(ui, "HitPoints/justify_right_text") {
+        // The right-text template writes neither [documented: hudtemplates.xml]; that the
+        // original does is a hypothesis [hypothesis: hud.md §14.6].
         num(ui, tile, "visible", 1.0);
         num(ui, tile, "alpha", 255.0);
     }

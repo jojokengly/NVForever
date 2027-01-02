@@ -1010,6 +1010,19 @@ impl Host {
         Ok(())
     }
 
+    /// Install the API 0.4 scoped read-only `Data/config/` VFS reader (`vfs-config@0.4.0`).
+    pub fn set_vfs_config_host(
+        &mut self,
+        adapter: Arc<dyn crate::vfs_config::VfsConfigHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "VFS config host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_vfs_config(adapter);
+        Ok(())
+    }
+
     /// Install the Code Mods 0.3.1 live audio control engine bridge (`audio-live`).
     pub fn set_audio_live_host(
         &mut self,
@@ -1914,10 +1927,15 @@ impl Host {
             let frame = CallFrame::new(self, mod_index);
             bridge.drive(frame.host, game, async {
                 if let Some(files) = start.scripts {
+                    // Scale script-host compile fuel proportionally to script count (capped at 16x
+                    // INIT_FUEL), then restore exact INIT_FUEL before running guest `on_init`.
+                    let compile_fuel = INIT_FUEL.saturating_mul((files.len() as u64).clamp(1, 16));
+                    store.set_fuel(compile_fuel)?;
                     if let Err(message) = script_host::prepare(&instance, &mut store, files).await?
                     {
                         return Ok(Err(message));
                     }
+                    store.set_fuel(INIT_FUEL)?;
                 }
                 if start.check_only {
                     return Ok(Ok(()));
@@ -2790,7 +2808,12 @@ impl Host {
         ))
     }
 
-    /// Invoke `on-dialogue-choice` on the owning API 0.2 mod for a programmatic
+    /// [design] Before API 0.4, goodbye rows closed without calling the owner.
+    pub fn supports_goodbye_replies(&self, owner_mod_id: &str) -> bool {
+        self.mods.iter().any(|m| m.id == owner_mod_id && m.api >= ApiVersion::V04)
+    }
+
+    /// Invoke `on-dialogue-choice` on the owning API 0.2+ mod for a programmatic
     /// dialogue tree. Returns `None` if the mod is absent, lacks `dialogue.write`,
     /// does not export `on-dialogue-choice`, or traps.
     pub fn run_dialogue_choice(

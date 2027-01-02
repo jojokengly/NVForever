@@ -795,6 +795,7 @@ export type DialogueCheck =
     | { kind: "skill", av: number, threshold: number }
     | { kind: "special", av: number, threshold: number }
     | { kind: "caps", amount: number }
+-- dialogue.write: Tab/Escape also chooses the first goodbye. A timed reply ends the dialogue.
 export type DialogueChoice = { id: string, text: string, check: DialogueCheck?, goodbye: boolean? }
 export type DialogueChoiceEvent = { npc: FormId, node_id: string, choice_id: string, check_passed: boolean }
 export type DialogueResponse = {
@@ -2045,4 +2046,13 @@ declare nvf: {
         subscribe: (kind: EventV04Kind) -> (),
         unsubscribe: (kind: EventV04Kind) -> (),
     },
+}
+
+-- API 0.4+ read-only access to `Data/config/` through the layered VFS (`game.read`).
+declare vfs_config: {
+    -- Read a UTF-8 file relative to `Data/config/` (max 1 MiB).
+    read_text: (rel_path: string) -> (string?, HostError?),
+    -- List sorted, deduplicated forward-slash file paths relative to `Data/config/` (max 1024).
+    -- Defaults: `rel_dir = ""`, `recursive = false`.
+    list_files: (rel_dir: string?, recursive: boolean?) -> ({ string }?, HostError?),
 }

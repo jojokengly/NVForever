@@ -206,6 +206,19 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
 - **Skinning**: for each bone of a skin instance, the stored bone skin transform equals
   inverse(bone world transform) ∘ (shape world transform) in the file's bind pose
   [observed, same sample]. So it is directly the inverse bind matrix in shape space.
+- **Where the weights are** (#11289): `NiSkinData` lists them per bone unless its "has
+  vertex weights" is off, and `NiSkinPartition`, the block for hardware skinning, holds
+  them per vertex beside indices into each partition's own bone list [documented: nif.xml
+  NiSkinData, NiSkinPartition, SkinPartition]. In the base game's nine head models
+  and `upperbody.nif` the two hold the same weights
+  (15 skins, 13,798 partition vertices, none apart by more than 1e-7 after the top four
+  are normalised) [observed: `fnvtool nif decode`, `Fallout - Meshes.bsa`]. Rule:
+  `NiSkinData`'s weights; when it has none at all, the partition's
+  (`nif_spawn.rs::partition_influences`) [hypothesis: the original draws from the
+  partition, so a mod's file without the first copy works there]. Until 2027-01-02 such a
+  shape lost its skin and was drawn rigid. An empty bone reference that no vertex is
+  weighted to is allowed [design]. A shape whose skin still cannot be used is drawn rigid
+  and named in the log.
 - **Body meshes store bones flat**: in creature and character body meshes (e.g.
   `deathclaw.nif`, `upperbody.nif`) every bone node is a direct child of the root and
   carries its bind-pose world transform; the bone hierarchy lives in the creature's
@@ -307,6 +320,32 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   of `clutter\junk\anvil01.nif` (under a node `FurnitureMarker`); by BSXFlags bit 5, it
   misses the chair. The chair's collision (bhk blocks) and furniture entry points are
   not touched.
+- **Lit shapes stored with alpha 0** (#8838). Rule: **a shape with a lit shader
+  (BSShaderPPLightingProperty and the classes under it), a NiMaterialProperty of alpha 0 with
+  no controller, and no NiAlphaProperty is not drawn** [observed in the original, 2027-01-02,
+  Fallout: New Vegas 1.4.0.525: `nvdlc02\clutter\nvdlc02xanderroot.nif`, which no record uses,
+  put on open ground beside an ordinary Xander root: loaded, its lit `XanderRootNew:0` answers
+  by name with its 128 vertices and is not in the picture; the ordinary root is]. One shape of
+  one model, so for every other it is [hypothesis].
+  - [observed, decoded] Three add-ons ship that file, and the copies differ. In those of Honest
+    Hearts and Old World Blues the material of the lit `XanderRootNew:0` and
+    `XanderPlantRootNewRoot:0` has alpha 0 and no controller; Lonesome Road's, which wins with
+    every add-on active, has alpha 1 and is drawn. The run above had one of the first two: it
+    answered to `XanderRoot_A:0` (16 vertices, unlit, with an alpha property), a name Lonesome
+    Road's copy does not have.
+  - [observed, `crates/fnv-nif/examples/zero_alpha_survey.rs`] In the base game's archives
+    that model has the only such shapes. Mods use them as helpers: the black sheets under the
+    motorcycles of Lived-In New Vegas are its static `LivedInNavCut`, and some replaced
+    outfits hold tiny four-cornered ones.
+  - Left as they were drawn before, because nobody measured them: distant models
+    (`_lod.nif`, `_lod_<n>.nif`, landscape LOD; 77 shapes in the mods surveyed); a shape whose
+    alpha a clip of the model drives (explosion-effects.md's smoke); body skin (shader type 14:
+    one mod's shirt stores the wearer's bare arms this way); unlit shapes.
+  - [design] The shape is loaded and hidden, not left out: its name, place, bounds and the
+    model's collision stay, as the original's answer by name; it casts no shadow, no surface is
+    drawn over it, and a body does not stand on it (`phys/drawn.rs`). A script that raises the
+    material's alpha (JIP's SetMaterialPropertyValue) shows it [hypothesis]. The loader logs
+    `<model>: N lit shape(s) stored with alpha 0 and no alpha property, not drawn: …`.
 - **Animated statics** [observed, same survey]: 164 meshes embed a controller sequence
   named `Idle` (others: `Forward` 226, `Open`/`Close` ~149, `SpecialIdle` 159, ...).
   Flags (`clutter\flags\*.nif`) are skinned cloth: e.g. `nv_nevadaflag.nif` has two
@@ -821,6 +860,7 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
     at night the Strip's adapter NVTheStripNightIS sets Emissive Mult 4 (the Mojave's
     1.5), and raised to the display gamma for additive shapes it took the beams ×8.7 in
     linear light, on top of their emittance (stripStreetLight (150, 198, 102) × fade 4).
+    The fade no longer counts since 2026-12-30 (world.md §8 "A light as the source").
     The gate lamp's beams (0x0015DB0B, 0x0015DB0E) then added +65 grey levels in the
     gate's box and blew out white, where the original's frames (owner's, 2026-10-25, and
     `fx_strip_b`) show no cone at all [observed]. Rule since 2026-10-25 [hypothesis]:

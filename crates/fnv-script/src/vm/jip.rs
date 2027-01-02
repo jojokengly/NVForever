@@ -672,8 +672,14 @@ impl Vm<'_, '_> {
             }
             // Names and text fields (jip-strings.md §3): a missing entry is "" [observed].
             "lngetname" => {
+                // A text names no form: no name, and the line goes on [observed: #11418, the
+                // original with JIP LN gives "" and runs the next line; a mod sorts its file
+                // names by it].
                 let f = match (c.args.first(), &c.on) {
-                    (Some(a), _) => self.xeval(a)?.value()?.as_form(),
+                    (Some(a), _) => match self.xeval(a)? {
+                        XVal::Str(_) => None,
+                        v => v.value()?.as_form(),
+                    },
                     (None, Some(e)) => self.xeval(e)?.value()?.as_form(),
                     (None, None) => self.host.calling_ref(),
                 };

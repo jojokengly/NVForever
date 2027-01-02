@@ -16,6 +16,8 @@ pub struct LutanaState {
     /// [`challenge`], [`casino`], [`recipe`]).
     pub challenges: HashMap<FormId, ChallengeDef>,
     pub casinos: HashMap<FormId, CasinoDef>,
+    /// Lutana's setters and SetRecipeCategory / SetRecipeSubcategory. Kept at a load
+    /// within one process in `Game::Session`, with `recipe_levels`.
     pub recipes: HashMap<FormId, RecipeDef>,
     /// SetServiceFlag's flags and LNSetAggroRadius's radius, by the actor record changed
     /// (`Game::services`, `Game::aggro_radius`).

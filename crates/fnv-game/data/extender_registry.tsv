@@ -35,8 +35,8 @@ addperkentry	nvse_unlisted2	stub	Shared fallback returns 0 without reading argum
 addprimitive	nvse_jip14	partial	Box/sphere on an activator becomes a trigger volume. A CollisionMarker shape is stored but no collider is built for it.
 addraceeye	nvse_itr1	partial	Adds a playable eyes form to the race list (generic list 1) that GetRaceEyes reads. The character creator uses the loaded race records and does not see the change.
 addrecipecondition	nvse_jip12	partial	Adds an AND condition on the player for the session, read by the crafting list. Only the first parameter is typed and only an integral parameter is kept, and the comparison reading is a hypothesis.
-addrecipeinputform	nvse_lutana	partial	Adds the ingredient entry for the session so Lutana getters see it, but the crafting menu reads the record and ignores the change.
-addrecipeoutputform	nvse_lutana	partial	Adds the output entry for the session so Lutana getters see it, but the crafting menu reads the record and ignores the change.
+addrecipeinputform	nvse_lutana	implemented	Adds an ingredient entry first, also for an item already listed (the menu then takes both counts). The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
+addrecipeoutputform	nvse_lutana	implemented	Adds an output entry first, also for an item already listed. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
 addrefmapmarker	nvse_jip10	partial	Stores the reference in the script map marker set that RefHasMapMarker reads. The Pip-Boy map does not draw these markers yet. Markers are cleared on load.
 addregionweather	nvse_jg4	partial	Inserts a WTHR entry first once with unclamped chance over 100, tested. Negative chance i32 readback is hypothesis and sky and lighting ignore the session list.
 addscriptvariable	nvse_jip10	implemented	Adds the named variable to the reference or quest script. GetVariable and SetVariable reach it and the added names are saved with the game. Returns 0 for a name the script declares.
@@ -2569,8 +2569,8 @@ removeobjectivetarget	nvse_jip10	implemented	Removes the target from a displayed
 removepackageat	nvse_other	implemented	Removes the indexed package (negative: last) from the session list and returns the package now at that index, or 0 (probed at index 0).
 removeprimitive	nvse_jg6	partial	Marks the reference's primitive removed for the session so GetPrimitiveType reads 0, returning 1 once. Triggers and collision keep the primitive, and type 3 primitives are never recorded.
 removeraceeye	nvse_itr1	partial	Removes the eyes form from the race generic list that GetRaceEyes reads, but character creation still lists the eyes from the loaded race record so the menu is unchanged.
-removerecipeinputform	nvse_lutana	partial	Removes the first matching entry from the session recipe input copy read by the recipe getters, but the crafting menu and recipe use still read the original record lists.
-removerecipeoutputform	nvse_lutana	partial	Removes the first matching entry from the session recipe output copy read by the recipe getters, but the crafting menu and recipe use still read the original record lists.
+removerecipeinputform	nvse_lutana	implemented	Removes the first matching ingredient entry. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
+removerecipeoutputform	nvse_lutana	implemented	Removes the first matching output entry. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
 removerefmapmarker	nvse_jip10	implemented	Removes the reference from the script map marker set that RefHasMapMarker reads.
 removeregionweather	nvse_jg4	partial	Removes the weather entry from the session list, tested. Sky weather selection and lighting read load-order RDWT and ignore the change.
 removescopemodelpath	nvse_jg10	implemented	Clears a scoped weapon's scope model path and returns 1 (even on repeat). Unscoped weapons and non-weapons return 0.
@@ -2581,8 +2581,8 @@ removeterminalmenuitem	nvse_jg9	implemented	Removes the item at the given index 
 removetilescript	nvse_small	implemented	Drops the UDF registered for the trait path (case-insensitive), exercised by smoke tile-script fixtures
 renamenifblock	nif_blocks	implemented	Renames the named node in the scene tree, marks the old name taken out and queues a Rename edit the engine mirror applies as the entity name, returning 1 only when present, tested.
 replaceitemininventory	nvse_pp	review	On an inventory ref, replaces matching item entries with newBase keeping equipped, or full Extra with copy, up to count. The copy and count argument meanings remain [hypothesis] and untested.
-replacerecipeinputform	nvse_lutana	partial	Replaces the item of the first matching entry in the session recipe input copy read by the recipe getters, but the crafting menu and recipe use still read the original record lists.
-replacerecipeoutputform	nvse_lutana	partial	Replaces the item of the first matching entry in the session recipe output copy read by the recipe getters, but the crafting menu and recipe use still read the original record lists.
+replacerecipeinputform	nvse_lutana	implemented	Replaces the item of the first matching ingredient entry and keeps its count. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
+replacerecipeoutputform	nvse_lutana	implemented	Replaces the item of the first matching output entry and keeps its count. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
 resetallvariables	nvse_items	implemented	Clears every script variable of the calling reference or quest instance, probed by setting a quest variable to 7, resetting it to 0 and reading 0 again the next frame.
 resetclouds	nvse_unlisted2	partial	Requests a sky layer refresh and preserves weather overrides. Original rendering details are unknown.
 resetfalltime	nvse_jip11	implemented	Queues the actor so the engine measures the fall again from the actor's current position.
@@ -2813,7 +2813,7 @@ setdeadzonels	nvse_jip2	partial	Stores the left stick dead zone read back by Get
 setdeadzoners	nvse_jip2	partial	Stores the right stick dead zone read back by GetDeadZoneRS. Engine stick input keeps its own dead zones and never reads the stored value.
 setdeathitem	nvse_jip8	partial	Sets the base actor's INAM death item list for the session, read by GetDeathItem. Death loot still rolls from the authored traits death item.
 setdebugmode	script	implemented	Turns DebugPrint output on or off for the calling mod (or the mod at the given load-order index). The choice is not saved.
-setdefaultmessagetime	nvse_lutana	partial	Stores the default corner message seconds for this session and for its getters, but corner messages on screen keep their own timing.
+setdefaultmessagetime	nvse_lutana	implemented	Stores the default corner message seconds for this session and for its getters, and applies positive values as the default duration of corner messages without an explicit Display Time.
 setdelayelapsed	nvse_jip3	implemented	Adjusts the quest's script delay and returns zero.
 setdestructiondatahealth	nvse_gaps	implemented	Sets DEST health on the base form (resolving placed references) for destructible forms so damage thresholds obey it while non-finite and non-destructible targets are ignored.
 setdestructiondatatargetable	nvse_jip6	implemented	Sets the DEST VATS-targetable flag on the session copy, a no-op without destruction data, returning 0. Read by VATS targeting. Tested including load reset and same-run carry.
@@ -2833,7 +2833,7 @@ setdialoguetopicorder	nvse_itr2	implemented	Ordered entries are sorted first whe
 setdisableplayercontrolshudvisibilityflags	nvse_jg7	partial	Stores the HUD visibility bitmask clamped at zero. The HUD does not read it yet.
 setdismemberedlimbvelocity	nvse_itr1	stub	Stores a velocity for a limb that is already gone, but the gore effects never read it so severed pieces fly with their usual speeds.
 setdismlimbvel	nvse_itr1	stub	Stores a velocity for a limb that is already gone, but the gore effects never read it so severed pieces fly with their usual speeds.
-setdmt	nvse_lutana	partial	Alias of SetDefaultMessageTime sharing the same stored seconds, while corner messages on screen keep their own timing.
+setdmt	nvse_lutana	implemented	Alias of SetDefaultMessageTime sharing the same stored seconds and default corner-message duration.
 setdoorteleport	nvse_other	partial	Stores a session teleport destination (omitted coordinates take the target door's position. Heading in degrees, observed) read by the door-teleport getters. Door travel by player and AI still uses the placed record's teleport.
 setdpchudflags	script	stub	Alias of SetDisablePlayerControlsHUDVisibilityFlags. Stores the HUD visibility bitmask for the session, but no HUD code reads it so disabled-controls HUD visibility never changes.
 setebm	script	implemented	Updates the armor general flag byte used for armor class, power armor and playability.
@@ -3205,12 +3205,12 @@ setradiostatic	nvse_lu2	partial	Stores a nonnegative static percent (over 100 un
 setradius	nvse_lutana	partial	A reference radius reaches radiation markers, but a light base radius is only stored for readback and the drawn light keeps the record radius.
 setrandomizerseed	nvse_showoff3	implemented	Sets and resets the calling mod's MT19937 seed (0 or omitted is the default 5489. Values are clamped to 2^31-1).
 setreach	script	partial	Alias of SetWeaponReach. Stores the DNAM reach read by the getter, but live melee reach uses the authored reach in weapon stats.
-setrecipecategory	nvse_plugins	partial	Stores the category override read back by GetRecipeCategory, but with no RCPE or RCCT validation and no NVForever test. Crafting menus and recipe category listing use the authored category, so the change is getter-only.
-setrecipeinputcount	nvse_lutana	partial	Stores the first matching ingredient count for this session and for its getters, but the crafting menu still cooks from the authored recipe.
-setrecipeoutputcount	nvse_lutana	partial	Stores the first matching output count for this session and for its getters, but the crafting menu still cooks from the authored recipe.
-setreciperequiredskill	nvse_lutana	partial	Stores the required skill code for this session and for its getter, keeping the level when the skill is removed, but the crafting menu still checks the authored recipe skill.
-setreciperequiredskilllevel	nvse_lutana	partial	Stores the required skill level for this session, even with no skill, and for its getter, but the crafting menu still checks the authored recipe level.
-setrecipesubcategory	nvse_plugins	partial	Stores the recipe's subcategory for GetRecipeSubcategory to read, but the crafting menu still groups the recipe by its authored subcategory.
+setrecipecategory	nvse_plugins	implemented	Sets the category of a recipe (another form is ignored, the category is not checked to be an RCCT). The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
+setrecipeinputcount	nvse_lutana	implemented	Sets the first matching ingredient count. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
+setrecipeoutputcount	nvse_lutana	implemented	Sets the first matching output count. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
+setreciperequiredskill	nvse_lutana	implemented	Sets the required skill, or removes it for a code below 0 and keeps the level. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
+setreciperequiredskilllevel	nvse_lutana	implemented	Sets the required skill level, kept even with no skill. The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
+setrecipesubcategory	nvse_plugins	implemented	Sets the subcategory of a recipe (another form is ignored, the subcategory is not checked to be an RCCT). The crafting menu lists, checks and makes the changed recipe, and the recipe getters read it. Kept at a load within one process, lost at a load during play.
 setrefactivationpromptoverride	nvse_jg6	partial	Stores the prompt override for the session. The crosshair reads plugin prompts and ignores this override, and it is not saved.
 setrefcount	nvse_rest	partial	Sets a placed reference's stack count for positive values only (non-positive counts keep the prior count, as observed), but an inventory reference's stack is left unchanged.
 setrefencounterzone	nvse_jg2	implemented	Sets or clears the calling reference's zone in the world session map for any reference including the player, returning 1 when done and 0 without change for a non-zone argument. Zone_of and level_at consume it and fresh-game probes observed set and clear.

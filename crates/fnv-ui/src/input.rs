@@ -545,35 +545,38 @@ pub(crate) fn drag_default(name: &str) -> Option<(&'static str, f64)> {
     .find(|(key, _)| name.eq_ignore_ascii_case(key))
 }
 
-/// A marker can read its own drag position without declaring it. Leave unused
-/// axes absent and keep explicit initial values, also in compiled templates.
-pub(crate) fn init_drag_traits(ui: &mut Ui, tile: TileId) {
-    fn collect(ops: &[crate::expr::Op], slots: &mut Vec<(&'static str, f64)>) {
+/// The traits a tile's own operators read from the tile itself and its file leaves out are
+/// there from the start, so a script can read them (menu-xml.md §4.2, "Named but not
+/// written"): a file's own names (`_x`) at 0 (#11230), and on a marker its drag position,
+/// the unused axes left absent. Explicit initial values stay, also in compiled templates.
+pub(crate) fn init_named_traits(ui: &mut Ui, tile: TileId) {
+    fn collect(ops: &[crate::expr::Op], draggable: bool, slots: &mut Vec<(String, f64)>) {
         for op in ops {
             match &op.arg {
                 Arg::Ref { src: crate::expr::Src::Me, name } => {
-                    if let Some(slot) = drag_default(name) {
-                        slots.push(slot);
+                    if let Some((name, default)) = drag_default(name).filter(|_| draggable) {
+                        slots.push((name.to_string(), default));
+                    } else if name.starts_with('_') && !name.ends_with('_') {
+                        // `_filename_` reads `_filename_<n>` (§4.4), no trait of its own.
+                        slots.push((name.clone(), 0.0));
                     }
                 }
-                Arg::Seq(inner) => collect(inner, slots),
+                Arg::Seq(inner) => collect(inner, draggable, slots),
                 _ => {}
             }
         }
     }
 
-    if ui.tile(tile).get("draggable").is_none() {
-        return;
-    }
+    let draggable = ui.tile(tile).get("draggable").is_some();
     let mut slots = Vec::new();
     for tr in &ui.tile(tile).traits {
         if let Some(ops) = &tr.expr {
-            collect(ops, &mut slots);
+            collect(ops, draggable, &mut slots);
         }
     }
     for (name, default) in slots {
-        if ui.tile(tile).get(name).is_none() {
-            ui.set_trait(tile, name, Value::Num(default));
+        if ui.tile(tile).get(&name).is_none() {
+            ui.set_trait(tile, &name, Value::Num(default));
         }
     }
 }
@@ -1030,6 +1033,36 @@ mod tests {
         ui.update();
         let grip = id(&ui, "Panel/Track/Grip");
         (ui, menu, grip)
+    }
+
+    /// #11230: a name of the file's own that a tile's operators read from the tile itself is
+    /// there at 0, so a script that adds to it adds to 0, not to the -999 of no trait. A name
+    /// only a child reads, one that ends in `_` and a value the file gives are left alone.
+    #[test]
+    fn a_trait_a_tile_reads_from_itself_is_there_at_0() {
+        let src = crate::MemSource::default().with(
+            "m.xml",
+            r#"<menu name="Panel"><rect name="Box"><_given>7</_given><_pick_2>5</_pick_2>
+                <x><copy>20</copy><add src="me()" trait="_x"/><add src="me()" trait="_given"/></x>
+                <y><copy>2</copy><add><copy src="me()" trait="_Y"/><mul>1</mul></add></y>
+                <user0><copy>2</copy><copy src="me()" trait="_pick_"/></user0>
+                <rect name="Child"><x><copy src="parent()" trait="_outer"/></x><y><copy src="me()" trait="zoom"/></y></rect>
+              </rect></menu>"#,
+        );
+        let mut ui = Ui::new();
+        ui.load_menu(&src, "m.xml").unwrap();
+        ui.update();
+        assert_eq!(ui.get_float("Panel/Box/_x"), Some(0.0));
+        assert_eq!(ui.get_float("Panel/Box/_y"), Some(0.0), "inside another operator");
+        assert_eq!(ui.get_float("Panel/Box/_given"), Some(7.0));
+        assert_eq!(ui.get_float("Panel/Box/x"), Some(27.0));
+        assert_eq!(ui.get_float("Panel/Box/_outer"), None);
+        assert_eq!(ui.get_float("Panel/Box/_pick_"), None);
+        assert_eq!(ui.get_float("Panel/Box/user0"), Some(5.0));
+        assert_eq!(ui.get_float("Panel/Box/Child/zoom"), None, "the interface's own names");
+        ui.set_float("Panel/Box/_x", 66.0);
+        ui.update();
+        assert_eq!(ui.get_float("Panel/Box/x"), Some(93.0));
     }
 
     fn check_drag(axis: &str, other: &str, start: f64, offset: f64, delta: f64) {

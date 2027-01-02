@@ -206,6 +206,9 @@ const AP_METER_SHIFT: f32 = 2.0;
 /// the earlier 33 and 362].
 pub(crate) const UPPER_BASE: f32 = 33.0;
 pub(crate) const HP_LABEL_X: f32 = 23.0;
+/// Where "HP" ends: the tile-drawn label is right-justified there (hud.md §14.6), whatever
+/// the word [observed: it starts at 23 and is 30 wide, §4, §14.7].
+pub(crate) const HP_LABEL_END: f32 = HP_LABEL_X + 30.0;
 const AP_LABEL_END: f32 = 355.0;
 /// The condition bar ends this far before the divider, and its bottom stands this far
 /// above the line "CND" stands on; "CND" ends this far before the bar [observed: on the

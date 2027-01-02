@@ -2219,6 +2219,11 @@ impl Drawn {
     fn chosen_words<'a>(&'a self, i: usize, chosen: &'a str) -> (&'a str, bool) {
         self.looks(i).map_or((chosen, false), |l| (l.chosen.0.as_str(), l.chosen.1.is_some()))
     }
+
+    /// Whether list row `i` accepts direct typed input on the settings page.
+    fn choice_typed(&self, i: usize) -> bool {
+        self.looks(i).is_some_and(|l| l.typed)
+    }
 }
 
 /// A list row's choices as the page shows them (`crate::settings::ChoiceLooks`), in the
@@ -2230,6 +2235,8 @@ struct ListLooks {
     reasons: Vec<Option<String>>,
     /// The chosen one's words and reason (it may be out of reach: loaded from the INI).
     chosen: (String, Option<String>),
+    /// Whether the list row also accepts a typed value directly on the settings page.
+    typed: bool,
 }
 
 impl Drawn {
@@ -3226,10 +3233,16 @@ fn row_line(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: 
                     return;
                 }
                 if let Some((_, chosen)) = d.list(i) {
-                    let shown = d.chosen_words(i, chosen);
+                    let typing = d.typed_text(id);
+                    let shown = match typing.as_deref() {
+                        Some(t) => (t, false),
+                        None => d.chosen_words(i, chosen),
+                    };
+                    let state_text = typing.as_deref().unwrap_or(chosen);
+                    let open = typing.is_some() || d.dropdown.is_some_and(|o| o.row == i);
                     let parts = parts(ValueKind::List(width(tr_str(shown.0))));
                     row_label(r, f, label, &parts, label_shade);
-                    list_row(r, look, &parts, id, chosen, (shown.0, shown.1 || disabled.is_some()), d.dropdown.is_some_and(|o| o.row == i), disabled.is_none());
+                    list_row(r, look, &parts, id, state_text, (shown.0, shown.1 || disabled.is_some()), open, disabled.is_none(), d.choice_typed(i) && !d.touch);
                     return;
                 }
                 let value = tr(if v > 0.5 { ON } else { OFF });
@@ -3295,7 +3308,7 @@ fn row_line(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: 
             root.spawn((Button, PauseButton::Row(id), node)).with_children(|r| {
                 let parts = parts(ValueKind::List(width(tr(group))));
                 row_label(r, f, &on_page(GROUP_ROW), &parts, color(Shade::Bright));
-                list_row(r, look, &parts, id, group, (group, false), d.dropdown.is_some_and(|o| o.row == GROUP_LIST), true);
+                list_row(r, look, &parts, id, group, (group, false), d.dropdown.is_some_and(|o| o.row == GROUP_LIST), true, false);
             });
         }
         // Drawn by `heading_line`.
@@ -3391,21 +3404,30 @@ fn row_note(list: &[Setting], id: RowId, d: &Drawn) -> String {
     }
 }
 
-/// A list's row: its choice in a box with a down arrow (lit while its dropdown is open),
-/// shown by its words (`shown`, cut to the box where they do not fit), dim when out of reach
-/// now; the whole box dim while the row is greyed (`live` false).
+/// A list's row: its choice in a box with a down arrow (lit while its dropdown is open or
+/// a value is being typed into it), shown by its words (`shown`, cut to the box where they
+/// do not fit), dim when out of reach now; the whole box dim while the row is greyed (`live`
+/// false). When `editable` is true, the value half of the box accepts clicks to type a value
+/// directly while the arrow strip still opens the preset dropdown.
 #[allow(clippy::too_many_arguments)]
-fn list_row(r: &mut ChildSpawnerCommands, look: &PauseLook, parts: &RowParts, i: RowId, chosen: &str, shown: (&str, bool), open: bool, live: bool) {
+fn list_row(r: &mut ChildSpawnerCommands, look: &PauseLook, parts: &RowParts, i: RowId, chosen: &str, shown: (&str, bool), open: bool, live: bool, editable: bool) {
     let bright = color(if live { Shade::Bright } else { Shade::Dim });
     let (line, fill) = highlight_colors();
     let list_left = parts.value.0;
     let list_width = parts.value.1 - list_left;
     let line = line.with_alpha(if open { 1.0 } else if live { 0.6 } else { 0.25 });
     r.spawn((at(list_left, LIST_BOX_INSET, list_width, OPTION_ROW - 2.0 * LIST_BOX_INSET), Pickable::IGNORE)).with_children(|c| crate::menu_shapes::framed(c, line, if open { fill } else { Color::NONE }, LINE));
+    if editable {
+        let sep_x = list_left + list_width - LIST_ARROW_STRIP;
+        r.spawn((at(sep_x, LIST_BOX_INSET + LINE, LINE, OPTION_ROW - 2.0 * (LIST_BOX_INSET + LINE)), BackgroundColor(line), Pickable::IGNORE));
+    }
     // The state kept as text stays the English name (tests and aids read it); the page
     // shows it in the language chosen.
     if live {
         r.spawn((SwitchState(i), Text::new(chosen), Node { display: Display::None, ..default() }));
+        if editable {
+            r.spawn((Button, PauseButton::SliderValue(i), at(list_left, LIST_BOX_INSET, (list_width - LIST_ARROW_STRIP).max(0.0), OPTION_ROW - 2.0 * LIST_BOX_INSET)));
+        }
     }
     let (words, out_of_reach) = shown;
     let font = &look.faces.entry.font;
@@ -4501,12 +4523,16 @@ fn takes_letters(settings: &Settings, id: RowId) -> bool {
     }
 }
 
-/// Whether row `id` takes a typed value (issue #6632): a registered slider not greyed, or
-/// a Controls tab sensitivity (Aim Sensitivity not while Pixel Velocity Match greys it,
-/// `aim_pixel_velocity`, as [`act_on_row`] and the meter's drag leave it).
+/// Whether row `id` takes a typed value (issue #6632): a registered slider or typed list
+/// (`settings::set_choice_typed`, e.g. `frame-cap`) not greyed, or a Controls tab sensitivity
+/// (Aim Sensitivity not while Pixel Velocity Match greys it, `aim_pixel_velocity`, as
+/// [`act_on_row`] and the meter's drag leave it).
 fn takes_typed_value(view: &PauseView, settings: &Settings, id: RowId, aim_pixel_velocity: bool) -> bool {
     match id {
-        RowId::Setting(i) => settings.list().get(i).is_some_and(|s| s.slider.is_some()) && !view_disabled(view, i),
+        RowId::Setting(i) => {
+            (settings.list().get(i).is_some_and(|s| s.slider.is_some()) || settings.choice_typed(i))
+                && !view_disabled(view, i)
+        }
         RowId::Control(ControlRow::AimSensitivity(_)) => !aim_pixel_velocity,
         RowId::Control(c) => matches!(c, ControlRow::Sensitivity(_) | ControlRow::Vertical(_)),
         _ => false,
@@ -4516,14 +4542,44 @@ fn takes_typed_value(view: &PauseView, settings: &Settings, id: RowId, aim_pixel
 /// Put the keys in row `id`'s number (issue #6632, [`TypedValue`]) when it takes a typed
 /// value; whether it does.
 fn open_typed_value(view: &mut PauseView, settings: &Settings, id: RowId, aim_pixel_velocity: bool, sounds: &mut MessageWriter<crate::ui_sounds::UiSound>) -> bool {
+    open_typed_value_with(view, settings, id, aim_pixel_velocity, String::new(), sounds)
+}
+
+/// Like [`open_typed_value`], seeded with `initial` text (e.g. a digit pressed directly on a
+/// typed list row).
+fn open_typed_value_with(view: &mut PauseView, settings: &Settings, id: RowId, aim_pixel_velocity: bool, initial: String, sounds: &mut MessageWriter<crate::ui_sounds::UiSound>) -> bool {
     use crate::ui_sounds::{UiEvent, UiMenu, UiSound};
     if !takes_typed_value(view, settings, id, aim_pixel_velocity) {
         return false;
     }
     info!("pause menu: typing a value for {}", id.name(settings.list()));
-    view.typed = Some(TypedValue { row: id, text: String::new() });
+    view.typed = Some(TypedValue { row: id, text: initial });
     sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Focus });
     true
+}
+
+/// A plain digit key pressed this frame (top row or numpad, without modifiers): starts
+/// typing directly into a typed list row (such as Frame Rate Limit).
+fn pressed_digit(pressed: &Pressed) -> Option<char> {
+    if pressed.shift()
+        || pressed.ctrl()
+        || pressed.keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight, KeyCode::SuperLeft, KeyCode::SuperRight])
+    {
+        return None;
+    }
+    const DIGITS: [(KeyCode, KeyCode, char); 10] = [
+        (KeyCode::Digit0, KeyCode::Numpad0, '0'),
+        (KeyCode::Digit1, KeyCode::Numpad1, '1'),
+        (KeyCode::Digit2, KeyCode::Numpad2, '2'),
+        (KeyCode::Digit3, KeyCode::Numpad3, '3'),
+        (KeyCode::Digit4, KeyCode::Numpad4, '4'),
+        (KeyCode::Digit5, KeyCode::Numpad5, '5'),
+        (KeyCode::Digit6, KeyCode::Numpad6, '6'),
+        (KeyCode::Digit7, KeyCode::Numpad7, '7'),
+        (KeyCode::Digit8, KeyCode::Numpad8, '8'),
+        (KeyCode::Digit9, KeyCode::Numpad9, '9'),
+    ];
+    DIGITS.into_iter().find_map(|(top, pad, ch)| pressed.any([top, pad]).then_some(ch))
 }
 
 /// What a typed value does with the frame's keys (issue #6632): the text typed goes in (at
@@ -4583,25 +4639,48 @@ fn typed_sensitivity(text: &str) -> Option<f32> {
 }
 
 /// Take the value typed into a row (issue #6632): a registered slider's through
-/// `crate::settings::set_slider` (greyed: nothing), a sensitivity's through its own setter
-/// (Aim Sensitivity greyed by Pixel Velocity Match, `aim_pixel_velocity`: nothing);
-/// a text the row cannot read changes nothing and the log says so.
+/// `crate::settings::set_slider` (greyed: nothing), a typed list's through
+/// `crate::settings::pick`, a sensitivity's through its own setter (Aim Sensitivity greyed
+/// by Pixel Velocity Match, `aim_pixel_velocity`: nothing); a text the row cannot read
+/// changes nothing and the log says so.
 fn take_typed_value((row, text): (RowId, String), settings: &Settings, aim_pixel_velocity: bool, commands: &mut Commands, sounds: &mut MessageWriter<crate::ui_sounds::UiSound>) {
     use crate::ui_sounds::{UiEvent, UiMenu, UiSound};
     let refused = |key: &str| info!("pause menu: typed value \"{text}\" not taken by {key}: not a value it shows");
     match row {
         RowId::Setting(i) => {
             let Some(s) = settings.list().get(i).copied() else { return };
-            let Some(slider) = s.slider else { return };
-            match crate::settings::typed_slider(&slider, &text, on_page) {
-                Some(v) => {
-                    info!("pause menu: typed value \"{text}\" for {}: {}", s.key, slider.text(v));
-                    sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Flipped });
-                    commands.queue(move |world: &mut World| {
-                        crate::settings::set_slider(world, i, v);
-                    });
+            if let Some(slider) = s.slider {
+                match crate::settings::typed_slider(&slider, &text, on_page) {
+                    Some(v) => {
+                        info!("pause menu: typed value \"{text}\" for {}: {}", s.key, slider.text(v));
+                        sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Flipped });
+                        commands.queue(move |world: &mut World| {
+                            crate::settings::set_slider(world, i, v);
+                        });
+                    }
+                    None => refused(s.key),
                 }
-                None => refused(s.key),
+                return;
+            }
+            if settings.choice_typed(i) {
+                let key = s.key;
+                let trimmed = text.trim().to_string();
+                commands.queue(move |world: &mut World| {
+                    if crate::settings::pick(world, i, &trimmed) {
+                        world.write_message(UiSound { menu: UiMenu::Settings, event: UiEvent::Flipped });
+                        if let Some(chosen) = world.get_resource::<Settings>().and_then(|s| s.choices(i)).map(|c| (c.chosen)(world)) {
+                            info!("pause menu: typed value \"{trimmed}\" for {key}: {chosen}");
+                        }
+                    } else {
+                        let same = world
+                            .get_resource::<Settings>()
+                            .and_then(|s| s.choices(i))
+                            .is_some_and(|c| (c.chosen)(world).eq_ignore_ascii_case(&trimmed));
+                        if !same {
+                            info!("pause menu: typed value \"{trimmed}\" not taken by {key}: not a value it takes");
+                        }
+                    }
+                });
             }
         }
         RowId::Control(ControlRow::AimSensitivity(_)) if aim_pixel_velocity => {
@@ -6052,6 +6131,13 @@ fn choose(
     }
     // An open dropdown takes the keys and clicks until it closes.
     if let (Some(mut o), Page::Settings { .. }) = (view.dropdown, *page) {
+        if device != InputDevice::Controller && o.row != GROUP_LIST && settings.choice_typed(o.row) {
+            if let Some(ch) = pressed_digit(&pressed) {
+                view.dropdown = None;
+                open_typed_value_with(&mut view, &settings, RowId::Setting(o.row), controls.aim_pixel_velocity, ch.to_string(), &mut sounds);
+                return;
+            }
+        }
         let names = view.drawn.as_ref().and_then(|d| d.list(o.row)).map(|(n, _)| n.to_vec()).unwrap_or_default();
         let n = names.len();
         let before = o.at;
@@ -6645,6 +6731,10 @@ fn choose(
                             row_act = sel.map(|id| (id, RowAction::Step(1)));
                         } else if pressed.just(KeyCode::Delete) {
                             row_act = sel.map(|id| (id, RowAction::Clear));
+                        } else if !in_search && !controller {
+                            if let Some((id, ch)) = sel.filter(|id| matches!(id, RowId::Setting(i) if settings.choice_typed(*i))).zip(pressed_digit(&pressed)) {
+                                open_typed_value_with(&mut view, &settings, id, controls.aim_pixel_velocity, ch.to_string(), &mut sounds);
+                            }
                         }
                     }
                 },
@@ -7226,12 +7316,33 @@ fn open_dropdown(view: &mut PauseView, i: usize) {
 }
 
 /// The choice `step` (-1 or 1) from list row `i`'s chosen one, not past the ends, passing
-/// over those out of reach.
+/// over those out of reach. When the chosen value is a custom numeric entry not among the
+/// presets (e.g. a typed frame-rate cap like `138`), steps to the nearest preset in `step`'s
+/// direction.
 fn neighbour(view: &PauseView, i: usize, step: i32) -> Option<String> {
     if view_disabled(view, i) { return None; }
     let d = view.drawn.as_ref()?;
     let (names, chosen) = d.list(i)?;
-    let mut at = names.iter().position(|n| n == chosen)? as i32;
+    let mut at = match names.iter().position(|n| n == chosen) {
+        Some(pos) => pos as i32,
+        None => {
+            let val: u32 = chosen.trim().parse().ok()?;
+            let preset_val = |k: usize, n: &str| -> Option<u32> {
+                n.trim().parse::<u32>().ok().or_else(|| (k == 0 && n.eq_ignore_ascii_case("off")).then_some(0))
+            };
+            match step.cmp(&0) {
+                std::cmp::Ordering::Greater => {
+                    let first_above = names.iter().enumerate().find(|(k, n)| preset_val(*k, n).is_some_and(|p| p > val))?.0;
+                    first_above as i32 - step
+                }
+                std::cmp::Ordering::Less => {
+                    let last_below = names.iter().enumerate().rfind(|(k, n)| preset_val(*k, n).is_some_and(|p| p < val))?.0;
+                    last_below as i32 - step
+                }
+                std::cmp::Ordering::Equal => return None,
+            }
+        }
+    };
     loop {
         at += step;
         let k = usize::try_from(at).ok()?;
@@ -7456,6 +7567,7 @@ fn drawn_now(world: &mut World) -> Drawn {
                     labels: names.iter().map(|n| settings.choice_label(world, i, n)).collect(),
                     reasons: names.iter().map(|n| settings.choice_unavailable(world, i, n)).collect(),
                     chosen: (settings.choice_label(world, i, chosen), settings.choice_unavailable(world, i, chosen)),
+                    typed: settings.choice_typed(i),
                 };
                 (i, looks)
             })
@@ -9378,6 +9490,120 @@ mod tests {
         let world = app.world_mut();
         assert_eq!(world.query::<(&SwitchState, &Text)>().single(world).unwrap().1.0, format!("8{CARET}"));
         assert!(points_at(&parse_point("value:reach").unwrap(), PauseButton::SliderValue(RowId::Setting(0)), world.resource::<Settings>().list()));
+    }
+
+    #[test]
+    fn a_typed_list_row_takes_numeric_input_by_enter_digits_and_click() {
+        #[derive(Resource)]
+        struct Cap(u32);
+        let t = |s: &str| SearchKey::Text(s.to_string());
+        let mut app = typed_app(0);
+        app.insert_resource(Cap(0));
+        let presets = |_: &World| ["Off", "30", "60", "90", "120", "144"].map(String::from).to_vec();
+        let chosen = |w: &World| nvf_settings_layout::menu::format_frame_cap(w.resource::<Cap>().0);
+        let take = |w: &mut World, text: &str| match nvf_settings_layout::menu::parse_frame_cap(text) {
+            Some(cap) => {
+                w.resource_mut::<Cap>().0 = cap;
+                true
+            }
+            None => false,
+        };
+        crate::settings::add_choice_list(
+            &mut app,
+            Setting { key: "frame-cap", group: "Display", label: "Frame rate limit", note: "", switches: "", get: |_| false, set: |_, _| {}, slider: None },
+            crate::settings::ChoiceList { names: presets, chosen, pick: take, save: chosen, load: take, ask_keep: false },
+        );
+        crate::settings::set_choice_typed(&mut app, "frame-cap");
+        let cap_row = app.world().resource::<Settings>().index("frame-cap").unwrap();
+        *app.world_mut().resource_mut::<Page>() = Page::Settings { selected: Some(RowId::Setting(cap_row)) };
+        app.world_mut().resource_mut::<PauseView>().scope = SettingsScope::Tab("Display");
+        app.world_mut().resource_mut::<PauseView>().focus = SettingsFocus::Rows;
+
+        // Enter opens typed input; Backspace edits; Enter commits custom numeric cap 138.
+        typed_frame(&mut app, vec![], Some(KeyCode::Enter));
+        assert_eq!(typing(&app), Some((RowId::Setting(cap_row), String::new())));
+        typed_frame(&mut app, vec![t("1"), t("3"), t("9"), SearchKey::Backspace, t("8")], None);
+        assert_eq!(typing(&app), Some((RowId::Setting(cap_row), "138".to_string())));
+        typed_frame(&mut app, vec![SearchKey::Enter], Some(KeyCode::Enter));
+        assert_eq!((typing(&app), app.world().resource::<Cap>().0), (None, 138));
+
+        // Esc cancels without modifying current cap.
+        typed_frame(&mut app, vec![], Some(KeyCode::Enter));
+        typed_frame(&mut app, vec![t("240")], None);
+        typed_frame(&mut app, vec![], Some(KeyCode::Escape));
+        assert_eq!((typing(&app), app.world().resource::<Cap>().0), (None, 138));
+
+        // Invalid text is rejected without changing cap.
+        typed_frame(&mut app, vec![], Some(KeyCode::Enter));
+        typed_frame(&mut app, vec![t("abc"), SearchKey::Enter], None);
+        assert_eq!((typing(&app), app.world().resource::<Cap>().0), (None, 138));
+
+        // Pressing a digit directly on the row starts typing with that digit seeded.
+        typed_frame(&mut app, vec![], Some(KeyCode::Digit2));
+        assert_eq!(typing(&app), Some((RowId::Setting(cap_row), "2".to_string())));
+        typed_frame(&mut app, vec![t("40"), SearchKey::Enter], None);
+        assert_eq!((typing(&app), app.world().resource::<Cap>().0), (None, 240));
+
+        // Clicking SliderValue opens typing on the list row too.
+        app.world_mut().spawn((Button, PauseButton::SliderValue(RowId::Setting(cap_row)), PointerState::Pressed));
+        typed_frame(&mut app, vec![], None);
+        assert_eq!(typing(&app), Some((RowId::Setting(cap_row), String::new())));
+        typed_frame(&mut app, vec![t("0"), SearchKey::Enter], None);
+        assert_eq!((typing(&app), app.world().resource::<Cap>().0), (None, 0));
+    }
+
+    #[test]
+    fn a_typed_list_row_draws_its_value_button_and_caret() {
+        #[derive(Resource)]
+        struct Cap(u32);
+        let mut app = App::new();
+        app.insert_resource(Cap(138)).init_resource::<Paused>().insert_resource(Page::Settings { selected: Some(RowId::Setting(0)) });
+        let presets = |_: &World| ["Off", "30", "60", "90", "120", "144"].map(String::from).to_vec();
+        let chosen = |w: &World| nvf_settings_layout::menu::format_frame_cap(w.resource::<Cap>().0);
+        let take = |w: &mut World, text: &str| match nvf_settings_layout::menu::parse_frame_cap(text) {
+            Some(cap) => {
+                w.resource_mut::<Cap>().0 = cap;
+                true
+            }
+            None => false,
+        };
+        crate::settings::add_choice_list(
+            &mut app,
+            Setting { key: "frame-cap", group: "Display", label: "Frame rate limit", note: "", switches: "", get: |_| false, set: |_, _| {}, slider: None },
+            crate::settings::ChoiceList { names: presets, chosen, pick: take, save: chosen, load: take, ask_keep: false },
+        );
+        crate::settings::set_choice_typed(&mut app, "frame-cap");
+        app.init_resource::<PauseView>().init_resource::<LoadList>().init_resource::<PauseStatus>().init_resource::<crate::pad::PadGlyphs>().insert_resource(PauseLook::plain());
+        app.world_mut().resource_mut::<PauseView>().scope = SettingsScope::Tab("Display");
+        app.world_mut().resource_mut::<Paused>().0 = true;
+        app.add_systems(Update, draw);
+        app.update();
+        let world = app.world_mut();
+        assert!(world.query::<&PauseButton>().iter(world).any(|b| *b == PauseButton::SliderValue(RowId::Setting(0))));
+        assert_eq!(world.query::<(&SwitchState, &Text)>().single(world).unwrap().1.0, "138");
+        world.resource_mut::<PauseView>().typed = Some(TypedValue { row: RowId::Setting(0), text: "165".into() });
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(world.query::<(&SwitchState, &Text)>().single(world).unwrap().1.0, format!("165{CARET}"));
+        assert!(points_at(&parse_point("value:frame-cap").unwrap(), PauseButton::SliderValue(RowId::Setting(0)), world.resource::<Settings>().list()));
+    }
+
+    #[test]
+    fn neighbour_steps_cleanly_from_custom_numeric_cap() {
+        let mut view = PauseView::default();
+        let presets = ["Off", "30", "60", "90", "120", "144"].map(String::from).to_vec();
+        let set_chosen = |view: &mut PauseView, chosen: &str| {
+            view.drawn = Some(Drawn { lists: vec![(0, presets.clone(), chosen.to_string())], ..default() });
+        };
+        set_chosen(&mut view, "138");
+        assert_eq!(neighbour(&view, 0, -1).as_deref(), Some("120"));
+        assert_eq!(neighbour(&view, 0, 1).as_deref(), Some("144"));
+        set_chosen(&mut view, "240");
+        assert_eq!(neighbour(&view, 0, -1).as_deref(), Some("144"));
+        assert_eq!(neighbour(&view, 0, 1), None);
+        set_chosen(&mut view, "20");
+        assert_eq!(neighbour(&view, 0, -1).as_deref(), Some("Off"));
+        assert_eq!(neighbour(&view, 0, 1).as_deref(), Some("30"));
     }
 
     #[test]

@@ -14,11 +14,10 @@
 
 use bevy::math::{Affine3A, Vec3};
 
-/// How far from the eye the player can activate, game units [hypothesis: a placeholder of
-/// about two metres at ~70 units per metre; no game setting in the masters names an
-/// activation distance (simulation.md §5). In game the setting `iActivatePickLength`
-/// reads 150 [observed: capture mv_trial, physics.md §6.3]; that it is this distance is
-/// [documented: GECK wiki GetCrosshairRef] but unmeasured (job mv_values)].
+/// How far from the eye the player can activate, game units, along the view to the thing's
+/// surface and the same at every angle up or down [observed: job p535, 2027-01-02, physics.md
+/// §6.3 "activation reach"]; the game setting `iActivatePickLength` reads 150 [observed:
+/// capture mv_trial].
 pub const REACH: f32 = 150.0;
 
 /// The first collision hit along the view (any owner), from `fnv_phys`.

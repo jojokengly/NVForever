@@ -976,7 +976,7 @@ static OLD_HANDLE: std::sync::Mutex<Option<(u32, usize)>> = std::sync::Mutex::ne
 static OLD_RUN_ENDED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the old run was seen to end before this run's GPU device opened.
-fn old_run_ended() -> bool {
+pub fn old_run_ended() -> bool {
     OLD_RUN_ENDED.load(Ordering::Relaxed)
 }
 

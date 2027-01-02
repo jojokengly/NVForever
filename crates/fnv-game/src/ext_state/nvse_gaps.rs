@@ -74,8 +74,6 @@ pub struct GapsState {
     pub angles_shown: HashMap<(FormId, usize), f64>,
     /// SetMapMarkerRep's reputations, by marker reference (`None`: cleared).
     pub marker_reputations: HashMap<FormId, Option<FormId>>,
-    /// SetRecipeCategory's and SetRecipeSubcategory's forms: (recipe, sub).
-    pub recipe_categories: HashMap<(FormId, bool), FormId>,
     /// The music type a script last asked for (PlayMusic), and whether the engine plays
     /// any music.
     pub music_type: Option<FormId>,

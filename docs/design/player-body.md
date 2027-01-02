@@ -814,7 +814,8 @@ summary: weapon sway on`). Until 2026-11-16 all were on by default. Third-person
 
 ### 1.4a.4 Advanced Movement: Sprint (#3000)
 
-[design] These are the defaults. `sprint-speed` and `sprint-agility-bonus` tune speed.
+[design] These are the defaults. `sprint-speed`, `sprint-speed-scale` (70%-100% slider
+in Tweaks > Gameplay > Movement and Jumping), and `sprint-agility-bonus` tune speed.
 `sprint-ap-cost` sets AP per second and `sprint-min-ap` gates starting when spending AP.
 With `sprint-ap-combat-only`, exploration costs nothing and allows regeneration.
 Guests use the host's fighting or searching state. `sprint-while-reloading` and

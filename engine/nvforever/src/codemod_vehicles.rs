@@ -24,6 +24,7 @@ struct RenderedVehicle {
     model_scale: f32,
     root: Entity,
     asset: String,
+    is_nif: bool,
     parts: BTreeMap<String, (Entity, Transform)>,
     ref_id: u32,
     last_collider_pos: [f32; 3],
@@ -65,6 +66,7 @@ impl CodemodVehiclesRenderState {
             model_scale: 1.0,
             root,
             asset: "assets/a.glb".into(),
+            is_nif: false,
             parts: BTreeMap::from([("hood".into(), (node, Transform::IDENTITY))]),
             ref_id: 0,
             last_collider_pos: [0.0; 3],
@@ -183,13 +185,16 @@ pub fn drive_vehicles(
     mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
     mut state: ResMut<CodemodVehiclesRenderState>,
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
+    nif_ctx: crate::codemod_content::CodemodNifCtx,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut images: ResMut<Assets<Image>>,
-    (mut pbr_materials, mut asset_cache, mut inverse_bindposes): crate::codemod_gltf_pbr::CodemodGltfCacheParams,
+    (mut pbr_materials, mut asset_cache): (
+        Option<ResMut<Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>>,
+        Option<ResMut<crate::codemod_gltf_pbr::CodemodAssetCache>>,
+    ),
     mut transforms: Query<&mut Transform>,
 ) {
     let Some(bridge2d) = bridge2d else { return };
+    let mut assets = nif_ctx.into_assets();
     let mut snapshot = bridge2d.render_snapshot();
     // One that waits in another place is not here to be seen or hit.
     snapshot.retain(|v| !v.away);
@@ -238,10 +243,42 @@ pub fn drive_vehicles(
                 }
             }
             let lower = item.asset.to_ascii_lowercase();
-            let (root, parts) = if (lower.ends_with(".glb") || lower.ends_with(".gltf"))
+            let is_nif = crate::codemod_content::is_game_nif_asset_path(&item.asset);
+            let (root, parts) = if is_nif {
+                match crate::codemod_content::spawn_game_nif_with_vis(
+                    &mut commands,
+                    &mut assets,
+                    &item.asset,
+                    tf,
+                    Visibility::Visible,
+                    None,
+                ) {
+                    Ok((e, spawned_parts)) => {
+                        commands
+                            .entity(e)
+                            .insert(crate::place_layers::InCurrentPlace);
+                        (
+                            e,
+                            spawned_parts
+                                .into_iter()
+                                .map(|(k, (ent, part_tf, _))| (k, (ent, part_tf)))
+                                .collect(),
+                        )
+                    }
+                    Err(e) => {
+                        warn!(
+                            "codemod[vehicles]: failed to load NIF {} for mod {}: {e}",
+                            item.asset, item.mod_id
+                        );
+                        bridge2d.report_load_failed(item.token);
+                        continue;
+                    }
+                }
+            } else if (lower.ends_with(".glb") || lower.ends_with(".gltf"))
                 && bridge2a.is_some()
             {
                 let b2a = bridge2a.as_deref().unwrap();
+                let (meshes, images, inverse_bindposes) = assets.split_for_gltf();
                 match crate::codemod_gltf::load_and_spawn_gltf(
                     &mut commands,
                     b2a,
@@ -251,11 +288,11 @@ pub fn drive_vehicles(
                     tf,
                     Visibility::Visible,
                     asset_cache.as_deref_mut(),
-                    &mut meshes,
+                    meshes,
                     &mut materials,
                     pbr_materials.as_deref_mut(),
-                    &mut images,
-                    inverse_bindposes.as_deref_mut(),
+                    images,
+                    inverse_bindposes,
                 ) {
                     Ok(spawned) => spawned,
                     Err(e) => {
@@ -268,7 +305,7 @@ pub fn drive_vehicles(
                     }
                 }
             } else {
-                let mesh_h = meshes.add(
+                let mesh_h = assets.meshes_mut().add(
                     crate::codemod_vfx::procedural_mesh(&item.asset)
                         .unwrap_or_else(|| Mesh::from(Cuboid::new(96.0, 48.0, 180.0))),
                 );
@@ -294,7 +331,7 @@ pub fn drive_vehicles(
                 commands.queue(move |world: &mut World| {
                     world.resource_scope(|world, mut state: Mut<CodemodVehiclesRenderState>| {
                         let Some(rv) = state.vehicles.get_mut(&token).filter(|v| v.root == root) else { return };
-                        let delta = if model.scale.is_none() || model.forward.is_none() {
+                        let delta = if !rv.is_nif && (model.scale.is_none() || model.forward.is_none()) {
                             wheel_delta(world, root, &rv.parts)
                         } else {
                             None
@@ -329,6 +366,7 @@ pub fn drive_vehicles(
                     model_scale: 1.0,
                     root,
                     asset: item.asset,
+                    is_nif,
                     parts,
                     ref_id,
                     last_collider_pos: item.pos,
@@ -621,5 +659,223 @@ mod tests {
             .world
             .remove_ref(ref_id);
         assert!(!removed_again, "despawned vehicle PhysWorld collider must already be removed");
+    }
+
+    #[test]
+    fn synthetic_nif_vehicle_missing_model_retires_without_placeholder_box() {
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "veh-nif-missing",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let tok = HandleToken::new(199).unwrap();
+        let p2d = Phase2dBridge::new();
+        p2d.apply_actions(&[
+            Phase2dAction::Command {
+                owner: owner.clone(),
+                command: Phase2dCommand::DefineVehicle {
+                    spec: VehicleSpec {
+                        vehicle_key: "nif_buggy".into(),
+                        name: "Missing NIF Vehicle".into(),
+                        asset: "game:/meshes/missing_dlc_test.nif".into(),
+                        drive_kind: DriveKind::Wheeled,
+                        mass: 900.0,
+                        half_extents: [42.0, 84.0, 14.0],
+                        com_offset: [0.0; 3],
+                        wheels: vec![],
+                        seats: vec![],
+                        trunk_capacity: None,
+                        tuning: None,
+                    },
+                },
+            },
+            Phase2dAction::Command {
+                owner,
+                command: Phase2dCommand::SpawnVehicle {
+                    token: tok,
+                    vehicle_key: "nif_buggy".into(),
+                    pos: [0.0, 0.0, 32.0],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                },
+            },
+        ]);
+
+        let mut app = App::new();
+        app.insert_resource(p2d.clone())
+            .init_resource::<CodemodVehiclesRenderState>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .add_systems(Update, drive_vehicles);
+        app.update();
+
+        let state = app.world().resource::<CodemodVehiclesRenderState>();
+        assert!(
+            !state.vehicles.contains_key(&tok),
+            "missing NIF vehicle must not enter rendered state with a placeholder box"
+        );
+        let mesh_count = app
+            .world_mut()
+            .query::<&Mesh3d>()
+            .iter(app.world())
+            .count();
+        assert_eq!(mesh_count, 0, "no fallback Cuboid mesh may be spawned");
+    }
+
+    #[test]
+    fn double_dot_filename_nif_vehicle_missing_model_spawns_no_placeholder_box() {
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "veh-nif-doubledot",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let tok = HandleToken::new(200).unwrap();
+        let p2d = Phase2dBridge::new();
+        p2d.apply_actions(&[
+            Phase2dAction::Command {
+                owner: owner.clone(),
+                command: Phase2dCommand::DefineVehicle {
+                    spec: VehicleSpec {
+                        vehicle_key: "nif_doubledot".into(),
+                        name: "Double Dot NIF Vehicle".into(),
+                        asset: "game:/meshes/part..v2.nif".into(),
+                        drive_kind: DriveKind::Wheeled,
+                        mass: 900.0,
+                        half_extents: [42.0, 84.0, 14.0],
+                        com_offset: [0.0; 3],
+                        wheels: vec![],
+                        seats: vec![],
+                        trunk_capacity: None,
+                        tuning: None,
+                    },
+                },
+            },
+            Phase2dAction::Command {
+                owner,
+                command: Phase2dCommand::SpawnVehicle {
+                    token: tok,
+                    vehicle_key: "nif_doubledot".into(),
+                    pos: [0.0, 0.0, 32.0],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                },
+            },
+        ]);
+
+        let mut app = App::new();
+        app.insert_resource(p2d.clone())
+            .init_resource::<CodemodVehiclesRenderState>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .add_systems(Update, drive_vehicles);
+        app.update();
+
+        let state = app.world().resource::<CodemodVehiclesRenderState>();
+        assert!(
+            !state.vehicles.contains_key(&tok),
+            "missing double-dot NIF vehicle must not enter rendered state"
+        );
+        let mesh_count = app
+            .world_mut()
+            .query::<&Mesh3d>()
+            .iter(app.world())
+            .count();
+        assert_eq!(mesh_count, 0, "no fallback Cuboid mesh may be spawned");
+    }
+
+    #[test]
+    fn legacy_package_nif_vehicle_uses_fallback_box_while_broken_game_nif_fails() {
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "veh-legacy-nif",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let tok_legacy = HandleToken::new(301).unwrap();
+        let tok_broken = HandleToken::new(302).unwrap();
+        let p2d = Phase2dBridge::new();
+        p2d.apply_actions(&[
+            Phase2dAction::Command {
+                owner: owner.clone(),
+                command: Phase2dCommand::DefineVehicle {
+                    spec: VehicleSpec {
+                        vehicle_key: "legacy_pkg_car".into(),
+                        name: "Legacy Package NIF Vehicle".into(),
+                        asset: "assets/meshes/legacy_car.nif".into(),
+                        drive_kind: DriveKind::Wheeled,
+                        mass: 900.0,
+                        half_extents: [42.0, 84.0, 14.0],
+                        com_offset: [0.0; 3],
+                        wheels: vec![],
+                        seats: vec![],
+                        trunk_capacity: None,
+                        tuning: None,
+                    },
+                },
+            },
+            Phase2dAction::Command {
+                owner: owner.clone(),
+                command: Phase2dCommand::DefineVehicle {
+                    spec: VehicleSpec {
+                        vehicle_key: "broken_game_car".into(),
+                        name: "Broken Game NIF Vehicle".into(),
+                        asset: "game:/../escape.nif".into(),
+                        drive_kind: DriveKind::Wheeled,
+                        mass: 900.0,
+                        half_extents: [42.0, 84.0, 14.0],
+                        com_offset: [0.0; 3],
+                        wheels: vec![],
+                        seats: vec![],
+                        trunk_capacity: None,
+                        tuning: None,
+                    },
+                },
+            },
+            Phase2dAction::Command {
+                owner: owner.clone(),
+                command: Phase2dCommand::SpawnVehicle {
+                    token: tok_legacy,
+                    vehicle_key: "legacy_pkg_car".into(),
+                    pos: [0.0, 0.0, 32.0],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                },
+            },
+            Phase2dAction::Command {
+                owner,
+                command: Phase2dCommand::SpawnVehicle {
+                    token: tok_broken,
+                    vehicle_key: "broken_game_car".into(),
+                    pos: [200.0, 0.0, 32.0],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                },
+            },
+        ]);
+
+        let mut app = App::new();
+        app.insert_resource(p2d)
+            .init_resource::<CodemodVehiclesRenderState>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .add_systems(Update, drive_vehicles);
+        app.update();
+
+        let state = app.world().resource::<CodemodVehiclesRenderState>();
+        assert!(
+            state.vehicles.contains_key(&tok_legacy),
+            "legacy package assets/*.nif vehicle must reach the compatibility fallback box"
+        );
+        assert!(
+            !state.vehicles.contains_key(&tok_broken),
+            "malformed game:/ .nif vehicle must fail strictly without entering rendered state"
+        );
+        let mesh_count = app
+            .world_mut()
+            .query::<&Mesh3d>()
+            .iter(app.world())
+            .count();
+        assert_eq!(mesh_count, 1, "only legacy package assets/*.nif vehicle spawns a fallback box");
     }
 }

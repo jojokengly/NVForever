@@ -1155,6 +1155,13 @@ impl ModelCache {
         self.node_strings.insert((path, "prn".into()), Arc::new(parents));
     }
 
+    /// Supply a prepared model without a game archive.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn insert_test_model(&mut self, path: &str, model: PreparedModel) {
+        self.map.insert(fnv_vfs::normalize(path), Some(Arc::new(model)));
+    }
+
     pub fn billboard(&self, id: u32) -> Option<Option<MeshAndMaterial>> {
         self.billboards.get(&id).cloned()
     }
@@ -2706,6 +2713,8 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     // Shapes without any property beside shaded ones: editor geometry (`Props::is_helper`).
     let shaded = shaded_model(&file, &dec);
     let mut editor_shapes: Vec<String> = Vec::new();
+    // Shapes stored with alpha 0 that the game does not draw (`Props::stored_unseen`).
+    let mut unseen_shapes: Vec<String> = Vec::new();
     let mut rejected = NumericRejections::default();
     // Shapes drawn with a window environment map, and how (nif.md §6 "Window glass and
     // environment maps").
@@ -2780,6 +2789,10 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
             }
             continue;
         }
+        props.unseen = props.stored_unseen(&dec, path);
+        if props.unseen {
+            unseen_shapes.push(shape_name.clone());
+        }
         if let Some(set) = swap_of.get(&o.block) {
             if props.use_texture_set(set) > 0 {
                 swapped.push(format!("{shape_name} → {}", props.textures.first().map_or("-", String::as_str)));
@@ -2830,7 +2843,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
         }
         // Not on object LOD, which nvforever's lod.rs pushes back with a bias of its own
         // (and whose large blocks would only cost time here).
-        if !props.no_authored {
+        if !props.no_authored && !props.unseen {
             let planar = plane_triangles(&mesh, t);
             let repeated = planar.iter().filter(|tri| earlier_triangles.overlaps(tri)).count();
             if repeated > 0 && draw_over_earlier(&mut material) {
@@ -2944,6 +2957,9 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     }
     if !editor_shapes.is_empty() {
         info!("{path}: {} editor shape(s) without any property left out: {}", editor_shapes.len(), editor_shapes.join(", "));
+    }
+    if !unseen_shapes.is_empty() {
+        info!("{path}: {} lit shape(s) stored with alpha 0 and no alpha property, not drawn: {}", unseen_shapes.len(), unseen_shapes.join(", "));
     }
     if !env_shapes.is_empty() {
         info!("{path}: {} shape(s) with a window environment map ({env_how}): {}", env_shapes.len(), env_shapes.join(", "));

@@ -1,0 +1,97 @@
+93 hits, 0 sent without a loss in the log
+the armor's DT, from 29 shots at DR 0: 6.00 (from 6.00 to 6.00)
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 38.1, lost 32.1 | DR first 32.10, DT first 32.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 38.1, lost 32.1 | DR first 32.10, DT first 32.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+head shot, DR 0: sent 32.1, lost 20.1 | DR first 20.10, DT first 20.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 0: sent 16.1, lost 10.1 | DR first 10.10, DT first 10.10 | both
+shot, DR 30: sent 38.1, lost 20.6 | DR first 20.67, DT first 22.47 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+shot, DR 30: sent 16.1, lost 5.2 | DR first 5.27, DT first 7.07 | DR first
+blast, DR 30: sent 99.1, lost 63.4 | DR first 63.37, DT first 65.17 | DR first
+blast, DR 30: sent 87.5, lost 55.3 | DR first 55.25, DT first 57.05 | DR first
+blast, DR 30: sent 64.3, lost 39.0 | DR first 39.01, DT first 40.81 | DR first
+blast, DR 30: sent 99.9, lost 63.9 | DR first 63.93, DT first 65.73 | DR first
+shot, DR 30: sent 2.5, lost 0.5 | DR first 0.50, DT first 0.35 | both
+blast, DR 30: sent 42.0, lost 23.4 | DR first 23.40, DT first 25.20 | DR first
+blast, DR 30: sent 52.8, lost 31.0 | DR first 30.96, DT first 32.76 | DR first
+blast, DR 30: sent 98.1, lost 62.7 | DR first 62.67, DT first 64.47 | DR first
+blast, DR 30: sent 72.5, lost 44.8 | DR first 44.75, DT first 46.55 | DR first
+blast, DR 30: sent 96.8, lost 61.8 | DR first 61.76, DT first 63.56 | DR first
+shot, DR 30: sent 1.2, lost 0.2 | DR first 0.24, DT first 0.17 | both
+shot, DR 30: sent 1.2, lost 0.2 | DR first 0.24, DT first 0.17 | both
+shot, DR 30: sent 1.2, lost 0.2 | DR first 0.24, DT first 0.17 | both
+shot, DR 30: sent 1.2, lost 0.2 | DR first 0.24, DT first 0.17 | both
+shot, DR 30: sent 1.2, lost 0.2 | DR first 0.24, DT first 0.17 | both
+shot, DR 30: sent 1.2, lost 0.2 | DR first 0.24, DT first 0.17 | both
+shot, DR 30: sent 1.2, lost 0.2 | DR first 0.24, DT first 0.17 | both
+shot, DR 30: sent 1.2, lost 0.2 | DR first 0.24, DT first 0.17 | both
+shot, DR 30: sent 1.2, lost 0.2 | DR first 0.24, DT first 0.17 | both
+shot, DR 30: sent 1.2, lost 0.2 | DR first 0.24, DT first 0.17 | both
+shot, DR 30: sent 1.2, lost 0.2 | DR first 0.24, DT first 0.17 | both
+shot, DR 30: sent 1.2, lost 0.2 | DR first 0.24, DT first 0.17 | both
+shots with DR: 54, 41 fit only 'DR first': PASS
+blasts with DR: 9, 9 fit only 'DR first': PASS

@@ -128,6 +128,16 @@ pub enum McmJsonCall {
     File(String),
 }
 
+/// Optional image diagram/icon attached to a `Data/MCM/*.json` option (`image`) [hypothesis].
+#[derive(Clone, Debug, PartialEq)]
+pub struct McmJsonImage {
+    pub filename: String,
+    pub width: f32,
+    pub height: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+}
+
 /// One option inside a submenu of a `Data/MCM/*.json` file [hypothesis].
 #[derive(Clone, Debug, PartialEq)]
 pub struct McmJsonOption {
@@ -145,6 +155,10 @@ pub struct McmJsonOption {
     /// Multi-channel scale definitions (`type == 8` / `scales` array or `scale1..3`) [hypothesis].
     pub scales: Vec<McmJsonScale>,
     pub strings: Vec<String>,
+    /// Static display value (`"string": "..."`) used by info-only `type == 7` rows [hypothesis].
+    pub static_string: Option<String>,
+    /// Optional diagram/icon image attached to this option (`"image": { "filename", ... }`) [hypothesis].
+    pub image: Option<McmJsonImage>,
     pub vars: Vec<McmJsonVar>,
     pub call: Option<McmJsonCall>,
 }
@@ -262,6 +276,8 @@ pub struct McmJsonSubmenu {
     pub page_title: String,
     pub columns: u8,
     pub enabled: bool,
+    /// True when `"active"` is truthy (initial submenu hint) [hypothesis].
+    pub active: bool,
     pub options: Vec<McmJsonOption>,
 }
 
@@ -424,6 +440,7 @@ pub fn parse_mcm_json(json_text: &str, translations: &BTreeMap<String, String>) 
                 .unwrap_or_else(|| display_name.clone());
             let columns = if json_f64(sm_obj.get("columns"), 1.0) >= 2.0 { 2 } else { 1 };
             let enabled = json_f64(sm_obj.get("enable"), 1.0) != 0.0;
+            let active = json_f64(sm_obj.get("active"), 0.0) != 0.0;
 
             let mut options = Vec::new();
             if let Some(opt_map) = sm_obj.get("options").and_then(Json::as_object) {
@@ -551,6 +568,34 @@ pub fn parse_mcm_json(json_text: &str, translations: &BTreeMap<String, String>) 
                             }
                         }
                     }
+                    let static_string = json_str(opt_obj.get("string"))
+                        .map(|s| translate(&s, translations))
+                        .filter(|s| !s.is_empty());
+                    let image = opt_obj.get("image").and_then(|img_val| {
+                        if let Some(s) = img_val.as_str() {
+                            let f = s.trim();
+                            (!f.is_empty()).then(|| McmJsonImage {
+                                filename: f.to_owned(),
+                                width: 0.0,
+                                height: 0.0,
+                                offset_x: 0.0,
+                                offset_y: 0.0,
+                            })
+                        } else if let Some(io) = img_val.as_object() {
+                            let filename = json_str(io.get("filename"))
+                                .or_else(|| json_str(io.get("path")))
+                                .filter(|s| !s.trim().is_empty())?;
+                            Some(McmJsonImage {
+                                filename,
+                                width: json_f64(io.get("width"), 0.0).max(0.0) as f32,
+                                height: json_f64(io.get("height"), 0.0).max(0.0) as f32,
+                                offset_x: json_f64(io.get("offsetX"), 0.0) as f32,
+                                offset_y: json_f64(io.get("offsetY"), 0.0) as f32,
+                            })
+                        } else {
+                            None
+                        }
+                    });
 
                     let mut vars = Vec::new();
                     let mut invalid_var_key = false;
@@ -672,6 +717,8 @@ pub fn parse_mcm_json(json_text: &str, translations: &BTreeMap<String, String>) 
                         scale,
                         scales,
                         strings,
+                        static_string,
+                        image,
                         vars,
                         call,
                     });
@@ -684,6 +731,7 @@ pub fn parse_mcm_json(json_text: &str, translations: &BTreeMap<String, String>) 
                 page_title,
                 columns,
                 enabled,
+                active,
                 options,
             });
         }
@@ -983,14 +1031,97 @@ pub(crate) fn confined_under_root(root: &Path, candidate: &Path) -> Option<PathB
     Some(candidate.to_path_buf())
 }
 
-/// Resolve a read-only INI path underneath `dir` using pure lexical validation (`safe_join`,
-/// zero filesystem syscalls). Allows symlinks in `dir` or deployed mod files so symlinked
-/// Data/mod installs read normally; write paths separately enforce [`confined_under_root`]
-/// via [`ini_write_target_path`] [design].
+/// Recognize the sibling plugin INI prefix `../NVSE/Plugins/<name>.ini` (or
+/// `..\NVSE\Plugins\<name>.ini`) [hypothesis: external MCM Extender convention, pending
+/// observer check 8809-mcm-extender-json-schema]. Strictly requires a single `.ini` filename
+/// segment with a non-empty stem and rejects nested paths, non-INI extensions, and any other
+/// `..` escape [design].
+fn parse_nvse_plugins_sibling(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() || raw.contains(['\0', ':']) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.starts_with(['/', '\\']) {
+        return None;
+    }
+    let mut parts = trimmed.split(['/', '\\']);
+    let first = parts.next()?;
+    let second = parts.next()?;
+    let third = parts.next()?;
+    if first != ".."
+        || !second.eq_ignore_ascii_case("nvse")
+        || !third.eq_ignore_ascii_case("plugins")
+    {
+        return None;
+    }
+    let rest: Vec<&str> = parts.collect();
+    if rest.len() != 1 || rest[0].is_empty() {
+        return None;
+    }
+    let file = rest[0];
+    let lower = file.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".ini")?;
+    if stem.is_empty() {
+        return None;
+    }
+    // Verify the filename itself is lexically confined with no `.`, `..`, or illegal names.
+    safe_join(Path::new("Plugins"), file)?;
+    Some(file.to_string())
+}
+
+/// Resolve the sibling `NVSE/Plugins` root adjacent to `config_dir` (i.e. `<parent>/NVSE/Plugins`),
+/// refusing symlinked parent/NVSE/Plugins directories when enforcing write confinement [design].
+fn nvse_plugins_sibling_root(config_dir: &Path, check_symlinks: bool) -> Option<PathBuf> {
+    let parent = config_dir.parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    if check_symlinks {
+        if std::fs::symlink_metadata(config_dir).is_ok_and(|m| m.file_type().is_symlink())
+            || std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return None;
+        }
+        let nvse = parent.join("NVSE");
+        if std::fs::symlink_metadata(&nvse).is_ok_and(|m| m.file_type().is_symlink()) {
+            return None;
+        }
+        let plugins = nvse.join("Plugins");
+        if std::fs::symlink_metadata(&plugins).is_ok_and(|m| m.file_type().is_symlink()) {
+            return None;
+        }
+        return Some(plugins);
+    }
+    Some(parent.join("NVSE").join("Plugins"))
+}
+
+/// Check that `candidate` is confined under either `config_dir` or its sanctioned
+/// `../NVSE/Plugins` sibling root [design].
+fn confined_under_mcm_roots(config_dir: &Path, candidate: &Path) -> Option<PathBuf> {
+    if let Some(ok) = confined_under_root(config_dir, candidate) {
+        return Some(ok);
+    }
+    let plugins_root = nvse_plugins_sibling_root(config_dir, true)?;
+    confined_under_root(&plugins_root, candidate)
+}
+
+fn resolve_ini_rel(dir: &Path, raw: &str) -> Option<PathBuf> {
+    if let Some(plugins_rel) = parse_nvse_plugins_sibling(raw) {
+        let plugins_root = nvse_plugins_sibling_root(dir, false)?;
+        return safe_join(&plugins_root, &plugins_rel);
+    }
+    safe_join(dir, raw)
+}
+
+/// Resolve a read-only INI path underneath `dir` (or its sanctioned sibling `../NVSE/Plugins`
+/// directory) using pure lexical validation (`safe_join`, zero filesystem syscalls). Allows
+/// symlinks in `dir` or deployed mod files so symlinked Data/mod installs read normally;
+/// write paths separately enforce [`confined_under_mcm_roots`] via
+/// [`ini_write_target_path`] [design].
 fn ini_read_target_path(dir: &Path, save_file: Option<&str>, var: &McmJsonVar) -> Option<PathBuf> {
     if let Some(p) = &var.ini_path {
         if !p.trim().is_empty() {
-            let safe = safe_join(dir, p);
+            let safe = resolve_ini_rel(dir, p);
             if safe.is_none() {
                 tracing::warn!("native MCM JSON rejected unsafe iniPath {p:?}");
             }
@@ -1001,31 +1132,36 @@ fn ini_read_target_path(dir: &Path, save_file: Option<&str>, var: &McmJsonVar) -
     if sf.trim().is_empty() {
         return None;
     }
-    let safe = safe_join(dir, sf);
+    let safe = resolve_ini_rel(dir, sf);
     if safe.is_none() {
         tracing::warn!("native MCM JSON rejected unsafe saveFile {sf:?}");
     }
     safe
 }
 
-/// Resolve a lexically safe VFS `Config/<rel>` path for reading or first-save seeding from
-/// mounted mod folders (`NVFOREVER_HOME/mods/<Mod>/Config`, MO2 mod folders, `Data/Config`,
-/// or archives via `mod_files::read_data`) [design].
+/// Resolve a lexically safe VFS `Config/<rel>` (or `NVSE/Plugins/<rel>` for `../NVSE/Plugins/`
+/// sibling paths) for reading or first-save seeding from mounted mod folders
+/// (`NVFOREVER_HOME/mods/<Mod>`, MO2 mod folders, `Data/`, or archives via
+/// `mod_files::read_data`) [design].
 fn ini_vfs_config_rel(save_file: Option<&str>, var: &McmJsonVar) -> Option<String> {
     let raw = var
         .ini_path
         .as_deref()
         .filter(|p| !p.trim().is_empty())
         .or_else(|| save_file.filter(|sf| !sf.trim().is_empty()))?;
+    if let Some(plugins_rel) = parse_nvse_plugins_sibling(raw) {
+        return Some(format!("NVSE/Plugins/{plugins_rel}"));
+    }
     let safe = safe_join(Path::new("Config"), raw)?;
     Some(safe.to_string_lossy().replace('\\', "/"))
 }
 
-/// Resolve a writable INI path underneath `config_dir`, refusing both lexical escapes and
-/// symlinks anywhere in `config_dir` or the target path via [`confined_under_root`] [design].
+/// Resolve a writable INI path underneath `config_dir` (or its sanctioned sibling
+/// `../NVSE/Plugins` root), refusing both lexical escapes and symlinks anywhere in the root
+/// or target path via [`confined_under_mcm_roots`] [design].
 fn ini_write_target_path(config_dir: &Path, save_file: Option<&str>, var: &McmJsonVar) -> Option<PathBuf> {
     let candidate = ini_read_target_path(config_dir, save_file, var)?;
-    let confined = confined_under_root(config_dir, &candidate);
+    let confined = confined_under_mcm_roots(config_dir, &candidate);
     if confined.is_none() {
         tracing::warn!(
             "native MCM JSON refused writing INI through symlink or outside root: {}",
@@ -1223,7 +1359,7 @@ fn guard_ini_path(
     game_root: Option<&Path>,
 ) -> std::io::Result<()> {
     if let Some(root) = config_dir {
-        if confined_under_root(root, path).is_none() {
+        if confined_under_mcm_roots(root, path).is_none() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!("INI path {} escapes config root {}", path.display(), root.display()),
@@ -3883,6 +4019,90 @@ mod tests {
         )
         .expect("ErrorKind::Other on hard_link must fall back to O_CREAT|O_EXCL when dest is absent");
         assert_eq!(std::fs::read(&win_fat).unwrap(), b"[Main]\nY=7\n");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn nvse_plugins_sibling_savefile_and_option_image_string_parse() {
+        let tmp = std::env::temp_dir().join(format!("nvf-mcm-nvse-sibling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let config_dir = tmp.join("Config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let empty_var = McmJsonVar {
+            form: None,
+            aux_var: None,
+            key: 0,
+            config_ini: Some("Main:iExample".into()),
+            ini_path: None,
+            global: None,
+            ui_trait: None,
+            num_var: None,
+            default: 2.0,
+            has_default: true,
+        };
+        let target = ini_write_target_path(&config_dir, Some("../NVSE/Plugins/Example.ini"), &empty_var)
+            .expect("sanctioned ../NVSE/Plugins sibling path must be allowed");
+        assert_eq!(target, tmp.join("NVSE").join("Plugins").join("Example.ini"));
+        assert_eq!(
+            ini_vfs_config_rel(Some("../NVSE/Plugins/Example.ini"), &empty_var).as_deref(),
+            Some("NVSE/Plugins/Example.ini")
+        );
+        // Arbitrary escapes, nested subdirectories, non-INI files, and empty stems are blocked.
+        for bad in [
+            "../escaped.ini",
+            "../../NVSE/Plugins/Example.ini",
+            "../NVSE/Plugins/../escaped.ini",
+            "../NVSE/Other/Example.ini",
+            "../NVSE/Plugins/sub/a.ini",
+            "../NVSE/Plugins/foo.dll",
+            "../NVSE/Plugins/foo.txt",
+            "../NVSE/Plugins/.ini",
+            "../NVSE/Plugins//Example.ini",
+            "..//NVSE/Plugins/Example.ini",
+            "../NVSE/Plugins/Example.ini/",
+            "../NVSE/Plugins/Example.ini\\",
+        ] {
+            assert!(
+                ini_write_target_path(&config_dir, Some(bad), &empty_var).is_none(),
+                "must reject {bad}"
+            );
+            assert!(ini_vfs_config_rel(Some(bad), &empty_var).is_none(), "VFS must reject {bad}");
+        }
+
+        let json = r#"{
+            "modName": "SoftBodyDemo",
+            "displayName": "SoftBody Demo",
+            "saveFile": "../NVSE/Plugins/SoftBodyDemo.ini",
+            "submenus": {
+                "1": {
+                    "listTitle": "Guide",
+                    "active": 1,
+                    "options": {
+                        "1": {
+                            "type": 0,
+                            "enable": 1,
+                            "title": "",
+                            "image": { "filename": "Interface/Demo/Start.dds", "width": 720, "height": 504, "offsetX": 0, "offsetY": 0 }
+                        },
+                        "2": {
+                            "type": 7,
+                            "enable": 1,
+                            "title": "Out of view",
+                            "string": "Skipped"
+                        }
+                    }
+                }
+            }
+        }"#;
+        let parsed = parse_mcm_json(json, &BTreeMap::new()).expect("parse ok");
+        assert_eq!(parsed.submenus.len(), 1);
+        assert!(parsed.submenus[0].active);
+        let img = parsed.submenus[0].options[0].image.as_ref().expect("image parsed");
+        assert_eq!(img.filename, "Interface/Demo/Start.dds");
+        assert_eq!((img.width, img.height), (720.0, 504.0));
+        assert_eq!(parsed.submenus[0].options[1].static_string.as_deref(), Some("Skipped"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -190,6 +190,41 @@ pub fn register(app: &mut App) {
         );
         nvf_play::settings::set_older_key(app, "camera-motion", "head-bob");
         nvf_play::settings::set_older_split(app, "head-bob", |v| vec![("camera-motion", v.to_string())]);
+        // First-person walking/running and sprinting head bob strength sliders [design]:
+        // placed in Gameplay › Camera (nvf_settings_layout::SECTIONS), greyed while Camera
+        // Motion (or Sprint, for sprinting) is off (NEEDS).
+        add_setting(
+            app,
+            Setting::slider(
+                "head-bob-walk",
+                GROUP_MENUS,
+                "Walking head bob",
+                "Strength of first-person head bobbing while walking or running (0% off, 100% default, up to 200%). Needs Camera Motion.",
+                Slider {
+                    get: |w| crate::head_bob::HeadBobStrength::part(w.resource::<PlayerBody>().head_bob_strength.walk),
+                    set: |w, v| w.resource_mut::<PlayerBody>().head_bob_strength.walk = crate::head_bob::HeadBobStrength::from_part(v),
+                    min: 0.0,
+                    step: 0.05,
+                    shown: Some(|v| format!("{:.0}%", v * 200.0)),
+                },
+            ),
+        );
+        add_setting(
+            app,
+            Setting::slider(
+                "head-bob-sprint",
+                GROUP_MENUS,
+                "Sprinting head bob",
+                "Strength of first-person head bobbing while sprinting (0% off, 100% default, up to 200%). Needs Camera Motion and Sprint.",
+                Slider {
+                    get: |w| crate::head_bob::HeadBobStrength::part(w.resource::<PlayerBody>().head_bob_strength.sprint),
+                    set: |w, v| w.resource_mut::<PlayerBody>().head_bob_strength.sprint = crate::head_bob::HeadBobStrength::from_part(v),
+                    min: 0.0,
+                    step: 0.05,
+                    shown: Some(|v| format!("{:.0}%", v * 200.0)),
+                },
+            ),
+        );
         register_third_motion(app);
         add_setting(
             app,
@@ -918,42 +953,52 @@ fn register_display(app: &mut App) {
 }
 
 fn register_frame_cap(app: &mut App) {
-    // A list of the limits [design: the menu overhaul]; the INI's older slider part loads.
+    // A list of the presets with direct numeric typing [design: the menu overhaul + numeric FPS
+    // cap input]; any integer in MIN_CAP..=MAX_CAP (or 0 / Off) and the INI's older slider part
+    // load cleanly.
     add_choice_list(
         app,
         Setting {
             key: "frame-cap",
             group: GROUP_PICTURE,
             label: "Frame rate limit",
-            note: "At most this many frames a second (Off: no limit of its own). A lower limit keeps the computer cooler and quieter.",
+            note: "At most this many frames a second (Off: no limit of its own). Pick a preset or type any number (15-1000, or 0 for Off).",
             switches: "",
             get: |_| false,
             set: |_, _| {},
             slider: None,
         },
-        ChoiceList { names: |_| frame_cap_names(), chosen: frame_cap_chosen, pick: take_frame_cap, save: frame_cap_chosen, load: take_frame_cap, ask_keep: false },
+        ChoiceList { names: |_| frame_cap_names(), chosen: frame_cap_chosen, pick: take_frame_cap, save: frame_cap_chosen, load: load_frame_cap, ask_keep: false },
     );
+    nvf_play::settings::set_choice_typed(app, "frame-cap");
 }
 
-/// The Frame Rate Limit row's choices: Off, then each limit.
+/// The Frame Rate Limit row's preset choices: Off, then each limit.
 fn frame_cap_names() -> Vec<String> {
-    frame_pace::CAPS.iter().map(|&c| if c == 0 { "Off".to_string() } else { c.to_string() }).collect()
+    frame_pace::CAPS.iter().map(|&c| nvf_play::settings_layout::menu::format_frame_cap(c)).collect()
 }
 
 fn frame_cap_chosen(w: &World) -> String {
-    let cap = w.resource::<FramePace>().cap;
-    frame_cap_names()[frame_pace::CAPS.iter().position(|&c| c == cap).unwrap_or(0)].clone()
+    nvf_play::settings_layout::menu::format_frame_cap(w.resource::<FramePace>().cap)
 }
 
-/// The limit `text` names (or an older slider's part stands for).
+/// The limit `text` names for direct numeric entry (clamping typed `"1"` to `MIN_CAP`).
 fn take_frame_cap(w: &mut World, text: &str) -> bool {
-    match nvf_play::settings::choice_of(text, &frame_cap_names(), |v| choice_index(v, frame_pace::CAPS.len())) {
-        Some(i) => {
-            w.resource_mut::<FramePace>().cap = frame_pace::CAPS[i];
-            true
-        }
-        None => false,
-    }
+    let Some(cap) = nvf_play::settings_layout::menu::parse_frame_cap(text) else {
+        return false;
+    };
+    w.resource_mut::<FramePace>().cap = cap;
+    true
+}
+
+/// The limit `text` names when loading `NVForever.ini` (preserving legacy stored `"1"`
+/// as `144` FPS).
+fn load_frame_cap(w: &mut World, text: &str) -> bool {
+    let Some(cap) = nvf_play::settings_layout::menu::parse_stored_frame_cap(text) else {
+        return false;
+    };
+    w.resource_mut::<FramePace>().cap = cap;
+    true
 }
 
 /// The frame rate counter's rows, listed under its switch (issue #1868; the
@@ -1522,6 +1567,25 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
             save: light_shadows_chosen,
             load: take_light_shadows,
             ask_keep: false,
+        },
+    );
+    add_setting(
+        app,
+        Setting {
+            key: crate::light_shadows::INTERIOR_ONLY_KEY,
+            group: GROUP_GRAPHICS,
+            label: "ALCS interior only",
+            note: LIGHT_SHADOWS_INTERIOR_ONLY_NOTE,
+            switches: "",
+            get: |w| w.get_resource::<crate::light_shadows::LightShadows>().is_some_and(|l| l.interior_only),
+            set: |w, on| {
+                if let Some(mut l) = w.get_resource_mut::<crate::light_shadows::LightShadows>() {
+                    l.interior_only = on;
+                } else {
+                    w.insert_resource(crate::light_shadows::LightShadows { choice: 0, interior_only: on });
+                }
+            },
+            slider: None,
         },
     );
     nvf_play::settings::set_disabled_status(app, "anti-aliasing", |w| crate::upscaler::temporal_active(w).then_some("Off (upscaling active)"));
@@ -2690,6 +2754,9 @@ fn take_shadow_resolution(w: &mut World, text: &str) -> bool {
 /// name since 2026-11-19, once Lamp shadows; the INI key stays `light-shadows`).
 const LIGHT_SHADOWS_NOTE: &str = "ALCS (All Lights Cast Shadows): lamps, fires and spot lights cast shadows in the shadow distance; Performance casts fewer. Costs frame rate. Not in the original.";
 
+/// The ALCS interior only row's note (light_shadows.rs).
+const LIGHT_SHADOWS_INTERIOR_ONLY_NOTE: &str = "On: ALCS casts shadows from lamps, fires and spot lights only indoors, skipping ALCS outdoors for higher frame rate. Off: ALCS casts indoors and outdoors.";
+
 fn light_shadows_chosen(w: &World) -> String {
     let choice = w.get_resource::<crate::light_shadows::LightShadows>().map_or(0, |l| l.choice);
     crate::light_shadows::CHOICES[choice.min(crate::light_shadows::CHOICES.len() - 1)].to_string()
@@ -2700,7 +2767,11 @@ fn take_light_shadows(w: &mut World, text: &str) -> bool {
     let names: Vec<String> = crate::light_shadows::CHOICES.iter().map(|c| c.to_string()).collect();
     match nvf_play::settings::choice_of(text, &names, |v| choice_index(v, crate::light_shadows::CHOICES.len())) {
         Some(i) => {
-            w.insert_resource(crate::light_shadows::LightShadows { choice: i });
+            if let Some(mut s) = w.get_resource_mut::<crate::light_shadows::LightShadows>() {
+                s.choice = i;
+            } else {
+                w.insert_resource(crate::light_shadows::LightShadows { choice: i, interior_only: false });
+            }
             true
         }
         None => false,
@@ -4159,6 +4230,7 @@ dlss-model=Preset K
             ("shadow-filter", &["--graphics-only"]),
             ("shadow-resolution", &[]),
             ("light-shadows", &["--light-shadows"]),
+            (crate::light_shadows::INTERIOR_ONLY_KEY, &[]),
             (FRAME_GENERATION_KEY, &["--frame-generation"]),
             (FRAMES_KEY, &[]),
             ("latency-reduction", &["--latency-reduction"]),
@@ -4276,6 +4348,38 @@ dlss-model=Preset K
         assert!(app.world().resource::<SkyState>().no_interior_sun_shadows);
         assert!((s.get)(app.world()));
         (s.set)(app.world_mut(), false);
+        assert!(!(s.get)(app.world()));
+    }
+
+    #[test]
+    fn alcs_interior_only_is_off_by_default_greyed_when_alcs_off_and_preserved_across_modes() {
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let mut app = rows_app();
+        app.world_mut().insert_resource(crate::light_shadows::LightShadows::of(crate::light_shadows::LightShadowMode::Off));
+        let alcs = row(&app, "light-shadows");
+        let i = row(&app, crate::light_shadows::INTERIOR_ONLY_KEY);
+        let s = app.world().resource::<Settings>().list()[i];
+        assert_eq!((s.group, s.label, s.switches), (GROUP_GRAPHICS, "ALCS interior only", ""));
+        assert!(LIGHT_SHADOWS_INTERIOR_ONLY_NOTE.chars().count() <= 200);
+        assert_eq!(nvf_play::settings::note_over_budget(LIGHT_SHADOWS_INTERIOR_ONLY_NOTE), None);
+        assert!(!(s.get)(app.world()), "off at the start");
+        assert!(app.world().resource::<Settings>().disabled_status(app.world(), i).is_some(), "greyed while ALCS is Off");
+
+        assert!(nvf_play::settings::pick(app.world_mut(), alcs, "Performance"));
+        assert_eq!(app.world().resource::<Settings>().disabled_status(app.world(), i), None, "editable on Performance");
+        (s.set)(app.world_mut(), true);
+        assert!(app.world().resource::<crate::light_shadows::LightShadows>().interior_only);
+        assert!((s.get)(app.world()));
+
+        assert!(nvf_play::settings::pick(app.world_mut(), alcs, "Quality"));
+        assert_eq!(app.world().resource::<Settings>().disabled_status(app.world(), i), None, "editable on Quality");
+        assert!(app.world().resource::<crate::light_shadows::LightShadows>().interior_only);
+        assert!(nvf_play::settings::pick(app.world_mut(), alcs, "Off"));
+        assert!(app.world().resource::<crate::light_shadows::LightShadows>().interior_only);
+        assert!(app.world().resource::<Settings>().disabled_status(app.world(), i).is_some(), "greyed again when ALCS is Off");
+
+        (s.set)(app.world_mut(), false);
+        assert!(!app.world().resource::<crate::light_shadows::LightShadows>().interior_only);
         assert!(!(s.get)(app.world()));
     }
 
@@ -5606,6 +5710,74 @@ fps-counter=1
         assert_eq!(nvf_play::settings::flip(app.world_mut(), bloom), Some(false));
         app.update();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "the INI is never written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_cap_row_accepts_custom_numeric_caps_clamps_bounds_and_keeps_legacy_floats() {
+        let mut app = App::new();
+        app.insert_resource(FramePace { sync: DisplaySync::Vsync, cap: 0 });
+        register_frame_cap(&mut app);
+        let row = app.world().resource::<Settings>().index("frame-cap").unwrap();
+        assert!(app.world().resource::<Settings>().choice_typed(row));
+        assert_eq!(nvf_play::settings::note_over_budget(app.world().resource::<Settings>().list()[row].note), None);
+
+        // Arbitrary custom numeric FPS caps round-trip without snapping back to Off.
+        for (input, want_cap, want_text) in [
+            ("138", 138, "138"),
+            ("165", 165, "165"),
+            ("240", 240, "240"),
+            ("72", 72, "72"),
+            ("0", 0, "Off"),
+            ("Off", 0, "Off"),
+        ] {
+            assert!(take_frame_cap(app.world_mut(), input), "{input}");
+            assert_eq!(app.world().resource::<FramePace>().cap, want_cap, "{input}");
+            assert_eq!(frame_cap_chosen(app.world()), want_text, "{input}");
+        }
+
+        // Clamping out-of-range positive integers on direct entry; legacy stored "1" stays 144.
+        assert!(take_frame_cap(app.world_mut(), "1"));
+        assert_eq!(app.world().resource::<FramePace>().cap, frame_pace::MIN_CAP);
+        assert!(load_frame_cap(app.world_mut(), "1"));
+        assert_eq!(app.world().resource::<FramePace>().cap, 144);
+        assert!(take_frame_cap(app.world_mut(), "5"));
+        assert_eq!(app.world().resource::<FramePace>().cap, frame_pace::MIN_CAP);
+        assert_eq!(frame_cap_chosen(app.world()), frame_pace::MIN_CAP.to_string());
+        assert!(take_frame_cap(app.world_mut(), "9999"));
+        assert_eq!(app.world().resource::<FramePace>().cap, frame_pace::MAX_CAP);
+        assert_eq!(frame_cap_chosen(app.world()), frame_pace::MAX_CAP.to_string());
+
+        // Invalid text is rejected without mutating the current cap.
+        assert!(take_frame_cap(app.world_mut(), "138"));
+        for bad in ["abc", "-10", "", "   ", "138fps!", "1.5"] {
+            assert!(!take_frame_cap(app.world_mut(), bad), "{bad:?}");
+            assert_eq!(app.world().resource::<FramePace>().cap, 138, "cap unchanged after {bad:?}");
+        }
+
+        // Legacy float INI slider values still load identically.
+        for (legacy, want) in [("0.00", 0), ("0.20", 30), ("0.40", 60), ("0.60", 90), ("0.80", 120), ("1.00", 144)] {
+            assert!(take_frame_cap(app.world_mut(), legacy), "{legacy}");
+            assert_eq!(app.world().resource::<FramePace>().cap, want, "{legacy}");
+        }
+
+        // Full settings::pick + INI round-trip preserves custom cap "138".
+        let dir = std::env::temp_dir().join(format!("nvf-frame-cap-ini-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("NVForever.ini");
+        app.insert_resource(SettingsFile(Some(path.clone())));
+        assert!(nvf_play::settings::pick(app.world_mut(), row, "138"));
+        assert_eq!(app.world().resource::<FramePace>().cap, 138);
+        let ini = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(fnv_install::ini_get(&ini, nvf_play::settings::SECTION, "frame-cap").as_deref(), Some("138"));
+        let mut reloaded = App::new();
+        reloaded.insert_resource(FramePace { sync: DisplaySync::Vsync, cap: 0 });
+        reloaded.insert_resource(SettingsFile(Some(path.clone())));
+        register_frame_cap(&mut reloaded);
+        nvf_play::settings::apply_stored(reloaded.world_mut());
+        assert_eq!(reloaded.world().resource::<FramePace>().cap, 138);
+        assert_eq!(frame_cap_chosen(reloaded.world()), "138");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -208,9 +208,8 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         "getrecipecategory" | "getrecipesubcategory" => {
             let f = form(args, 0).unwrap_or(FormId(0));
             let sub = name == "getrecipesubcategory";
-            let r = g.data.recipes.get(&f);
-            let rec = r.and_then(|r| if sub { r.subcategory } else { r.category });
-            XVal::Ref(g.gaps.recipe_categories.get(&(f, sub)).copied().or(rec).map_or(0, |c| c.0))
+            let r = crate::nvse_lutana::recipe(g, f);
+            XVal::Ref(r.and_then(|r| if sub { r.subcategory } else { r.category }).map_or(0, |c| c.0))
         }
         // `item [base]`: the count in the base's item list, leveled entries not rolled
         // [observed: plugins1, a stimpak on Doc's base and on Doc 1].
@@ -364,7 +363,10 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // [observed: plugins2, the 127mm recipe's subcategory set and back]
         "setrecipecategory" | "setrecipesubcategory" => {
             if let (Some(f), Some(c)) = (form(args, 0), form(args, 1)) {
-                g.gaps.recipe_categories.insert((f, name == "setrecipesubcategory"), c);
+                if let Some(r) = crate::nvse_lutana::recipe_mut(g, f) {
+                    let to = if name == "setrecipesubcategory" { &mut r.subcategory } else { &mut r.category };
+                    *to = Some(c);
+                }
             }
             zero
         }

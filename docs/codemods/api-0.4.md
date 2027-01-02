@@ -47,24 +47,27 @@ any asset path that takes `assets/...` (textures, icons, `.kf` clips, audio,
 glTF models), a `game:/...` path instead names a file in the player's own game
 data, read from the game archives and loose `Data` files and never copied into
 the mod. The same segment and extension rules validate both prefixes, and there
-is no new permission. Bone-prop meshes (`anim.attach_prop_to_bone`) stay
-package-only (`assets/...`) as in #7980, and so do the asset paths of
-`world-builder-v04`, `vfx-render-v04` and `dialogue-v04`, which refuse `game:/`
-at every API. An older build refuses a `0.4.1` manifest outright, so a mod using
-`game:/` fails at load there rather than mid-play; a `0.4` or older manifest
-that passes a `game:/` path is refused at the call.
+is no new permission. Bone-prop meshes (`anim.attach_prop_to_bone`) stay package-only (`assets/...`)
+as in #7980, and `dialogue-v04` stays package-only at every API. On `api = "0.4.1"`, `world-builder-v04` and `vfx-render-v04` accept `game:/`
+(`.glb`/`.gltf`/`.nif`) on static chunk visuals and static batch assets (other
+asset paths on those two interfaces remain package-only). An older build refuses a `0.4.1` manifest
+outright, so a mod using `game:/` fails at load there rather than mid-play; a
+`0.4` or older manifest that passes a `game:/` path is refused at the call.
 
 - **Full `Data/`-relative paths.** A `game:/` path is the whole path under
   `Data/`: `game:/meshes/...`, `game:/textures/...`, `game:/sound/...`. The host
   does not prepend `meshes\` (or any folder) to it.
-- **`.nif` scope.** `game:/...nif` loads only in `combat.spawn_projectile`
-  today. Content forms (`content`), `vehicles` and `world.destruct` refuse it
-  with an error that points to a glTF asset and to #8779, where runtime `.nif`
-  loading is tracked; `vfx`, `world-builder`, `ui-menus` and `assets.preload`
-  refuse it with an error that lists the extensions they take.
-  `world.destruct` meshes are `.glb`/`.gltf` under `assets/` or `game:/`; any
-  other path is refused at the call, as the loader could not read it.
-  Existing `assets/...nif` and `meshes\...nif` paths are unchanged.
+- **`.nif` scope (#8779).** On `api = "0.4.1"`, `game:/...nif` loads for
+  `combat.spawn_projectile`, content `WorldObject` forms and model swaps,
+  `vehicles`, `world.destruct` (replacement stages and debris `chunk_asset`,
+  which now draws glTF as well as `.nif`), `vfx` mesh instances, `world-builder`
+  interior shells, door portals, static chunk visuals, and static batches, and
+  `ui-menus` 3D previews. Weapons, armor, consumables, and misc items still
+  refuse `game:/...nif` because nothing draws them yet. A static chunk whose
+  visual is a `.nif` has no collision unless `collision_asset` names a glTF
+  file. Package `assets/...nif` is refused from API `0.4.1` on (accepted with
+  a warning on API `< 0.4.1` for `content` and `vehicles`); legacy bare
+  `meshes\...nif` paths are unchanged.
 - **A missing game file.** `assets.preload` reports `AssetState::Failed` for it.
   Commands that are queued and drained later (audio, vfx, hud, content,
   dialogue, vehicles, `anim.play`, projectiles, radio, cutscenes, destructibles)
@@ -106,6 +109,7 @@ checks.
 | `content.define` *(0.2+)* | `content-v04` | A registered perk's picture, requirements and "only in co-op" |
 | `game.write` / `game.read` *(0.1+)* | `coop-revive-v04` | The item a co-op revive uses; who is down |
 | `input.bind` *(0.2+)* | `second-action-v04` | A second action on an object, beside its own |
+| `game.read` *(0.1+)* | `vfs-config` | Read-only UTF-8 text reads and file listings under `Data/config/` |
 | `game.read` *(0.1+)* | `world-read-v04` | References near a reference; what a script names |
 | none | `lang-v04` | The mod's own words in the player's language |
 | `content.define` *(0.2+)* | `split-premades-v04` | Premade characters for split screen's player 2 |
@@ -216,6 +220,7 @@ permissions = ["events", "audio.radio"]
 | `content-v04` | `nvf.content_v04` | `v04::content_v04` |
 | `coop-revive-v04` | `nvf.coop_revive_v04` | `v04::coop_revive_v04` |
 | `second-action-v04` | `nvf.second_action_v04` | `v04::second_action_v04` |
+| `vfs-config` | `vfs_config` | `v04::vfs_config` |
 | `world-read-v04` | `nvf.world_read_v04` | `v04::world_read_v04` |
 | `lang-v04` | `nvf.lang_v04` | `v04::lang_v04` |
 | `split-premades-v04` | `nvf.split_premades_v04` | `v04::split_premades_v04` |
@@ -711,3 +716,39 @@ is not reported. Both files must be game sound paths under
 when it ends. Omit it to follow the game programme. Sources are local,
 expire on travel or unload and are never saved. The host returns `nil, err`
 for rejected requests. Malformed Luau arguments can raise a script error.
+
+### 21. Scoped `Data/config/` reader (`vfs-config`, `game.read`)
+- Read-only access to UTF-8 configuration files under `Data/config/` through NVForever's
+  layered VFS (respecting active mod layers, loose-over-archive precedence, and base
+  `Data/config/`).
+- `read-text(rel-path)`: read a UTF-8 file relative to `Data/config/` (optional leading
+  UTF-8 BOM is stripped). Rejects empty paths, absolute paths, drive prefixes/colons,
+  `.` / `..` segments, null bytes, control characters, symlink escapes outside each
+  layer's `config/` root, invalid UTF-8, and files larger than 1 MiB.
+- `list-files(rel-dir, recursive)`: list sorted, case-insensitively deduplicated
+  forward-slash paths relative to `Data/config/` under `rel-dir` (`""` lists
+  `Data/config/`), preserving loose-file casing where available and capped at 1024 entries.
+  Call `list_files` once at startup and cache the result; avoid per-frame VFS walks on the game thread.
+- Luau (global table, API `0.4+`):
+  - `local text, err = vfs_config.read_text("ExampleMod/settings.ini")`
+  - `local files, err = vfs_config.list_files("ExampleMod", true)` (`rel_dir` defaults
+    to `""`, `recursive` defaults to `false`).
+
+## Goodbye replies
+
+[design] For mods with `dialogue.write` and API 0.4 or later, choosing a
+`goodbye = true` row calls the owner's `on_dialogue_choice` handler once.
+Tab or Escape chooses the first such row, or closes immediately if none is
+offered. Keep actions that need an explicit choice off goodbye rows.
+
+Return nonempty text and a positive duration for a final line. It has no
+further choices and closes on timeout or another Tab or Escape. Without a
+timed reply the dialogue closes immediately.
+
+```luau
+function on_dialogue_choice(ev)
+    if ev.choice_id == "bye" then
+        return { text = "See you at the ridge.", duration_secs = 1.5 }
+    end
+end
+```

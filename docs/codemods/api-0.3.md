@@ -445,14 +445,14 @@ for equipment. Ordinary actor IDs still take effect immediately.
 
 ## Dialogue actions and exits
 
-> **Warning [design]:** In `dialogue-audio`, `choice.goodbye = true` closes
-> the conversation immediately and skips `on_dialogue_choice`. Reserve it
-> for exits that have no side effects.
+[design] Through API 0.3.1, choosing a `goodbye = true` row or leaving with
+Tab or Escape closes the dialogue without calling `on_dialogue_choice`.
+API 0.4 adds [goodbye replies](api-0.4.md#goodbye-replies).
 
 For an action such as accepting a quest, set `goodbye = false` on the choice.
 Perform the action in `on_dialogue_choice` and return `{ close = true }`.
 If the response includes a timed line, the dialogue closes after the line.
-See [the choice handler](../../engine/nvf-codemods/src/codemod_p2c.rs#L2312-L2364).
+See [the choice handler](../../engine/nvf-codemods/src/codemod_p2c.rs).
 
 ## Holding the activation prompt and pause key
 
@@ -574,7 +574,8 @@ repeat notices. The game's quest message setting applies.
 
 ### Audio Control, Live Acoustics & Raycast-Batch (`api = "0.3.1"`)
 
-- **Extended `audio-3d` (`audio-3d-ext`, `audio.play`):** `is-playing`, `stop-sound-fade` (`0..=5000 ms`), read-only `{ vfs-path }`, and optional `category` / `initial-decision` (`32` new sounds/mod/frame, `128` active cap).
+- **Extended `audio-3d` (`audio-3d-ext`, `audio.play`):** `is-playing`, `stop-sound-fade` (`0..=5000 ms`), read-only `{ vfs-path }`, and optional `category` / `initial-decision` (`32` new sounds/mod/frame, `128` active cap). `{ vfs-path }` strips a leading `Data\`/`data/` prefix, falls back to prefixing `sound\` when omitted, swaps `.wav`↔`.ogg` when only the alternate extension exists in the VFS, and accepts a trailing `/` or `\` to cycle up to 64 sorted `.wav`/`.ogg` files in that folder (per-folder cursor; folder listings are cached per session and invalidated on VFS reload).
+- **When mod sounds are held (all APIs):** pause menu, loading screens, and muting films hold all code-mod sounds; `Dialogue` holds none; while `Menu` (such as the Pip-Boy) is active, world (3D) sounds and 2D sounds started outside `Menu` are held, while 2D sounds started while `Menu` is active continue playing.
 - **Extended `world-sim` (`world-sim-ext`, `world.sim`):** custom 12-field clamped I3DL2 `reverb-preset-params` on zones and `set-listener-override(preset?, fade-ms)` / `preset-at(pos)`. The override ramps the wet scale used by new sounds from `0.0` to `1.0` on activation or preset change, or from the current scale to `0.0` before restoring the prior reverb on clear. The fade runs over `fade-ms` (`0..=5000`). Sounds already playing retain the preset and wet send chosen at start. For sounds that started with a wet decoder, `audio-live.set-send` adjusts the existing send. Sounds started dry remain dry.
 - **Batched Raycasts (`spatial-query-ext`, `game.read`):** `raycast-batch(rays, "sound" | "sight" | "static-only")` (up to `64` rays/call; `"sound"` reuses `occlusion::sound_filter()`).
 - **Game controls (`game-controls`, `input.bind`):** `state(name)` reads a game control by its INI name (`"Activate"`, `"Use"`, `"Ready Item"`, case ignored) through the player's own keyboard, mouse and pad bindings: `pressed`, `just-pressed` and `just-released` this frame, all false outside play. An unknown name is `invalid-argument` (#8650). Luau: `input.control_state(name)`. `set-blocked(name, blocked)` (gameplay tier) holds a control shut until the mod lets it go or ends: it never reads as pressed for the game, and `state` reads it unpressed too. Blocking `"Menu Mode"` also shuts the Pip-Boy's glance, gesture and touch ways in, as a script's Pip-Boy lock does (#8669). Luau: `input.set_control_blocked("Menu Mode", true)`.

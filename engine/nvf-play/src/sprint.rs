@@ -3,7 +3,8 @@
 //! runs faster for Action Points; off ([`MovementInertia::sprint_on`] false) the player
 //! moves exactly as in the original.
 //!
-//! [design] These are the defaults. `sprint-speed` and `sprint-agility-bonus` tune speed.
+//! [design] These are the defaults. `sprint-speed`, `sprint-speed-scale` (70%-100% slider
+//! in Tweaks > Gameplay > Movement and Jumping), and `sprint-agility-bonus` tune speed.
 //! `sprint-ap-cost` sets AP per second and `sprint-min-ap` gates starting when spending AP.
 //! With `sprint-ap-combat-only`, exploration costs nothing and allows regeneration.
 //! Guests use the host's fighting or searching state. `sprint-while-reloading` and
@@ -85,6 +86,17 @@ use bevy::prelude::*;
 /// A full sprint is this many times the run speed the player has now (after perks, Speed
 /// Mult, armour and the rest) [design, #3000; the request: "default 1.45x run"].
 pub const SPRINT_SPEED: f32 = 1.45;
+/// Minimum `sprint-speed-scale` slider value: 70% of full sprint speed (30% slower than
+/// default [`SPRINT_SPEED`], keeping full sprint at `1.015x` run speed) [design].
+pub const SPRINT_SPEED_SCALE_MIN: f32 = 0.70;
+/// Step size for the `sprint-speed-scale` slider (1% increments from 70% to 100%, 31 stops)
+/// [design].
+pub const SPRINT_SPEED_SCALE_STEP: f32 = 0.01;
+/// Settings key for the Sprint speed slider (Tweaks > Gameplay > Movement and Jumping) [design].
+pub const SPRINT_SPEED_SCALE_KEY: &str = "sprint-speed-scale";
+/// Note for the `sprint-speed-scale` row [design].
+pub const SPRINT_SPEED_SCALE_NOTE: &str =
+    "Scales sprint speed from 70% (30% slower) to 100% (default 1.45x run speed); never slows sprint below run speed.";
 /// Action Points a second of sprinting costs, a fixed amount whatever the most AP is
 /// [design, #3000; the request: "10 AP per second"].
 pub const SPRINT_AP_PER_SECOND: f32 = 10.0;
@@ -186,6 +198,8 @@ pub struct SprintTuning {
     pub speed: f32,
     /// Configured base sprint speed multiplier (`sprint-speed`, default [`SPRINT_SPEED`]).
     pub base_speed: f32,
+    /// Slider scale applied to `base_speed` (`sprint-speed-scale`, `0.70..=1.00`, default `1.0`).
+    pub speed_scale: f32,
     /// Configured Action Points drained per second (`sprint-ap-cost`, default [`SPRINT_AP_PER_SECOND`]).
     pub ap_per_second: f32,
     /// When true, sprinting only drains AP in combat (`sprint-ap-combat-only`).
@@ -208,6 +222,7 @@ impl Default for SprintTuning {
         SprintTuning {
             speed: SPRINT_SPEED,
             base_speed: SPRINT_SPEED,
+            speed_scale: 1.0,
             ap_per_second: SPRINT_AP_PER_SECOND,
             ap_combat_only: false,
             min_ap: 0.0,
@@ -235,9 +250,13 @@ impl SprintTuning {
         t
     }
 
-    /// Base sprint speed multiplier, honouring the `NVF_SPRINT_SPEED` test aid when set.
+    /// Base sprint speed multiplier after the `sprint-speed-scale` slider, honouring the
+    /// `NVF_SPRINT_SPEED` test aid when set.
     pub fn effective_base_speed(&self) -> f32 {
-        self.env_speed.unwrap_or(self.base_speed)
+        if let Some(speed) = self.env_speed {
+            return speed;
+        }
+        (self.base_speed * self.speed_scale.clamp(SPRINT_SPEED_SCALE_MIN, 1.0)).max(1.0)
     }
 
     /// AP drained per second, honouring the `NVF_SPRINT_AP_PER_SECOND` test aid when set.
@@ -739,8 +758,8 @@ pub fn update(
         after.as_deref().is_some_and(|a| a.fighting),
     );
     let ap_per_second = tuning.effective_ap_per_second();
-    // Refresh effective sprint speed (honouring `sprint-speed` slider, `NVF_SPRINT_SPEED`
-    // override, and optional `sprint-agility-bonus` scaling).
+    // Refresh effective sprint speed (honouring `sprint-speed-scale` slider, `sprint-speed`
+    // INI key, `NVF_SPRINT_SPEED` override, and optional `sprint-agility-bonus` scaling).
     let agility = if tuning.agility_bonus > 0.0 && (control.sprint_held || sprint.sprinting || sprint.share() > 0.0) {
         player_agility(script.as_deref_mut(), sim.as_deref_mut())
     } else {
@@ -880,10 +899,11 @@ pub(crate) fn read_sprint_ini(file: Option<Res<crate::settings::SettingsFile>>, 
     }
 }
 
-/// The `sprint-ap-combat-only` row (NVF Features › Gameplay, after Sprint; greyed while
-/// Sprint or the Global Toggle is off, `settings_layout::NEEDS`) [design].
+/// The `sprint-ap-combat-only` (NVF Features › Gameplay, after Sprint) and
+/// `sprint-speed-scale` (Tweaks › Gameplay › Movement and Jumping) rows; both greyed while
+/// Sprint or the Global Toggle is off (`settings_layout::NEEDS`) [design].
 pub(crate) fn add_sprint_settings(app: &mut App) {
-    use crate::settings::{add_setting, Setting};
+    use crate::settings::{add_setting, Setting, Slider};
     if app.world().get_resource::<SprintTuning>().is_none() {
         app.insert_resource(SprintTuning::from_env());
     }
@@ -899,6 +919,27 @@ pub(crate) fn add_sprint_settings(app: &mut App) {
             set: |w, on| w.resource_mut::<SprintTuning>().ap_combat_only = on,
             slider: None,
         },
+    );
+    add_setting(
+        app,
+        Setting::slider(
+            SPRINT_SPEED_SCALE_KEY,
+            crate::pause::GROUP_MENUS,
+            "Sprint speed",
+            SPRINT_SPEED_SCALE_NOTE,
+            Slider {
+                get: |w| w.resource::<SprintTuning>().speed_scale,
+                set: |w, v| {
+                    let mut t = w.resource_mut::<SprintTuning>();
+                    t.speed_scale = v.clamp(SPRINT_SPEED_SCALE_MIN, 1.0);
+                    let speed = effective_speed(t.effective_base_speed(), t.agility_bonus, None);
+                    t.speed = speed;
+                },
+                min: SPRINT_SPEED_SCALE_MIN,
+                step: SPRINT_SPEED_SCALE_STEP,
+                shown: None,
+            },
+        ),
     );
 }
 
@@ -1507,6 +1548,108 @@ mod tests {
         assert!((t.agility_bonus - 0.15).abs() < 1e-4, "clamped to 15%");
         assert!((t.min_ap - 0.0).abs() < 1e-4, "clamped to 0");
         assert!(!t.while_reloading);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sprint_speed_scale_slider_defaults_scales_linearly_and_stays_above_run() {
+        assert_eq!(crate::settings::note_over_budget(SPRINT_SPEED_SCALE_NOTE), None);
+        assert!(SPRINT_SPEED_SCALE_NOTE.chars().count() <= crate::settings::NOTE_BUDGET);
+
+        let mut app = App::new();
+        app.init_resource::<crate::settings::Settings>();
+        app.insert_resource(crate::settings::SettingsFile(None));
+        add_sprint_settings(&mut app);
+
+        let idx = app.world().resource::<crate::settings::Settings>().index(SPRINT_SPEED_SCALE_KEY).unwrap();
+        let row = app.world().resource::<crate::settings::Settings>().list()[idx];
+        assert!(!crate::settings::few_step_slider(&row), "must have more than LIST_MOST stops");
+        let slider = row.slider.expect("sprint-speed-scale is a slider");
+        assert_eq!(crate::settings::slider_values(&slider), 31);
+        assert_eq!(slider.min, SPRINT_SPEED_SCALE_MIN);
+        assert_eq!(slider.step, SPRINT_SPEED_SCALE_STEP);
+        assert!(slider.shown.is_none());
+        assert_eq!(slider.text(1.0), "100%");
+        assert_eq!(slider.text(SPRINT_SPEED_SCALE_MIN), "70%");
+
+        // Default (100%) is bit-identical to prior SPRINT_SPEED (1.45x run).
+        let (walk, run) = ([0.0, 86.8], [0.0, 344.0]);
+        let default_tuning = *app.world().resource::<SprintTuning>();
+        assert_eq!(default_tuning.speed_scale, 1.0);
+        assert_eq!(default_tuning.effective_base_speed(), SPRINT_SPEED);
+        assert_eq!(default_tuning.speed, SPRINT_SPEED);
+        assert_eq!(
+            sprint_velocity(walk, run, 1.0, default_tuning.speed),
+            sprint_velocity(walk, run, 1.0, SPRINT_SPEED)
+        );
+
+        // Minimum (70%, 30% slower) reduces sprint speed cleanly by 30% while remaining > run.
+        crate::settings::set_slider(app.world_mut(), idx, SPRINT_SPEED_SCALE_MIN);
+        let min_tuning = *app.world().resource::<SprintTuning>();
+        assert_eq!(min_tuning.speed_scale, SPRINT_SPEED_SCALE_MIN);
+        assert!((min_tuning.speed - SPRINT_SPEED * 0.70).abs() < 1e-5);
+        assert!(min_tuning.speed > 1.0, "still faster than run at minimum slider");
+        let min_vel = sprint_velocity(run, run, 1.0, min_tuning.speed);
+        let default_vel = sprint_velocity(run, run, 1.0, SPRINT_SPEED);
+        assert!((min_vel[1] / default_vel[1] - 0.70).abs() < 1e-4, "30% slower than default full sprint");
+        assert!(min_vel[1] > run[1], "full sprint at minimum stays above run velocity");
+
+        // Intermediate steps scale linearly; out-of-range inputs fit into [0.70, 1.00].
+        for scale in [0.75_f32, 0.80, 0.85, 0.90, 0.95, 1.00] {
+            crate::settings::set_slider(app.world_mut(), idx, scale);
+            let t = *app.world().resource::<SprintTuning>();
+            assert!((t.speed_scale - scale).abs() < 1e-5, "{scale}");
+            assert!((t.speed - SPRINT_SPEED * scale).abs() < 1e-4, "{scale}");
+        }
+        crate::settings::set_slider(app.world_mut(), idx, 0.25);
+        assert_eq!(app.world().resource::<SprintTuning>().speed_scale, SPRINT_SPEED_SCALE_MIN);
+        crate::settings::set_slider(app.world_mut(), idx, 1.50);
+        assert_eq!(app.world().resource::<SprintTuning>().speed_scale, 1.0);
+
+        // Low manual base_speed * low scale still clamps to >= 1.0 (never slower than run).
+        let low = SprintTuning { base_speed: 1.20, speed_scale: SPRINT_SPEED_SCALE_MIN, ..SprintTuning::default() };
+        assert_eq!(low.effective_base_speed(), 1.0);
+        // NVF_SPRINT_SPEED env override continues to win over both base_speed and speed_scale.
+        let env = SprintTuning { env_speed: Some(1.80), speed_scale: SPRINT_SPEED_SCALE_MIN, ..SprintTuning::default() };
+        assert!((env.effective_base_speed() - 1.80).abs() < 1e-4);
+
+        // Shared NEEDS rules require Global Toggle and Sprint.
+        let parents: Vec<&str> = crate::settings_layout::needs(SPRINT_SPEED_SCALE_KEY).into_iter().map(|r| r.parent).collect();
+        assert_eq!(parents, ["advanced-movement", "sprint"]);
+    }
+
+    #[test]
+    fn sprint_speed_scale_slider_persists_and_round_trips_without_touching_ini_speed() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("nvf-sprint-scale-{}-{stamp}", std::process::id()));
+        let path = dir.join("NVForever.ini");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "[Settings]\nsprint-speed=1.60\n").unwrap();
+
+        let mut app = App::new();
+        app.init_resource::<crate::settings::Settings>();
+        app.insert_resource(crate::settings::SettingsFile(Some(path.clone())));
+        add_sprint_settings(&mut app);
+        app.world_mut().run_system_cached(read_sprint_ini).unwrap();
+        let idx = app.world().resource::<crate::settings::Settings>().index(SPRINT_SPEED_SCALE_KEY).unwrap();
+        crate::settings::set_slider(app.world_mut(), idx, 0.80);
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(fnv_install::ini_get(&saved, crate::settings::SECTION, SPRINT_SPEED_SCALE_KEY).as_deref(), Some("0.80"));
+        assert_eq!(fnv_install::ini_get(&saved, crate::settings::SECTION, INI_SPEED_KEY).as_deref(), Some("1.60"));
+
+        // Fresh app reads both INI speed and slider scale, multiplying them cleanly.
+        let mut reloaded = App::new();
+        reloaded.init_resource::<crate::settings::Settings>();
+        reloaded.insert_resource(crate::settings::SettingsFile(Some(path.clone())));
+        add_sprint_settings(&mut reloaded);
+        reloaded.world_mut().run_system_cached(read_sprint_ini).unwrap();
+        crate::settings::apply_stored(reloaded.world_mut());
+        let t = reloaded.world().resource::<SprintTuning>();
+        assert!((t.base_speed - 1.60).abs() < 1e-4);
+        assert!((t.speed_scale - 0.80).abs() < 1e-4);
+        assert!((t.speed - 1.28).abs() < 1e-4);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

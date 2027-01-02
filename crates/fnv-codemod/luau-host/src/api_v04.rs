@@ -249,6 +249,7 @@ pub fn install(lua: &Lua) -> Result<()> {
 
     crate::api_v031::install_spatial_v04(lua)?;
     install_forms_and_ui(lua)?;
+    install_vfs_config(lua)?;
     install_forms_v04(lua, &nvf)?;
     let hud: Table = nvf.get("hud_overlay")?;
     hud.set(
@@ -1255,6 +1256,47 @@ fn install_dialogue_v04(lua: &Lua, nvf: &Table) -> Result<()> {
         })?,
     )?;
     nvf.set("dialogue_v04", m)?;
+    Ok(())
+}
+
+/// Global `vfs_config` table (API 0.4+, `game.read`): read-only access to
+/// `Data/config/` through NVForever's layered VFS.
+fn install_vfs_config(lua: &Lua) -> Result<()> {
+    use nvforever_codemod::v04::vfs_config;
+    let m = lua.create_table()?;
+    m.set(
+        "read_text",
+        lua.create_function(|lua, rel_path: LuaString| {
+            match vfs_config::read_text(&api::text(&rel_path)?) {
+                Ok(text) => Ok(MultiValue::from_iter([Value::String(
+                    lua.create_string(&text)?,
+                )])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    m.set(
+        "list_files",
+        lua.create_function(
+            |lua, (rel_dir, recursive): (Option<LuaString>, Option<bool>)| {
+                let dir = match rel_dir {
+                    Some(s) => api::text(&s)?.to_owned(),
+                    None => String::new(),
+                };
+                match vfs_config::list_files(&dir, recursive.unwrap_or(false)) {
+                    Ok(files) => {
+                        let t = lua.create_table()?;
+                        for (i, path) in files.into_iter().enumerate() {
+                            t.set(i + 1, path)?;
+                        }
+                        Ok(MultiValue::from_iter([Value::Table(t)]))
+                    }
+                    Err(e) => multi_err(lua, e),
+                }
+            },
+        )?,
+    )?;
+    lua.globals().set("vfs_config", m)?;
     Ok(())
 }
 

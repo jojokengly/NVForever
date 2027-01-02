@@ -347,13 +347,7 @@ fn recipe_membership(g: &Game<'_>, item: FormId, value: &Json, ingredient: bool,
     }
     let target = g.unclone(item);
     let has = g.data.recipes.keys().copied().any(|id| {
-        let recipe = g
-            .other
-            .lutana
-            .recipes
-            .get(&id)
-            .or_else(|| g.data.recipes.get(&id));
-        let Some(r) = recipe else { return false };
+        let Some(r) = crate::live_reads::recipe(g, id) else { return false };
         let list = if ingredient { &r.ingredients } else { &r.outputs };
         list.iter().any(|&(f, _)| g.unclone(f) == target)
     });

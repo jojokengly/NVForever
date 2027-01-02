@@ -1169,13 +1169,25 @@ every mark's `x` and `visible` under `compass_window/*:k/*:m`.]
   these strings also gives the numeric 0 observed in §14.4.
 - [hypothesis] Except for `compass_window` and `reticle_center` (§14.4), the captures
   record indices but do not confirm copy names. Retain the template names. Under
-  `HitPoints`, use compass, left text, meter, left bracket in indices 0–3 (§14).
+  `HitPoints`, use compass, right text, meter, left bracket in indices 0–3 (§14).
   Under `ActionPoints`, use background, condition meter, three right texts (CND,
   ammo, AP), AP meter, right bracket in indices 0–6 (§14–§14.3). The condition
   copy uses `template_meter` with the captured VATS picture (§14.2).
 - [observed: private jobs hud_prompt, hud_prompt2 p0-p8] Info's actual copy set,
   places and showing rules supersede T5's provisional six-left/two-centre set: §14.8.
-  [hypothesis] HP's left-text copy uses visible 1/alpha 255, as in T5.
+  [hypothesis] HP's copy uses visible 1/alpha 255, as in T5.
+- "HP" is a copy of the **right**-justified text, `HitPoints/justify_right_text:0`, its right
+  end at 53 [documented: The HUD Editor 2.7.3, `Supported/Vanilla.xml`, names it so in each
+  of the label's five paths, for VATS too, and its right-text template has a case for
+  `HitPoints` where the left one has none; 53: the captured start 23 and width 30]. Until
+  #11230 it was a left-justified copy, which a mod's writes to the label did not reach.
+- A template that is a box round its text or picture, with the brightness copied from the
+  box, gets `brightness` 255 on the box when it gives none (`give_box_brightness`, the
+  notices' copies too, #11230). The box has none of its own [observed: menu-xml.md §4.2] and
+  the copy was 0: "HP", the ammo count and the quest texts were black with The HUD Editor.
+  [documented: its editor's pictures of these texts have no brightness, so full, and those
+  of the two bars 175, which the original's bars read (§4)]; that the original gives the
+  copies one, and when, is a [hypothesis]: observer check 11230-boxed-hud-texts.
 - [hypothesis] Compass group 0 holds actor ticks, group 1 player/quest icons, group 2
   places. §14.4 settles the first group and the other two groups' y, but not the split
   between the latter. Start with ten hidden actor slots and one hidden player icon;
@@ -1235,7 +1247,7 @@ hidden only where the tree's tiles are filled enough to draw it. Off, nothing ch
 
 | Hand-built (nvf-play) | HUDMainMenu piece | With the switch on |
 |---|---|---|
-| `hud.rs` left corner: bracket, "HP", health bar, compass strip and marks (`compass.rs`) | `HitPoints` (`left_bracket`, `justify_left_text`, `meter`, `compass_window` and its icon groups, §14.4-§14.6) | tiles; hand-built hidden |
+| `hud.rs` left corner: bracket, "HP", health bar, compass strip and marks (`compass.rs`) | `HitPoints` (`left_bracket`, `justify_right_text`, `meter`, `compass_window` and its icon groups, §14.4-§14.6) | tiles; hand-built hidden |
 | `hud.rs` right corner: bracket, AP bar, "AP", "CND", condition ground and fill, jam arrows, ammo counter and its abbreviation | `ActionPoints` (§14.3, §14.6), `CNDArrows`, `AmmoTypeLabel` | tiles; hand-built hidden |
 | `hud.rs` sneak word | `SneakMeter/sneak_nif` (§14.1-§14.2) | tiles; hand-built hidden |
 | `reticle.rs` crosshair (plain/filled, spread, gun cross) | `ReticleCenter/reticle_center` (§14.4) | tiles; hand-built hidden |

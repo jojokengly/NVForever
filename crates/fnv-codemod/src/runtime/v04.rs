@@ -31,7 +31,7 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, container_rules,
     content_v04, crosshair, dialogue_v04, events_v04, external_bridge, forms_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, procedural_gfx,
-    radio_audio, vehicle_motion, vehicle_shot_boxes, vfx_render_v04, world_builder_v04,
+    radio_audio, vehicle_motion, vehicle_shot_boxes, vfs_config, vfx_render_v04, world_builder_v04,
     world_destruct,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
@@ -2269,7 +2269,8 @@ impl world_builder_v04::Host for Data {
             scale: spec.scale,
             stream_radius: spec.stream_radius,
         };
-        phase4c_world::validate_static_chunk_spec(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase4c_world::validate_static_chunk_spec(&spec))
+            .map_err(invalid_arg)?;
         let host = self.phase4c_world_host()?;
         let token = self.alloc_phase4b_handle(
             HandleKind::StaticChunk,
@@ -2419,7 +2420,8 @@ impl vfx_render_v04::Host for Data {
             cast_shadows: spec.cast_shadows,
             max_draw_distance: spec.max_draw_distance,
         };
-        phase4c_world::validate_static_batch_spec(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase4c_world::validate_static_batch_spec(&spec))
+            .map_err(invalid_arg)?;
         let host = self.phase4c_world_host()?;
         let token = self.alloc_phase4b_handle(
             HandleKind::StaticBatch,
@@ -2989,6 +2991,44 @@ impl world_read_v04::Host for Data {
     }
 }
 
+fn vfs_config_error(message: String) -> types::Error {
+    if message.starts_with("not found") {
+        gameplay::error(ErrorCode::NotFound, message)
+    } else if message.starts_with("denied:") {
+        denied(message)
+    } else if message.starts_with("config path ")
+        || message.contains("exceeds ")
+        || message.contains("not valid UTF-8")
+    {
+        invalid_arg(message)
+    } else {
+        failed(message)
+    }
+}
+
+impl vfs_config::Host for Data {
+    fn read_text(&mut self, rel_path: String) -> Result<String, types::Error> {
+        self.v04_read_stage("vfs-config", "game.read")?;
+        let normalized =
+            crate::vfs_config::normalize_config_rel_path(&rel_path, false).map_err(invalid_arg)?;
+        let host = self.scope.state().vfs_config().ok_or_else(|| {
+            gameplay::error(ErrorCode::NotLoaded, "VFS config reader is not attached")
+        })?;
+        host.read_config_text(&normalized).map_err(vfs_config_error)
+    }
+
+    fn list_files(&mut self, rel_dir: String, recursive: bool) -> Result<Vec<String>, types::Error> {
+        self.v04_read_stage("vfs-config", "game.read")?;
+        let normalized =
+            crate::vfs_config::normalize_config_rel_path(&rel_dir, true).map_err(invalid_arg)?;
+        let host = self.scope.state().vfs_config().ok_or_else(|| {
+            gameplay::error(ErrorCode::NotLoaded, "VFS config reader is not attached")
+        })?;
+        host.list_config_files(&normalized, recursive)
+            .map_err(vfs_config_error)
+    }
+}
+
 impl coop_revive_v04::Host for Data {
     /// A claim on what this player's co-op revives use (#9740). The engine checks the
     /// item where it picks one; here only the stage, the permission and the form id.
@@ -3207,6 +3247,117 @@ mod tests {
         assert_eq!(
             (actor, pose, mask),
             (0x14, vec![BonePose::IDENTITY], vec![1])
+        );
+    }
+
+    #[test]
+    fn vfs_config_enforces_api_permission_stage_and_reads() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join("config/Pack")).unwrap();
+        std::fs::write(base.path().join("config/Pack/settings.ini"), "k=v").unwrap();
+        let vfs = fnv_vfs::Vfs::open(base.path(), &[]).unwrap();
+
+        let manifest = crate::Manifest::parse(
+            r#"
+id = "vfs-cfg-test"
+name = "VFS Config Test"
+version = "1.0.0"
+api = "0.4"
+component = "mod.wasm"
+authors = ["Test"]
+license = "MIT"
+description = "Synthetic test"
+permissions = ["game.read"]
+function-prefix = "VfsCfg_"
+"#,
+        )
+        .unwrap();
+        let component = super::super::tests::fixture("", "", "", "", "");
+
+        // Without an attached host -> NotLoaded.
+        let mut h = super::super::tests::host();
+        h.load(&manifest, &component).unwrap();
+        let mut tier = h.mods[0].gameplay.take().unwrap();
+        let data = tier.store.data_mut();
+        assert_eq!(
+            vfs_config::Host::read_text(data, "Pack/settings.ini".into())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotLoaded
+        );
+        assert_eq!(
+            vfs_config::Host::list_files(data, String::new(), true)
+                .unwrap_err()
+                .code,
+            ErrorCode::NotLoaded
+        );
+        drop(tier);
+
+        // With an attached host.
+        let mut h = super::super::tests::host();
+        h.set_vfs_config_host(std::sync::Arc::new(
+            crate::vfs_config::LayeredVfsConfigHost::new(std::sync::Arc::new(vfs)),
+        ))
+        .unwrap();
+        h.load(&manifest, &component).unwrap();
+        let mut tier = h.mods[0].gameplay.take().unwrap();
+        let data = tier.store.data_mut();
+
+        assert_eq!(
+            vfs_config::Host::read_text(data, "Pack/settings.ini".into()).unwrap(),
+            "k=v"
+        );
+        assert_eq!(
+            vfs_config::Host::list_files(data, String::new(), true).unwrap(),
+            vec!["Pack/settings.ini"]
+        );
+        assert_eq!(
+            vfs_config::Host::read_text(data, "../secret.ini".into())
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArg
+        );
+        assert_eq!(
+            vfs_config::Host::read_text(data, "missing.ini".into())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+
+        // Visual tier denied.
+        data.visual_log = Some(std::sync::Arc::default());
+        data.motion = false;
+        assert_eq!(
+            vfs_config::Host::read_text(data, "Pack/settings.ini".into())
+                .unwrap_err()
+                .code,
+            ErrorCode::WrongStage
+        );
+        data.visual_log = None;
+
+        // API < 0.4 denied.
+        data.api = crate::ApiVersion::V031;
+        assert_eq!(
+            vfs_config::Host::read_text(data, "Pack/settings.ini".into())
+                .unwrap_err()
+                .code,
+            ErrorCode::Denied
+        );
+        data.api = crate::ApiVersion::V04;
+
+        // Missing `game.read` permission denied.
+        data.permissions.clear();
+        assert_eq!(
+            vfs_config::Host::read_text(data, "Pack/settings.ini".into())
+                .unwrap_err()
+                .code,
+            ErrorCode::Denied
+        );
+        assert_eq!(
+            vfs_config::Host::list_files(data, String::new(), false)
+                .unwrap_err()
+                .code,
+            ErrorCode::Denied
         );
     }
 }

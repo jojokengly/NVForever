@@ -851,11 +851,12 @@ pub fn test_race_sex_terminal(g: &mut Game, _ctx: &ConsoleCtx, _a: &[String]) ->
 }
 
 /// `ClearScreenBlood`: the blood on the screen goes [documented: the catalogue's
-/// summary], as ClearScreenSplatter: the engine draws both kinds of splat, the scripts'
-/// and the player's hurts, in one layer (nvf-play `screen_splatter`).
+/// summary]: the scripts' splats, as ClearScreenSplatter, and the player's hurts too
+/// (nvf-play `screen_splatter`).
 pub fn clear_screen_blood(g: &mut Game, _ctx: &ConsoleCtx, _a: &[String]) -> Result<Vec<String>, String> {
     g.ui.splatter.triggers.clear();
     g.ui.splatter.clears += 1;
+    g.ui.splatter.blood_clears += 1;
     Ok(vec!["Screen blood cleared".into()])
 }
 

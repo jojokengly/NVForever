@@ -742,13 +742,14 @@ pub fn part_uses(a: &Appearance, world: &ActorWorld, ctx: &mut ActorCtx, stats: 
         // Sunny Smiles' hair dark brown where the owner's screenshot shows auburn]. The
         // hair model's shapes, and the head parts' hair-shader shapes (beards), which
         // were drawn untinted, near white (playtest list 5 item 26,
-        // actors.md §3).
+        // actors.md §3). Skin in the hair's place (a race that brings its body there,
+        // #11289) is not hair and keeps its own colour.
         drop(skin_span);
         if p.role == "hair" || p.role == "head_part" {
             if let Some([r, g, b]) = a.hair_color {
                 let tint = Color::srgb(2.0 * f32::from(r) / 255.0, 2.0 * f32::from(g) / 255.0, 2.0 * f32::from(b) / 255.0).to_linear();
                 for (i, s) in part.shapes.iter().enumerate() {
-                    if s.cap || (p.role == "head_part" && !s.is_hair()) {
+                    if s.cap || s.is_skin() || (p.role == "head_part" && !s.is_hair()) {
                         continue;
                     }
                     if let Some(mut m) = ctx.models.materials.get(&materials[i]).cloned() {

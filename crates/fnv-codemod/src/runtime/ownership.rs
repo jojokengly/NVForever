@@ -289,6 +289,7 @@ pub struct ScopeState {
     phase3f: Option<Arc<dyn Phase3fHost>>,
     phase3h: Option<Arc<dyn Phase3hHost>>,
     phase3_1_assets: Option<Arc<dyn Phase3_1AssetsHost>>,
+    vfs_config: Option<Arc<dyn crate::vfs_config::VfsConfigHost>>,
     audio_live: Option<Arc<dyn AudioLiveHost>>,
     audio_live_rules: AudioLiveRuleTracker,
     new_sounds_this_frame: BTreeMap<String, usize>,
@@ -333,6 +334,7 @@ impl ScopeState {
             phase3f: None,
             phase3h: None,
             phase3_1_assets: None,
+            vfs_config: None,
             audio_live: None,
             audio_live_rules: AudioLiveRuleTracker::default(),
             new_sounds_this_frame: BTreeMap::new(),
@@ -509,6 +511,14 @@ impl ScopeState {
 
     pub(super) fn phase3_1_assets(&self) -> Option<Arc<dyn Phase3_1AssetsHost>> {
         self.phase3_1_assets.clone()
+    }
+
+    pub(super) fn set_vfs_config(&mut self, host: Arc<dyn crate::vfs_config::VfsConfigHost>) {
+        self.vfs_config = Some(host);
+    }
+
+    pub(super) fn vfs_config(&self) -> Option<Arc<dyn crate::vfs_config::VfsConfigHost>> {
+        self.vfs_config.clone()
     }
 
     pub(super) fn drain_phase3_1_events(&self) -> Vec<crate::phase3_1_world::ExtensionEvent> {

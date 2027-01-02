@@ -84,7 +84,8 @@ pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
             Some(fnv_script::vm::XVal::Str(p)) => p,
             _ => String::new(),
         };
-        (crate::ext_calls::EXTENDER.queue_corner_message)(g, &shown, &icon, seconds.map_or(crate::ext_state::nvse_hud::CORNER_SECONDS, f64::from));
+        let secs = seconds.filter(|&s| s > 0).map_or_else(|| g.default_corner_seconds(), f64::from);
+        (crate::ext_calls::EXTENDER.queue_corner_message)(g, &shown, &icon, secs);
     }
     none()
 }
@@ -275,7 +276,11 @@ pub fn zero(_g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, String> {
 /// is any of the Pip-Boy's menus; a loading screen is a menu (1007) [hypothesis]; the
 /// codes: `Game::menu_open`, `game::menus`.
 pub fn menu_mode(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
-    Ok(Value::bool(match a.num(0).ok().filter(|c| *c != 0.0) {
+    let code = a.num(0).ok().filter(|c| *c != 0.0);
+    if g.party.menu.reading_button {
+        return Ok(Value::bool(code.is_none_or(|c| c == f64::from(menus::MESSAGE))));
+    }
+    Ok(Value::bool(match code {
         None => g.in_menu() || g.loading,
         Some(c) => c.fract() == 0.0 && (0.0..=u16::MAX as f64).contains(&c) && g.menu_open(c as u16),
     }))
@@ -759,7 +764,8 @@ pub fn trigger_screen_splatter(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Val
 pub const SPLATTER_MAX_FACTOR: f64 = 10.0;
 
 /// `ClearScreenSplatter`: the splats leave the screen [documented: GECK wiki
-/// ClearScreenSplatter, "Clears the screen splatter"]; calls not yet drawn go too.
+/// ClearScreenSplatter, "Clears the screen splatter"]; calls not yet drawn go too. The
+/// blood of the player's hurts stays [observed: screen-splatter.md §6].
 pub fn clear_screen_splatter(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     g.ui.splatter.triggers.clear();
     g.ui.splatter.clears += 1;
@@ -769,7 +775,7 @@ pub fn clear_screen_splatter(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Valu
 /// `SetScreenSplatterFade start fade`: from `start` (a share of each splat's time) the
 /// splats fade out, when `fade` is not 0 [hypothesis: the page is empty; the only
 /// caller passes 0.5 and 1 before its triggers (`QUST 0x00102037` stages 36 and 50
-/// [observed]), the game setting fBloodSplatterFadeStart is 0.4, and the Ex variant's
+/// [observed]), there is a game setting fBloodSplatterFadeStart, and the Ex variant's
 /// last parameter is an int `fade`; screen-splatter.md §2]. The original game quit at
 /// this call, made as the first splatter call of a session from a capture job's function
 /// script, twice [observed 2026-10-18, screen-splatter.md §5]; here it only records the

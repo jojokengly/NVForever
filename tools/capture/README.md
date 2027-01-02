@@ -821,6 +821,12 @@ or in real armor, and logs the Health each hit takes and the time between blows,
 in NVForever (docs/spec-notes/combat-rules.md §10.2):
 [creature_dt/README.md](creature_dt/README.md).
 
+## Blood on the screen when the player is hurt (`hurt_blood/`)
+
+Lets creatures, a gun, an explosion and a fall hurt a player who looks at the empty sky, and counts
+and fits the blood splats in the window's pictures (docs/spec-notes/screen-splatter.md §6):
+[hurt_blood/README.md](hurt_blood/README.md).
+
 ## The camera while a gun fires (`camera_recoil/`)
 
 Fires the original's guns by script and reads, frame by frame, the player's aim and where a point

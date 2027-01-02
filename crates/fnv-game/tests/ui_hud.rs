@@ -522,7 +522,7 @@ fn copy_tree(omit: &[&str]) -> Ui {
 // Ordering [observed: hud.md §14–§14.4]; uncaptured names (see docs/spec-notes/hud.md §14.6).
 fn assert_copy_paths(ui: &Ui) {
     for (parent, names) in [
-        ("HitPoints", &["compass_window", "justify_left_text", "meter", "left_bracket"][..]),
+        ("HitPoints", &["compass_window", "justify_right_text", "meter", "left_bracket"][..]),
         (
             "ActionPoints",
             &[
@@ -1236,4 +1236,36 @@ fn script_moved_info_and_reticle_positions_persist_until_screen_or_scale_changes
         built.update();
     }
     assert_eq!(built.get_float("HUDMainMenu/Info/x"), Some(-5000.0));
+}
+
+/// #11230: a HUD mod's text templates are boxes round the text, which takes the box's
+/// `brightness`; the copies' boxes have one, so no label is black. "HP" is the right-justified
+/// text of `HitPoints`.
+#[test]
+fn a_boxed_label_is_as_bright_as_a_plain_one() {
+    let boxed = |more: &str| {
+        let files = MemSource::default().with(
+            "menus/hud.xml",
+            &format!(
+                r#"<menu name="HUDMainMenu"><rect name="HitPoints"/><rect name="ActionPoints"/>
+                <template name="template_justify_right_text"><rect name="justify_right_text">{more}
+                  <text name="Words"><brightness><copy src="parent()" trait="brightness"/></brightness></text></rect></template>
+                <template name="template_right_bracket"><rect name="right_bracket"><image name="Line"/></rect></template></menu>"#
+            ),
+        );
+        let mut ui = Ui::new();
+        ui.load_menu(&files, "menus/hud.xml").unwrap();
+        ui_hud::build(&mut ui);
+        ui.update();
+        ui
+    };
+    let ui = boxed("");
+    for label in ["HitPoints/justify_right_text:0", "ActionPoints/justify_right_text:1"] {
+        assert_eq!(ui.get_float(&format!("HUDMainMenu/{label}/Words/brightness")), Some(255.0), "{label}");
+    }
+    assert_eq!(ui.get_string("HUDMainMenu/HitPoints/justify_right_text:0/string").as_deref(), Some("HP"));
+    // A box whose child doesn't take it stays as its file has it, and so does a given value.
+    assert_eq!(ui.get_float("HUDMainMenu/ActionPoints/right_bracket/brightness"), None);
+    let ui = boxed("<brightness>90</brightness>");
+    assert_eq!(ui.get_float("HUDMainMenu/HitPoints/justify_right_text:0/Words/brightness"), Some(90.0));
 }

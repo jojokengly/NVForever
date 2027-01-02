@@ -34,6 +34,10 @@ const VATS_STYLE_LOCK: u32 = 5257;
 pub(super) const TERMINAL_CHOICE: u32 = 9684;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
+/// Party mode: the host opens a talk or a box for the guest whose use of an object led to it
+/// (#9950, `nvf_play::coop_party::Msg::Show`, party message 11). A guest without it is never
+/// sent one.
+pub(super) const PARTY_USE: u32 = 9950;
 /// What the host's quests lend and take back ([`crate::progress::Progress::Loan`],
 /// #10934). A guest without it keeps what it was lent, as before.
 pub(super) const QUEST_LOANS: u32 = 10934;
@@ -130,6 +134,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         10012 => Some("Guest Quest Tools"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
+        PARTY_USE => Some("Party Talks From Objects"),
         TERMINAL_CHOICE => Some("Guest Terminal Choices"),
         QUEST_LOANS => Some("Quest Loans"),
         SNEAK => Some("Guest Sneak"),

@@ -4,6 +4,7 @@
 
 use crate::camera_paths::CameraShotDef;
 use crate::casino::CasinoDef;
+use crate::crafting::RecipeDef;
 use crate::game::Game;
 use fnv_script::vm::XVal;
 use fnv_sim::FormId;
@@ -131,6 +132,30 @@ pub fn camera_shot<'a>(g: &'a Game, shot: FormId) -> Option<&'a CameraShotDef> {
 /// A casino as it stands now: a script's changes, else the record's (CSNO).
 pub fn casino<'a>(g: &'a Game, c: FormId) -> Option<&'a CasinoDef> {
     g.other.lutana.casinos.get(&c).or_else(|| g.data.casinos.get(&c))
+}
+
+/// A recipe as it stands now: a script's changes (items, counts, skill, category), else the
+/// plugins' record (RCPE).
+pub fn recipe<'a>(g: &'a Game, r: FormId) -> Option<&'a RecipeDef> {
+    g.other.lutana.recipes.get(&r).or_else(|| g.data.recipes.get(&r))
+}
+
+/// [`recipe`], or a recipe a code mod added this run (`GameData::recipe`).
+pub fn any_recipe(g: &Game, r: FormId) -> Option<RecipeDef> {
+    g.other.lutana.recipes.get(&r).cloned().or_else(|| g.data.recipe(r))
+}
+
+/// The recipes `category` (a category or a subcategory) lists as they stand now, a code
+/// mod's included: a recipe a script moved is listed where it was moved to only.
+pub fn recipes_in_category<'d>(g: &Game<'d>, category: FormId) -> Vec<std::borrow::Cow<'d, RecipeDef>> {
+    let data = g.data;
+    let changed = &g.other.lutana.recipes;
+    let mut out = data.recipes_in_category(category);
+    if !changed.is_empty() {
+        out.retain(|r| !changed.contains_key(&r.form));
+        out.extend(changed.values().filter(|r| r.listed_under(category)).cloned().map(std::borrow::Cow::Owned));
+    }
+    out
 }
 
 /// The 3-D distance between two references in the same space.

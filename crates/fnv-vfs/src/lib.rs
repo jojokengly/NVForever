@@ -1185,6 +1185,79 @@ impl Vfs {
         v.sort();
         v
     }
+
+    /// Iterate normalized paths under `prefix` without cloning the whole index, retaining
+    /// at most `limit` lexicographically smallest entries (comparing `\` as `/` to match
+    /// forward-slash display order) accepted by `accept`.
+    ///
+    /// Once `limit` entries are held, keys at or past the current `limit`-th smallest key
+    /// are skipped before calling `accept`, keeping working memory strictly `O(limit)`.
+    pub fn collect_smallest_paths_slash<V, F>(
+        &self,
+        prefix: &str,
+        limit: usize,
+        mut accept: F,
+    ) -> Vec<V>
+    where
+        F: FnMut(&str) -> Option<V>,
+    {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut pre = normalize_cow(prefix).into_owned();
+        if !pre.is_empty() && !pre.ends_with('\\') {
+            pre.push('\\');
+        }
+        let mut best: std::collections::BTreeMap<SlashKey, V> = std::collections::BTreeMap::new();
+        for key in self.index.keys() {
+            if !key.starts_with(&pre) {
+                continue;
+            }
+            if best.len() == limit
+                && best
+                    .last_key_value()
+                    .is_some_and(|(worst, _)| cmp_slash(key, &worst.0) != std::cmp::Ordering::Less)
+            {
+                continue;
+            }
+            let Some(value) = accept(key) else {
+                continue;
+            };
+            best.insert(SlashKey(key.clone()), value);
+            if best.len() > limit {
+                best.pop_last();
+            }
+        }
+        best.into_values().collect()
+    }
+}
+
+fn cmp_slash(a: &str, b: &str) -> std::cmp::Ordering {
+    let ia = a.bytes().map(|c| if c == b'\\' { b'/' } else { c });
+    let ib = b.bytes().map(|c| if c == b'\\' { b'/' } else { c });
+    ia.cmp(ib)
+}
+
+struct SlashKey(String);
+
+impl PartialEq for SlashKey {
+    fn eq(&self, other: &Self) -> bool {
+        cmp_slash(&self.0, &other.0) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for SlashKey {}
+
+impl PartialOrd for SlashKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SlashKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        cmp_slash(&self.0, &other.0)
+    }
 }
 
 /// A read-only view for one worker. Lookups use the mounted index, including loose

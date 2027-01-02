@@ -16,18 +16,13 @@ use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
 use std::collections::HashMap;
 // The rules read these too (#9648).
-pub use fnv_game::live_reads::casino;
+pub use fnv_game::live_reads::{casino, recipe};
 // Its state is defined in `fnv_game::ext_state` (#9648).
 pub use fnv_game::ext_state::nvse_lutana::LutanaState;
 
 /// A challenge as it stands now: a script's changes, else the record's (CHAL).
 pub fn challenge<'a>(g: &'a Game, c: FormId) -> Option<&'a ChallengeDef> {
     g.other.lutana.challenges.get(&c).or_else(|| g.data.challenge_defs.get(&c))
-}
-
-/// A recipe as it stands now: a script's changes, else the record's (RCPE).
-pub fn recipe<'a>(g: &'a Game, r: FormId) -> Option<&'a RecipeDef> {
-    g.other.lutana.recipes.get(&r).or_else(|| g.data.recipes.get(&r))
 }
 
 /// The default display time of the corner messages: SetDefaultMessageTime's, else 2
@@ -59,7 +54,8 @@ fn recipe_level(g: &Game, r: FormId) -> u32 {
     g.other.lutana.recipe_levels.get(&r).copied().or_else(|| recipe(g, r).and_then(|d| d.skill).map(|s| s.1)).unwrap_or(0)
 }
 
-fn recipe_mut<'a>(g: &'a mut Game, r: FormId) -> Option<&'a mut RecipeDef> {
+/// A recipe to change: the crafting menu and every reader see it ([`recipe`]).
+pub(crate) fn recipe_mut<'a>(g: &'a mut Game, r: FormId) -> Option<&'a mut RecipeDef> {
     let from = g.data.recipes.get(&r);
     copy_on_write(&mut g.other.lutana.recipes, from, r)
 }

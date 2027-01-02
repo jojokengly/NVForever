@@ -13,9 +13,21 @@ pub struct SimState {
     pub world: World<'static>,
 }
 
+/// The table of placed references that something built before the simulation, for the
+/// simulation to play over ([`SimState::over`]). With a big load order it takes hundreds of
+/// megabytes, so a run builds one.
+#[derive(Resource, Clone, Copy)]
+pub struct PlacedTable(pub &'static RefTable);
+
 impl SimState {
     /// Build the simulation's tables from the plugins (they live for the whole run).
     pub fn new(lo: &LoadOrder, schema: &Schema, index: &WorldIndex) -> SimState {
+        Self::over(lo, schema, Box::leak(Box::new(RefTable::from_index(lo, schema, index))))
+    }
+
+    /// [`SimState::new`] over a table of placed references built already, from the same
+    /// plugins and index.
+    pub fn over(lo: &LoadOrder, schema: &Schema, refs: &'static RefTable) -> SimState {
         let mut forms = FormStore::build(lo, schema);
         let (files, applied) = fnv_game::stewie_inis::apply_modular_game_settings_to_forms(&mut forms);
         if files > 0 {
@@ -23,7 +35,6 @@ impl SimState {
         }
         let forms: &'static FormStore = Box::leak(Box::new(forms));
         crate::labels::set(&forms.settings);
-        let refs: &'static RefTable = Box::leak(Box::new(RefTable::from_index(lo, schema, index)));
         SimState { forms, refs, world: World::new(forms, refs, SimConfig::default()) }
     }
 

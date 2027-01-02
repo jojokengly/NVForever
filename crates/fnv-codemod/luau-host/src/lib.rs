@@ -116,6 +116,7 @@ mod bindings {
             "nvforever:api/radio-audio@0.4.0": nvforever_codemod::v04::radio_audio,
             "nvforever:api/vehicle-motion@0.4.0": nvforever_codemod::v04::vehicle_motion,
             "nvforever:api/vehicle-shot-boxes@0.4.0": nvforever_codemod::v04::vehicle_shot_boxes,
+            "nvforever:api/vfs-config@0.4.0": nvforever_codemod::v04::vfs_config,
             "nvforever:api/combat-vats@0.4.0": nvforever_codemod::v04::combat_vats,
             "nvforever:api/camera-cinematic@0.4.0": nvforever_codemod::v04::camera_cinematic,
             "nvforever:api/world-destruct@0.4.0": nvforever_codemod::v04::world_destruct,

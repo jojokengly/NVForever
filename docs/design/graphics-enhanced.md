@@ -2552,7 +2552,7 @@ it.
 **Light sizes** (same day, after the play test that dropped Ultra; the player: "Implement:
 AO on highlights and soft-shadow width per lamp type/size"; the occlusion's part is in a
 pull request of its own). A lamp's light size, which sets how soft its
-shadow's edge is, is its fixture's (`light_shadow_detail.rs` `lamp_soft_size`: 0.8 of the
+shadow's edge is, is its fixture's (`light_shadow_detail.rs` `find_lamp`: 0.8 of the
 mean of the two larger half extents of the nearest fixture shape within 160 units, held to
 4..40 units); a light with no fixture in reach, a fill or ambient light, takes a tenth of
 its range (24..48); a muzzle flash 8, a grass fire 30, an explosion 48. Every lamp had 24.
@@ -5847,6 +5847,12 @@ Code: `medium_air_compose.rs` and `.wesl` (shader def `AIR_PHYSICAL_HDR`),
     (`INDOOR_VOLUMETRIC_GAIN`, 1 outdoors) [design, #6079]. They are ranked by luminance x
     that dimming x the indoor gain x halo radius / (distance + half the halo radius) and the
     first 32 kept (`MAX_AIR_LOCAL_LIGHTS`, the width of the shader's per-column bit mask).
+    The halo of a placed point light is centred on its fixture when the fixture shape found for
+    the soft shadows (light_shadow_detail.rs `LampSearch`: the nearest within 160 units, found
+    once and kept) is at or over the light and within 32 units of its vertical line
+    (`glow_centre`, `GLOW_SIDE`), else on the light [design]: the game hangs its lights under
+    their lamps [observed: light_shadows.rs `LightFixture`], and a halo at the light would
+    hang in empty air. The light on surfaces keeps its place; spot lights keep theirs in the air too.
     On the GPU each column keeps the lights its ray passes within the halo radius of (plus
     max(0.018 x distance, 4) units).
   - *The halo*: two dithered samples a slice; a windowed falloff (1 − u)² x 0.14 /

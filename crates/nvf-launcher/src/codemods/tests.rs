@@ -90,7 +90,7 @@ fn index_binding_and_tagged_asset_urls_reject_substitutions() {
         ("permissions", json!(["game..read"])),
         ("api", json!("0.3.1.2")),
         ("sha256", json!("0".repeat(63))),
-        ("size_bytes", json!(MAX_DOWNLOAD + 1)),
+        ("size_bytes", json!(0)),
         (
             "download_url",
             json!("http://github.com/Community/CodeMods/releases/download/v1.0.0/mod.zip"),
@@ -418,6 +418,10 @@ fn the_launcher_knows_every_field_of_the_schema() {
     assert_eq!(
         keys(&release["properties"]["requires"]["items"]),
         known(REQUIREMENT_FIELDS)
+    );
+    assert_eq!(
+        keys(&release["properties"]["parts"]["items"]),
+        known(PART_FIELDS)
     );
 }
 
@@ -1024,4 +1028,123 @@ fn local_source_optional_distinguishes_missing_from_present_and_oversized() {
         std::env::remove_var("NVF_LAUNCHER_CODEMODS_DIR");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn release_validation_enforces_parts_limits_and_expanded_bytes() {
+    let source = repo();
+    let hash = "a".repeat(64);
+    let make_catalog = |release: serde_json::Value| {
+        let doc = serde_json::json!({
+            "schema_version": 1,
+            "source_id": "community",
+            "name": "Community",
+            "repo": source.0,
+            "homepage": "https://github.com/Community/CodeMods",
+            "generated_at": "2026-12-31T00:00:00Z",
+            "mods": [release]
+        });
+        Catalog::parse(&serde_json::to_vec(&doc).unwrap(), &source)
+    };
+    let base = || {
+        serde_json::json!({
+            "id": "big-mod",
+            "name": "Big Mod",
+            "version": "1.0.0",
+            "description": "d",
+            "authors": ["a"],
+            "license": "MIT",
+            "api": "0.1",
+            "component": "mod.wasm",
+            "function-prefix": "big",
+            "permissions": [],
+            "requires": [],
+            "after": [],
+            "plugins": [],
+            "tier": "visual",
+            "tag": "v1.0.0",
+            "download_url": format!("https://github.com/{}/releases/download/v1.0.0/mod-part1.zip", source.0),
+            "sha256": hash,
+            "size_bytes": 1024,
+            "changelog": ""
+        })
+    };
+
+    // Sanity check: the valid base release parses as a readable entry (not skipped as `too_new`).
+    assert_eq!(make_catalog(base()).unwrap().mods.len(), 1);
+
+    // Empty parts array must be rejected (matches schema minItems: 1).
+    let mut r = base();
+    r["parts"] = serde_json::json!([]);
+    assert!(make_catalog(r).is_err());
+
+    // Multi-part without expanded_bytes must be rejected.
+    let mut r = base();
+    r["parts"] = serde_json::json!([{
+        "filename": "mod-part2.zip",
+        "sha256": hash,
+        "size_bytes": 1024
+    }]);
+    assert!(make_catalog(r).is_err());
+
+    // Bare ".zip" filename must be rejected.
+    let mut r = base();
+    r["expanded_bytes"] = serde_json::json!(2048);
+    r["parts"] = serde_json::json!([{
+        "filename": ".zip",
+        "sha256": hash,
+        "size_bytes": 1024
+    }]);
+    assert!(make_catalog(r).is_err());
+
+    // Release > 32 MiB without expanded_bytes must be rejected.
+    let mut r = base();
+    r["size_bytes"] = serde_json::json!(33 * 1024 * 1024);
+    assert!(make_catalog(r).is_err());
+
+    // > 128 parts must be rejected.
+    let mut r = base();
+    r["expanded_bytes"] = serde_json::json!(100_000);
+    r["parts"] = serde_json::Value::Array(
+        (0..129)
+            .map(|i| serde_json::json!({ "filename": format!("p-{i}.zip"), "sha256": hash, "size_bytes": 10 }))
+            .collect(),
+    );
+    assert!(make_catalog(r).is_err());
+
+    // Duplicate part filename across current & previous release in the same tag must fail.
+    let mut r = base();
+    r["expanded_bytes"] = serde_json::json!(2048);
+    r["parts"] = serde_json::json!([{
+        "filename": "shared-part.zip",
+        "sha256": hash,
+        "size_bytes": 1024
+    }]);
+    r["previous_versions"] = serde_json::json!([{
+        "name": "Big Mod",
+        "version": "0.9.0",
+        "description": "d",
+        "authors": ["a"],
+        "license": "MIT",
+        "api": "0.1",
+        "component": "mod.wasm",
+        "function-prefix": "big",
+        "permissions": [],
+        "requires": [],
+        "after": [],
+        "plugins": [],
+        "tier": "visual",
+        "tag": "v1.0.0",
+        "download_url": format!("https://github.com/{}/releases/download/v1.0.0/old-part1.zip", source.0),
+        "sha256": hash,
+        "size_bytes": 1024,
+        "expanded_bytes": 2048,
+        "parts": [{
+            "filename": "SHARED-PART.zip",
+            "sha256": hash,
+            "size_bytes": 1024
+        }],
+        "changelog": ""
+    }]);
+    assert!(make_catalog(r).is_err());
 }
