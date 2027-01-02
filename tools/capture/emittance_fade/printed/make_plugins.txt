@@ -1,0 +1,3 @@
+L2_fade0: light 001759D6 FNAM+0: (0.0,)
+L6_fade4: light 001759D6 FNAM+0: (4.0,)
+L5_blue: light 001759D6 DATA+8: (40, 80, 254, 0)

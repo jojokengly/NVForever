@@ -1,0 +1,23 @@
+unlit: 17 models, 229 references that start disabled: 204 name a light, 25 a region
+lit: 0 models, 0 references that start disabled: 0 name a light, 0 a region
+keyed by a clip: 1 models, 32 references that start disabled: 32 name a light, 0 a region
+lit without light of its own: 0 models, 0 references that start disabled: 0 name a light, 0 a region
+models not read: 0
+unlit: meshes\effects\ambient\fxglowsimpfillrndflthalf.nif: 94 name a light, 0 a region
+unlit: meshes\effects\ambient\fxlightbeamnvstrip.nif: 65 name a light, 0 a region
+unlit: meshes\effects\ambient\fxglowsimpfillrndhalf02.nif: 35 name a light, 0 a region
+unlit: meshes\effects\ambient\fxlightbeam05.nif: 0 name a light, 6 a region
+unlit: meshes\effects\ambient\industrial\indfxlightraysstrtwide01.nif: 0 name a light, 6 a region
+unlit: meshes\effects\ambient\fxglowsimpfillrndflthalf02.nif: 3 name a light, 0 a region
+unlit: meshes\effects\ambient\fxglowsimpfillrndhalf.nif: 0 name a light, 3 a region
+unlit: meshes\effects\ambient\fxglowsimplefillhalf02.nif: 0 name a light, 3 a region
+unlit: meshes\effects\ambient\fxlightbeambrt03.nif: 3 name a light, 0 a region
+unlit: meshes\effects\ambient\fxlightbeamw01dim.nif: 0 name a light, 3 a region
+unlit: meshes\effects\ambient\fxlightbeam03.nif: 2 name a light, 0 a region
+unlit: meshes\dlcpitt\effects\dlcpittfxgroundsmoke01.nif: 1 name a light, 0 a region
+unlit: meshes\dungeons\nvhooverdam\dpp\dppwindow02.nif: 0 name a light, 1 a region
+unlit: meshes\effects\ambient\fxlightbeam01.nif: 0 name a light, 1 a region
+unlit: meshes\effects\ambient\fxlightbeambrt01.nif: 1 name a light, 0 a region
+unlit: meshes\effects\ambient\industrial\indfxlightraysstrtthin01.nif: 0 name a light, 1 a region
+unlit: meshes\nvdlc04\clutter\rocket\nvdlc04warhead.nif: 0 name a light, 1 a region
+keyed by a clip: meshes\nvdlc03\dungeons\x13\accessories\nvdlc03x13lasertripwire01-512.nif: 32 name a light, 0 a region

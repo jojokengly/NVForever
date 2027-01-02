@@ -11,9 +11,11 @@ in [counts/](counts/).
 | `make_scripts.py` | writes the in-game scripts of a job; its header explains every log line |
 | `run_original.py` | plays them in a copy of the original |
 | `analyze.py` | reads a log and prints the hits beside the rule, and the pace |
+| `make_targets.py` | writes the scripts of the jobs `aim` and `blasts`: a shot trooper, and explosions; it takes the way to the runway and the main loop from `make_scripts.py` |
+| `analyze_targets.py` | reads their logs and prints the hits beside the orders of DR and DT |
 | `analyze_wear.py` | reads a log of the `worn` and `wear` jobs and prints the armor's loss per hit beside two rules |
 | `jip-all-off.ini` | JIP LN's game patches, all switched off |
-| `counts/` | the output for each run: of `analyze_wear.py` for `original-worn-wear-rule`, `-wear2` and `-wear3`, of `analyze.py` for the others |
+| `counts/` | the output for each run: of `analyze_wear.py` for `original-worn-wear-rule`, `-wear2` and `-wear3`, of `analyze_targets.py` for `original-aim` and the two `-blasts`, of `analyze.py` for the others |
 
 The scripts use script functions only. They read and patch no game program, nor its memory. The
 raw logs hold paths of the PC they were made on and are not here.
@@ -21,7 +23,7 @@ raw logs hold paths of the PC they were made on and are not here.
 ## The runs
 
 December 29, 2026, 8:41 to 9:51 PM US Eastern, one Windows 11 PC; those marked so
-on the 30th. Place: the Searchlight
+on the 30th and 31st. Place: the Searchlight
 Airport runway, WastelandNV 37000, -117160, one creature at a time. The player is level 1, stands still with
 nothing worn (except in the `worn` cases) and has 50,000 Health and full poison resistance.
 
@@ -43,8 +45,12 @@ nothing worn (except in the `worn` cases) and has 50,000 Health and full poison 
 | `original-short-jip-defaults` | original | defaults | `short` | 0.9 min | the same script, 12:57 AM |
 | `original-full-3` | original | off | `full`, today's | 5.7 min | `run_original.py` at 55d8411cd, December 30, 1:11 AM, nobody at the PC; every case valid |
 | `original-extra-2` | original | off | `extra`, today's | 3.5 min | the same script, 1:17 AM; every case valid |
+| `original-aim` | original | off | `aim` | 0.5 min | December 31, 1:28 PM |
+| `original-blasts` | original | off | `blasts`, three starts | 9.6 min | December 31, 1:32 to 1:41 PM, see "Blasts" |
 | `nvforever-0.10.2-full`, `-guns`, `-worn` | NVForever 0.10.2 | not applicable | `full`, `guns`, `worn` | 6.2, 0.9, 1.4 min | |
 | `nvforever-5fff421f6-full`, `-guns`, `-worn` | our build of main at 5fff421f6 | not applicable | `full`, `guns`, `worn` | 7.0, 0.9, 1.2 min | |
+| `nvforever-7655952bbd-blasts` | our branch with blasts' DR before DT at 7655952bbd | not applicable | `blasts` | 9.2 min | December 31, see "Blasts" |
+| `nvforever-c6cd201ff1-blasts` | the same branch with main merged in, at c6cd201ff1 | not applicable | `blasts` | 9.5 min | January 1, 2027, see "Blasts" |
 | `nvforever-a5c59519ec-full`, `-guns` | our branch with DR before DT (#10893) at a5c59519ec | not applicable | `full`, `guns` | 7.0, 0.9 min | December 30, 12:14 to 12:22 AM, nobody at the PC |
 
 - **First version**: the scripts of the first two runs were an earlier state of
@@ -92,6 +98,8 @@ nothing worn (except in the `worn` cases) and has 50,000 Health and full poison 
 | jip_nvse.dll 57.30 | `9d2779647ed0ce63043390f47fc978e3234af8e558dc6cb6bcb231478a2d74d4` |
 | nvforever.exe 0.10.2 | `459f243d5af326a4337c7968d775ed5d894b0ee23a928c45e1630648b88cdf90` |
 | nvforever.exe, our build of 5fff421f6 | `0082b71973e4a54ffc7e99b07db0ceac43c86d8c490cadfabd8f9d4ced0b02bd` |
+| nvforever.exe, our build of 7655952bbd | `4ac1f26d0ba3f04a2bbf94806cffe5258ec071d5170657b8700e67d90898abb5` |
+| nvforever.exe, our build of c6cd201ff1 | `2c3ec6970d4eddce355daa2b282738264863a3906d850008e46b54d25bf5cba2` |
 | nvforever.exe, our build of a5c59519ec | `858bd3251e068a15adde14a484f9d343d08e6ae9609be65dc78f1c1a76bbb03e` |
 
 ## Repeating it in the original
@@ -137,6 +145,30 @@ script of ours started the earlier ones.
 JIP's patches off, and 28 with its defaults. A critical would give 64 and 70 by the rule; none landed in
 the original's runs at these values on Normal, only on Hard (96, patches off). The amounts don't vary, so one hit of each is
 enough. The pace does vary: compare averages over many gaps, by the game's clock.
+
+## Blasts
+
+```
+python tools/capture/creature_dt/run_original.py C:\CreatureDT aim blasts
+python tools/capture/creature_dt/analyze_targets.py C:\CreatureDT\creaturedt-aim.log C:\CreatureDT\creaturedt-blasts-1.log C:\CreatureDT\creaturedt-blasts-2.log C:\CreatureDT\creaturedt-blasts-3.log
+```
+
+About 10 minutes. `PlaceAtMe` puts the explosion on the target, four times for each of six pairs of DR and DT, and
+everyone is put back between blasts. The trooper has 20,000 Health and nothing on. What each order would
+give was written down before the runs. **What counts as agreement**: at DR 50 and DT 20 a frag grenade's
+blast takes 42.5 and a frag mine's 30, with DT first 52.5 and 40; at DR 50 and DT 200 they take 25 and 20.
+
+In NVForever: `make_targets.py OUT blasts moveto`, then as in the next section, about 10 minutes.
+`counts/nvforever-7655952bbd-blasts.txt` is such a run, December 31, 3:00 to 3:10 PM: DR first in all three cases. With neither DR nor DT its
+blasts took less than the original's, the mine most of all: that build still had the falloff from before #11176 (damage-armour.md §2). Its log was in
+`<home>\overwrite\GameRoot`, no longer in `<home>\mods\GameRoot`.
+Two starts before it were stopped from outside, by a script that watched the PC, and are not used.
+`counts/nvforever-c6cd201ff1-blasts.txt` is the same run on January 1, 2027, 2:00 to 2:09 PM, with main's new falloff
+(#11176) merged in: all 72 blasts took what the original's did.
+
+Those runs of the original had no plugin but JIP LN: not the one that logs the frame rate. The same session also ran cases with
+other ammunition and a nightkin. They are about shots, not blasts, and are not here.
+Not covered: a grenade that is thrown or fired, other explosions, a creature or robot as the target, and several targets at once.
 
 ## Repeating it in NVForever
 
