@@ -55,3 +55,41 @@ A save writes all six (code: `App::write_profile_lists`,
 files. Any other file in the folder is left in place. **Save backup** writes
 only the four lists, into `plugin-backups/lists-<stamp>/`, with
 `plugins-<stamp>.txt` beside it (code: `App::save_dated_backup`).
+
+## Optional opt-in overrides (`settings.ini`)
+
+`[design]` On non-`--mo2`, non-benchmark starts with `--profile <name>`, the
+engine also reads an optional `<home>/profiles/<name>/settings.ini` (maintainer
+decision on #7235, 2026-12-29):
+
+- Opt-in is explicit only under `[General]`: `LocalSaves=true` and
+  `LocalSettings=true` (accepting `true`/`1`/`yes`, case-insensitive). Missing
+  keys default to `false` (no implicit directory or file fallback).
+- When `LocalSaves=true`, both `SaveConfig` and `--load` use channel-scoped
+  `<profile>/saves` (Stable), `<profile>/saves/Nightly` (Nightly), or
+  `<profile>/saves/Profiler` (Profiler), created lazily on first save with no
+  auto-copy from global saves.
+- When `LocalSettings=true`, the engine reads game/script INIs from the profile
+  folder in lowest-to-highest precedence order: `Fallout.ini`,
+  `FalloutPrefs.ini`, `FalloutCustom.ini`, `initweaks.ini` (via
+  `nvf_play::script::set_ini_texts`), stripping a leading UTF-8 BOM from each.
+  All four files (including `initweaks.ini`) require `LocalSettings=true`.
+  `NVForever.ini` stays shared until launcher Settings is profile-aware.
+- Missing `<home>/profiles/<name>` is not created by the engine; it logs a
+  warning on stderr and runs with NVForever's own saves and settings.
+- Top-level `<home>/profiles/<name>` validation stays fail-closed (`#10795`).
+  A refused or unreadable `settings.ini`, or a refused `saves` /
+  `saves/<Channel>` folder when `LocalSaves=true` (for example a symlink
+  escape, dangling symlink, regular file at `saves`, or `guard_write` refusal),
+  stops startup with the reason instead of silently falling back to shared
+  saves. Individual game INIs that escape `<profile>` or cannot be read still
+  warn on stderr and are skipped.
+- Deleting a profile in the launcher reports the count of saves under `saves/`,
+  `saves/Nightly/`, and `saves/Profiler/`. When that count is above 0, or the
+  profile's `saves` folder exists and is not known to be empty (for example it
+  holds only a `.fos` save or a `.nvfsave.bak` backup, or it cannot be read),
+  it moves the folder directly to `<home>/recycle/profiles` without asking the
+  Recycle Bin / Trash (`[observed: Windows 10, trash 5.4.0]`: on a UNC path with no
+  bin, `trash::delete` permanently deleted the folder and returned `Ok`).
+  Profiles with no such `saves` folder move to the Recycle Bin / Trash, falling
+  back to `<home>/recycle/profiles` if the bin refuses.

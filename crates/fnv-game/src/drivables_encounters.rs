@@ -293,7 +293,10 @@ impl Game<'_> {
             buttons: Vec::new(),
             hidden: Vec::new(),
         });
-        (crate::ext_calls::EXTENDER.queue_corner_message)(self, reason, "", crate::ext_state::nvse_hud::CORNER_SECONDS);
+        // A refused encounter is a FormId-0 line like `MessageEx`: fixed
+        // `CORNER_SECONDS`, ignoring `SetDefaultMessageTime`, to match the live screen.
+        let secs = crate::ext_state::nvse_hud::CORNER_SECONDS;
+        (crate::ext_calls::EXTENDER.queue_corner_message)(self, reason, "", secs);
     }
 }
 
