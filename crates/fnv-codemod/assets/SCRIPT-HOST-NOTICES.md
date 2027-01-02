@@ -5,6 +5,11 @@ NVForever ships one unified `wasm32-wasip2` script-host component serving API ve
 
 - `luau_host.wasm`: corresponding source: [the Luau Script Host guest](../luau-host/) (`mlua 0.12.3`, `luau0-src 0.24.1+luau748`, `wit-bindgen 0.64.0`)
 
+The bundled `luau_host.wasm` is 3,099,750 bytes, SHA-256
+`2c4a4f49a01a12650d98756ad43971583291b8a2b36db55224abfc6149d1a56f`.
+The build records and link maps below describe earlier binaries. In the
+audit, "shipped guest" refers to the binary distributed at the time.
+
 Each guest package's `Cargo.lock` pins its exact dependency tree. This file
 records third-party notices for components in the locked host dependency
 graphs and candidate toolchain runtime inputs. It separates three scopes
@@ -27,7 +32,7 @@ that must not be conflated:
 The Luau C++ sources were compiled for the target by the target compiler
 and archive commands in the verified build logs, against the SDK sysroot.
 
-The bundled API 0.6 `luau_host.wasm` was built on Linux (`codemod-wasm` CI,
+The prior API 0.6 `luau_host.wasm` was built on Linux (`codemod-wasm` CI,
 Ubuntu 24.04) for `wasm32-wasip2` with Rust 1.100.1 and WASI SDK 34.0 from
 the locked release build (`--locked`, `incremental=0`, remapped repository
 `/nvf-src` and registry `/cargo-registry`), proposed by `codemod-wasm` in run
@@ -36,6 +41,19 @@ the locked release build (`--locked`, `incremental=0`, remapped repository
 (SHA-256 `651c19c7acc92634a2dce154427fd750a819ca98b3b6d5477975ca9f47076afc`).
 It supersedes the bytes of run 50421472654 (2,909,338 bytes,
 SHA-256 `6ae89402463d5f664fd56a7b957cf2970a592a8e44d659ebeb751a8a2b09e0ef`), which no longer matched the merged sources.
+
+The prior API 0.5 `luau_host.wasm` was built on Linux (`codemod-wasm` CI,
+Ubuntu 24.04.5 LTS, runner image `ubuntu24` `20261129.29.1`) for
+`wasm32-wasip2` with Rust 1.100.1 (`20ddd0171`) and WASI SDK 34.0 (`wasi-libc`
+`2e6fb9d8ee0c`, LLVM/Clang `23.1.0-wasi-sdk` `895aa2c896ad`) from the unchanged
+locked dependency graph (`--locked`, `incremental=0`, remapped repository
+`/nvf-src` and registry `/cargo-registry`), from `codemod-wasm` CI run
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/50883745491>
+(artifact `codemod-wasm-proposed-baseline`). It contains 2,897,551 bytes
+(SHA-256
+`b1a87467c8ff7812bcfb054a33bfc3f6cc35241f3f15b93764ca08f362b7fa38`).
+It supersedes the bytes of run 50392280048 (2,897,535 bytes,
+SHA-256 `f8836e8df11955774e1de14f9f5826698c74fe236a4092bd9b7a5ca19a94ed06`), which no longer matched the merged sources.
 
 The prior API 0.4 `luau_host.wasm` (synced in commit `9fa5f24230d`) was
 built on Linux (`codemod-wasm` CI, Ubuntu 24.04) for `wasm32-wasip2` with
