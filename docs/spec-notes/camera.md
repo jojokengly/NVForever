@@ -111,14 +111,24 @@ is not covered: the frames show no weapon.
   2026-10-20]. With "true iron sights" the front post is at the middle and the gun is
   higher and nearer the eye; the world is framed the same, so only the weapon moves
   [observed: the same screenshots].
-- In first person a gun whose model has no sighting node keeps the hip pose while aimed:
-  the original plays no down-the-sights clip for it and only zooms the view [observed:
-  the owner's screenshots, 2026-10-24, Laser Rifle at the hip and aimed, same pose,
-  zoomed; the owner: "base game has no aim animation it literally just zooms the screen
-  in"]. The third-person body still plays its `AimIS` clips [observed: the owner, "third
-  person is still animated"]. [hypothesis] The original decides by the node, as true
-  iron sights do; checked only on the laser rifle. NVForever does this whatever the
-  true-iron-sights switch says (`player_body.rs`, `Rig::sights_clips`).
+- In first person a gun with WEAP DNAM flags 1 bit 6, "Don't Use 1st Person IS
+  Animations", keeps the hip pose while aimed: the original plays no down-the-sights clip
+  for it and only zooms the view [documented: GECK wiki Weapons, "When checked, the player
+  will not use the weapon's iron sight animation in 1st person mode"; observed: the owner's
+  screenshots, 2026-10-24, Laser Rifle at the hip and aimed, same pose, zoomed; the owner:
+  "base game has no aim animation it literally just zooms the screen in"]. Its fire clip
+  behind a scope is the down-the-sights one all the same (combat-rules.md §3) [observed]. The
+  third-person body still plays its `AimIS` clips [observed: the owner, "third person is
+  still animated"]; its own flag, "Don't Use 3rd Person IS Animations", is not built.
+  [hypothesis] The flag decides, not the model's sighting node (#8381; until then
+  NVForever went by the node, checked only on the laser rifle, which has the flag and no
+  node). The Plasma Pistol and the Pulse Gun (flag off, no node) play the aim clip; true
+  iron sights have nothing to line up on them, so the clip's own pose shows; observer check
+  `docs/handoff/observer-checks/8381-plasma-pistol-aim-pose.md`. [design] A flagged gun
+  whose model has a sighting node (none in FalloutNV.esm: the flagged lasers, Minigun,
+  launchers and Sniper Rifle have none, #8381) is aimed down its sights all the same, so a
+  mod's or a script's added sights are used. NVForever does this whatever the
+  true-iron-sights switch says (`player_body.rs`, `plays_sights_clips`).
 - NVForever (on by default, settings page, `--no-true-iron-sights`): the arms rig's
   `Bip01 Translate` is turned about the sighting node so the barrel's axis lies along
   the view and moved so the node lands on the camera node, eased in with the zoom
@@ -133,12 +143,15 @@ is not covered: the frames show no weapon.
   owner's video). The node goes on along the line of sight until the right hand is 3
   units ahead of the eye (`iron_sights::eye_relief`, measured while the gun is only
   held, not while a lever is worked); the sights stay on the eye's line [design].
-  (12 units until 2026-11-30.) Down the sights the arms rig zooms with the view: drawn
+  (12 units until 2026-11-30.) Where the arm would show over the gun at that distance (the
+  Caravan, Hunting, Lever-Action and Single Shotguns: a weaker zoom or sights lower over the
+  hand) the hand comes nearer the eye, or behind it, until its arm is below the view
+  (`iron_sights::grip_ahead`) [design: #10924]. Down the sights the arms rig zooms with the view: drawn
   as at the unzoomed view, the share of the way the sights are up, so the gun is
   magnified as the world is and the hand and forearm leave the frame [design: the owner,
   2026-11-30, a screenshot of the original's Cowboy Repeater down its sights, the rear
   sight ring about two fifths of the view's height with the front post inside, no hand;
-  this section's "both points of view zoom" hypothesis]. Not with a 3D scope.
+  this section's "both points of view zoom" hypothesis]. Not with a scope a code mod draws.
   Only weapons whose model has the node; the others keep the original aim
   [design: the owner, 2026-10-20, "check its nif for the sight node"]. The crosshair is
   hidden while the sights come up [design: the owner, 2026-10-20]. The switch is on the
@@ -198,3 +211,8 @@ on every frame then held the view at that cap: Mothership Zeta's ship battle
 [documented: Zeta.esm, the script's source text; observed: player report R-J3Q8V88R].
 With the strongest-one rule the same explosion placed again and again holds one steady
 shake of that explosion's strength.
+
+A body part's own blast (dismemberment.md §2.2) shakes the view only with Gore Shake on,
+and only within 200 units of the player's body, whatever its radius: a melee or
+point-blank kill, never one at range [design: the owner, 2026-12-21, #9442;
+`nvf-play` `shake` `GORE_REACH`].

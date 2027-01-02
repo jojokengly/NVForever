@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const WATER: u32 = 0x800;
 const WATER_REMAPPED: u32 = 0x801;
+/// Placeable waters: of [`WATER`], and of a water type no plugin has.
+const POOL: u32 = 0x810;
+const POOL_NO_TYPE: u32 = 0x811;
 
 struct EmptyData(PathBuf);
 impl Drop for EmptyData {
@@ -65,6 +68,12 @@ fn setup_flags(cell_flags: u8, world_flags: u8) -> (App, Entity, EmptyData) {
                 ),
             ]
             .concat(),
+        ),
+        top(
+            b"PWAT",
+            &[(POOL, WATER), (POOL_NO_TYPE, 0x8FF)]
+                .map(|(id, water)| record(b"PWAT", 0, id, &[sub(b"DNAM", [1u32.to_le_bytes(), water.to_le_bytes()].concat())]))
+                .concat(),
         ),
     ]
     .concat();
@@ -138,6 +147,7 @@ fn setup_flags(cell_flags: u8, world_flags: u8) -> (App, Entity, EmptyData) {
         centre: None,
         waiting: Vec::new(),
         model_overrides: HashMap::new(),
+        base_models: Default::default(),
         coop_areas: Vec::new(),
         travels: 0,
     };
@@ -521,31 +531,21 @@ fn newly_spawned_water_material_gets_current_sky_in_same_frame() {
 }
 
 #[test]
-fn lens_camera_and_hdr_emissive_restore_sync_with_underwater_fog_in_same_frame() {
+fn hdr_emissive_restores_with_underwater_fog_in_the_same_frame() {
     let (mut a, camera, _dir) = fog_setup();
     let mut screen = crate::imagespace::ScreenModifiers::default();
     let mut graded_hdr = fnv_world::imagespace::Hdr::default();
     graded_hdr.v[fnv_world::imagespace::HDR_EMISSIVE_MULT] = 2.0;
     screen.set_hdr_for_test(fnv_world::imagespace::Hdr::default(), graded_hdr);
-    a.insert_resource(screen)
-        .add_systems(
-            PostUpdate,
-            crate::scope_view::sync_lens_fog.after(crate::underwater::underwater_fog),
-        );
-    let lens = a
-        .world_mut()
-        .spawn((crate::scope_view::LensCamera, DistanceFog::default()))
-        .id();
+    a.insert_resource(screen);
 
     a.world_mut().get_mut::<Transform>(camera).unwrap().translation.y = 50.0;
     a.update();
     let main_under = a.world().get::<DistanceFog>(camera).unwrap().clone();
-    let lens_under = a.world().get::<DistanceFog>(lens).unwrap().clone();
     assert!(matches!(
         main_under.falloff,
         bevy::pbr::FogFalloff::Linear { start: 7.0, end: 321.0 }
     ));
-    assert_falloff(&lens_under, &main_under);
 
     a.world_mut().get_mut::<Transform>(camera).unwrap().translation.y = 200.0;
     a.update();
@@ -557,7 +557,6 @@ fn lens_camera_and_hdr_emissive_restore_sync_with_underwater_fog_in_same_frame()
         ..Default::default()
     };
     assert_falloff(a.world().get::<DistanceFog>(camera).unwrap(), &expected);
-    assert_falloff(a.world().get::<DistanceFog>(lens).unwrap(), &expected);
 }
 
 /// The ripples' and reflection's surface for a loaded cell: the distant one where there is
@@ -623,7 +622,6 @@ fn plugin_schedules_order_water_materials_and_auxiliary_camera_fog_handoffs() {
     let mut app = App::new();
     // Register consumers BEFORE producers so order comes strictly from schedule constraints.
     app.add_plugins((
-        crate::scope_view::ScopeViewPlugin,
         crate::extra_camera::ExtraCameraPlugin,
         crate::reflection::ReflectionPlugin,
         crate::ripples::RipplesPlugin,
@@ -644,7 +642,6 @@ fn plugin_schedules_order_water_materials_and_auxiliary_camera_fog_handoffs() {
     let p_at = |n: &str| p_names.iter().position(|s| s.ends_with(n)).unwrap_or_else(|| panic!("{n} not in {p_names:?}"));
     let fog = p_at("underwater::underwater_fog");
     assert!(fog < p_at("reflection::update_reflection"), "{p_names:?}");
-    assert!(fog < p_at("scope_view::sync_lens_fog"), "{p_names:?}");
     assert!(fog < p_at("extra_camera::sync"), "{p_names:?}");
 }
 
@@ -740,6 +737,7 @@ fn async_distant_water_reads_land_records_off_main_thread_and_spawns_wet_planes_
         centre: None,
         waiting: Vec::new(),
         model_overrides: HashMap::new(),
+        base_models: Default::default(),
         coop_areas: Vec::new(),
         travels: 0,
     };
@@ -792,4 +790,27 @@ fn async_distant_water_reads_land_records_off_main_thread_and_spawns_wet_planes_
     assert!(dw.surface_known((-1, 0)));
     assert!(dw.surface_known((0, 0)));
     let _ = dir;
+}
+
+/// #9483: a placeable water a script enabled is drawn as one enabled from the start: the
+/// water type's material on the water layer, tagged with its reference, in the frame it
+/// appears. One without a water type stays its model.
+#[test]
+fn water_a_script_enables_is_drawn_as_water() {
+    use nvf_play::script_draw::WantsWater;
+    let (mut a, _, _dir) = setup();
+    a.add_systems(PostUpdate, script_drawn_water);
+    let model = a.world_mut().resource_mut::<Assets<NifMaterial>>().reserve_handle();
+    let mut drawn = |reference, base| a.world_mut().spawn((MeshMaterial3d(model.clone()), WantsWater { reference, base, exterior: None })).id();
+    let (pool, no_type) = (drawn(0xA00, POOL), drawn(0xA01, POOL_NO_TYPE));
+    a.update();
+    let e = a.world().entity(pool);
+    let water = e.get::<MeshMaterial3d<WaterMaterial>>().expect("drawn as water");
+    let params = &a.world().resource::<Assets<WaterMaterial>>().get(&water.0).unwrap().params;
+    assert_eq!(params.above_fog.w, 1.0, "as placed water, not a cell's plane");
+    assert!(!e.contains::<MeshMaterial3d<NifMaterial>>() && !e.contains::<WantsWater>());
+    assert_eq!(e.get::<RenderLayers>(), Some(&RenderLayers::layer(WATER_LAYER)));
+    assert_eq!(e.get::<bevy::mesh::MeshTag>().map(|t| t.value), Some(0xA00));
+    let e = a.world().entity(no_type);
+    assert!(e.contains::<MeshMaterial3d<NifMaterial>>() && !e.contains::<MeshMaterial3d<WaterMaterial>>() && !e.contains::<WantsWater>());
 }

@@ -60,6 +60,15 @@ mouse button bound to that control is held; with 2, even when disabled (the argu
 since xNVSE 6.4.9). With the JIP plugin it also reads a controller, assuming the default
 button layout [documented: IsControlPressed].
 
+NVForever: on the selected controller IsControlPressed reads the button or stick bound to
+the control in the player's own bindings, the default layout or not [design: a script that
+asks for Aim means the player's Aim], from the same reading as the control events
+([control-input-events.md](control-input-events.md)). A control closed by DisableControl or
+DisableButton reads 0 without `ignoreStatus` 2, as on the keyboard [hypothesis for
+DisableButton]. IsKeyPressed, GetKeyPress and the counts of keys and mouse buttons do not
+see the controller. Before #9280 it read the keyboard and mouse only, so a mod that polls
+Aim or Activate did nothing for a player on a controller.
+
 **GetControl** `GetControl controlCode[, controlType]`: the code bound to a control.
 `controlType` (xNVSE 6.4.6): 0 keyboard scancode (default), 1 mouse scancode, 2
 DirectInput joystick (partly supported), 3 controller button code [documented:
@@ -108,6 +117,11 @@ A tap of a key or mouse button the player is holding is no press of its own: its
 ending leaves the player's hold down until the real release, and a real press during the
 tap's frame outlives the tap the same way [design, #7548; the pages say nothing of the
 overlap]. Whether the original lets go of the hold there is open (to observe).
+A tap is pressed the frame after the call. One of Tab (TapControl 14) asked for with the
+Pip-Boy down is to open it, so its press never closes a Pip-Boy that came up in between,
+as one that the player's own Tab opened in the frame of the call does (`pipboy/script_toggle.rs`)
+[design, #10998: a Pip-Boy mod that taps the control on the release of the player's Tab
+closed ours at once; the mod itself was not at hand to check].
 
 Open (to observe): whether a disabled key still reaches scripts that do not pass
 `ignoreStatus` (presumably not, given the flag); whether DisableKey/DisableControl last
@@ -151,6 +165,24 @@ staging copy, read-only, `w6d13_22_gamepad_controller_buttons_triggers_sticks_de
 (`tools/capture/nvse/catalogs/wave6d13_ui_controls_camera_anim.json`):
 `dz(0.24->0.35,0.27->0.40)`; no DLL or source consulted].
 
+**DisableTrigger** `DisableTrigger trigger` (`0` left, `1` right) keeps the *game* from
+registering the trigger while script functions still register the input, and
+**EnableTrigger** restores it [documented: DisableTrigger; EnableTrigger]. In NVForever,
+`DisableTrigger` suppresses gameplay `ActionPads` trigger readings and controller
+bindings bound to that trigger, while `sync_pad_state` reads the pad without the script
+block (retaining platform and device-switching filters) so `GetLeftTrigger`/
+`GetRightTrigger` and `SetOnTriggerDownEventHandler`/`SetOnTriggerUpEventHandler`
+continue to register the trigger [documented: DisableTrigger; live FNV controller
+behavior unprobed].
+
+**SetStickDisabled** `SetStickDisabled stick disabled` (`0` left, nonzero right) blocks
+gameplay stick input through `ActionPads` while script stick getters
+(`GetLeftStickX`/`Y`, `GetRightStickX`/`Y`, `GetLSX`/`Y`, `GetRSX`/`Y`) continue to read
+the stick through the same script-unblocked pad view (retaining platform and
+device-switching filters) [design: the wiki page does not say whether stick getters read
+a disabled stick, so NVForever follows the same script-visible rule as `DisableTrigger`;
+live FNV controller behavior unprobed].
+
 ## 3b. A menu's pad buttons and what scripts see (#9216)
 
 On a controller an open menu takes some buttons for its own keys
@@ -161,8 +193,8 @@ What the original's scripts see of such a press is not known. NVForever's rule
 
 - A button the open menu takes holds no game control: the control events
   (`OnControlDown`/`OnControlUp`, `SetOnControlDownEventHandler`) do not see the control
-  bound to it (LT paging the Pip-Boy is no Aim). IsControlPressed reads the keyboard and
-  mouse binding and is not touched by this.
+  bound to it (LT paging the Pip-Boy is no Aim), and nor does IsControlPressed, which
+  reads the controller from the same mask (§2, #9280) [hypothesis].
 - A button that is the menu's own (its menu file's or NVForever's page button; the
   Pip-Boy's LT and RT, the container's LT and RT, a minigame's) also reads as up to the
   controller functions: IsButtonPressed, GetPressedButtons, the trigger values and the
@@ -174,6 +206,28 @@ What the original's scripts see of such a press is not known. NVForever's rule
 The player's report behind it: paging the Pip-Boy with LT, with an aim-down-sights effects
 mod loaded, played the mod's scope fade (a fade from black) on the page change
 [observed: player report R-T293QMEP, #9216].
+
+## 3c. Confirming on the World Map (#10087)
+
+A (South) sends Enter on the World Map (`engine/nvf-play/src/pad.rs`, `IN_MENUS` and
+`menu_taken_buttons`; `pipboy/data.rs`). It can select a marker and confirm travel.
+§3b leaves A readable by the button functions there, and a mod may read it on purpose.
+Once the menu closes, a held A can also read as Activate to a script whose Activate
+binding uses A (`script_input.rs`, `sync_pad_state`). What the original shows a script
+in this case is not known.
+
+[design, #10087] While a menu is open §3b stands: scripts see the button and the menu's
+own list blocks Activate. A script can ask MenuMode before it acts on the button. When
+play resumes, hide an A press that started on the World Map from the script button mask
+and from the pad controls bound to it, until release. A fresh press in play counts
+immediately. Track each pad in this game separately. Forget its press on release,
+disconnect or a new press, and clear the list when leaving controller mode. A second
+game keeps its own list. Leave other tabs, other buttons and keyboard input alone.
+
+A game can see several filtered pads (`engine/nvf-play/src/pad/device.rs`,
+`ActionPads::iter`), and the button mask reports one bit per button across them.
+[design, #10087] Hide A only if every A now down started on the map, so an A held on
+another pad still reaches the scripts.
 
 ## 4. Session tests
 

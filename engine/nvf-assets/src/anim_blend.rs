@@ -58,6 +58,18 @@ pub struct AdditivePose {
     pub ref_time: f32,
 }
 
+/// What a layer leaves to the clips laid over it ([`Animator::give_way`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Under {
+    /// Nothing: priorities alone decide.
+    #[default]
+    Not,
+    /// Every node they drive, whatever the priorities.
+    Outright,
+    /// The nodes they drive at its own priority or a higher one.
+    ByPriority,
+}
+
 /// One clip playing on the skeleton.
 #[derive(Debug, Clone)]
 pub struct Layer {
@@ -79,6 +91,8 @@ pub struct Layer {
     /// (node, track index, priority) for every track that drives a node: a skeleton node,
     /// or an extra node counted on from the skeleton's last ([`Animator::set_extra`]).
     bound: Vec<(u16, u16, i32)>,
+    /// The tracks the layer leaves to those under it ([`Animator::leave_out`]).
+    left_out: Vec<u16>,
     /// Clip time since the clip's start (Loop and Once): seconds × rate × frequency.
     pub time: f32,
     /// The clip's share among the tracks of its priority on a bone; follows `target`
@@ -94,6 +108,12 @@ pub struct Layer {
     pub smooth: bool,
     /// Playback speed multiplier (Loop and Once).
     pub rate: f32,
+    /// A script's frequency in place of the clip's (SetAnimSequenceFrequency), and the
+    /// share of the pose a script left this layer (SetAnimWeight).
+    pub script_frequency: Option<f32>,
+    pub script_weight: Option<f32>,
+    /// What it gives up to the clips [`Animator::give_way`] names; it keeps its other nodes.
+    pub under: Under,
     seen: bool,
     /// Not asked for at the last [`Animator::end`]: fading out.
     leaving: bool,
@@ -232,6 +252,11 @@ impl Layer {
         }
     }
 
+    /// The clip's frequency, or a script's in its place.
+    fn frequency(&self) -> f32 {
+        self.script_frequency.unwrap_or(self.clip.frequency)
+    }
+
     /// Whether a Once layer has reached the clip's end.
     pub fn finished(&self) -> bool {
         self.time >= self.clip.length()
@@ -295,6 +320,9 @@ pub struct Animator {
     wrapped: bool,
     /// The pose jumps at the next [`Self::advance`] for another reason ([`Self::smooth_jump`]).
     jumped: bool,
+    /// The nodes from this index on step to the clips' pose at the next [`Self::pose`], with
+    /// no easing ([`Self::cut_parts`], [`Self::cut_pose`]).
+    cut_from: Option<usize>,
     /// The last [`Self::advance`]'s seam was such a jump (`wrapped` is set too).
     jump_seam: bool,
     /// The last [`Self::advance`]'s seconds.
@@ -304,6 +332,9 @@ pub struct Animator {
     /// Each node's rotation in the last [`Self::pose`], the side of the sphere this frame's
     /// rotations are blended on (`pose`).
     last_rotations: Vec<Quat>,
+    /// How much of each node the layers marked [`Layer::under`] have given up, 0 to 1
+    /// ([`Self::give_way`]), and the highest priority they gave it up to.
+    given: Vec<(f32, i32)>,
 }
 
 /// Inertialization of loop seams [design: the owner's sixth playtest, 2026-11-14: "the
@@ -374,10 +405,11 @@ fn rot_diff(a: Quat, b: Quat) -> Vec3 {
 
 impl Seams {
     /// Take the clips' pose `raw` after `dt` seconds (`wrapped`: a loop wrapped round in
-    /// them) and give the pose to show in its place.
+    /// them) and give the pose to show in its place. The nodes from `cut_from` on take `raw`
+    /// as it is, with no offset left and no rate from the step.
     // The loops walk the node index through several arrays of the same length at once.
     #[allow(clippy::needless_range_loop)]
-    fn smooth(&mut self, raw: &mut [Transform], wrapped: bool, jump: bool, dt: f32) {
+    fn smooth(&mut self, raw: &mut [Transform], wrapped: bool, jump: bool, cut_from: Option<usize>, dt: f32) {
         let n = raw.len();
         if self.shown.len() != n {
             // The first pose, or the skeleton changed: start from the clips'.
@@ -418,6 +450,17 @@ impl Seams {
             }
             self.pending = false;
         }
+        let cut = cut_from.unwrap_or(n).min(n);
+        for i in cut..n {
+            self.off_t[i] = (Vec3::ZERO, Vec3::ZERO);
+            self.off_r[i] = (Vec3::ZERO, Vec3::ZERO);
+            // The step is no motion to carry on from.
+            self.shown[i] = raw[i];
+        }
+        if cut == 0 {
+            // Nor is a loop's wrap in this same frame (the aim under the reload) to be eased.
+            (self.pending, self.active) = (false, false);
+        }
         let clips = raw.to_vec();
         if self.active {
             let mut most = 0.0f32;
@@ -457,7 +500,7 @@ impl Animator {
     pub fn new(skel: Arc<PreparedSkeleton>, nodes: Vec<Entity>, accum_root: Option<&str>) -> Animator {
         let held = accum_root.and_then(|r| clip_target(&skel, r)).into_iter().collect();
         let locals = skel.locals.clone();
-        Animator { skel, nodes, layers: Vec::new(), phase: 0.0, locals, extra: Vec::new(), runtime_extra: Vec::new(), runtime_prev_driven: Vec::new(), runtime_write: Vec::new(), held, rest: Vec::new(), extra_rest: None, scratch: Vec::new(), seams: None, wrapped: false, jumped: false, jump_seam: false, last_dt: 0.0, seamed: false, last_rotations: Vec::new() }
+        Animator { skel, nodes, layers: Vec::new(), phase: 0.0, locals, extra: Vec::new(), runtime_extra: Vec::new(), runtime_prev_driven: Vec::new(), runtime_write: Vec::new(), held, rest: Vec::new(), extra_rest: None, scratch: Vec::new(), seams: None, wrapped: false, jumped: false, cut_from: None, jump_seam: false, last_dt: 0.0, seamed: false, last_rotations: Vec::new(), given: Vec::new() }
     }
 
     /// Smooth the seams of looping clips: at a wrap the pose carries on and eases onto the
@@ -477,6 +520,20 @@ impl Animator {
         self.jumped = self.seams.is_some();
     }
 
+    /// The nodes beside the skeleton (the weapon's parts, [`Self::set_extra`]) take the clips'
+    /// next pose at once, whatever [`Self::smooth_seams`] still eases or is about to: a clip
+    /// that puts a shell back out of sight as it starts must not be seen carrying it there.
+    pub fn cut_parts(&mut self) {
+        self.cut_from = self.seams.is_some().then_some(self.skel.locals.len());
+    }
+
+    /// Every node takes the clips' next pose at once, as [`Self::cut_parts`] the parts: for a
+    /// clip made to run on into the next.
+    pub fn cut_pose(&mut self) {
+        self.cut_from = self.seams.is_some().then_some(0);
+        self.jumped = false;
+    }
+
     /// Replace the nodes outside the skeleton that clips drive by name (none: an empty
     /// list). A name the skeleton has stays the skeleton's; a track drives every extra
     /// node of its name (the 9mm pistol's model has two nodes `##nmClip`, the first
@@ -490,8 +547,7 @@ impl Animator {
         self.rest.retain(|(i, _)| *i < n);
         self.extra_rest = None;
         for i in 0..self.layers.len() {
-            let bound = self.bind(&self.layers[i].clip);
-            self.layers[i].bound = bound;
+            self.rebind(i);
         }
     }
 
@@ -517,8 +573,7 @@ impl Animator {
         let keep = self.skel.locals.len() + self.extra.len();
         self.locals.truncate(keep);
         for i in 0..self.layers.len() {
-            let bound = self.bind(&self.layers[i].clip);
-            self.layers[i].bound = bound;
+            self.rebind(i);
         }
     }
 
@@ -537,13 +592,16 @@ impl Animator {
         self.phase = old.phase;
         self.layers = old.layers.clone();
         for i in 0..self.layers.len() {
-            let bound = self.bind(&self.layers[i].clip);
-            self.layers[i].bound = bound;
+            self.rebind(i);
         }
         for (name, &i) in &self.skel.by_name {
             if let (Some(&j), Some(l)) = (old.skel.by_name.get(name), self.locals.get_mut(i)) {
                 if let Some(&t) = old.locals.get(j) {
                     *l = t;
+                }
+                if let Some(&g) = old.given.get(j).filter(|g| g.0 > 0.0) {
+                    self.given.resize(self.given.len().max(i + 1), (0.0, 0));
+                    self.given[i] = g;
                 }
             }
         }
@@ -583,6 +641,14 @@ impl Animator {
             .enumerate()
             .flat_map(|(ti, ((name, _), &p))| self.targets(name).into_iter().filter(|b| !self.held.contains(b)).map(move |b| (b as u16, ti as u16, p)))
             .collect()
+    }
+
+    /// Bind layer `i`'s tracks again, to nodes that have changed; what it leaves out stays so.
+    fn rebind(&mut self, i: usize) {
+        let mut bound = self.bind(&self.layers[i].clip);
+        let l = &mut self.layers[i];
+        bound.retain(|(_, track, _)| !l.left_out.contains(track));
+        l.bound = bound;
     }
 
     /// The names of the extra nodes `clip` has a transform track for, a name once for
@@ -693,6 +759,17 @@ impl Animator {
         }
     }
 
+    /// Layer `i` leaves the tracks `which` accepts (by node name and priority) to the layers
+    /// under it, for as long as it plays. Asked at its start: taken from a clip that shows,
+    /// its nodes would jump.
+    pub fn leave_out(&mut self, i: usize, which: impl Fn(&str, i32) -> bool) {
+        if let Some(l) = self.layers.get_mut(i) {
+            l.left_out = l.clip.tracks.iter().zip(&l.clip.priorities).enumerate().filter(|(_, ((name, _), &p))| which(name, p)).map(|(track, _)| track as u16).collect();
+            l.aligned.clear();
+            self.rebind(i);
+        }
+    }
+
     /// Drop every layer of role `tag` at once (no fade).
     pub fn cut(&mut self, tag: u32) {
         self.layers.retain(|l| l.tag != tag);
@@ -714,6 +791,7 @@ impl Animator {
             tag,
             mode,
             bound,
+            left_out: Vec::new(),
             time: 0.0,
             weight,
             target: weight,
@@ -721,6 +799,9 @@ impl Animator {
             fade_in,
             smooth: false,
             rate: 1.0,
+            script_frequency: None,
+            script_weight: None,
+            under: Under::Not,
             seen: true,
             leaving: false,
             aligned: Vec::new(),
@@ -806,17 +887,19 @@ impl Animator {
             // A shown looping clip about to wrap round (for `smooth_seams`).
             let len = l.clip.length();
             if matches!(l.mode, Mode::Loop) && l.ease > 0.0 && len > 0.0 && l.clip.cycle_type == 0 {
-                let next = l.time + dt * l.rate * l.clip.frequency;
+                let next = l.time + dt * l.rate * l.frequency();
                 self.wrapped |= (next / len).floor() != (l.time / len).floor();
             }
             l.advance_fade(dt);
             match l.mode {
                 Mode::Synced => {
                     let w = l.weight * l.ease;
-                    len_sum += w * l.clip.length() / l.clip.frequency;
+                    // A script may stop it (0): the shared phase all but stands then.
+                    let frequency = l.script_frequency.map_or(l.clip.frequency, |f| f.max(1e-4));
+                    len_sum += w * l.clip.length() / frequency;
                     w_sum += w;
                 }
-                _ => l.time += dt * l.rate * l.clip.frequency,
+                _ => l.time += dt * l.rate * l.frequency(),
             }
         }
         self.layers.retain(|l| l.ease > 0.0 || !l.leaving);
@@ -849,14 +932,42 @@ impl Animator {
         }
     }
 
+    /// The layers marked [`Layer::under`] give up, over [`DEFAULT_FADE`], the nodes that a
+    /// layer `over` accepts drives in full (as each one's [`Under`] says), and take back the
+    /// others: a clip of a few nodes (an arm) leaves the rest of the body to what plays
+    /// under it. A node is given up only once such a layer is all in on it, so the bind
+    /// pose never shows through. Returns how many skeleton nodes `over` drives. Call once a
+    /// frame, also with nothing over them.
+    pub fn give_way(&mut self, dt: f32, over: impl Fn(&Layer) -> bool) -> usize {
+        let step = if dt.is_finite() { dt.max(0.0) / DEFAULT_FADE } else { 0.0 };
+        self.given.resize(self.locals.len().max(self.given.len()), (0.0, 0));
+        let mut driven: Vec<Option<i32>> = vec![None; self.given.len()];
+        for l in self.layers.iter().filter(|l| l.additive.is_none() && l.shown_ease() >= 1.0 && over(l)) {
+            for &(node, _, priority) in &l.bound {
+                if let Some(d) = driven.get_mut(node as usize) {
+                    *d = Some(d.map_or(priority, |p| p.max(priority)));
+                }
+            }
+        }
+        for (g, &d) in self.given.iter_mut().zip(&driven) {
+            g.0 = (g.0 + if d.is_some() { step } else { -step }).clamp(0.0, 1.0);
+            g.1 = d.unwrap_or(g.1);
+        }
+        driven.iter().take(self.skel.locals.len()).flatten().count()
+    }
+
     /// Blend the layers into [`Self::locals`].
     pub fn pose(&mut self) {
         self.blend_layers();
         self.seamed = self.wrapped && self.seams.is_some();
         if let Some(s) = self.seams.as_mut() {
-            s.smooth(&mut self.locals, self.wrapped, self.jump_seam, self.last_dt);
+            s.smooth(&mut self.locals, self.wrapped, self.jump_seam, self.cut_from, self.last_dt);
             // A pose asked for again without time passing is not a second seam.
             (self.wrapped, self.jump_seam) = (false, false);
+            // Held with the pose while no time passes (`Seams::smooth` shows the last one).
+            if self.last_dt > 0.0 {
+                self.cut_from = None;
+            }
         }
     }
 
@@ -872,6 +983,53 @@ impl Animator {
         self.last_rotations = saved_rotations;
         self.runtime_prev_driven = saved_prev;
         self.runtime_write = saved_write;
+    }
+
+    /// While several of the layers `one_of` accepts show (one clip crossing over to another): what `read` makes of
+    /// the pose [`Self::pose`] will blend, and of the pose with each of them alone in place of them all, at their
+    /// joint share, with that one's part of the share (the parts add up to 1). The layers above and below take
+    /// what they take in the blend. `None` when fewer than two show. Leaves the animator as it was.
+    pub fn crossing<T>(&mut self, one_of: impl Fn(&Layer) -> bool, read: impl Fn(&Animator) -> T) -> Option<(T, Vec<(f32, T)>)> {
+        let share = |l: &Layer| l.weight * l.shown_ease();
+        let each: Vec<usize> = (0..self.layers.len()).filter(|&i| self.layers[i].additive.is_none() && one_of(&self.layers[i]) && share(&self.layers[i]) > 0.0).collect();
+        if each.len() < 2 {
+            return None;
+        }
+        let sum: f32 = each.iter().map(|&i| share(&self.layers[i])).sum();
+        let joint = each.iter().map(|&i| self.layers[i].shown_ease()).sum::<f32>().min(1.0);
+        let layers = self.layers.clone();
+        let (locals, rotations) = (self.locals.clone(), self.last_rotations.clone());
+        let (driven, write) = (self.runtime_prev_driven.clone(), self.runtime_write.clone());
+        let mut with = |alone: Option<usize>| {
+            for (k, l) in self.layers.iter_mut().enumerate().filter(|(k, _)| alone.is_some() && each.contains(k)) {
+                (l.smooth, l.ease) = (false, if Some(k) == alone { joint } else { 0.0 });
+            }
+            self.blend_layers();
+            let got = read(self);
+            self.layers.clone_from(&layers);
+            self.locals.clone_from(&locals);
+            self.last_rotations.clone_from(&rotations);
+            self.runtime_prev_driven.clone_from(&driven);
+            self.runtime_write.clone_from(&write);
+            got
+        };
+        let blended = with(None);
+        let alone = each.iter().map(|&i| (share(&layers[i]) / sum, with(Some(i)))).collect();
+        Some((blended, alone))
+    }
+
+    /// The pose without the layers `skip` accepts, as the other layers' fades and times are
+    /// now, for looking under a clip. Not smoothed across seams; the pose shown, the layers
+    /// and the smoothing history stay as they were.
+    pub fn locals_without(&mut self, skip: impl Fn(&Layer) -> bool) -> Vec<Transform> {
+        let layers = self.layers.clone();
+        let locals = self.locals.clone();
+        for l in self.layers.iter_mut().filter(|l| skip(l)) {
+            l.ease = 0.0;
+        }
+        self.pose_unsmoothed();
+        self.layers = layers;
+        std::mem::replace(&mut self.locals, locals)
     }
 
     fn blend_layers(&mut self) {
@@ -895,12 +1053,21 @@ impl Animator {
             if l.additive.is_some() {
                 continue;
             }
-            let take_ease = if l.weight_as_blend { ease * l.weight.clamp(0.0, 1.0) } else { ease };
+            let script = l.script_weight.unwrap_or(1.0);
+            let take_ease = script * if l.weight_as_blend { ease * l.weight.clamp(0.0, 1.0) } else { ease };
             if take_ease <= 0.0 || !take_ease.is_finite() {
                 continue;
             }
             for (slot, &(bone, track, priority)) in l.bound.iter().enumerate() {
-                self.scratch.push(Contribution { bone, priority: (l.sequence_priority, priority), weight: l.weight * ease, ease: take_ease, layer: li as u16, track, slot: slot as u16 });
+                let keeps = match (l.under, self.given.get(bone as usize)) {
+                    (Under::Not, _) | (_, None) => 1.0,
+                    (Under::ByPriority, Some(&(_, to))) if priority > to => 1.0,
+                    (_, Some(&(given, _))) => 1.0 - given,
+                };
+                if keeps <= 0.0 {
+                    continue;
+                }
+                self.scratch.push(Contribution { bone, priority: (l.sequence_priority, priority), weight: l.weight * ease * script * keeps, ease: take_ease * keeps, layer: li as u16, track, slot: slot as u16 });
             }
         }
         self.scratch.sort_unstable_by_key(|c| (c.bone, Reverse(c.priority)));
@@ -1181,6 +1348,7 @@ mod tests {
             materials: Vec::new(),
             free: Vec::new(),
             free_visibility: Vec::new(),
+            head_track: None,
             lights: Vec::new(),
         })
     }
@@ -1209,6 +1377,66 @@ mod tests {
         a.layers.clear();
         a.pose();
         assert_eq!(a.locals[2].translation, Vec3::new(1.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn the_layers_under_a_clip_give_up_its_nodes_and_keep_the_others() {
+        let mut a = animator();
+        let base = clip(&[("A", [10.0, 0.0, 0.0], 30), ("B", [0.0, 10.0, 0.0], 30)], 1.0);
+        let top = clip(&[("A", [20.0, 0.0, 0.0], 5)], 1.0);
+        let i = a.want(&base, 0, 1.0, Mode::Loop, 0.0);
+        a.layers[i].under = Under::Outright;
+        a.want(&top, 1, 1.0, Mode::Loop, 0.0);
+        a.pose();
+        assert_eq!(a.locals[2].translation.x, 10.0, "by priority alone the base has the node");
+        // Not all in yet: nothing is given up.
+        a.layers[1].ease = 0.5;
+        assert_eq!(a.give_way(DEFAULT_FADE, |l| l.tag == 1), 0);
+        a.pose();
+        assert_eq!(a.locals[2].translation.x, 10.0);
+        a.layers[1].ease = 1.0;
+        assert_eq!(a.give_way(DEFAULT_FADE / 2.0, |l| l.tag == 1), 1);
+        a.pose();
+        assert!((a.locals[2].translation.x - 15.0).abs() < 1e-5, "half given up: {}", a.locals[2].translation.x);
+        a.give_way(DEFAULT_FADE, |l| l.tag == 1);
+        a.pose();
+        assert_eq!(a.locals[2].translation.x, 20.0, "the clip over it has the node");
+        assert_eq!(a.locals[3].translation.y, 10.0, "a node it does not drive stays the base's");
+        // By priority the base, above it there, keeps the node.
+        a.layers[0].under = Under::ByPriority;
+        a.pose();
+        assert_eq!(a.locals[2].translation.x, 10.0, "its priority is the higher");
+        a.layers[0].under = Under::Outright;
+        a.give_way(DEFAULT_FADE, |_| false);
+        a.pose();
+        assert_eq!(a.locals[2].translation.x, 10.0, "taken back");
+        // A clip that leaves the node out does not take it at all.
+        a.leave_out(1, |name, priority| name == "A" && priority < 30);
+        assert_eq!(a.give_way(DEFAULT_FADE, |l| l.tag == 1), 0);
+        a.pose();
+        assert_eq!(a.locals[2].translation.x, 10.0, "left to the base");
+        // Also once a model a script attaches part-way binds the clips anew.
+        a.set_runtime_extra(vec![ExtraNode { name: "Pill".into(), entity: Entity::from_raw_u32(9).unwrap(), bind: Transform::IDENTITY }]);
+        assert_eq!(a.give_way(DEFAULT_FADE, |l| l.tag == 1), 0, "still left out");
+    }
+
+    #[test]
+    fn the_pose_under_a_clip_follows_the_fades_below_it() {
+        let mut a = animator();
+        let hip = clip(&[("A", [10.0, 0.0, 0.0], 10)], 1.0);
+        let sights = clip(&[("A", [20.0, 0.0, 0.0], 20)], 1.0);
+        let shot = clip(&[("A", [50.0, 0.0, 0.0], 30)], 1.0);
+        a.want(&hip, 0, 1.0, Mode::Loop, 0.0);
+        a.want(&sights, 1, 1.0, Mode::Loop, 0.0);
+        a.want(&shot, 2, 1.0, Mode::Once, 0.0);
+        for (ease, under) in [(0.3, 13.0), (0.6, 16.0), (1.0, 20.0)] {
+            a.layers[1].ease = ease;
+            a.pose();
+            let below = a.locals_without(|l| l.tag == 2);
+            assert!((below[2].translation.x - under).abs() < 1e-4, "sights in by {ease}: {}", below[2].translation.x);
+            assert_eq!(a.locals[2].translation.x, 50.0, "the pose shown is still the shot's");
+            assert_eq!(a.layers[2].ease, 1.0, "the shot's clip is still in");
+        }
     }
 
     #[test]
@@ -1263,6 +1491,42 @@ mod tests {
                 last = Some(now);
             }
         }
+    }
+
+    #[test]
+    fn a_crossing_reads_each_clip_alone_and_leaves_the_animator_as_it_was() {
+        let base = clip(&[("A", [0.0; 3], 10), ("B", [0.0, 5.0, 0.0], 10)], 1.0);
+        let (from, to) = (clip(&[("A", [10.0, 0.0, 0.0], 30)], 1.0), clip(&[("A", [20.0, 0.0, 0.0], 30)], 1.0));
+        let setup = || {
+            let mut a = animator();
+            a.want(&base, 0, 1.0, Mode::Loop, 0.0);
+            a.want(&from, 1, 1.0, Mode::Loop, 0.0);
+            a.pose();
+            a
+        };
+        let aims = |l: &Layer| l.tag == 1;
+        let x = |a: &Animator| a.locals[2].translation.x;
+        let mut a = setup();
+        assert!(a.crossing(aims, x).is_none(), "one clip crosses over to nothing");
+        // Two of them sharing 0.8 of the bone, 3 to 1, the base showing through under them.
+        let mix = |a: &mut Animator| {
+            a.want(&to, 1, 1.0, Mode::Loop, 0.0);
+            (a.layers[1].ease, a.layers[2].ease) = (0.2, 0.6);
+        };
+        mix(&mut a);
+        let (blended, alone) = a.crossing(aims, x).unwrap();
+        assert!((blended - 14.0).abs() < 1e-4, "{blended}");
+        let [(s0, x0), (s1, x1)] = alone[..] else { panic!("two clips") };
+        assert!((s0 - 0.25).abs() < 1e-5 && (s1 - 0.75).abs() < 1e-5, "{s0} {s1}");
+        assert!((x0 - 8.0).abs() < 1e-4 && (x1 - 16.0).abs() < 1e-4, "each alone at the joint share: {x0} {x1}");
+        // Asked or not, the pose that follows is the same.
+        let mut b = setup();
+        mix(&mut b);
+        assert_eq!(a.locals, b.locals);
+        a.pose();
+        b.pose();
+        assert_eq!(a.locals, b.locals);
+        assert_eq!(x(&a), blended);
     }
 
     #[test]
@@ -1385,6 +1649,79 @@ mod tests {
         assert!(fire(true) < 0.15, "eased across: {}", fire(true));
     }
 
+    /// #11174: a round's reload clip carries a shell in from where it is out of sight and is
+    /// started again for the next round. The arm meets the clip's start; the shell must be back
+    /// out of sight in that frame, not seen sliding there.
+    #[test]
+    fn a_reload_started_again_for_a_round_steps_its_parts_back_at_once() {
+        use fnv_nif::anim::{Key, KeyKind, Keys};
+        let key = |time: f32, x: f32| Key { time, value: [x, 0.0, 0.0], forward: [0.0; 3], backward: [0.0; 3], tbc: [0.0; 3] };
+        let track = |keys: Vec<Key<3>>| Arc::new(TransformTrack { translation: Channel::Keys(Keys { kind: KeyKind::Linear, keys }), rotation: Channel::Static(None), euler: None, scale: Channel::Static(None), per_cycle: None });
+        let base = clip(&[("A", [0.0, 0.0, 0.0], 30), ("##Shell", [0.0, 0.0, 0.0], 30)], 0.5);
+        // The arm goes out and comes back; the shell goes from -30 to its chamber at 0.
+        let round = Arc::new(Clip {
+            tracks: vec![("A".to_string(), track(vec![key(0.0, 1.0), key(0.25, 3.0), key(0.5, 1.0)])), ("##Shell".to_string(), track(vec![key(0.0, -30.0), key(0.5, 0.0)]))],
+            ..(*base).clone()
+        });
+        // The arm and the shell at each frame, against the clip's own; `from`: the arm where
+        // the opening clip leaves it.
+        let run = |smooth: bool, round_after_round: bool| {
+            let mut a = animator();
+            a.smooth_seams(smooth.then_some(0.3));
+            a.set_extra(vec![ExtraNode { name: "##Shell".into(), entity: Entity::from_raw_u32(9).unwrap(), bind: Transform::IDENTITY }]);
+            let shell = a.locals.len();
+            let mut out = Vec::new();
+            for frame in 0..90 {
+                if frame % 30 == 0 {
+                    a.restart(&round, 70, 1.0, Mode::Once, 0.0);
+                    if round_after_round {
+                        a.cut_pose();
+                    } else {
+                        a.smooth_jump();
+                        a.cut_parts();
+                    }
+                }
+                a.advance(1.0 / 60.0, 1.0);
+                a.pose();
+                out.push((a.locals[2].translation.x, a.locals[shell].translation.x));
+            }
+            out
+        };
+        let off = run(false, true);
+        assert!(off[30].1 < -28.0 && off[29].1 > -1.1, "the clip puts the shell back in one frame: {:?}", &off[29..31]);
+        for (frame, (on, off)) in run(true, true).into_iter().zip(&off).enumerate() {
+            assert!((on.0 - off.0).abs() < 1e-3 && (on.1 - off.1).abs() < 1e-3, "frame {frame}: {on:?}, without smoothing {off:?}");
+        }
+        for (frame, (on, off)) in run(true, false).into_iter().zip(&off).enumerate() {
+            assert!((on.1 - off.1).abs() < 1e-3, "frame {frame}: the shell at {}, without smoothing {}", on.1, off.1);
+        }
+    }
+
+    /// The arms ease where the opening clip does not end where the round starts, the parts
+    /// not (#11174); a loop wrapping round in that same frame gives a cut part no offset.
+    #[test]
+    fn a_cut_part_keeps_no_offset_while_the_arms_ease() {
+        let dt = 1.0 / 60.0;
+        let at = |a: f32, b: f32| [Transform::from_xyz(a, 0.0, 0.0), Transform::from_xyz(b, 0.0, 0.0)];
+        let mut s = Seams { omega: 15.0, ..Seams::default() };
+        for _ in 0..3 {
+            s.smooth(&mut at(5.0, 5.0), false, false, None, dt);
+        }
+        for frame in 0..10 {
+            let mut raw = at(0.0, 0.0);
+            s.smooth(&mut raw, frame == 0, true, (frame == 0).then_some(1), dt);
+            assert!(raw[0].translation.x > 1.0, "frame {frame}: the arm eases: {}", raw[0].translation.x);
+            assert_eq!(raw[1].translation.x, 0.0, "frame {frame}: the part is at the clip's place");
+        }
+        // Everything cut in the frame a loop wraps: the clips' pose, then and after.
+        for frame in 0..10 {
+            let x = 7.0 + frame as f32;
+            let mut raw = at(x, -x);
+            s.smooth(&mut raw, frame == 0, false, (frame == 0).then_some(0), dt);
+            assert_eq!((raw[0].translation.x, raw[1].translation.x), (x, -x), "frame {frame}");
+        }
+    }
+
     #[test]
     fn a_clip_started_with_a_sharp_move_is_never_flung_past_it() {
         // A lever-action shot: from the held pose at 0 the clip kicks to 1 in 0.03 s and
@@ -1436,18 +1773,18 @@ mod tests {
         let (mut a, mut b) = (1.3, -0.7);
         for _ in 0..10 {
             (a, b) = (a - 2.0 * dt, b - 1.0 * dt);
-            s.smooth(&mut at(a, b), false, false, dt);
+            s.smooth(&mut at(a, b), false, false, None, dt);
         }
         // The jump: the clips' pose goes to 0, then A moves on at +0.5/s and B stands still.
         let mut raw = at(0.0, 0.0);
-        s.smooth(&mut raw, true, true, dt);
+        s.smooth(&mut raw, true, true, None, dt);
         let (a0, b0) = (raw[0].translation.x, raw[1].translation.x);
         assert!(a0 > 0.5 && b0 < -0.5, "offsets at the jump: {a0}, {b0}");
         for frame in 1..40 {
             let t = frame as f32 * dt;
             let clip_a = 0.5 * t;
             let mut raw = at(clip_a, 0.0);
-            s.smooth(&mut raw, false, false, dt);
+            s.smooth(&mut raw, false, false, None, dt);
             let (share_a, share_b) = ((raw[0].translation.x - clip_a) / a0, raw[1].translation.x / b0);
             assert!((share_a - share_b).abs() < 1e-4, "frame {frame}: A {share_a} of its offset left, B {share_b}");
             // The shared curve of a spring let go from rest.
@@ -1943,6 +2280,37 @@ mod tests {
         // Real frame on zero dt still shows the untouched pre-warm pose (1.0).
         a.pose();
         assert!((a.locals[2].translation.x - 1.0).abs() < 1e-5, "seam history was not overwritten by warm pose");
+    }
+
+    /// A script's frequency stands in place of the clip's, 0 holding it, and its weight
+    /// leaves the rest of the bone to the clips below; without them nothing changes.
+    #[test]
+    fn a_scripts_frequency_and_weight_reach_an_ordinary_layer() {
+        let mut a = animator();
+        let base = clip(&[("A", [10.0, 0.0, 0.0], 1)], 1.0);
+        let shot = clip(&[("A", [30.0, 0.0, 0.0], 50)], 1.0);
+        a.want(&base, 0, 1.0, Mode::Synced, 0.0);
+        let i = a.want(&shot, 70, 1.0, Mode::Once, 0.0);
+        a.layers[i].rate = 2.0;
+        a.advance(0.1, 1.0);
+        assert!((a.layers[i].time - 0.2 * shot.frequency).abs() < 1e-5);
+        let before = a.layers[i].time;
+        a.layers[i].script_frequency = Some(0.5);
+        a.advance(0.1, 1.0);
+        assert!((a.layers[i].time - before - 0.1).abs() < 1e-5, "0.1 s at the layer's rate 2 and frequency 0.5");
+        a.layers[i].script_frequency = Some(0.0);
+        a.layers[0].script_frequency = Some(0.0);
+        let (time, phase) = (a.layers[i].time, a.phase);
+        a.advance(0.1, 1.0);
+        assert!(a.layers[i].time == time && (a.phase - phase).abs() < 1e-3 && a.phase.is_finite(), "held");
+        a.pose();
+        assert!((a.locals[2].translation.x - 30.0).abs() < 1e-5);
+        a.layers[i].script_weight = Some(0.25);
+        a.pose();
+        assert!((a.locals[2].translation.x - 15.0).abs() < 1e-5, "{:?}", a.locals[2].translation);
+        a.layers[i].script_weight = Some(0.0);
+        a.pose();
+        assert!((a.locals[2].translation.x - 10.0).abs() < 1e-5);
     }
 
     #[test]

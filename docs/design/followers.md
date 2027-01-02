@@ -70,6 +70,31 @@ are not built.
   through a door (npc-behaviour-compare.md §13), so the rule is no longer "only those
   following"]. It is a MoveTo for the AI (`Game::teleported`): the walker starts
   again there. Fast travel brings them too.
+- **Room for its body beside the player** [design, #5860, #9224]. The place 160 units to
+  the side is taken only when it is on the navmesh within a straight walk of the player;
+  otherwise the first such place around the player is (160, 112, then 64 units out, eight
+  ways). The navmesh does not know what stands on it, so the body is tried too, as soon as
+  the collision around the player is loaded (the game moves the followers before the far
+  side of a loading-screen door is): the first of those places it could walk to from the
+  player, tested every half radius (`PhysWorld::character_way`), else the first with room
+  for it, else the navmesh under where it was put. It stands on the ground found there, not
+  at the door marker's height. Waking Cloud was put into the cliff beside Morning Glory
+  Cave's mouth at the marker's height, 33 units over the navmesh [observed: player report
+  R-RB2MGN7Z; hypothesis: that the rock stood at that spot]. With the
+  player off the navmesh the places are around the navmesh under or over the player (up to
+  256 units: RobCo Facility's map marker is about 76 over it), else around its nearest place
+  (up to 1,024 units across the ground: outside Vault 11's door it starts 504 units down the
+  way out) [design; the distances observed: `fnvtool nav near`; #10058, #10013]. A place
+  there counts only when the body could walk to it from the ground the player stands on;
+  otherwise (another floor, a wall between) one beside the player on the player's own floor
+  is taken, or with no room there the player's own spot. With no navmesh that near they
+  are left where they were put. A teammate following the player that stands further from the
+  navmesh than a path can start (512 units, `fnv_nav::path::SNAP_RADIUS`; from nearer it
+  walks back by itself) is put beside the player again once the player is on it
+  (`bring_back_cut_off`, looked for once a second) [design, #10013]. A fighter that followed the
+  player through the door keeps the door's place (combat-door-pursuit.md). Code:
+  nvforever `residents.rs`, `BroughtAlong`. Log: `followers: … brought along to (…), <why>:
+  put at (…) instead`.
 - **Followers that are not teammates come along too.** An actor whose current package is
   a Follow or Accompany package with the player as its target (`Game::follows_player`),
   standing in the cell the player left (indoors) or within 4,096 units of the player's
@@ -121,11 +146,32 @@ scripts also call `SetIgnoreFriendlyHits 1`, and an actor that ignores friendly 
 every hit by an ally or friend pass (already built). Log: `provocation: CraigBooneREF …
 ignores a hit by the player: it ignores friendly hits`.
 
+Between a teammate and anyone who is not after the player, stray hits count as the player's
+friendly fire in both directions, by how that actor stands to the player: the teammate's on
+the actor (#6310) and the actor's on the teammate (#10679) [design; observer check
+6310-companion-stray-hits]. An ally or friend of the player's counts as one of the
+teammate's too (`Game::reaction_to`), unless the teammate's own factions name it an enemy or it
+has turned on the player (a grudge, a crime, StartCombat):
+neither joins a fight against the other, and neither fires through the other [documented: GECK wiki
+SetPlayerTeammate, others treat it "as if he were in the player faction"; hypothesis: that
+this holds for assistance]. It makes nobody help the teammate who did not before
+(`Game::help_reaction`) [design]. Before, one stray shot of the Brotherhood's squad on
+Liberty Prime's march could turn Dogmeat on the shooter, and the squad, then Prime, on
+Dogmeat (#10679) [hypothesis: the report's log lacks the beginning].
+
 ## 5. OpenTeammateContainer; what is not built
 
 - **OpenTeammateContainer** (26 calls, companions' "let's trade equipment" lines): the
   container menu on the companion's inventory, for teammates, or anyone with the flag 1
-  [documented: GECK wiki]. The menu waits for the conversation to end [design]. Taking from
+  [documented: GECK wiki]. Asked for by a line of the player's conversation (the 19
+  FollowersTrade lines that call it do so as they begin, none with the Goodbye flag
+  [observed: FalloutNV.esm and the add-ons, 2026-12-25]), it opens when the line is over,
+  over the conversation, and closing it brings the companion's topics back
+  (`Game::open_held_container`) [design]. The original opens it at once with the choice,
+  over the line and the conversation [observed: capture `p58k_companion_trade_10060`,
+  2026-12-26, Boone, one run]; whether the line is heard meanwhile and whether the topics
+  come back is open (observer check 10060-companion-trade-from-a-talk). Until #10060 it waited for the conversation to end, so
+  a player who stayed in it never got it. Taking from
   an actor's inventory is not theft (crime-karma.md). What the player gives a teammate
   stops at its Carry Weight, with its name and the load order's `sTeammateOverencumbered`
   (#7067): One is refused whole, the whole stack and Store All give what fits, a

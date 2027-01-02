@@ -53,7 +53,8 @@ So the NPC cases below are built for mods and the console; the quests need the p
   values [documented: AgeRace notes "the actor takes the default face textures of the new
   race"]; an NPC's hair that the new race does not list (RACE HNAM) or that is not for the
   new sex (HAIR Not Male / Not Female) gives way to the race's default hair for the sex
-  [documented: "invalid hair falls back to default"; hypothesis: what makes it invalid].
+  [documented: "invalid hair falls back to default"; observed: what makes it invalid,
+  actors.md §4.4].
   The player's hair is kept [hypothesis; the wiki: "restored on return for the player
   only"].
 - **Kept**: on an NPC's reference (saves keep it); on the player in the creator's look,
@@ -107,7 +108,9 @@ So the NPC cases below are built for mods and the console; the quests need the p
 - **Kept** [design]: on an NPC each call is kept on the reference (`RefExtra::
   face_matches`, saved) with the source's coefficients when the game holds them (the
   player's, from the character creator), so the face matched is the one the source had
-  then; another source's are read from its record when the NPC is drawn. The engine
+  then; another source's are read from its record when the NPC is drawn, a person a script
+  created (PlaceAtMe) included [observed: capture `p159d_face_light_sun_8594`, 2026-12-28:
+  the call between two created people changes the face; #10501]. The engine
   keeps the morphs for the resolver (`ActorWorld::faces`) and draws the NPC anew, as for
   a race change (§2). On the player the creator's look itself changes, which needs a
   source face the game holds; otherwise the call is refused.

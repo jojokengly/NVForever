@@ -3,10 +3,44 @@ use super::{
     types, Game, Host, Tier, XVal,
 };
 use fnv_game::functions::codemod::ParamKind;
+use std::cell::Cell;
 use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
+
+thread_local! {
+    static LENT_WORLD: Cell<Option<*const fnv_sim::World<'static>>> = const { Cell::new(None) };
+}
+
+/// Lend `&World` on the current thread while polling a guest future so synchronous
+/// spatial-query host imports can inspect live world state on demand without
+/// pre-scanning every loaded reference on every frame [design, #10460].
+fn with_lent_world<R>(world: &fnv_sim::World<'_>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<*const fnv_sim::World<'static>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LENT_WORLD.with(|c| c.set(self.0));
+        }
+    }
+    // SAFETY: `world` stays immutably borrowed for the duration of `f`, and `Restore`
+    // clears/restores the pointer on normal return or unwind before `Bridge::drive`
+    // can touch `game` mutably again.
+    let ptr = (world as *const fnv_sim::World<'_>).cast::<fnv_sim::World<'static>>();
+    let _restore = Restore(LENT_WORLD.with(|c| c.replace(Some(ptr))));
+    f()
+}
+
+/// Inspect the live simulation [`fnv_sim::World`] lent during a code-mod host call.
+pub fn with_active_codemod_world<R>(f: impl FnOnce(&fnv_sim::World<'_>) -> R) -> Option<R> {
+    LENT_WORLD.with(|c| {
+        c.get().map(|ptr| {
+            // SAFETY: pointer is set only for the active `with_lent_world` scope on this thread.
+            let world = unsafe { &*ptr };
+            f(world)
+        })
+    })
+}
 
 /// Upper bound on consecutive cooperative self-yields (e.g. Wasmtime's internal
 /// async GC `yield_now()` while collecting `exnref` handles) before treating a
@@ -90,7 +124,11 @@ impl Bridge {
         let mut coop_yields = 0usize;
         loop {
             wake.0.store(false, Ordering::Relaxed);
-            match future.as_mut().poll(&mut cx) {
+            let poll = match game.as_deref() {
+                Some(g) => with_lent_world(&g.world, || future.as_mut().poll(&mut cx)),
+                None => future.as_mut().poll(&mut cx),
+            };
+            match poll {
                 Poll::Ready(result) => return result,
                 Poll::Pending => {
                     if let Some(task) = self.take() {
@@ -211,7 +249,7 @@ pub(super) fn to_wit(value: XVal, kind: ParamKind) -> Result<types::Value, Guest
 pub(super) type FunctionArgs = (u32, Vec<types::Value>, CallCtx);
 pub(super) enum GuestOutput {
     Unit,
-    Function(Result<types::Value, String>),
+    Function(Result<XVal, GuestError>),
     Hook(Vec<u8>),
     PreDamage(super::v02::combat_pipeline::DamageDecision),
     DialogueChoice(super::v02::dialogue_audio::DialogueResponse),
@@ -223,17 +261,23 @@ pub(super) enum GuestCall<'a> {
     Tick,
     Config(&'a str),
     Event(events::Event),
-    EventV02(super::v02::events_v02::EventV02),
+    EventV02(super::v02::EventCallback),
     EventV03(super::v03::events_v03::EventV03),
     PipboyInput(String),
     EventV031(super::v031::events_v031::ExtensionEvent),
     EventV04(super::v04::events_v04::EventV04),
-    PreDamage(super::v02::combat_pipeline::PreDamageEvent),
+    CoopReviveEvent(super::v04::coop_revive_v04::CoopReviveEvent),
+    SecondAction(u32),
+    PreDamage(
+        super::v02::combat_pipeline::PreDamageEvent,
+        super::v02::combat_pipeline::DamageOrigins,
+    ),
     DialogueChoice(super::v02::dialogue_audio::DialogueChoiceEvent),
     Hook(hooks::Hook, Vec<u8>),
     Shutdown,
     Function {
         id: u32,
+        returns: ParamKind,
         args: &'a [types::Value],
         context: &'a CallCtx,
     },
@@ -242,6 +286,25 @@ pub(super) enum GuestCall<'a> {
         fn_name: String,
         payload: Vec<u8>,
     },
+}
+
+// Guest errors are recoverable. Validate the WIT result while the callback's
+// writes are still pending, without turning a rejected result into a trap.
+fn function_result(
+    scope: &super::ownership::TierScope,
+    returns: ParamKind,
+    value: Result<types::Value, String>,
+) -> Result<XVal, GuestError> {
+    let error = match value.map(from_wit) {
+        Ok(value) if returns.accepts(&value) => return Ok(value),
+        Ok(_) => GuestError::new(
+            ErrorCode::WrongType,
+            "code-mod return value does not match its signature",
+        ),
+        Err(message) => GuestError::from(message),
+    };
+    scope.state().discard_failed_callback(&scope.owner);
+    Err(error)
 }
 
 impl GuestCall<'_> {
@@ -277,7 +340,17 @@ impl GuestCall<'_> {
                     f.call_async(&mut tier.store, (event,)).await?;
                 }
             }
-            Self::EventV02(event) => {
+            Self::EventV02(super::v02::EventCallback::Explosion(blast)) => {
+                if let Some(f) = tier.on_explosion {
+                    f.call_async(&mut tier.store, (blast,)).await?;
+                }
+            }
+            Self::EventV02(super::v02::EventCallback::VehicleHit(hit)) => {
+                if let Some(f) = tier.on_vehicle_hit {
+                    f.call_async(&mut tier.store, (hit,)).await?;
+                }
+            }
+            Self::EventV02(super::v02::EventCallback::Standard(event)) => {
                 if let Some(f) = tier.on_event_v02 {
                     f.call_async(&mut tier.store, (event,)).await?;
                 }
@@ -302,9 +375,22 @@ impl GuestCall<'_> {
                     f.call_async(&mut tier.store, (event,)).await?;
                 }
             }
-            Self::PreDamage(event) => {
+            Self::CoopReviveEvent(event) => {
+                if let Some(f) = tier.on_coop_revive_event {
+                    f.call_async(&mut tier.store, (event,)).await?;
+                }
+            }
+            Self::SecondAction(target) => {
+                if let Some(f) = tier.on_second_action {
+                    f.call_async(&mut tier.store, (target,)).await?;
+                }
+            }
+            Self::PreDamage(event, origins) => {
                 if let Some(f) = tier.on_pre_damage {
-                    let (decision,) = f.call_async(&mut tier.store, (event,)).await?;
+                    tier.store.data_mut().extensions.damage_origins = Some(origins);
+                    let result = f.call_async(&mut tier.store, (event,)).await;
+                    tier.store.data_mut().extensions.damage_origins = None;
+                    let (decision,) = result?;
                     return Ok(GuestOutput::PreDamage(decision));
                 }
             }
@@ -320,14 +406,20 @@ impl GuestCall<'_> {
                 return Ok(GuestOutput::Hook(value));
             }
             Self::Shutdown => tier.bindings.call_on_shutdown(&mut tier.store).await?,
-            Self::Function { id, args, context } => {
+            Self::Function {
+                id,
+                returns,
+                args,
+                context,
+            } => {
                 let f = tier
                     .call_function
                     .ok_or_else(|| wasmtime::Error::msg("guest call-function export is missing"))?;
                 let (value,) = f
                     .call_async(&mut tier.store, (id, args.to_vec(), context.clone()))
                     .await?;
-                return Ok(GuestOutput::Function(value));
+                let result = function_result(&tier.store.data().scope, returns, value);
+                return Ok(GuestOutput::Function(result));
             }
             Self::InteropCall {
                 caller_mod_id,
@@ -350,6 +442,47 @@ impl GuestCall<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_wit_function_results_discard_only_their_radio_writes() {
+        use super::super::ownership::TierScope;
+        use crate::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+        use crate::phase4b::{Phase4bCommand, RecordingPhase4bHost};
+
+        let owner = OwnerScope::new(
+            SessionEpoch::FIRST,
+            "radio",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let scope = TierScope::new(Default::default(), owner);
+        let rec = Arc::new(RecordingPhase4bHost::default());
+        scope.state().set_phase4b(rec.clone());
+        // Supply the raw component results without a Luau error handler.
+        for (value, expected) in [
+            (Err("rejected".to_owned()), ErrorCode::Failed),
+            (Ok(types::Value::Text("bad".into())), ErrorCode::WrongType),
+        ] {
+            scope.begin();
+            scope
+                .state()
+                .stage_radio_source(&scope.owner, "keep".into(), None)
+                .unwrap();
+            function_result(&scope, ParamKind::Int, Ok(types::Value::Int(1))).unwrap();
+            scope.next_callback();
+            scope
+                .state()
+                .stage_radio_source(&scope.owner, "drop".into(), None)
+                .unwrap();
+            let err = function_result(&scope, ParamKind::Int, value).unwrap_err();
+            assert_eq!(err.code, expected);
+            scope.commit();
+            assert!(matches!(
+                rec.take_commands().as_slice(),
+                [Phase4bCommand::SetRadioSource { key, spec: None, .. }] if key == "keep"
+            ));
+        }
+    }
 
     async fn cooperative_yield_once() {
         let mut yielded = false;
@@ -422,5 +555,35 @@ mod tests {
                 .contains("visual guest exceeded cooperative yield limit"),
             "unexpected spin error: {spin_err}"
         );
+    }
+
+    #[test]
+    fn bridge_lends_world_only_during_guest_poll() {
+        let mut host = super::super::tests::host();
+        let bridge = Bridge::default();
+        let fixture = super::super::gameplay_tests::WorldFixture::combat();
+        let mut game = fixture.game();
+
+        assert!(with_active_codemod_world(|_| ()).is_none());
+
+        let bridge_req = bridge.clone();
+        let (during_poll, during_request, after_request_poll) = bridge
+            .drive(&mut host, Some(&mut game), async move {
+                let before_req = with_active_codemod_world(|w| w.config().player_level);
+                let in_req = bridge_req
+                    .request(|_host, _game| with_active_codemod_world(|_| ()).is_some())
+                    .await;
+                let after_req = with_active_codemod_world(|w| w.config().player_level);
+                Ok((before_req, in_req, after_req))
+            })
+            .expect("drive with game succeeds");
+
+        assert_eq!(during_poll, Some(game.world.config().player_level));
+        assert!(
+            !during_request,
+            "lent world pointer must be cleared before mutable task(host, game) runs"
+        );
+        assert_eq!(after_request_poll, Some(game.world.config().player_level));
+        assert!(with_active_codemod_world(|_| ()).is_none());
     }
 }

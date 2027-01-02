@@ -4,7 +4,7 @@ source = "[design, #7974] engine/nvforever/src/rtgi_volume/entry/lost.rs: a room
 note = "needs NVF_SMOKE_DEV_AIDS (an nvforever built with --features dev-aids reads the switches). The file itself is written only by a run that keeps a cache folder, never by a smoke run without a home of its own; its reading and writing are lost.rs's unit tests."
 requires = ["NVF_SMOKE_DEV_AIDS"]
 areas = ["renderer", "graphics"]
-paths = ["engine/nvforever/src/rtgi_volume/entry.rs", "engine/nvforever/src/rtgi_volume/entry/lost.rs", "engine/nvforever/src/rtgi_volume/entry/visit.rs", "engine/nvforever/src/crash.rs"]
+paths = ["engine/nvforever/src/rtgi_volume/entry.rs", "engine/nvforever/src/rtgi_volume/entry/lost.rs", "engine/nvforever/src/rtgi_volume/entry/visit.rs", "engine/nvf-platform/src/crash.rs"]
 env = { NVF_PLAY_DEBUG_RTGI_ENTRY = "1", NVF_PLAY_DEBUG_RTGI_LOST_ROOMS = "00103DF9", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 12

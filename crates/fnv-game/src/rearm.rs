@@ -195,6 +195,9 @@ pub struct Fetch {
     pub since: f64,
     /// Standing for the pick-up idle until then (game time).
     pub busy_until: Option<f64>,
+    /// The least of its way that was left so far on this leg (game units), and since when
+    /// it has got no nearer (game time).
+    pub nearest: Option<(f32, f64)>,
 }
 
 /// What re-arming keeps. Not saved.
@@ -234,6 +237,16 @@ impl Rearms {
         self.range_swapped.remove(&actor);
         self.too_close_since.remove(&actor);
     }
+}
+
+/// What ranking a weapon asks of the actor that would hold it, kept from one weapon to the
+/// next ([`Game::weapon_rank_by`]); each is asked when a weapon first needs it.
+#[derive(Debug, Default)]
+pub struct Holder {
+    /// Its combat style's Weapon Restrictions.
+    restriction: Option<u32>,
+    /// [`Game::actor_class`].
+    class: Option<Option<Class>>,
 }
 
 impl Game<'_> {
@@ -289,8 +302,15 @@ impl Game<'_> {
     /// `ammo_found`: ammunition for it is carried or within reach (ignored for a weapon
     /// that needs none).
     pub fn weapon_rank(&mut self, actor: FormId, weapon: FormId, condition: f32, ammo_found: bool) -> Option<Rank> {
-        let it = self.world.forms.item(weapon).filter(|i| i.kind == ItemKind::Weapon)?.clone();
-        let restriction = self.combat_style(actor).map_or(0, |s| s.weapon_restrictions);
+        self.weapon_rank_by(actor, &mut Holder::default(), weapon, condition, ammo_found)
+    }
+
+    /// [`Game::weapon_rank`] for one of several weapons ranked for `actor` with nothing
+    /// changed in between: `holder` starts empty and keeps what was asked of the actor.
+    pub fn weapon_rank_by(&mut self, actor: FormId, holder: &mut Holder, weapon: FormId, condition: f32, ammo_found: bool) -> Option<Rank> {
+        let mut it: Item = (*self.world.resolve_item(weapon).filter(|i| i.kind == ItemKind::Weapon)?).clone();
+        it.weapon_damage = self.world.effective_weapon_damage(weapon);
+        let restriction = *holder.restriction.get_or_insert_with(|| self.combat_style(actor).map_or(0, |s| s.weapon_restrictions));
         let reach = crate::style_weapon::reach_of(self.data.weapon_anim_types.get(&weapon).copied());
         if !it.drawable || it.not_for_npcs || !it.can_hurt() || condition <= 0.0 || !crate::style_weapon::allowed(restriction, reach) {
             return None;
@@ -298,7 +318,7 @@ impl Game<'_> {
         if !ammo_found && !self.accepted_ammo(weapon).is_empty() {
             return None;
         }
-        let own_class = self.actor_class(actor).is_none_or(|c| c == weapon_class(&it));
+        let own_class = holder.class.get_or_insert_with(|| self.actor_class(actor)).is_none_or(|c| c == weapon_class(&it));
         Some(Rank { own_class, dps: dps(&it, condition) })
     }
 

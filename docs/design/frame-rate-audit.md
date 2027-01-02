@@ -130,7 +130,99 @@ cargo build --release -p nvforever --features nvforever/tracy    # or nvforever/
   and samples call stacks only when run as administrator on Windows; the spans need
   neither. Frame telemetry lists `tracy` among the build features, so its numbers are
   not mistaken for a plain build's.
-- Tracy sees CPU spans only here; the GPU's passes still want PIX or Nsight Graphics.
+- [documented: `engine/vendor/bevy_render/src/lib.rs`, `src/diagnostic/tracy_gpu.rs`,
+  `src/diagnostic/internal.rs`] The GPU's passes are in the capture too: with Bevy's
+  `tracing-tracy` feature `RenderPlugin` adds `RenderDiagnosticsPlugin` itself, which opens
+  a Tracy GPU context named "RenderQueue" and sends it every timed render scope as a zone.
+  - It needs the Vulkan, DX12 or GL back end (Bevy opens no GPU context on Metal) and the
+    timestamp features listed under "Profiling options together" above; a scope without
+    both its timestamps gives no zone. A frame's recorder has room for 1,024 timestamps.
+  - A zone is sent after its frame's timestamps are read back, so Tracy cannot say where on
+    the CPU timeline its commands were recorded.
+  - `NVF_PLAY_TEST_PROFILE` is not needed for the GPU zones. It adds NVForever's own span
+    collector and the `profile:` and `profile gpu:` log lines, which cost time of their own.
+  - Without the viewer's window: `tracy-capture` records to a file, `tracy-csvexport` lists
+    the CPU zones and `tracy-csvexport -g` the GPU ones [observed 2026-11-01, Tracy 0.14.1,
+    #1362]; `tools/profile/tracy-tour.ps1` does this per cell ("Many cells" below).
+  - The zones cover the timed scopes only: work outside them and presentation are not in
+    their sum. PIX or Nsight Graphics is still the tool for single draws and for hardware
+    counters.
+
+#### What a Tracy build costs, and where a Goodsprings frame goes (#1362)
+
+[observed 2026-12-30, main c7a964735, Ryzen 7 7840HS, RTX 4050 Laptop (driver 621.47, Vulkan),
+16 GB, Windows 11 on mains power, balanced power plan; 1920x1080, enhanced look, no upscaler,
+display sync off, no frame cap] The player stands still in play at Goodsprings, 12:00, clear
+weather. Mean frame time over 28 s, five counted rounds:
+
+| Build | Mean frame | Over the default build (mean ± sd of the paired rounds) | Smallest and largest difference, ms |
+|---|---|---|---|
+| default | 12.27 ms | | |
+| `tracy`, nothing connected | 22.72 ms | +10.45 ± 3.58 ms (+85 %) | +7.1, +16.2 |
+| `tracy`, `tracy-capture` recording | 21.80 ms | +9.53 ± 0.88 ms (+78 %) | +8.0, +10.2 |
+| `tracy`, `NVF_PLAY_TEST_PROFILE=5` | 27.16 ms | +14.89 ± 0.39 ms (+121 %) | +14.3, +15.3 |
+| `tracy`, both | 31.69 ms | +19.41 ± 5.03 ms (+158 %) | +12.3, +24.8 |
+
+- **Nearly all of it goes away with the spans.** With `RUST_LOG=warn` on both builds, which
+  filters out the spans and the info lines, the `tracy` build costs +0.75 ms (+7 %; three
+  pairs: +0.41, +0.60, +1.23). A frame here has about 7,200 zones, 3,000 of them systems and
+  3,000 condition checks (`check_conditions`, one for each system).
+- **`ondemand` does not make an idle Tracy build cheap**: with and without a capture connected
+  differ by less than the round-to-round spread.
+- **The cost depends on the scene and on what sets the frame.** `--benchmark goodsprings-day`
+  (vanilla look, GPU timestamps in both builds, two counted pairs after a warm-up) shows
+  +0.56 and +0.72 ms (+8 % on average) with the same two builds. On a faster machine it was
+  0.85 ms where the CPU set the frame and nothing where the GPU did ("Many cells" below).
+- So take milliseconds from a default build, and use Tracy to see which work is large.
+
+The split, from the five captures without the span collector (`NVF_PLAY_TEST_PROFILE`): 46 s
+and 2,010 to 2,235 frames each, mean ± sd over the captures:
+
+| Per frame, `tracy` build | ms |
+|---|---|
+| Main app (`main app`) | 19.5 ± 0.8 |
+| of it `Update`, `PostUpdate`, `PreUpdate` | 11.4, 5.3, 1.1 |
+| Extract (`schedule{name=ExtractSchedule}`) | 1.95 ± 0.10 |
+| Render thread (`sub app{name=RenderApp}`), in parallel with the main app | 9.1 ± 0.4 |
+| GPU, sum of the timed scopes | 7.53 ± 0.05 |
+| of it opaque, depth prepass, ambient occlusion | 3.61, 1.44, 0.74 |
+| of it sun shadows, transparent, bloom | 0.57, 0.37, 0.23 |
+
+These captures suggest that the main thread sets the frame here. The default build's own limit
+was not measured; that it is the CPU too is likely [inferred: a 12.3 ms frame against 7.5 ms of
+GPU scopes, which leave out work outside them]. The CPU rows carry the cost of their own spans,
+so they are not a default build's milliseconds. With the collector on as well, the GPU's sum
+read 9.3 ± 1.2 ms; why was not looked into, so leave the collector off for GPU numbers.
+
+`schedule{name=Main}`, which `summarise.py` prints as "main", read only 0.25 ms in these
+captures, less than the schedules inside it, and `bevy_time::time_system` had no `system` zone.
+Since the fix of #10988 (`crash::early_log` takes no spans) the zone is there and the two
+agree: 19.27 ms against 19.28 ms for `main app` [observed 2027-01-01, the same scene, one 10 s
+capture of a `cargo quick` build]. The likely link: the registry had lost `time_system`'s span,
+so Tracy opened no zone for it but still closed one, the zone around it [hypothesis: read from
+`tracing-tracy` 0.12.0, the ids were not traced]. For a capture of an older build, read `main app`.
+
+How it was measured:
+
+- `cargo build --release --locked -p nvforever`, and the same with `--features
+  nvforever/tracy` and `TRACY_CLIENT_SYS_CXXFLAGS=-DTRACY_NO_CRASH_HANDLER`. A fresh process
+  per run, the builds and options in a new random order each round, one uncounted round first
+  to fill the caches, a home of its own for each build with only `display-sync=off` stored. The
+  `RUST_LOG` and benchmark pairs came afterwards, the builds taking turns at going first.
+- `--data <Data> --play --no-voice --no-messages --cell Goodsprings --world WastelandNV --hour
+  12 --weather NVWastelandClear --size 1920x1080 --graphics enhanced --run-seconds 62`, with
+  `NVF_PLAY_TEST_GOD`, `_UNSEEN` and `_MUTE` set to 1, `NVF_PLAY_TEST_SCRIPT_MENUS=0.05` and
+  `NVF_REPORTS=0`.
+- Frame times come from `NVF_PLAY_TEST_FRAME_TELEMETRY=58`, seconds 28 to 56 of its clock.
+  It records frames only, so the default build takes no GPU timestamps, as for players;
+  `--log-frame-times` and `--benchmark` would add them and hide that part of the cost.
+- `tracy-capture -o <file> -f -s 46` (Tracy 0.14.1) from 22 s after the launch, then
+  `tracy-csvexport` and `tracy-csvexport -g`. As in `summarise.py`, a value is a zone's total
+  over the capture divided by the count of `schedule{name=Main}`; the GPU's sum is all "GPU
+  execution time" over the same count.
+- One machine and one place. One `tracy` round was far slower than the other four (27.5 ms
+  against 20.6 to 23.4) and is kept. A browser was playing media (about one core of
+  load) when the first runs started and had stopped by the end.
 
 ### The physics line and the `phys::*` zones
 
@@ -334,6 +426,8 @@ logged every 5 s: in the sewers 16.67 ms both ways (the run held at 60 Hz, so no
 measurable), in an earlier unlocked run 5.0 against 5.0 ms; at Primm (outdoors switch)
 5.9–6.4 ms on against 5.8–6.6 ms off. No measurable gain at these counts: as with rooms,
 hiding a third to a half of the meshes is not what these frames are bound by.
+Since #9496 no plane hides a mesh of a room the camera stands in, so these counts are a
+little lower in the cells with rooms (Vault 21, RocketLabMid).
 
 ## 4. Left to do
 
@@ -685,8 +779,7 @@ What is built now [design: `particles.rs` and `effect_particles.rs`, module note
   geometry build and the mesh write are left out for a system whose live particles' box
   (squares within half their size × √2, ribbons within their half width of every trail
   point, effect-shader squares the same) lies outside every active 3D camera drawing its
-  layers: the main camera, the water reflection camera while it is on, a 3D scope's lens
-  camera. The test uses each frustum's four sides only, so a box between a camera and its
+  layers: the main camera, the water reflection camera while it is on, a code mod's. The test uses each frustum's four sides only, so a box between a camera and its
   near plane, or under the reflection's water clip plane, counts as seen.
 - Meanwhile its render entity is hidden, so its old mesh cannot draw; its emitter is not
   touched. In doubt (no box, no placement, no active camera, a frustum not set) it is built
@@ -1098,7 +1191,8 @@ only with the last view.
    maps are drawn every other frame and kept in between, with the cascades of the frame
    that drew them (a patched bevy_pbr, engine/vendor/README.md "held shadow maps"); 2
    cascades instead of 3; trees cast within 3,000 units of the camera only; no shade light
-   for the arms.
+   for the arms. (Since #9191 the nearest cascade is drawn every frame on Performance too:
+   §12.)
    Goodsprings with SMAA: held maps alone 6.40 → 6.03 ms (two pairs); the whole mode
    6.41 → 5.67 ms (two pairs). What it costs in the picture: shadows a little coarser at
    mid distance, the shadow of a moving thing at half the frame rate, no tree shadows
@@ -1357,8 +1451,18 @@ reach (longer shadows); the moon's single cascade unchanged.
 
 - **Performance**, 3 cascades (2 before): far bounds 0.1875 and 0.5625 of the distance
   (1,500 and 4,500 of 8,000), whatever the maps' size, overlap 0.2. The schedule
-  (shadow_rate.rs `PERFORMANCE_SCHEDULE`) draws the first two every other frame,
-  together, and the third every fourth frame on a frame the first two are not drawn.
+  (shadow_rate.rs `PERFORMANCE_SCHEDULE`) drew the first two every other frame,
+  together, and the third every fourth frame on a frame the first two are not drawn
+  (1.25 of 3 a frame). Since #9191 it draws the nearest every frame, the second every
+  other frame and the third every fourth frame on a frame the second is not drawn (1.75 of
+  3 a frame, never more than two) [design]: the nearest cascade holds the characters near
+  the camera, the player's own body in third person among them, which shade themselves
+  from it, and a held map kept a moving body where it was the frame before, so its own
+  shadow fell a step behind it on every second frame and its clothes flickered (#9191, a
+  player's report on Performance only). What the extra half draw of the nearest cascade a
+  frame costs was not measured (no game data where it was changed); the nearest cascade is
+  the smallest (to 1,500 units) and, with trees casting only within 3,000 units on
+  Performance, holds the fewest casters.
 - **Quality**, 4 cascades (sky.rs `CascadeLayout::Quality`, the default; 3 before), laid out by the maps'
   side (the Shadow resolution row, `shadow-resolution`): with 2048² maps 0.0875, 0.25
   and 0.625 of the distance (700, 2,000, 5,000), overlap 0.2; with 4096² maps 0.1875,
@@ -1771,3 +1875,102 @@ alternated runs a side]:
 - RTX 4080 SUPER (VM, Vulkan, default rows, 75 s medians): `main_transparent_pass_3d` moves
   0.08 → 0.07 ms at 1920×1080 and 0.11 → 0.10 ms at 3840×2160 on the Strip, and 0.11 → 0.10 ms in
   Goodsprings; `main_opaque_pass_3d` unchanged.
+
+## 16. Dust close to the camera (#9463, 2026-12-27)
+
+A player's Radeon 610M fell from 25 to 14 frames a second near blowing dust or a moving
+shrub [observed: the report's words; no breakdown of the frame at that moment]. The report
+suspected the processor, from one reading of the frame rate counter (processor 100 %, graphics
+11 %), which is the counter's first and may be of the loading. What the code says:
+
+- **The processor's part does not depend on how near the dust is.** A dust devil
+  (`fxdustwhirlwind01.nif`, particles.md §6.8) is at most 219 squares: 876 vertices of 48
+  bytes and 1,314 indices, some 47 KB written a frame, the same at any distance it is in view at.
+- **The pixels do.** Its 19 wisps are 330 units across. Nineteen made-up puffs of that size and
+  a camera of 50° by 8:5 give, in layers over the whole picture [particles.rs
+  `a_near_dust_devil_covers_the_picture_many_times`]:
+
+  | Distance | 2,000 | 800 | 300 | 150 |
+  |---|---|---|---|---|
+  | Layers | 0.37 | 2.31 | 11.13 | 17.54 |
+
+- **With FSR 3.1 each of them is shaded twice**: once in the picture and once for FSR's masks
+  (`fsr.rs` `particle_layer`), by the same pipelines.
+- **A swaying shrub** changes no mesh, shadow schedule or draw list: tree.wesl moves it from
+  the clock. Its cost near the camera is its leaf cards' overdraw, cut and sorted in §10.
+  While the weather's wind changes, though, `tree.rs` `wind` writes every tree material at
+  each thousandth of the wind's strength, wherever the trees are; not changed here.
+
+[hypothesis] So what the two have in common is the pixels they cover, on a GPU with little
+to spare. Only a run on such a GPU shows it.
+
+**Measured** [observed: smoke `dust-whirlwind-cover`, then 300 units south of
+it, 2026-12-28]: as the dust devil
+passes the camera, all the particle squares in view cover the picture 5.2 and 5.3 times over in
+the busiest two seconds of two runs, and 4 times or less in the others. `NVF_PLAY_TEST_PROFILE` prints it (`profile
+particle cover:`). Nothing here makes dust cheaper, and no frame times were taken.
+
+**Tried and taken out: cutting each square to the part of its texture that shows anything**, as
+leaf cards are (§10). The clear pixels draw nothing (§15) but are still run up to their drop.
+It gave the dust devil nothing: the squares covered the same number of screens cut and uncut, to
+the third decimal, in every reading. The wisps' texture (`FXWisps02.dds`) is visible over 95 % of
+its width and 94 % of its height [observed: the texture's alpha], and the border that filtering
+needs, a sixteenth of the square on each side, takes the rest. About a third of its texels are
+clear, but in the corners and between the wisps: an eight-cornered shape round it with the same
+border would leave out about a tenth of the square [computed, not built]. In the particle
+scenes the textures that did leave something out were mostly those of sparks, debris, blood and
+faint dust specks, not of the large puffs that fill the picture.
+
+**A row for it** [design: owner 2027-01-01]: *Dust and smoke near the camera* (`near-dust`,
+Graphics › Lighting and Effects; `particles.rs` `NearDust`), High by default, which is the picture
+as before. At Medium a blended puff's half size is at most 0.35 of its distance from the camera,
+at Low 0.2, so that it stops growing in the picture as it comes near. By distance alone: no puff
+pops in or out, and turning the view changes nothing. Systems that add light (fire, sparks),
+debris and ribbons are left as they are. The made-up puffs of the table above, in layers
+[computed: the same test]:
+
+  | Distance | 2,000 | 800 | 300 | 150 |
+  |---|---|---|---|---|
+  | High | 0.37 | 2.31 | 11.13 | 17.54 |
+  | Medium | 0.37 | 2.31 | 5.50 | 3.49 |
+  | Low | 0.37 | 2.20 | 1.97 | 1.04 |
+
+The puffs are still built and drawn, only over fewer pixels, so the processor's part stays.
+**The gain is not measured**: no frame times were taken on a weak graphics card, with or without
+it. Half-resolution drawing is #8537.
+
+## 17. A large actor's shadows on the staggered schedule (#10714, 2026-12-29)
+
+Shadows flickered on Liberty Prime's body while the player followed him (TTW, Take it Back!)
+[observed: the owner's playthrough]. A held cascade (§10, §12; `shadow_rate.rs`) is a map of
+where its casters were when it was drawn, one to three frames ago. Something that shades
+itself from such a map is lit and shaded by turns as its limbs run ahead of the map and the
+map catches up. That was seen on the player's clothes in #9191, and the nearest cascade has
+been drawn every frame since. Liberty Prime is some 700 units tall, so he is seen from where the farther
+cascades shade him: on Quality the nearest one ends at 700.
+
+**Reproduced** [observed: GTX 1050, 1280 × 720, 14:00, the march of smoke
+`ttw-prime-first-gate-fades`, the player on the bridge behind him looking up at his back, 24
+consecutive frames captured]:
+
+| | Schedule for all (before) | Large actors left out (now) |
+|---|---|---|
+| Heel of the raised foot, Quality | lit and dark on alternate frames | lit in each frame |
+| His shadow on the bridge, Quality | moves every other frame, stands still between | moves every frame |
+| Pixels on him that alternate by more than 4 of 255, Quality | 6,451 | 5,754 (5,648 with every cascade drawn every frame) |
+| The same, Performance | 8,089 | 5,323 |
+| The same, Quality, with a fixed frame time of 16.7 ms | 1,763 | 1,613 |
+
+What is left in the right column is his own movement, which the measure does not wholly
+cancel. Capturing a picture every frame lengthens the frame, so he moves further between two
+of them than in play; the last row has the step of 60 frames a second, where the effect is
+smaller. Whether it is all that the owner saw is [hypothesis]: their picture was not measured.
+
+**Changed** [design]: while a living actor 256 units tall or more (twice a person) is in the
+camera's view, the cascades its body reaches into are drawn every frame
+(`large_actor_cascades`). The others keep their schedule, and so do these once it is gone.
+
+**Cost** [observed: the same scene on the GTX 1050, `--log-frame-times 2`, the mean of the
+last 8 s of each of two runs a side, no captures]: 15.49 and 15.46 ms a frame before, 15.52 and 15.57 ms now, no
+difference beyond the noise. That machine waits for its processor in this scene, so a
+computer held back by its graphics card may pay for the maps drawn more often.

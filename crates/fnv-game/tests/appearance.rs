@@ -36,6 +36,10 @@ const SWORD: u32 = 0x601;
 const BLADES: u32 = 0x610;
 const POWER_ARMOR: u32 = 0x620;
 const LEATHER: u32 = 0x621;
+const HAIR_A: u32 = 0x630;
+const HAIR_B: u32 = 0x631;
+const EYES_A: u32 = 0x632;
+const EYES_B: u32 = 0x633;
 
 const P: FormId = FormId::PLAYER_REF;
 
@@ -141,9 +145,36 @@ fn plugin_bytes() -> Vec<u8> {
         // Confidence 2 (Average): with no AIDT his confidence reads 0, Cowardly, and a coward
         // flees every fight from its start (#2520), so he would not stand as the adult
         // that fights in `a_child_in_a_fight_only_flees`.
-        npc(JOE, "Joe", HUMAN, vec![sub(b"CNTO", [BLADES.to_le_bytes(), 1i32.to_le_bytes()].concat()), aidt_confidence(2)]),
-        npc(GHOUL_NPC, "Gus", GHOUL, vec![]),
-        npc_sex(JANE, "Jane", HUMAN, true, vec![]),
+        npc(
+            JOE,
+            "Joe",
+            HUMAN,
+            vec![
+                sub(b"CNTO", [BLADES.to_le_bytes(), 1i32.to_le_bytes()].concat()),
+                aidt_confidence(2),
+                sub(b"HNAM", HAIR_A.to_le_bytes().to_vec()),
+                sub(b"ENAM", EYES_A.to_le_bytes().to_vec()),
+            ],
+        ),
+        npc(
+            GHOUL_NPC,
+            "Gus",
+            GHOUL,
+            vec![
+                sub(b"HNAM", HAIR_B.to_le_bytes().to_vec()),
+                sub(b"ENAM", EYES_B.to_le_bytes().to_vec()),
+            ],
+        ),
+        npc_sex(
+            JANE,
+            "Jane",
+            GHOUL,
+            true,
+            vec![
+                sub(b"HNAM", HAIR_B.to_le_bytes().to_vec()),
+                sub(b"ENAM", EYES_B.to_le_bytes().to_vec()),
+            ],
+        ),
     ]
     .concat();
     let crea = record(b"CREA", 0, DOG, &[sub(b"EDID", z("Dog")), acbs(false)]);
@@ -193,7 +224,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     g
 }
@@ -458,9 +489,9 @@ fn match_race_copies_the_race_the_source_has_now() {
     assert!(is_race(&mut g, FormId(GHOUL_REF), HUMAN_OLD));
 }
 
-/// ShowOff's BaseCopyFaceGenFrom `to from`: every reference of NPC base `to` has
-/// `from`'s race and sex for the session; the same NPC or a non-NPC changes nothing
-/// [documented: CopyFaceGenFrom; #2275].
+/// ShowOff's BaseCopyFaceGenFrom `to from`: returns 1 for two NPC_ base forms (including
+/// same-NPC and cloned NPCs) and 0 for non-NPC or null 0; copies race, hair, and eyes
+/// without changing GetIsSex, pronouns, or inventory [observed: fix_bcfg_01_basecopyfacegenfrom].
 #[test]
 fn base_copy_facegen_from_gives_a_base_another_npcs_look() {
     let f = fixture();
@@ -468,12 +499,91 @@ fn base_copy_facegen_from_gives_a_base_another_npcs_look() {
     let joe = FormId(JOE_REF);
     assert!(is_race(&mut g, joe, HUMAN));
     let run = |g: &mut Game, body: &str| g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), Default::default()).unwrap();
-    assert_eq!(run(&mut g, "SetFunctionValue (BaseCopyFaceGenFrom Joe Knife)"), fnv_script::vm::XVal::Num(1.0));
+    // Invalid non-NPC / null arguments return 0 and change nothing.
+    assert_eq!(run(&mut g, "SetFunctionValue (BaseCopyFaceGenFrom Joe Knife)"), fnv_script::vm::XVal::Num(0.0));
+    assert_eq!(run(&mut g, "SetFunctionValue (BaseCopyFaceGenFrom Knife Gus)"), fnv_script::vm::XVal::Num(0.0));
+    assert_eq!(run(&mut g, "ref rNull\nlet rNull := 0\nSetFunctionValue (BaseCopyFaceGenFrom rNull Gus)"), fnv_script::vm::XVal::Num(0.0));
+    assert_eq!(run(&mut g, "ref rNull\nlet rNull := 0\nSetFunctionValue (BaseCopyFaceGenFrom Joe rNull)"), fnv_script::vm::XVal::Num(0.0));
     assert!(is_race(&mut g, joe, HUMAN), "a non-NPC source changes nothing");
-    run(&mut g, "BaseCopyFaceGenFrom Joe Gus");
+
+    // Same NPC returns 1 and changes nothing.
+    assert_eq!(run(&mut g, "SetFunctionValue (BaseCopyFaceGenFrom Joe Joe)"), fnv_script::vm::XVal::Num(1.0));
+    assert!(is_race(&mut g, joe, HUMAN));
+    assert_eq!(run(&mut g, "SetFunctionValue (GetHair Joe)"), fnv_script::vm::XVal::Ref(HAIR_A));
+    assert_eq!(run(&mut g, "SetFunctionValue (GetEyes Joe)"), fnv_script::vm::XVal::Ref(EYES_A));
+
+    // Copying from female NPC Jane to male NPC Joe copies race, hair, and eyes,
+    // without changing GetIsSex, pronouns, or carried inventory.
+    assert_eq!(call(&mut g, Some(joe), GET_ITEM_COUNT, &[form(KNIFE)]), 1.0);
+    assert!(!g.actor_female(joe));
+    assert_eq!(run(&mut g, "SetFunctionValue (BaseCopyFaceGenFrom Joe Jane)"), fnv_script::vm::XVal::Num(1.0));
     assert!(is_race(&mut g, joe, GHOUL));
-    assert_eq!(g.face_from_base.get(&FormId(JOE)), Some(&FormId(GHOUL_NPC)));
+    assert_eq!(run(&mut g, "SetFunctionValue (GetRace Joe)"), fnv_script::vm::XVal::Ref(GHOUL));
+    assert_eq!(run(&mut g, "SetFunctionValue (GetHair Joe)"), fnv_script::vm::XVal::Ref(HAIR_B));
+    assert_eq!(run(&mut g, "SetFunctionValue (GetEyes Joe)"), fnv_script::vm::XVal::Ref(EYES_B));
+    assert!(!g.actor_female(joe), "BaseCopyFaceGenFrom must not change GetIsSex");
+    assert_eq!(
+        run(&mut g, r#"SetFunctionValue (sv_Construct "%ps/%po/%pp" Joe Joe Joe)"#),
+        fnv_script::vm::XVal::Str("he/him/his".into()),
+        "BaseCopyFaceGenFrom must not change unplaced base pronouns",
+    );
+    assert_eq!(call(&mut g, Some(joe), GET_ITEM_COUNT, &[form(KNIFE)]), 1.0);
+    assert_eq!(g.face_from_base.get(&FormId(JOE)), Some(&FormId(JANE)));
     assert!(is_race(&mut g, FormId(GHOUL_REF), GHOUL), "the source keeps its own look");
+}
+
+#[test]
+fn base_copy_facegen_from_supports_cloned_npcs_and_winning_overrides() {
+    // Base plugin + winning override plugin that changes Gus's race, hair, and eyes.
+    let over_npc = npc(
+        GHOUL_NPC,
+        "GusOverride",
+        HUMAN_OLD,
+        vec![
+            sub(b"HNAM", HAIR_A.to_le_bytes().to_vec()),
+            sub(b"ENAM", EYES_A.to_le_bytes().to_vec()),
+        ],
+    );
+    let over_tes4 = record(
+        b"TES4",
+        0,
+        0,
+        &[
+            sub(b"HEDR", [1.34f32.to_le_bytes().to_vec(), 0u32.to_le_bytes().to_vec(), 0u32.to_le_bytes().to_vec()].concat()),
+            sub(b"MAST", z("Appearance.esm")),
+            sub(b"DATA", vec![0; 8]),
+        ],
+    );
+    let over_bytes = [over_tes4, top(b"NPC_", &over_npc)].concat();
+    let plugins = vec![
+        Plugin::parse(&plugin_bytes(), "Appearance.esm".into()).unwrap(),
+        Plugin::parse(&over_bytes, "Override.esp".into()).unwrap(),
+    ];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let table = FunctionTable::load(&p).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    let f = Fixture { data, forms, refs };
+    let mut g = game(&f);
+
+    // Clone Joe and copy from winning-override Gus: clone takes winning override's race/hair/eyes
+    // while original Joe stays unchanged.
+    let res = g
+        .run_query(
+            "Begin Function { }\nref cJoe\nint r\nlet cJoe := TempCloneForm Joe\nlet r := BaseCopyFaceGenFrom cJoe GusOverride\nSetFunctionValue (sv_Construct \"%.0f|%i|%i|%i|%i\" r (GetRace cJoe) (GetHair cJoe) (GetEyes cJoe) (GetRace Joe))\nEnd\n",
+            Default::default(),
+        )
+        .unwrap_or_else(|e| panic!("query failed: {e}; events: {:?}", g.events));
+    assert_eq!(
+        res,
+        fnv_script::vm::XVal::Str(format!(
+            "1|{HUMAN_OLD:08X}|{HAIR_A:08X}|{EYES_A:08X}|{HUMAN:08X}"
+        ))
+    );
 }
 
 #[test]

@@ -1,0 +1,16 @@
+[[scenario]]
+name = "quick-loot-quick-use"
+source = "[design] docs/design/quick-loot.md §1, Shift+E uses one item from a Quick Loot stack"
+note = "Empty the refrigerator, add three aid items, hold Shift over the first E press and take the remainder with plain E."
+areas = ["activate", "menus", "hud"]
+paths = ["engine/nvf-play/src/quick_loot.rs", "engine/nvf-play/src/activate.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_NEAR = "00105658", NVF_PLAY_TEST_PAUSE = "10:12", NVF_PLAY_TEST_SETTINGS = "10.5:quick-loot,11:tweak-quick-use", NVF_PLAY_TEST_SCRIPT = "2:call:0x00105658:RemoveAllItems,3:call:0x00105658:AddItem:MoleRatMeat:3", NVF_PLAY_TEST_KEYS = "14:shift:2,15:e,17:e" }
+args = ["--cell", "GSHouseInterior03", "--play", "--no-voice", "--no-messages"]
+run_seconds = 20
+order = [[
+  "settings: quick-loot on",
+  "settings: tweak-quick-use on",
+  "quick loot: OneSingle on 0x00105658",
+  { re = 'quick loot: quick use .*: used ', label = "Shift+E consumes the selected aid" },
+  { re = 'quick loot: Stack on 0x00105658 .*: Took', label = "plain E takes the remaining stack" },
+]]

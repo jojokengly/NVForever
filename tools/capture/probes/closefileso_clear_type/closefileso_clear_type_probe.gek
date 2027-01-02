@@ -1,0 +1,28 @@
+; Isolated clean-room staging probes for ClearFileCacheShowOff / CloseFileSO toClearType.
+; Run in a disposable staging copy with Data\Config\nvseprobe_so.ini (empty) and
+; Data\nvseprobe_so.json containing {"k": 22}. Do not save.
+
+; --- Probe 1: w4_closefileso_t12 (toClearType 1 = JSON only, 2 = neither) ---
+float fI0 = GetINIFloatOrCreate_Cached "Main:fNew" "nvseprobe_so.ini" 77
+WriteToJSON 88 "Data\nvseprobe_so.json" "/k" 0 1 0
+int rI1 = ClearFileCacheShowOff "nvseprobe_so.ini" 1
+float vI1 = GetINIFloatOrDefault_Cached "Main:fNew" "nvseprobe_so.ini" 0
+int rJ1 = ClearFileCacheShowOff "Data\nvseprobe_so.json" 1
+int vJ1 = ReadFromJSON "Data\nvseprobe_so.json" "/k" 0 1
+WriteToJSON 88 "Data\nvseprobe_so.json" "/k" 0 1 0
+int rI2 = ClearFileCacheShowOff "nvseprobe_so.ini" 2
+float vI2 = GetINIFloatOrDefault_Cached "Main:fNew" "nvseprobe_so.ini" 0
+int rJ2 = ClearFileCacheShowOff "Data\nvseprobe_so.json" 2
+int vJ2 = ReadFromJSON "Data\nvseprobe_so.json" "/k" 0 1
+PrintToConsole "PROBE|w4_closefileso_t12|rI1=%g|vI1=%g|rJ1=%g|vJ1=%g|rI2=%g|vI2=%g|rJ2=%g|vJ2=%g" rI1 vI1 rJ1 vJ1 rI2 vI2 rJ2 vJ2
+
+; --- Probe 2: w4_closefileso_t0 (toClearType 0 = INI only + CloseFileSO alias) ---
+int rI0 = ClearFileCacheShowOff "nvseprobe_so.ini" 0
+float vI0 = GetINIFloatOrDefault_Cached "Main:fNew" "nvseprobe_so.ini" 0
+int rJ0 = ClearFileCacheShowOff "Data\nvseprobe_so.json" 0
+int vJ0 = ReadFromJSON "Data\nvseprobe_so.json" "/k" 0 1
+float fI1 = GetINIFloatOrCreate_Cached "Main:fNew" "nvseprobe_so.ini" 77
+int rCI1 = CloseFileSO "nvseprobe_so.ini" 1
+int rCJ1 = CloseFileSO "Data\nvseprobe_so.json" 1
+int rCJ2 = CloseFileSO "Data\nvseprobe_so.json" 2
+PrintToConsole "PROBE|w4_closefileso_t0|rI0=%g|vI0=%g|rJ0=%g|vJ0=%g|rCI1=%g|rCJ1=%g|rCJ2=%g" rI0 vI0 rJ0 vJ0 rCI1 rCJ1 rCJ2

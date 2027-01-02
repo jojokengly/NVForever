@@ -78,6 +78,9 @@ impl Game<'_> {
             self.count_stat(crate::misc_stats::BOOKS_READ, 1.0);
         }
         self.emit(EventKind::BookRead { actor, book, skill, points, value: after, perks: perks.clone() });
+        if actor == FormId::PLAYER_REF && self.handled("showoff:onreadbook") {
+            self.dispatch_event("ShowOff:OnReadBook", vec![fnv_script::vm::XVal::Ref(book.0)], Some(actor));
+        }
         Some(BookRead { book, skill, worth, points, before, after, perks })
     }
 }

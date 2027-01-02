@@ -1,0 +1,16 @@
+[[scenario]]
+name = "script-event-attacks"
+source = "docs/spec-notes/jip-events.md §5 (playgroup), #10037"
+note = "SetOnPlayGroupEventHandler hears the player's pistol: drawn, fired twice from the hip and once down the sights, and reloaded; then a knife swung and held in a block"
+areas = ["scripts", "actors", "combat"]
+paths = ["crates/fnv-game/src/anim_state.rs", "engine/nvforever/src/anim_state.rs", "engine/nvforever/src/attack_anims.rs", "engine/nvforever/src/player_body.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_EQUIP = "0000434F", NVF_PLAY_TEST_GIVE = "00004241:50", NVF_PLAY_TEST_CONSOLE = "5:SetOnPlayGroupEventHandler ({int iG} => PrintC \"nvf player group %g\", iG) 1 player;5.2:close", NVF_PLAY_TEST_CONTROL = "7:weapon,9.5:fire,9.7:fire,11:fire,11.2:fire,12.5:aim,13.5:fire,13.7:fire,14.5:aim,15.5:reload,19:equip=00004334,22:fire,22.2:fire,24.5:aim,26:aim" }
+args = ["--cell", "Goodsprings", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 28
+expect = [
+  { re = 'script: print "nvf player group 24"', min = 1, label = "drawn: Equip" },
+  { re = 'script: print "nvf player group 35"', count = 1, label = "the shot down the sights: AttackRightIS" },
+  { re = 'script: print "nvf player group 32"', count = 3, label = "two shots from the hip and a swing, one each: AttackRight" },
+  { re = 'script: print "nvf player group 177"', count = 1, label = "the reload: ReloadA" },
+  { re = 'script: print "nvf player group 170"', count = 1, label = "the block held: BlockIdle" },
+]

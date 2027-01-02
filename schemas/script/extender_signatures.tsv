@@ -107,7 +107,7 @@ Assert	NVSE	-	0x1646	assertion:bool/int
 AssignKeyword	JIP	-	0x293A	form:formOrList:None/unknown; "keyword:string":None/unknown
 AttachAshPileEx	JIP	-	0x2840	activator:form/form
 AttachExtraCamera	JIP	-	0x28FC	cameraName:string/string; addOrRemove:1/0/int; parentNode:string/string?
-AttachFormModel	JIPPPLN	-	-	Target:form/form; ToAttach:form/form; addOrRemove:int/int; targetAndSuffix:formattedString/string?; formatVars (up to 20):None/unknown?
+AttachFormModel	JIPPPLN	-	0x2944	Target:form/form; ToAttach:form/form; addOrRemove:int/int; targetAndSuffix:formattedString/string?; formatVars (up to 20):None/unknown?
 AttachLight	JIP	-	0x2879	nodeName:string/string; light:form/form; x:float/float; y:float/float; z:float/float
 AttachLine	JIP	-	0x2919	targetNode:string/string; lineName:string/string; length:float/float; red:int/int; green:int/int; blue:int/int; alpha:int/int
 AttachMod	PP	-	-	object:ref/reference; slot:string/string; itemMod:ref/reference?
@@ -270,7 +270,7 @@ CenterOnCellAlt	ITR	-	-	cellName:String/string
 ChangeRadioTrack	ITR	-	-	-
 CharToASCII	NVSE	-	0x1580	SourceCharacter:string/string
 Clamp	JohnnyGuitar	-	0x3155	value:float/float; min:float/float; max:float/float
-ClampToGround	JIPPPLN	-	-	-
+ClampToGround	JIPPPLN	-	0x294A	-
 clear	ClearCommand	-	-	-
 ClearActiveQuest	JIP	-	0x2746	-
 ClearAllHotkeys	LU	-	0x222C	-
@@ -292,7 +292,7 @@ ClearRaceEyes	ITR	-	-	Caucasian:None/unknown
 ClearRadioQueue	ITR	-	-	-
 ClearRefStamps	vheyes-nvse	-	-	-
 ClearRegionWeathers	JohnnyGuitar	-	0x3131	region:ref/reference
-ClearRuntimeNodes	JIPPPLN	-	-	object:form/form
+ClearRuntimeNodes	JIPPPLN	-	0x2948	object:form/form
 ClearShowoffSavedData	ShowOff	-	-	unused:0/other; auxTimers:0/1/2/int
 ClearWeaponAltTexture	JohnnyGuitar	-	0x31DB	armor:baseform/form; index3D:int/int
 ClearWeaponEmissiveColor	ITR	-	-	-
@@ -336,7 +336,7 @@ CopyAnimPriorities	kNVSE	-	0x3943	animPath:string/string; fromPath:string/string
 CopyFaceGenFrom	LU	-	0x22A1	sourceNPC:form/form?
 CopyIR	NVSE	-	0x1500	Location:Container/form
 CopyIRAlt	NVSE	-	0x1667	Location:Container/form
-CopyRuntimeNodes	JIPPPLN	-	-	toForm:form/form; fromForm:form/form; copyMode:int/int?
+CopyRuntimeNodes	JIPPPLN	-	0x2945	toForm:form/form; fromForm:form/form; copyMode:int/int?
 Cosh	Anh	-	0x160C	Angle:int (in radians)/int
 CreateAnonymousDetectionSoundAt	ITR	-	-	x:Float/float; y:Float/float; z:Float/float; sound level:Integer/int; radius:Float/float; flags:Integer/int?; response topic:Topic/form?
 CreateDetectionSoundAt	ITR	-	-	x:Float/float; y:Float/float; z:Float/float; sound level:Integer/int
@@ -577,7 +577,7 @@ GetActivatorSoundLooping	LU	-	0x2290	activator:form/form?
 GetActivatorWaterType	LU	-	0x2277	activatorOrPlaceableWater:baseForm/form?
 GetActiveAnims	kNVSE	-	-	bIsFirstPerson:0/1/int?
 GetActiveEffects	JIP	-	0x2733	filter:int/int?
-GetActiveEffectsInfo	JIPPPLN	-	-	effectFilter:int/ref/int?; tempFilter:bool/int?
+GetActiveEffectsInfo	JIPPPLN	-	0x294F	effectFilter:int/ref/int?; tempFilter:bool/int?
 GetActiveFactions	NVSE	-	0x15D4	Target:actor/form?
 GetActiveIMODs	JIP	-	0x28A0	-
 GetActiveMenuMode	JIP	-	0x2681	-
@@ -716,7 +716,7 @@ GetBodyPartReplacementModel	JIP	-	0x26B7	bodyPartData:ref/reference; partID:int/
 GetBodyPartTraitForm	JIP	-	0x26B3	bodyPartData:ref/reference; partID:int/int; traitID:int/int
 GetBodyPartTraitNumeric	JIP	-	0x26B1	bodyPartData:ref/reference; partID:int/int; traitID:int/int
 GetBodyPartTraitString	JohnnyGuitar	-	0x3192	bodyPartData:form/form; typeID:int/int; traitID:int/int
-GetBodyPartVATSTarget	JIP	-	0x28CF	bodyPartData:form/form; part:int/int?
+GetBodyPartVATSTarget	JIP	-	0x28CF	part:int/int
 GetBookFlags	JohnnyGuitar	-	0x31C0	book:baseform/form
 GetBookSkill	JohnnyGuitar	-	0x31C2	book:baseform/form
 GetBufferedCells	JIP	-	0x2853	getInteriors:0/1/int
@@ -737,7 +737,8 @@ GetCalculatedSkillPoints	ShowOff	-	-	levelOverride:int/int?
 GetCalculatedSpread	JohnnyGuitar	-	0x3198	-
 GetCalculatedSpreadAlt	One111	-	-	SpreadType:int/int?
 GetCalculatedWeaponDamage	JIP	-	0x27ED	weaponForm:ref/reference?
-GetCalculatedWeaponDegradation	JIPPPLN	-	-	weapon:ref/reference; ammo:ref/reference?
+GetCalculatedWeaponDegradation	JIPPPLN	-	0x2953	weapon:ref/reference; ammo:ref/reference?
+GetCalculatedWeaponDegradationCOND	JIPPPLN	-	0x2954	-
 GetCalculatedWeaponDPS	JohnnyGuitar	-	0x310A	weaponForm:ref/reference?
 GetCallingScript	NVSE	-	0x1538	-
 GetCameraFOV	Anh	-	-	1stPersonFOV:Integer/int
@@ -829,7 +830,7 @@ GetContainerOpenSound	JIP	-	-	container:form/form?
 GetContainerRespawns	JIP	-	0x2721	baseForm:ref/reference?
 GetContainerSound	JohnnyGuitar	-	0x314A	container:baseform/form; whichSound:int/int
 GetControl	FOSE1	-	0x145D	controlCode:int/int; controlType:int/int?
-GetControlCodeByID	JIPPPLN	-	-	controlCode:int/int; controlType:int/int
+GetControlCodeByID	JIPPPLN	-	0x2943	controlCode:int/int; controlType:int/int
 GetController	LU	-	0x2203	-
 GetCoverPointsInRadius	ITR	-	-	x:Float/float; y:Float/float; z:Float/float; radius:Float/float
 GetCreatureCombatSkill	JohnnyGuitar	-	0x3151	creature:actorBase/form
@@ -1463,6 +1464,7 @@ GetRightTrigger	LU	-	0x220A	-
 GetRigidBodyMass	JIP	-	0x2843	-
 GetRockItAmmoCount	CommandExtender	-	-	-
 GetRunSpeed	JohnnyGuitar	-	0x3162	-
+GetRuntimeNodes	JIPPPLN	-	0x2947	object:form/form
 GetSaidOnce	JohnnyGuitar	-	0x3245	TopicInfo:form/form
 GetSavedSaveSize	SUP	-	-	iFileType:int/int
 GetSaveName	SUP	-	-	iFileType:int/int
@@ -1506,6 +1508,7 @@ GetSUPDateCheckerCurrentStage	SUP	-	0x3A1B	-
 GetSUPDateCheckerDoneStage	SUP	-	0x3A1C	-
 GetSUPVersion	SUP	-	-	-
 GetSwitchNodeIndex	JohnnyGuitar	-	0x3261	node:string/string; flag:int/int?
+GetSynchronizedChildren	JIPPPLN	-	0x294E	-
 GetSystemColor	JohnnyGuitar	-	0x31AC	interfaceID:int/int
 GetSystemColorAlt	JohnnyGuitar	-	0x31D7	type:int/int; rOut:scriptVar/variable; gOut:scriptVar/variable; bOut:scriptVar/variable
 GetTalkingActivatorActor	JohnnyGuitar	-	0x319B	talkingActivator:baseform/form
@@ -1700,7 +1703,7 @@ HasKeywordCond	JIP	-	0x293E	-
 HasOwnership	NVSE	-	0x14F7	Item:ref/reference
 HasPerkRank	LU	-	0x221B	perk:form/form; forTeammates:1/0/int?
 HasPrimitive	JIP	-	0x26F1	-
-HasRuntimeNode	JIPPPLN	-	-	object:form/form; nodeQuery:formattedString/string; mode:int/int?; formatVars (up to 20):None/unknown?
+HasRuntimeNode	JIPPPLN	-	0x2946	object:form/form; nodeQuery:formattedString/string; mode:int/int?; formatVars (up to 20):None/unknown?
 HasScriptBlock	JIP	-	0x2828	eventID:int/int; baseObject:ref/reference?
 HasScriptCommand	NVSE	-	0x162B	CommandOpcode:int/int; Script/Form:form/form; EventID:int/int?
 HasVariable	NVSE	-	0x152F	VarName:string/string; Parent:Object/form?
@@ -1879,6 +1882,7 @@ IsSpellTargetAlt	JIP	-	0x27EC	effectForm:ref/reference
 IsSpellTargetList	JIP	-	0x291A	effectList:FormList/form
 IsStabled	Drivables	0x430E	0x430E	-
 IsStickDisabled	JIP	-	0x289D	rightStick:0/1/int
+IsSynchronized	JIPPPLN	-	0x294D	-
 IsTemporaryReference	ShowOff	-	0x3CDC	-
 IsThirdPerson	PP	-	-	-
 IsTrait	LU	-	0x229A	perk:form/form
@@ -1987,6 +1991,7 @@ ModLogPrint	JIP	-	0x27C0	indent:int/int; textLine:formattedString/string; format
 ModNthTempEffectTimeLeft	JohnnyGuitar	-	0x3190	index:int/int; modifier:float/float
 ModNumericGameSetting	ShowOff	-	-	settingName:string/string; valueModifier:float/float
 ModNumericINISetting	ShowOff	-	-	settingName:string/string; valueModifier:float/float
+ModSynchronizedPosition	JIPPPLN	-	0x294C	offsetX:float/float; offsetY:float/float; offsetZ:float/float; mode:int/int?
 ModUIFloat	NVSE	-	0x163A	traitName:string/string; newValue:float/float
 MoveAwayFrom	JIP	-	0x288E	target:ref/reference; maxDistance:float/float; flags:int/int?
 MoveAwayFromPlayer	JIP	-	0x2781	-
@@ -2152,7 +2157,7 @@ RefMapArrayValidate	JIP	-	0x26F0	arrName:string/string
 RefreshAnimData	JIP	-	0x290C	-
 RefreshCurrentClimate	JIP	-	0x26D2	-
 RefreshIdle	JohnnyGuitar	-	0x3183	stopAnimation:int/int?
-RefreshInventoryWeight	JIPPPLN	-	-	-
+RefreshInventoryWeight	JIPPPLN	-	0x2949	-
 RefreshItemsList	JIP	-	0x27E8	-
 RefreshTerminalMenu	JohnnyGuitar	-	0x31C5	-
 RefToPosStr	JIP	-	0x2762	-
@@ -2251,7 +2256,7 @@ SetActivatorRadioStation	LU	-	0x2274	radioStation:form/form; activator:form/form
 SetActivatorSoundActivate	LU	-	0x2293	sound:form/form; activator:form/form?
 SetActivatorSoundLooping	LU	-	0x2291	sound:form/form; activator:form/form?
 SetActivatorWaterType	LU	-	0x2278	waterType:form/form; activator:form/form?
-SetActiveEffectsInfo	JIPPPLN	-	-	EffectInfo:array/array?
+SetActiveEffectsInfo	JIPPPLN	-	0x2950	EffectInfo:array/array?
 SetActorAnimationPath	kNVSE	-	-	firstPerson:0/1/int; enable:0/1/int; path:string/string; pollConditionFunction:0/1/int; conditionFunction:UDF/function/other
 SetActorBaseFlagsHigh	NVSE	-	0x14EF	FlagsMask:int/int; NPC:BaseForm/form?
 SetActorBaseFlagsLow	NVSE	-	0x14ED	FlagsMask:int/int; NPC:BaseForm/form?
@@ -2283,7 +2288,7 @@ SetAngleEx	JIP	-	0x27F8	angleX:float/float; angleY:float/float; angleZ:float/flo
 SetAngularVelocity	JIP	-	0x285C	nodeName:string/string; axis:X/Y/Z/axis; velocity:float/float
 SetAngularVelocityEx	JIP	-	0x2911	nodeName:string/string; velocityX:float/float; velocityY:float/float; velocityZ:float/float; setGlobal:0/1/int?
 SetAnimAdditive	kNVSE	-	-	additive anim path:string/string; first person:0/1/int?; reference pose anim path:string/string?; reference pose time point:float/float?
-SetAnimAdditiveInterpsWeightMult	kNVSE	-	0x3951	a:int/int; b:int/int; c:int/int; mult:float/float; flag:int/int?
+SetAnimAdditiveInterpsWeightMult	kNVSE	-	0x3951	a:float/float; b:float/float; c:float/float; mult:float/float; flag:float/float?
 SetAnimCurrentTime	kNVSE	-	-	anim sequence path:string/string; fCurrentTime:float/float
 SetAnimCycleType	kNVSE	-	0x3950	animPath:string/string; cycleType:int/int; flag:int/int?
 SetAnimDestFrame	kNVSE	-	0x3945	animPath:string/string; frame:float/float; flag:int/int?
@@ -2619,7 +2624,7 @@ SetNameEx	NVSE	-	0x14DA	NewName:string/string; ToRename:ref/reference
 SetNifBlockFlag	JIP	-	0x2852	blockName:string/string; flagID:int/int; doSet:0/1/int; pcModel:1/2/int?
 SetNifBlockRotation	JIP	-	0x284E	blockName:string/string; rotX:float/float; rotY:float/float; rotZ:float/float; method:int/int?; pcModel:1/2/int?
 SetNifBlockScale	JIP	-	0x2850	blockName:string/string; scale:float/float; pcModel:1/2/int?
-SetNifBlockTranslation	JIP	-	0x284C	blockName:string/string; posX:float/float; posY:float/float; posZ:float/float; pcModel:1/2/int?
+SetNifBlockTranslation	JIP	-	0x284C	blockName:string/string; posX:float/float; posY:float/float; posZ:float/float; pcModel:1/2/int?; mode:0/1/2/int?
 SetNiLODLevel	JohnnyGuitar	-	0x3262	int:Integer/int
 SetNiPSysModifierValue	JohnnyGuitar	-	0x326E	nifBlockName:string/string; valueID:int/int; newValue:float/float; pcModel:0/1/int?
 SetNoEquipShowOff	ShowOff	-	0x3CF8	item:form/form; noEquip:int/int
@@ -3020,6 +3025,7 @@ SwapConditionFormTwo	One111	-	-	FormTwoEntity:ref/reference; First:int/int; Cond
 SwapObjectLOD	JIP	-	0x287D	object:form/form; a:int/int; b:int/int
 SwapTextureEx	JIP	-	0x278B	objectRef:ref/reference; nifBlockName:string/string; texturePath:string/string; texSlotIndex:int/int
 SynchronizePosition	JIP	-	0x28D5	targetRef:reference/reference?; syncRot(lock view to bone angle):1/0/int?; z_offset_from_bone:float/float?; nodeName:string/string?
+SynchronizePositionAlt	JIPPPLN	-	0x294B	mode:int/int?; targetRef:reference/reference?; nodeName:string/string?; extra:float/float?
 Tanh	Anh	-	0x160D	Angle:int (in radians)/int
 TapButton	JIP	-	0x27FD	button:int/int
 TapControl	FOSE1	-	0x1464	controlCode:int/int
@@ -3118,7 +3124,9 @@ UpdateCheckerCheckForUpdates	SUP	-	0x3A16	a:int/int; b:int/int; url:string/strin
 UpdateCheckerReturnArray	SUP	-	0x3A17	id:int/int
 UpdateCrosshairPrompt	JohnnyGuitar	-	0x31CB	-
 UpdateMiniMap	JIP	-	0x2874	a:int/int; b:int/int?
+UpdateNifBlock	JIPPPLN	-	0x2951	blockName:string/string; pcModel:int/int?; flags:int/int?
 UpdatePlayer3D	JIP	-	0x28C7	-
+UpdatePlayerScopeModel	JIPPPLN	-	0x2952	-
 UpdateRepairMenu	JohnnyGuitar	-	0x324C	-
 UpdateScenegraph	JohnnyGuitar	-	0x3267	Type:Integer/int; Time:Float/float?; Update Controllers:Integer/int?; Block Name:String/string?; First Person:Integer/int?
 UpdateTubeMesh	Anh	-	-	boneName:String/string; int:Integer/int; array:Integer/int; array:Integer/int; array:Integer/int

@@ -6,9 +6,10 @@ body; a person at the keyboard; the mod's plugin scripts read in the GECK or xEd
 script text only, no DLL)
 Spec: #9036, docs/design/quick-loot.md §5
 
-NVForever now: a Quick Loot take from a container or a body sends the player's activation
-events, the extender's OnActivate (target, player) and then ShowOff:OnPreActivate on the
-target, once per take; a veto from the latter stops that take [design, #9036]. Picking up a
+NVForever now: ordinary container and body takes send OnActivate without
+ShowOff:OnPreActivate. Opening the full menu and the first take through a
+pass-through OnActivate block still allow a veto [design, quick-loot.md §5].
+Picking up a
 world item goes through ShowOff:OnAdd with the world reference as its calling reference
 (#3920). The container menu's own events (MenuMode 1008, OnMenuOpen/OnMenuClose 1008,
 GetMenuTargetRef) are not sent for the list [design].

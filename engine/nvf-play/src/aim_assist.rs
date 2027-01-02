@@ -296,9 +296,9 @@ fn seen_hit(hit: Option<fnv_phys::world::RayHit>, c: &Candidate) -> bool {
     }
 }
 
-/// A game setting's float from the load order.
+/// A game setting's float as it is now.
 fn game_float(sim: &SimState, name: &str) -> Option<f32> {
-    match sim.forms.settings.get(&name.to_ascii_lowercase()) {
+    match sim.world.setting_value(name) {
         Some(GameSetting::Float(v)) => Some(*v),
         _ => None,
     }
@@ -358,7 +358,7 @@ fn assist(
     time: Res<Time>,
     state: Res<State<PlayState>>,
     (settings, bindings, pads): (Res<AimAssist>, Res<Bindings>, crate::pad::ActionPads),
-    (locks, look, free_cam, kill_cam): (Res<ControlLocks>, Option<Res<crate::dialogue::FreeLook>>, Option<Res<crate::free_cam::FreeCam>>, Option<Res<crate::kill_cam::KillCam>>),
+    (locks, look, free_cam, kill_cam): (Res<ControlLocks>, Option<Res<crate::dialogue::FreeLook>>, Option<Res<crate::free_cam::FreeCam>>, Option<Res<crate::camera_hooks::KillCamState>>),
     (vats, driven, cursor, seat, without_focus): (Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::player::ViewDriven>>, Query<&CursorOptions, With<PrimaryWindow>>, Option<Res<crate::furniture::PlayerSeat>>, Option<Res<crate::split_screen::PlayerTwo>>),
     control: Res<PlayerControl>,
     mut player: ResMut<Player>,

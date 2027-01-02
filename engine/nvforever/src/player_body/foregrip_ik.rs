@@ -30,7 +30,7 @@ pub(super) struct ForegripTarget {
 impl ForegripTarget {
     /// Convert a `phase5::Attachment` in weapon NIF local space into a validated target.
     pub(super) fn from_attachment(
-        att: nvf_play::codemod_p2a::fnv_codemod::phase5::Attachment,
+        att: nvf_codemods::codemod_p2a::fnv_codemod::phase5::Attachment,
     ) -> Option<Self> {
         let pos = Vec3::from_array(att.pos);
         (pos.is_finite() && pos.length_squared() <= 1e8).then_some(Self { pos })
@@ -281,6 +281,7 @@ mod tests {
             equip_at: None,
             dt: 1.0 / 60.0,
             aim_dt: 1.0 / 60.0,
+            aim_cut: false,
             stance: Stance::Stand,
             dirs: None,
             mirror_left: false,
@@ -385,7 +386,9 @@ mod tests {
             clips: HashMap::new(),
             clip_info_by_path: HashMap::new(),
             variants: HashMap::new(),
-            overrides: Arc::default(),
+            overrides: super::Overrides::default(),
+            script: super::RigScript::default(),
+            power_armor: false,
             active_clip: None,
             pipboy_clip: None,
             head: None,
@@ -393,6 +396,7 @@ mod tests {
             looking: Some(1),
             camera: None,
             script_turn: None,
+            clip_turn: None,
             posed_root: None,
             script_used: None,
             translate: Some(2),
@@ -401,9 +405,10 @@ mod tests {
             holstered_weapon: None,
             furniture_logged: None,
             idle_weapon_logged: None,
+            idle_share_logged: None,
             attached: None,
             weapon_model: Some(Entity::from_bits(99)),
-            weapon_root: Transform::IDENTITY,
+            weapon_hidden: false,
             weapon_emitter: None,
             weapon_materials: None,
             weapon_parts: Vec::new(),
@@ -420,6 +425,8 @@ mod tests {
             sighting2_entity: None,
             scope_eye: None,
             use_lens: false,
+            no_first_person_is: false,
+            behind_scope: false,
             sight_relief: None,
             sights_line: SightsLine::default(),
             drawn: Vec::new(),
@@ -432,6 +439,7 @@ mod tests {
             attack_loop: None,
             wound_up: None,
             wound_hit: None,
+            began: None,
             attack_eject: None,
             ejected: false,
             carry: None,
@@ -464,6 +472,7 @@ mod tests {
             emitters: Vec::new(),
             materials: Vec::new(),
             free: Vec::new(),
+            head_track: None,
             free_visibility: Vec::new(),
             lights: Vec::new(),
         })

@@ -187,9 +187,8 @@ pub fn npc_clip_timing(clips: &ClipTiming, automatic: bool) -> ClipTiming {
 
 /// How fast an actor reloads, as a multiple of the reload clip's own speed, before its
 /// perks' Reload Speed entry point: 0.5 + 0.1 × Agility, so 1 at Agility 5, 0.6 at 1 and
-/// 1.5 at 10 [documented: Fallout Wiki, Agility (Fallout: New Vegas): the reload time is
-/// the weapon's ÷ ((0.5 + Agility × 0.1) × Rapid Reload's 1.25); no setting in the
-/// masters names it, observed]. Agility is read within 1 to 10.
+/// 1.5 at 10 [observed: combat-rules.md §2 "Reload speed", #9672; no setting in
+/// the masters names it, observed]. Agility is read within 1 to 10.
 pub fn reload_rate(agility: f32) -> f32 {
     0.5 + 0.1 * agility.clamp(1.0, 10.0)
 }
@@ -298,6 +297,25 @@ pub struct Cycle {
     /// An Ammo Swap's reload, waiting for the cycle to be `Ready` ([`Cycle::swap_ammo`]).
     swap_reload: bool,
     pub timing: Timing,
+    /// The weapon's figures `timing` came from ([`pace_of`]).
+    pace: [f32; 4],
+    /// The weapon's type, attack and reload animation: the clips `timing` came from.
+    #[serde(skip)]
+    clips: Box<[Option<String>; 3]>,
+}
+
+/// The weapon clip a phase of the cycle lasts as long as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipPart {
+    Attack,
+    ReloadOpen,
+    Reload,
+    Jam,
+}
+
+/// The figures of a weapon that set how fast it attacks ([`Timing::of`]).
+fn pace_of(w: &WeaponStats) -> [f32; 4] {
+    [w.attack_mult, w.anim_mult, w.fire_rate, w.attack_shots_per_sec]
 }
 
 impl Cycle {
@@ -327,7 +345,31 @@ impl Cycle {
             queued: None,
             swap_reload: false,
             timing,
+            pace: pace_of(w),
+            clips: Box::new([w.anim_type.clone(), w.attack_anim.clone(), w.reload_anim.clone()]),
         }
+    }
+
+    /// The weapon's figures may have changed while it is in use (a script's
+    /// `SetWeaponClipRounds` and its kin): the magazine's size, the rounds a shot, automatic
+    /// fire and the recharge follow `w`. Rounds past a smaller magazine go back to what is
+    /// carried; a larger one fills at the next reload [design]. True when the attack speed,
+    /// automatic fire or the clips it plays changed, so `timing` is due again.
+    pub fn restat(&mut self, w: &WeaponStats) -> bool {
+        let pace = pace_of(w);
+        let clips = [&w.anim_type, &w.attack_anim, &w.reload_anim];
+        let other_clips = self.clips.iter().zip(clips).any(|(a, b)| a != b);
+        if other_clips {
+            *self.clips = clips.map(Clone::clone);
+        }
+        let retime = other_clips || self.pace != pace || self.automatic != w.automatic;
+        self.pace = pace;
+        self.automatic = w.automatic;
+        self.clip_size = w.clip_size.max(1);
+        self.magazine = self.magazine.min(self.clip_size);
+        self.ammo_use = w.ammo_use;
+        self.regen = (w.regen_rate > 0.0).then_some(w.regen_rate);
+        retime
     }
 
     /// The loaded ammo changed: the magazine is empty and a reload follows. A shot still
@@ -344,6 +386,15 @@ impl Cycle {
         self.swap_reload = matches!(self.phase, Phase::Ready | Phase::Cooldown { .. });
     }
 
+    /// The magazine is emptied into the reserve with the weapon put away (ammo chosen in the
+    /// Pip-Boy): as [`Cycle::swap_ammo`], but no reload follows by itself, not on drawing
+    /// the weapon either [observed: capture p58f_ammo_tab_10053, 2026-12-26; that the next
+    /// pull or the reload key starts it is design].
+    pub fn empty_put_away(&mut self) {
+        self.swap_ammo();
+        self.swap_reload = false;
+    }
+
     /// A reload is under way (whole, or any part of a round-by-round one).
     pub fn reloading(&self) -> bool {
         matches!(self.phase, Phase::Reloading { .. } | Phase::ReloadOpen { .. } | Phase::ReloadRound { .. } | Phase::ReloadClose { .. })
@@ -355,6 +406,23 @@ impl Cycle {
 
     fn can_reload(&self, carried: u32) -> bool {
         !self.no_ammo && self.regen.is_none() && self.magazine < self.clip_size && carried > 0
+    }
+
+    /// Start a scripted forced reload using this weapon's own reload kind (whole magazine
+    /// or round-by-round), even when the magazine is full or no reserve ammo is carried
+    /// [design]. Returns `true` once the cycle takes the reload (from `Ready`, or from
+    /// `Cooldown` when `reload_in_recovery` is set).
+    pub fn force_reload(&mut self) -> bool {
+        if self.no_ammo || self.regen.is_some() || self.reloading() || self.jammed() {
+            return false;
+        }
+        let can_start = matches!(self.phase, Phase::Ready)
+            || (self.reload_in_recovery && matches!(self.phase, Phase::Cooldown { .. }));
+        if !can_start {
+            return false;
+        }
+        self.phase = self.start_reload();
+        true
     }
 
     /// The whole magazine, or round by round when the weapon's clips say so.
@@ -387,12 +455,71 @@ impl Cycle {
         self.phase = Phase::Jammed { left: seconds.max(0.0) };
     }
 
+    /// The clip that times this phase. `None` when it waits for no clip: ready, or an
+    /// automatic weapon's pause between shots (its Fire Rate).
+    pub fn clip_part(&self) -> Option<ClipPart> {
+        match self.phase {
+            Phase::SpinUp { .. } | Phase::WindUp { .. } => Some(ClipPart::Attack),
+            Phase::Cooldown { .. } => (!self.automatic).then_some(ClipPart::Attack),
+            Phase::ReloadOpen { .. } => Some(ClipPart::ReloadOpen),
+            Phase::Reloading { .. } | Phase::ReloadRound { .. } | Phase::ReloadClose { .. } => Some(ClipPart::Reload),
+            Phase::Jammed { .. } => Some(ClipPart::Jam),
+            Phase::Ready => None,
+        }
+    }
+
+    /// A script moved this phase's clip on by `seconds` (back: negative) apart from the
+    /// time that passes: the phase ends that much sooner or later.
+    pub fn move_clip(&mut self, seconds: f32) {
+        if self.clip_part().is_none() || !seconds.is_finite() {
+            return;
+        }
+        match &mut self.phase {
+            Phase::SpinUp { left }
+            | Phase::WindUp { left }
+            | Phase::Cooldown { left }
+            | Phase::Reloading { left }
+            | Phase::ReloadOpen { left, .. }
+            | Phase::ReloadRound { left, .. }
+            | Phase::ReloadClose { left, .. }
+            | Phase::Jammed { left } => *left = (*left - seconds).max(0.0),
+            Phase::Ready => {}
+        }
+    }
+
     /// Whether the weapon is jammed now.
     pub fn jammed(&self) -> bool {
         matches!(self.phase, Phase::Jammed { .. })
     }
 
     pub fn step(&mut self, t: &CombatTuning, i: Input) -> Vec<Event> {
+        self.step_through(t, i, u32::MAX)
+    }
+
+    /// Replay a tick only through the shot that interrupted the attack.
+    pub fn step_through(&mut self, t: &CombatTuning, i: Input, shot_limit: u32) -> Vec<Event> {
+        self.advance(t, i, shot_limit, false)
+    }
+
+    /// A ready gun fires immediately in real-time V.A.T.S. No pull is buffered,
+    /// including one left over on entry.
+    /// Use the same rule when replaying through a jam or a break [design: vats-mode.md §22].
+    pub fn step_realtime(&mut self, t: &CombatTuning, i: Input, shot_limit: u32) -> Vec<Event> {
+        self.queued = None;
+        let events = self.advance(t, i, shot_limit, true);
+        // A long automatic tick can hit the phase-change limit between starting a
+        // zero-delay shot and emitting it. Don't leave that shot armed on release.
+        if matches!(self.phase, Phase::WindUp { left: 0.0 }) {
+            self.phase = Phase::Ready;
+        }
+        events
+    }
+
+    fn advance(&mut self, t: &CombatTuning, i: Input, shot_limit: u32, real_time: bool) -> Vec<Event> {
+        // Shift the Hit delay into recovery for this tick only. A wind-up begun
+        // outside Real Time keeps its original timing. Spin-up still needs a hold.
+        let fire_delay = if real_time && !matches!(self.phase, Phase::WindUp { .. }) { 0.0 } else { self.timing.fire_delay };
+        let mut fired = 0;
         let mut out = Vec::new();
         let fresh = i.trigger && !self.held;
         let mut pulled = fresh || (i.trigger && self.automatic);
@@ -418,10 +545,10 @@ impl Cycle {
         // A queued shot ages; past the grace it is dropped.
         self.queued = self.queued.map(|q| q + i.dt).filter(|q| *q <= SHOT_GRACE);
         // A fresh pull stops a round-by-round reload, unless that pull started it; once
-        // it is stopped, a fresh pull is queued.
+        // it is stopped, a fresh pull is queued outside real-time V.A.T.S.
         let mut stop_pull = fresh;
         let stopped = matches!(self.phase, Phase::ReloadOpen { stop: true, .. } | Phase::ReloadRound { stop: true, .. } | Phase::ReloadClose { .. });
-        if fresh && stopped {
+        if !real_time && fresh && stopped {
             self.queued = Some(0.0);
             stop_pull = false;
         }
@@ -446,7 +573,7 @@ impl Cycle {
                                 self.phase = Phase::SpinUp { left: self.timing.spin_up };
                                 out.push(Event::SpinUp);
                             } else {
-                                self.phase = Phase::WindUp { left: self.timing.fire_delay };
+                                self.phase = Phase::WindUp { left: fire_delay };
                             }
                         } else if t.auto_reload && self.can_reload(i.carried) {
                             self.phase = self.start_reload();
@@ -475,7 +602,7 @@ impl Cycle {
                     }
                     dt -= left;
                     self.spun = true;
-                    self.phase = Phase::WindUp { left: self.timing.fire_delay };
+                    self.phase = Phase::WindUp { left: fire_delay };
                 }
                 Phase::WindUp { left } => {
                     if left > dt {
@@ -497,7 +624,11 @@ impl Cycle {
                     let rounds = if self.no_ammo || free { 0 } else { self.ammo_use };
                     self.magazine -= rounds;
                     out.push(Event::Fired { rounds });
-                    self.phase = Phase::Cooldown { left: (self.timing.interval - self.timing.fire_delay).max(0.0) };
+                    self.phase = Phase::Cooldown { left: (self.timing.interval - fire_delay).max(0.0) };
+                    fired += 1;
+                    if fired >= shot_limit {
+                        break;
+                    }
                 }
                 Phase::Cooldown { left } => {
                     // The tweaks [design: docs/design/tweaks.md]: a reload cuts the recovery short, and a
@@ -511,7 +642,7 @@ impl Cycle {
                         out.push(Event::ReloadStarted);
                         continue;
                     }
-                    if fresh && !self.automatic && self.semi_auto_queue > 0.0 && left <= self.semi_auto_queue {
+                    if !real_time && fresh && !self.automatic && self.semi_auto_queue > 0.0 && left <= self.semi_auto_queue {
                         self.queued = Some(0.0);
                     }
                     if left > dt {
@@ -535,7 +666,7 @@ impl Cycle {
                         self.phase = Phase::Reloading { left: left - dt };
                         break;
                     }
-                    let taken = (self.clip_size - self.magazine).min(i.carried);
+                    let taken = (self.clip_size.saturating_sub(self.magazine)).min(i.carried);
                     self.magazine += taken;
                     out.push(Event::Reloaded { taken });
                     self.phase = Phase::Ready;
@@ -563,8 +694,8 @@ impl Cycle {
                     }
                     dt -= left;
                     let r = self.timing.rounds.unwrap_or(RoundReload { open: 0.0, round: 0.0, close: 0.0 });
-                    // The round in hand goes in, if one is still carried.
-                    let taken = if i.carried > loaded {
+                    // The round in hand goes in, if the magazine has room and one is still carried.
+                    let taken = if self.magazine < self.clip_size && i.carried > loaded {
                         self.magazine += 1;
                         loaded += 1;
                         out.push(Event::RoundLoaded);
@@ -603,7 +734,7 @@ impl Cycle {
                     // Closed: a shot asked for within the grace follows, without a new
                     // pull; the pull that stopped the reload fires nothing (module docs).
                     if self.queued.take().is_some() && self.has_round() {
-                        self.phase = Phase::WindUp { left: self.timing.fire_delay };
+                        self.phase = Phase::WindUp { left: fire_delay };
                     } else {
                         break;
                     }

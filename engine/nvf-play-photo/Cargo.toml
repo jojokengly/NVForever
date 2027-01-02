@@ -1,0 +1,41 @@
+[package]
+name = "nvf-play-photo"
+description = "NVForever: Photo mode, camera paths, and kill cameras above nvf-play"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bevy.workspace = true
+nvf-assets.workspace = true
+nvf-play.workspace = true
+fnv-sim.workspace = true
+fnv-phys.workspace = true
+fnv-script.workspace = true
+fnv-game.workspace = true
+fnv-extender.workspace = true
+fnv-install.workspace = true
+fnv-util.workspace = true
+serde = { version = "1", features = ["derive"] }
+# Photo Mode's camera path files (photo_path.rs); the version nvforever reads TOML with.
+toml = { version = "1", default-features = false, features = ["parse", "display", "serde", "std"] }
+# Photo mode names its pictures by the local date and time (photo_mode.rs); the version
+# fnv-game already builds (docs/design/dependencies.md), no second copy.
+jiff = "1"
+rand_core = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rfd = { version = "0.15", default-features = false }
+
+[dev-dependencies]
+fnv-esm.workspace = true
+nvf-play = { workspace = true, features = ["test-support"] }
+fnv-combat.workspace = true
+fnv-nif.workspace = true
+fnv-vfs.workspace = true
+serde_json = "1"
+png = "0.18"

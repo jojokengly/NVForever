@@ -138,9 +138,16 @@ impl Game<'_> {
         }
     }
 
+    /// Whether Hardcore needs (dehydration, hunger, sleep deprivation) are currently
+    /// accumulating: Hardcore mode is enabled and `ToggleHardcoreTracking 0` has not
+    /// paused tracking.
+    pub fn hardcore_tracking_active(&self) -> bool {
+        self.hardcore() && !self.jip2.hardcore_tracking_off
+    }
+
     /// One frame of game-mode time for the player's needs and stages.
     pub(crate) fn tick_needs(&mut self, dt: f64) {
-        if self.hardcore() && dt > 0.0 {
+        if self.hardcore_tracking_active() && dt > 0.0 {
             for (code, _, _) in NEEDS {
                 let rate = self.need_rate(code);
                 self.shift_need(code, dt / rate);
@@ -202,6 +209,7 @@ impl Game<'_> {
         let mut needs = Vec::new();
         if self.hardcore() {
             let from: Vec<f64> = NEEDS.iter().map(|n| fa::actor_value(self, p, n.0).unwrap_or(0.0)).collect();
+            let tracking = self.hardcore_tracking_active();
             let mut left = hours.max(0.0);
             while left > 0.0 {
                 let step = left.min(1.0);
@@ -210,8 +218,10 @@ impl Game<'_> {
                     if sleeping && code == SLEEP_DEPRIVATION {
                         self.shift_need(code, -SLEEP_RECOVERY_PER_HOUR * step);
                     }
-                    let by = self.need_hour_points(code, step);
-                    self.shift_need(code, by);
+                    if tracking {
+                        let by = self.need_hour_points(code, step);
+                        self.shift_need(code, by);
+                    }
                 }
             }
             for (i, (code, _, _)) in NEEDS.into_iter().enumerate() {
@@ -262,7 +272,7 @@ impl Game<'_> {
         }
     }
 
-    pub(crate) fn update_need_stage(&mut self, code: u16) {
+    pub fn update_need_stage(&mut self, code: u16) {
         let data = self.data;
         let p = FormId::PLAYER_REF;
         let Some(stages) = data.need_stages.get(&code) else { return };

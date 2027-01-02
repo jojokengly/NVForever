@@ -7,8 +7,8 @@ the window and run it. A mod that wants a page talks to MCM only through traits 
 his guide for mod authors. By default, NVForever still runs MCM's files and scripts
 (menu-xml.md §10) and gives them, and the mods' scripts, what the original engine and
 extender give. Following the maintainer decision on #8811 (2026-12-20), an opt-in **Native
-MCM** (`GameConfig::native_mcm`, off by default, #8809) is planned; when the real MCM is
-installed:
+MCM** (`[UI] NativeMCM` / `NVF_PLAY_NATIVE_MCM`, `GameConfig::native_mcm`, off by default,
+#8809) is available; when the real MCM is installed:
 
 - With Native MCM **off** (default): completely unchanged — MCM's own XML
   (`menus\prefabs\MCM\*.xml`), `The Mod Configuration Menu.esp` quests, and MCM Extender
@@ -21,7 +21,7 @@ installed:
   scripts (preserving the real plugin's FormIDs for existing saves). Two windows never draw
   at once: the external MCM window is unloaded and the hidden virtual tile tree is not
   drawn; it acts strictly as a headless trait-handshake surface for legacy mod scripts
-  while a later PR in the #8809 series wires the native Bevy Mods UI.
+  driven by the native Bevy Mods UI (`nvf_play::pause::mods_native`, #8827).
 
 This note lists what the guide asks of a menu, item by item, and
 says where NVForever stands on each.
@@ -137,6 +137,13 @@ tree and functions), **fixed** (wrong before #2298, right now), **partly**, **op
   recalculate that expression before the script reads it, so an override of
   its result alone cannot reliably stand in for a press. Clear the native
   input when MCM opens or the existing timeout expires.
+- [design] A visit whose window never opened says why in the log once
+  (`tiles::mods::blank_visit`, #8720): when the click's time is up, at the same
+  frame when MCM's trigger is not in the start menu at all, or when the page is
+  left before either (players leave a blank page within a second). The line has the
+  frames of the visit, whether the trigger was clicked, MCM's tiles and the UIO entries
+  for it when the trigger is missing, and the last error MCM's script stopped with,
+  which the log itself says only at its 1st, 10th, 100th … time.
 
 ### 2.5 Drawing
 
@@ -212,17 +219,24 @@ list, a Vanilla UI Plus-style `_Has360Controller`) are written for the tests in 
 this note describes [design]. The table at the top of that file maps each test to its report
 and the pull request that fixed it.
 
+The same causes run in the game as the `mods-page-*` smoke scenarios
+(`tools/smoke/scenarios/23360-…` to `23470-…`), which need no mod in Data: their stand-ins for
+MCM, two mods and MCM Extender are `tools/smoke/fixtures/mods-page-home` (its README.md),
+plugins kept as text and built for the run [design]. `mods-page-unmodded` is their twin without
+a mod: the pause menu's own column drawn, no Mods entry (the log's `pause menu: the column
+draws …` line). `engine/nvf-play/src/pause/mods_page_smoke_fixture.rs` plays the same files and
+clicks headless.
+
 ## 7. Opt-in Native MCM mode [design]
 
-Following the maintainer decision on #8811 (2026-12-20), NVForever plans an opt-in **Native
+Following the maintainer decision on #8811 (2026-12-20), NVForever provides an opt-in **Native
 MCM** (#8809). NVForever's default behavior remains running MCM's own files and scripts
 through `StartMenu` (`tiles::mods`) unchanged.
 
-PR 1/4 (#8811) introduces `GameConfig::native_mcm` (`false` by default) in
-`crates/fnv-game`, exercised by unit and integration tests. It does **not** add any
-`engine/` switch or Bevy UI: the user-facing `[UI] NativeMCM` / `NVF_PLAY_NATIVE_MCM`
-opt-in switch and native Bevy Mods UI are added in a later PR of the #8809 series (PR 4/4)
-[design].
+PR 1/4 (#8811) introduced `GameConfig::native_mcm` (`false` by default) in
+`crates/fnv-game`, exercised by unit and integration tests. PR 4/4 (#8827) adds the
+user-facing `[UI] NativeMCM` / `NVF_PLAY_NATIVE_MCM` opt-in switch and native Bevy Mods UI
+(`engine/nvf-play/src/pause/mods_native.rs`) [design].
 
 When Native MCM is **off** (the default), unmodded vanilla sessions and modded sessions
 with external MCM files are unchanged: `GetModIndex`, `IsModLoaded`, `BuildRef`, global
@@ -270,3 +284,154 @@ used by opt-in Native MCM is classified separately:
     `The Mod Configuration Menu.esp` quests and the external MCM Extender runner files so
     two windows never draw at once and external polling scripts do not race the native
     driver (preserving the real plugin's FormIDs for existing saves).
+
+### What the log says of the list [design, #10551]
+
+On opening, one line counts and names the mods on the page (`native mcm: opened (…): …`).
+After 180 frames of the page, or when it closes sooner, one line follows for each loaded
+plugin that registers with MCM and owns no form on the list (`native mcm: … registers with
+MCM but is not listed …`), with why where it is known: its script's source did not compile,
+the last error its script reported, its script is not enabled, or its quest is not running
+(`fnv_game::mcm_shim::missing_legacy_mods`, #10551). A registration is a script whose
+source calls `ListAddForm` and names `MCMMods` (2790, `0AE6` or its editor id); a script
+without source text is not found.
+
+### 7.2 Native MCM Extender JSON host [design]
+
+When opt-in Native MCM is enabled, `fnv_game::mcm_json` parses plain-text
+`Data/MCM/*.json` files and optional `Data/MCM/Translations/<mod>.ini` `$token` tables
+without running external `.gek` scripts. No extender DLL or source code was consulted.
+
+- **Existing cited evidence in this note (§2.5):** `$token` translation files under
+  `MCM/Translations/<mod>.ini`.
+- **`[hypothesis]` items (observer check 8809-mcm-extender-json-schema):** discovery path
+  `Data/MCM/*.json`; JSON schema keys (`modName`, `displayName`, `description`,
+  `saveFile`, `requirements` (`dll`/`file`/`plugin`/`nvse`), `submenus`, `options`,
+  `scale` (`valueMin`/`valueMax`/`valueIncrement`/`valueDecimal`), `strings`, `vars`
+  (`form`/`auxVar`/`key`/`configINI`/`iniPath`/`global`/`uiTrait`/`numVar`/`default`),
+  `call` (`udf`/`file`)). Because this check asks about an extender's JSON file format
+  rather than original-game behavior, its answer will come from the extender's public
+  documentation (no DLL source).
+- **`[design]` items:** strict validation of finite, ordered scale bounds (`min <= max`)
+  and finite positive `increment > 0` (malformed scale options are rejected cleanly rather
+  than panicking); upper-bound validation of `vars[].key` via `MAX_VAR_KEY_INDEX = 256`
+  (non-finite, negative, fractional, or out-of-range keys reject the option during parsing,
+  and `write_option_value_cached` defensively checks `var.key <= MAX_VAR_KEY_INDEX` with
+  `checked_add(1)` before resizing AuxVar arrays); fail-closed relative-path confinement
+  for mod-supplied `saveFile`, `iniPath`, and `requirements[].file` (reusing
+  `mod_files::on_disk`, refusing `..`, `.`, absolute/UNC paths, drive prefixes, alternate
+  data streams, NUL bytes, Windows device names, and trailing dots/spaces; an unsafe
+  `iniPath` fails closed rather than falling back to `saveFile`); conservative `dll`/`nvse`
+  requirement resolution against NVForever's actual supported extender list and xNVSE
+  `6.4.9` version (unknown DLLs or newer NVSE versions return `false`); in-memory `IniCache`
+  to avoid per-frame INI disk re-reads; all mod INI writes routed to NVForever's own home
+  (`<home>/mods/Config`, matching `EngineHome::mods` and guarded by
+  `fnv_install::guard_write`, never `<game>/Data/Config`, per
+  `docs/design/install-layout.md`) with read-only fallback to `Data/Config` when no home
+  override exists yet (`mcm_json::read_option_value_cached_with_fallback`); home writes are
+  suppressed during benchmarks (#5421) and unattended runs without `NVFOREVER_HOME`,
+  matching `script.rs`.
+
+### 7.3 Full Native MCM & MCM Extender widget, binding, and custom-XML tile parity [design]
+
+Extending §7.1–§7.2 while keeping `[UI] NativeMCM` off by default (zero behavior change
+for unmodded vanilla or baseline external-XML sessions):
+
+- **Legacy MCM protocol parity (`crates/fnv-game/src/mcm_driver.rs`):**
+  - `_ActiveMenu` receives the selected mod entry's `_modIndex2` (not `_ActiveSubMenu`)
+    [documented: §2.2].
+  - `_enable == 0` hides non-header rows regardless of title, `_enable == 1` is active, and
+    `_enable == 2` is visible-but-greyed (`visible_disabled: true`, `enabled: false`) and
+    publishes `MCM_Options/_optionID = 0` on hover [documented: §2.3, §2.4].
+  - Option text readback checks `Option{i}/_value`, falling back to
+    `Option{i}/value/text/string` (`*:1/*:N/value/*:1/string`), checks `Option{i}/_title`
+    falling back to `Option{i}/title/string` (cleared on `clear_options`) [design], and reads
+    `Option{i}/_prefix` alongside `_suffix`/`_suffixText` [documented: §2.1, §2.3].
+  - `_type == 6` flips `_Value = 1 - _value` and sets `_NewValue = 1` while rendering
+    `_textOn`/`_textOff` [documented: §2.3].
+  - Color options (`_type == 9`) store R/G/B `0..=255` in `_value1`–`_value3` and read back
+    `_Value1`–`_Value3` on `_NewValue = 1` [documented: §1, §2.3, §2.4]. In the virtual
+    tree, unset `_value1`–`_value3` initialize to `-1` so explicit black `[0, 0, 0]` is
+    preserved and never confused with the presentation `_RGB` tint; only unset (`< 0`)
+    channels fall back to a packed `RRRGGGBBB` `_value` [design]. Activating a `_type == 9`
+    row seeds `_Value1`–`_Value3`, marks `MCM_RGB/visible = 1`, and signals `_ShowScale = 1`
+    so scripts that customize/initialize on a later frame update the open picker before
+    user edits, while direct-edit mods also open immediately; `_DefaultScale` waits are
+    bounded with protocol synchronization if the user edits or the script does not answer
+    [design]. Accepting writes `_Value1`–`_Value3` [documented: §1, §2.4] and mirrors
+    packed `RRRGGGBBB` to `_Value` [design].
+  - `Option{i}/image` (`filename`/`visible`) and `MCM_ModTitle/ModTitle1|2/image`
+    (`filename`/`visible`) tile paths in the virtual tree and driver snapshot are
+    `[hypothesis]` pending observer check `8809-mcm-tile-tree-slots-and-capacities`;
+    rendering resolved filenames as native `ImageNode`s via `interface::Pictures` in
+    `mods_native` is `[design]`. Initializing `MCM_RGB/_Value1..3` to `255`/`182`/`66` in
+    the virtual tree is `[design]` (matching MCM's documented default `_RGB` amber in
+    §2.3; the `MCM_RGB` tile slot itself remains `[hypothesis]`).
+- **MCM Extender JSON parity (`crates/fnv-game/src/mcm_json.rs`):**
+  - **Provenance of `[hypothesis]` schema extensions:** No extender or plugin source code,
+    DLL, or external mod archive was consulted. `enable == 2` and option `type` `6`
+    (custom toggle / action), `7` (fixed text), `8` (multi-scale), and `9` (RGB color)
+    were inferred by analogy with MCM 1.5's documented option protocol in §2.3–§2.4
+    (MCM Guide v6, Pelinor, 2012-05-10) and the existing §7.2 `[hypothesis]` keys (where
+    `vars[].numVar` was already listed), and `scales` / `scale1`–`scale3` were conjectured
+    as JSON analogues to MCM 1.5's `_scales` / `_Value1`–`_Value3`. All of these remain
+    `[hypothesis]` pending a cited public schema doc or real JSON mod inspection in
+    observer check `8809-mcm-extender-json-schema`.
+  - Host behavior `[design]`: `numVar` reads/writes only declared numeric (`Int` /
+    `FloatOrRef`) quest/object script variables via `Game::instance_of` / `var` / `store`
+    (rejecting `VarType::Other` such as `string_var`/`array_var`); `scales` rejects empty,
+    `> 3`, or sparse numbered holes (`scale1` + `scale3` without `scale2`) and ambiguous
+    channel/variable cardinalities; partial per-channel defaults (`[Option<f64>; 3]`)
+    preserve undeclared channels and normalize declared defaults through the same bounds/
+    increment/decimal check used by sliders; single-var packed RGB refuses silent lossy
+    `f32` `GLOB` truncation; first home INI saves copy the installed `Data/Config` file (or
+    loaded VFS `Config/<rel>` from `mods/<Mod>/Config`, MO2, or BSAs via `mod_files::read_data`)
+    first so mod scripts reading the home override retain all untouched keys, and initial
+    reads fall back to VFS `Config/<rel>` once per session when neither home nor
+    `<game>/Data/Config` has the file; symlinks are
+    allowed on read paths (INI reads and `requirements[].file`) so symlinked Data/mod
+    installs work and refused strictly on write paths (`ini_write_target_path`,
+    `confined_under_root`, `guard_write`); `IniCache` caches resolved read paths once per
+    session, deduplicates missing/invalid `numVar` read warnings once per visit, and
+    normalizes Windows case/separators; `NativeMcmState` caches `config_dir` and
+    `fallback_config_dir` per Mods visit so open JSON pages perform zero per-frame disk
+    work (`home_location::current()`, `symlink_metadata`, or `canonicalize`); single- and
+    multi-channel INI saves synchronize `ModFiles` (`written`, `written_bytes`, `cache`, and
+    `files_changed()`) so subsequent script `GetINI*`/`SetINI*` calls observe saved values
+    and never clobber them, and publish INI files atomically via exclusively created temp
+    files (`sync_all`, `hard_link` falling back on any non-`AlreadyExists` error including
+    Linux FAT `EPERM` and Windows FAT `ERROR_INVALID_FUNCTION` to kernel-atomic
+    `O_CREAT|O_EXCL` `create_new`, and guarded transaction-owned rollback); editing an option
+    that grows a shared uninitialized `auxVar` vector seeds absent lower-index sibling slots
+    across the mod from their effective INI/fallback/default values rather than zero-filling
+    them; JSON `Action`, `MultiScale`, `Color`, `Text`,
+    and per-submenu `Defaults` execute through `script::with_world` against the live
+    played `SimState` world.
+- **Native Bevy Mods UI (`engine/nvf-play/src/pause/mods_native.rs`, `pause.rs`):**
+  - **Graphical mouse-draggable sliders & multi-sliders:** visual slider tracks with
+    proportional fill bars (`RelativeCursorPosition` click & continuous drag), `[-]`/`[+]`
+    step buttons, `Shift+Left/Right` 10x fast stepping, clickable channel rows, and
+    clickable `Default` / `Accept` / `Cancel` buttons [design].
+  - **Visual RGB Color Picker modal (`ColorModal`):** live large color preview swatch,
+    `#RRGGBB` + `R/G/B` readout, 12 clickable preset swatches, 3 tinted draggable R/G/B
+    slider tracks, inline color swatches on option rows, and `Default` / `Accept` /
+    `Cancel` buttons [design].
+  - **Keybind UX:** human-readable key names via `fnv_script::keys::key_name`, plus mouse
+    buttons (`256..=260`) and wheel (`264`/`265`) [documented: §2.3 `GetMouseButtonPress` /
+    `264`/`265` and `script_input.rs` DirectX scancodes; Bevy conversion `[design]`].
+  - **2-column option layout (`columns == 2`) with whole-row scrolling and legacy odd/even
+    slot placement, scrollable sub-menu tabs (all 10+ tabs), live mod search bar wired into
+    `pause::collect_search_keys` & `KeyboardCapture` (cleared on session reset), unified
+    rail viewport count, native `ImageNode` option/banner previews, and clickable
+    `Defaults` / `Back` controls** [design].
+- **Custom mod-injected XML tiles in Native MCM (`crates/fnv-ui/src/mcm_virtual.rs`,
+  `engine/nvf-play/src/tiles/draw.rs`, `tiles/input.rs`, `tiles/mod.rs`):**
+  - `ensure_virtual_mcm` still replaces external `MCM.xml` framework chrome at mount time
+    (preserving the `#8827` single-window guarantee). Custom XML pass-through covers
+    **post-mount tiles injected under `StartMenu/MCM/MCM_Images` (`*:17`), extra post-mount
+    non-standard children under `StartMenu/MCM`, and non-MCM `StartMenu` sibling overlays**
+    [design].
+  - Both `tiles::draw::mods_page` and `tiles::input` gate the virtual-chrome filter strictly
+    on `game.cfg.native_mcm` (zero effect when Native MCM is off) and share
+    `is_virtual_mcm_chrome`, while suppressing underlying `StartMenu` XML keyboard/click
+    dispatch whenever a native modal or search box is active [design].

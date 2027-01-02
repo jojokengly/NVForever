@@ -1,13 +1,13 @@
-//! The poker table (`nvf_play::poker`, docs/design/poker.md §4): an oval card table made
+//! The poker table (`nvf_minigames::poker`, docs/design/poker.md §4): an oval card table made
 //! here and textured with the game's own pictures (§5), the cards and chips on it, drawn by
 //! a camera of its own into a picture the menu shows under its text
-//! ([`nvf_play::poker::PokerView`]), as the lockpicking lock is (`lockpick_view.rs`).
+//! ([`nvf_minigames::poker::PokerView`]), as the lockpicking lock is (`lockpick_view.rs`).
 //!
 //! Everything is in game space (Z up), under a holder far from the world; lengths are game
 //! units [design: sized as a real table, about 2.3 × 1.2, at one unit a centimetre's
 //! worth — the scene is alone, so only its proportions matter].
 //!
-//! At a poker table in the world (`nvf_play::poker_tables`, `Session::table_ref`) the oval
+//! At a poker table in the world (`nvf_minigames::poker_tables`, `Session::table_ref`) the oval
 //! lies on that table instead: scaled to its length, turned so the player's seat is on the
 //! player's side, on its top; the world's table stays as its base. It is drawn with the
 //! world, seen by the game's own camera (`roulette_view::TableCamera`), a lamp over it;
@@ -26,7 +26,7 @@ use fnv_game::poker::{chips_for, Card, Street};
 use nvf_assets::model::ModelCtx;
 use nvf_assets::{nif_material, NifMaterial};
 use nvf_play::pause::AidTime;
-use nvf_play::poker::{Casino, PokerScreen, PokerView, Session, PLAYER};
+use nvf_minigames::poker::{Casino, PokerScreen, PokerView, Session, PLAYER};
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
@@ -99,11 +99,11 @@ struct Dressed {
     holder: Entity,
 }
 
-/// The poker tables in the world (`nvf_play::poker_tables::swapped`): while the world draws
+/// The poker tables in the world (`nvf_minigames::poker_tables::swapped`): while the world draws
 /// one's blackjack table, that is hidden and the poker table is drawn in its place (its
 /// collision stays the blackjack table's); while its menu is open there, the menu's own
 /// table stands in for it. With the `poker-tables` setting off
-/// (`nvf_play::poker_tables::on`) none is: one dressed is taken down and its blackjack
+/// (`nvf_minigames::poker_tables::on`) none is: one dressed is taken down and its blackjack
 /// table shown again.
 #[allow(clippy::too_many_arguments)]
 fn dress(
@@ -120,12 +120,12 @@ fn dress(
 ) {
     let (Some(sim), Some(play), Ok(root)) = (sim.as_deref(), play.as_deref(), world_root.single()) else { return };
     *frame = frame.wrapping_add(1);
-    let on = nvf_play::poker_tables::on();
+    let on = nvf_minigames::poker_tables::on();
     if !on && dressed.is_empty() {
         return;
     }
     let open_at = screen.0.as_ref().and_then(|s| s.table_ref).map(|t| t.0);
-    for (r, casino) in nvf_play::poker_tables::swapped(sim).iter().copied() {
+    for (r, casino) in nvf_minigames::poker_tables::swapped(sim).iter().copied() {
         let drawn: Vec<Entity> = if (*frame).is_multiple_of(20) || !dressed.contains_key(&r) { refs.iter().filter(|(_, v)| v.0 == r).map(|(e, _)| e).collect() } else { Vec::new() };
         if (*frame).is_multiple_of(20) || !dressed.contains_key(&r) {
             if !on || drawn.is_empty() || !sim.present(r) {
@@ -977,7 +977,7 @@ mod tests {
         let data24 = |x: f32| [x, 0.0, 0.0, 0.0, 0.0, 0.0].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
         let raw = [
             tes4(),
-            top(b"MISC", &record(b"MISC", 0, nvf_play::poker::CAPS.0, &[sub(b"EDID", z("SynthCaps"))])),
+            top(b"MISC", &record(b"MISC", 0, nvf_minigames::poker::CAPS.0, &[sub(b"EDID", z("SynthCaps"))])),
             top(b"NPC_", &record(b"NPC_", 0, SYNTH_PLAYER_BASE, &[sub(b"EDID", z("SynthPlayer"))])),
             top(b"STAT", &record(b"STAT", 0, SYNTH_BASE_TABLE, &[sub(b"EDID", z("SynthTable")), sub(b"MODL", z("bare.nif"))])),
             top(b"FURN", &record(b"FURN", 0, SYNTH_BASE_STOOL, &[sub(b"EDID", z("SynthStool")), sub(b"MODL", z("bare.nif"))])),
@@ -1023,7 +1023,7 @@ mod tests {
 
     fn synthetic_sim(forms: &'static fnv_sim::FormStore, refs: &'static fnv_sim::RefTable) -> nvf_play::sim::SimState {
         let mut sim = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
-        sim.world.add_item(fnv_sim::FormId::PLAYER_REF, nvf_play::poker::CAPS, 500).unwrap();
+        sim.world.add_item(fnv_sim::FormId::PLAYER_REF, nvf_minigames::poker::CAPS, 500).unwrap();
         sim
     }
 
@@ -1039,8 +1039,8 @@ mod tests {
             .add_message::<nvf_play::sfx::LoopSound>()
             .add_message::<nvf_play::sfx::PlaySound>()
             .insert_resource(synthetic_sim(forms, refs))
-            .add_plugins(nvf_play::poker::PokerPlugin);
-        app.world_mut().write_message(nvf_play::poker::OpenPoker { casino, table: table_ref });
+            .add_plugins(nvf_minigames::poker::PokerPlugin);
+        app.world_mut().write_message(nvf_minigames::poker::OpenPoker { casino, table: table_ref });
         app.update();
         app.world_mut().resource_mut::<PokerScreen>().0.take().unwrap()
     }

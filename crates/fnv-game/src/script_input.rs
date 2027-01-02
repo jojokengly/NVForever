@@ -54,6 +54,38 @@ impl std::fmt::Debug for KeyLayoutQuery {
     }
 }
 
+/// Keep each source separate so a blocked button cannot mask another device.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlayedControls {
+    pub keys: u32,
+    pub mouse: u32,
+    pub pad: u32,
+}
+
+/// The engine's words for the key codes in a shown text (`&sUActnVats;`, ext-format.md §2),
+/// by the keys bound now. The engine gives it because [`ScriptInput::bindings`] and
+/// [`key_name`] are not enough for them: the words on screen are not GetKeyName's, are
+/// translated, and name the buttons while a controller is in use [design].
+#[derive(Clone)]
+pub struct KeyCodeWords(std::sync::Arc<dyn Fn(&str) -> String + Send + Sync>);
+
+impl KeyCodeWords {
+    pub fn new(f: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(f))
+    }
+
+    /// `text` with its key codes replaced; any other code stays as written.
+    pub fn expand(&self, text: &str) -> String {
+        (self.0)(text)
+    }
+}
+
+impl std::fmt::Debug for KeyCodeWords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyCodeWords(..)")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ScriptInput {
     /// Keys and mouse buttons held this frame, as the player pressed them.
@@ -66,6 +98,16 @@ pub struct ScriptInput {
     /// Selected-device control snapshot for event edges (control-input-events.md).
     /// None lets headless runtimes derive it from held keys and their bindings.
     pub event_controls: Option<u32>,
+    /// Selected-device holds during gameplay, before scripts inject taps or holds.
+    /// Headless callers can still derive them from the event snapshot.
+    pub played_controls: Option<PlayedControls>,
+    /// The controls the controller holds this frame, a bit each, while it is the selected
+    /// device and no menu has the button for its own (IsControlPressed reads them;
+    /// ext-input.md §2, #9280). The key and button functions do not.
+    pub pad_controls: u32,
+    /// Of the 28 controls, those scripts closed on the controller (DisableControl,
+    /// DisableButton; ext-input.md §3).
+    pub pad_closed: u32,
     pub disabled_keys: BTreeSet<u16>,
     pub disabled_controls: BTreeSet<u8>,
     /// Keys a script holds down (HoldKey) until ReleaseKey.
@@ -83,6 +125,9 @@ pub struct ScriptInput {
     /// Host-injected OS keyboard-layout query (`ToANSIChar`). `None` in headless runs,
     /// preserving the empty-string default [design].
     pub key_layout: Option<KeyLayoutQuery>,
+    /// The words of the key codes in shown texts (`Game::expand_shown_codes`). `None` in
+    /// headless runs: the codes stay as written [design].
+    pub key_words: Option<KeyCodeWords>,
 }
 
 
@@ -142,6 +187,35 @@ impl ScriptInput {
             })
     }
 
+    /// Code mods see physical gameplay input even when they consume the action.
+    pub fn control_played(&self, control: usize) -> bool {
+        if control >= CONTROLS || self.disabled_controls.contains(&(control as u8)) {
+            return false;
+        }
+        let bit = 1 << control;
+        if let Some(played) = self.played_controls {
+            let (key, mouse) = self.binding(control as i64);
+            return played.pad & bit & !self.pad_closed != 0
+                || (played.keys & bit != 0 && key.is_some_and(|k| !self.key_disabled(k)))
+                || (played.mouse & bit != 0 && mouse.is_some_and(|m| !self.key_disabled(m)));
+        }
+        let mask = self.controls_for_events();
+        if mask & bit == 0 {
+            return false;
+        }
+        if self.pad_controls & bit != 0 {
+            return self.pad_closed & bit == 0;
+        }
+        if self.disabled_keys.is_empty() && self.disabled_controls.is_empty() {
+            return true;
+        }
+        let (key, mouse) = self.binding(control as i64);
+        [key, mouse]
+            .into_iter()
+            .flatten()
+            .any(|code| self.held.contains(&code) && !self.key_disabled(code))
+    }
+
     /// Whether a game control uses the key or button.
     pub fn is_bound(&self, code: u16) -> bool {
         (0..CONTROLS).any(|c| {
@@ -167,12 +241,17 @@ impl ScriptInput {
         (self.held.contains(&code) || self.script_held.contains(&code)) && (ignore || !self.key_disabled(code))
     }
 
+    /// The control held on its key, its mouse button or, with the JIP plugin, the
+    /// controller [documented: IsControlPressed, "With the JIP plugin it also reads a
+    /// controller", ext-input.md §2]; a closed one only with `ignore`.
     pub fn control_pressed(&self, control: usize, ignore: bool) -> bool {
         if control >= CONTROLS { return false; }
         let (k,m)=self.binding(control as i64);
         let raw=[k,m].into_iter().flatten().any(|c| self.pressed(c,ignore));
         let permitted=ignore || k.or(m).is_some_and(|code| !self.key_disabled(code));
-        raw || (permitted && self.virtual_controls.contains(&(control as u8)))
+        let closed = self.pad_closed & (1 << control) != 0 || self.disabled_controls.contains(&(control as u8));
+        let pad = self.pad_controls & (1 << control) != 0 && (ignore || !closed);
+        raw || pad || (permitted && self.virtual_controls.contains(&(control as u8)))
     }
 
     fn pressed_list(&self, mouse: bool, ignore: bool) -> Vec<u16> {
@@ -199,7 +278,7 @@ fn yes(b: bool) -> XVal {
 }
 
 /// The input functions [documented: ext-input.md §2–3]; `None` for any other name.
-pub(crate) fn call(input: &mut ScriptInput, name: &str, args: &[XVal]) -> Option<XVal> {
+pub fn call(input: &mut ScriptInput, name: &str, args: &[XVal]) -> Option<XVal> {
     let code = u16::try_from(int(args, 0, -1)).ok();
     // Treat `ignoreStatus` as a bitmask testing bit 2 (disabled keys/controls) [hypothesis].
     let ignore = (int(args, 1, 0) & 2) != 0;
@@ -312,6 +391,15 @@ mod tests {
     }
 
     #[test]
+    fn mouse_button_queries_skip_keyboard_keys_and_count_from_zero() {
+        let mut input = ScriptInput::default();
+        input.held.extend([258, 18, 256]);
+        for (index, code) in [(0.0, 256.0), (1.0, 258.0), (2.0, -1.0)] {
+            assert_eq!(call(&mut input, "getmousebuttonpress", &[XVal::Num(index)]), Some(XVal::Num(code)));
+        }
+    }
+
+    #[test]
     fn held_and_released_controls_change_from_the_next_frame() {
         let mut input = ScriptInput::default();
         call(&mut input, "holdcontrol", &[XVal::Num(0.0)]);
@@ -347,6 +435,35 @@ mod tests {
         input.disabled_controls.clear();input.virtual_controls.clear();assert!(!pressed(&mut input,0.0));
         input.held.insert(66);assert!(pressed(&mut input,0.0),"ordinary physical query stays unchanged");
         input.virtual_controls.insert(255);assert!(!pressed(&mut input,255.0));
+    }
+
+    /// #9280: a control held on the controller reads as held, and only to the control query.
+    #[test]
+    fn a_control_held_on_the_controller_is_pressed() {
+        let mut input = ScriptInput { pad_controls: 1 << 6, ..Default::default() };
+        let with_disabled = |input: &mut ScriptInput| call(input, "iscontrolpressed", &[XVal::Num(6.0), XVal::Num(2.0)]);
+        assert!(pressed(&mut input, 6.0));
+        assert!(!pressed(&mut input, 5.0));
+        assert!(!pressed(&mut input, 28.0) && !pressed(&mut input, 40.0), "no such control");
+        assert_eq!(call(&mut input, "getnummousebuttonspressed", &[]), Some(XVal::Num(0.0)), "no mouse button is made up");
+        call(&mut input, "disablecontrol", &[XVal::Num(6.0)]);
+        assert!(!pressed(&mut input, 6.0), "from DisableControl's own frame");
+        assert_eq!(with_disabled(&mut input), Some(XVal::Num(1.0)));
+        call(&mut input, "enablecontrol", &[XVal::Num(6.0)]);
+        assert!(pressed(&mut input, 6.0));
+        input.pad_closed = 1 << 6;
+        assert!(!pressed(&mut input, 6.0), "its button closed by DisableButton");
+        assert_eq!(with_disabled(&mut input), Some(XVal::Num(1.0)));
+    }
+
+    #[test]
+    fn tap_control_queues_the_current_binding() {
+        let mut input = ScriptInput::default();
+        call(&mut input, "tapcontrol", &[XVal::Num(5.0)]);
+        call(&mut input, "setcontrol", &[XVal::Num(5.0), XVal::Num(66.0)]);
+        call(&mut input, "tapcontrol", &[XVal::Num(5.0)]);
+        call(&mut input, "tapcontrol", &[XVal::Num(255.0)]);
+        assert_eq!(input.taps, [18, 66]);
     }
 
     #[test]

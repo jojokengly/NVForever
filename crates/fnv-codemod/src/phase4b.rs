@@ -339,6 +339,12 @@ impl EventV04 {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase4bCommand {
+    /// Play a game station from a mod's source, or stop it (`spec` None).
+    SetRadioSource {
+        owner: OwnerScope,
+        key: String,
+        spec: Option<RadioSource>,
+    },
     RegisterRadioStation {
         owner: OwnerScope,
         token: HandleToken,
@@ -416,9 +422,97 @@ pub enum Phase4bCommand {
     },
 }
 
+pub const MAX_RADIO_SOURCES: usize = 8;
+
+/// One response of a station's programme: the file a placed radio plays, the one the
+/// Pip-Boy plays, and the seconds into it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceLine {
+    pub file: String,
+    pub flat_file: String,
+    pub song: bool,
+    pub into: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadioSource {
+    pub station: u32,
+    pub pos: [f32; 3],
+    pub range: f32,
+    pub volume: f32,
+    /// Heard flat at the listener, in place of the Pip-Boy radio.
+    pub listener_inside: bool,
+    /// Play this in place of the station's own programme (another peer's).
+    pub line: Option<SourceLine>,
+}
+
+pub fn validate_source_key(key: &str) -> Result<(), &'static str> {
+    if key.is_empty() || key.len() > 64 || key.contains(char::is_control) {
+        return Err("invalid source key");
+    }
+    Ok(())
+}
+
+pub fn validate_radio_source(key: &str, spec: &RadioSource) -> Result<(), &'static str> {
+    validate_source_key(key)?;
+    if spec.station == 0
+        || !spec.pos.iter().all(|v| v.is_finite() && v.abs() <= 1.0e7)
+        || !(spec.range.is_finite() && spec.range > 0.0 && spec.range <= 100_000.0)
+        || !(spec.volume.is_finite() && (0.0..=1.0).contains(&spec.volume))
+    {
+        return Err("invalid source position, range or volume");
+    }
+    if let Some(line) = &spec.line {
+        validate_source_line(line)?;
+    }
+    Ok(())
+}
+
+pub fn validate_source_line(line: &SourceLine) -> Result<(), &'static str> {
+    let sound = |f: &str| {
+        f.len() <= 260
+            && f.starts_with("sound\\")
+            && !f.contains(['/', ':'])
+            && !f.contains(char::is_control)
+            && f.split('\\').all(|part| !matches!(part, "" | "." | ".."))
+            && f.rsplit_once('.').is_some_and(|(_, ext)| {
+                ["wav", "ogg", "mp3"]
+                    .iter()
+                    .any(|e| ext.eq_ignore_ascii_case(e))
+            })
+    };
+    if !sound(&line.file) || !sound(&line.flat_file) || !(0.0..=86_400.0).contains(&line.into) {
+        return Err("invalid source line");
+    }
+    Ok(())
+}
+
 /// Host boundary for Code Mods 0.4 Cut 4A (radio/stems, VATS/cinematics, destructibles).
 pub trait Phase4bHost: Send + Sync {
     fn execute(&self, command: Phase4bCommand) -> Result<(), String>;
+
+    /// Consume a local Pip-Boy pick. Hosts without a local player have no picks.
+    fn take_tune(&self, _owner: &OwnerScope, _token: HandleToken) -> bool {
+        false
+    }
+
+    /// Put a consumed pick back if its callback failed.
+    fn restore_tune(&self, _owner: &OwnerScope, _token: HandleToken) {}
+
+    /// The game's own stations: form, name, received by the player now.
+    fn game_stations(&self) -> Vec<(u32, String, bool)> {
+        Vec::new()
+    }
+
+    /// What the station of a mod's source is saying now.
+    fn radio_source_line(&self, _owner: &OwnerScope, _key: &str) -> Option<SourceLine> {
+        None
+    }
+
+    /// Committed keys, for checking capacity with this callback's pending writes.
+    fn radio_source_keys(&self) -> Vec<(OwnerScope, String)> {
+        Vec::new()
+    }
 
     fn get_vats_part_hp(&self, _owner: &OwnerScope, _token: HandleToken) -> Option<f32> {
         None
@@ -539,26 +633,43 @@ fn validate_label(s: &str, field: &str, max_len: usize) -> Result<(), String> {
 }
 
 pub fn validate_asset_path(path: &str, field: &str) -> Result<(), String> {
-    if path.is_empty()
+    // #8192: `game:/...` names a game-data file; validate its remainder.
+    let rest = path.strip_prefix(crate::phase2a::GAME_ASSET_PREFIX).unwrap_or(path);
+    if rest.is_empty()
         || path.len() > MAX_ASSET_PATH_BYTES
-        || path.contains('\0')
-        || path.starts_with('/')
-        || path.starts_with('\\')
-        || path.contains("..")
-        || path.contains(':')
+        || rest.contains(['\0', ':', '\\'])
+        || rest.starts_with('/')
     {
         return Err(format!(
-            "{field} must be a safe relative package path ({path:?})"
+            "{field} must be a safe relative package or game:/ path ({path:?})"
         ));
     }
-    Ok(())
+    if rest.len() != path.len() {
+        crate::phase2a::require_scoped_game_asset_api(path)
+            .map_err(|e| format!("{field}: {e}"))?;
+    }
+    crate::phase2a::validate_path_segments(rest, field)
 }
 
-fn validate_audio_asset(path: &str, field: &str) -> Result<(), String> {
+/// A destructible's mesh: the rule of the glTF loader that reads it
+/// (`assets/...` or `game:/...`, `.glb`/`.gltf`), so a path that could never
+/// load is refused at the call; `.nif` models are tracked in #8779.
+fn validate_gltf_asset(path: &str, field: &str) -> Result<(), String> {
+    if path.to_ascii_lowercase().ends_with(".nif") {
+        return Err(format!(
+            "{field} must be a .glb or .gltf asset (.nif models are not loaded yet, #8779)"
+        ));
+    }
+    crate::phase2a::validate_asset_path(path, &[".glb", ".gltf"], false, field)
+}
+
+/// An audio path of this phase (radio, music stems, cutscenes, fracture
+/// sounds): package-relative or `game:/...`, `.ogg`/`.wav` only.
+pub fn validate_audio_asset(path: &str, field: &str) -> Result<(), String> {
     validate_asset_path(path, field)?;
     let lower = path.to_ascii_lowercase();
     if !(lower.ends_with(".ogg") || lower.ends_with(".wav")) {
-        return Err(format!("{field} must be a .ogg or .wav package asset"));
+        return Err(format!("{field} must be a .ogg or .wav package or game:/ asset"));
     }
     Ok(())
 }
@@ -753,7 +864,7 @@ pub fn validate_destructible(spec: &DestructibleSpec) -> Result<(), String> {
         }
         prev_threshold = stage.hp_threshold;
         if let Some(asset) = &stage.replacement_asset {
-            validate_asset_path(asset, "stage.replacement_asset")?;
+            validate_gltf_asset(asset, "stage.replacement_asset")?;
         }
         if let Some(sound) = &stage.sound_asset {
             validate_audio_asset(sound, "stage.sound_asset")?;
@@ -769,7 +880,7 @@ pub fn validate_destructible(spec: &DestructibleSpec) -> Result<(), String> {
             ));
         }
         if let Some(asset) = &debris.chunk_asset {
-            validate_asset_path(asset, "debris.chunk_asset")?;
+            validate_gltf_asset(asset, "debris.chunk_asset")?;
         }
         if !debris.impulse_scale.is_finite() || !(0.0..=100.0).contains(&debris.impulse_scale) {
             return Err("debris.impulse_scale must be in 0..=100".into());
@@ -792,4 +903,71 @@ pub fn validate_fracture_impulse(
         return Err("damage must be in 0..=1_000_000".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod radio_source_tests {
+    use super::*;
+
+    #[test]
+    fn a_source_takes_only_game_sounds_and_finite_numbers() {
+        let good = RadioSource {
+            station: 1,
+            pos: [0.0; 3],
+            range: 100.0,
+            volume: 0.5,
+            listener_inside: false,
+            line: None,
+        };
+        assert!(validate_radio_source("truck_1", &good).is_ok());
+        assert!(validate_radio_source("", &good).is_err());
+        assert!(validate_radio_source(
+            "k",
+            &RadioSource {
+                volume: 2.0,
+                ..good.clone()
+            }
+        )
+        .is_err());
+        assert!(validate_radio_source(
+            "k",
+            &RadioSource {
+                pos: [f32::NAN, 0.0, 0.0],
+                ..good.clone()
+            }
+        )
+        .is_err());
+        let line = |f: &str| {
+            Some(SourceLine {
+                file: f.into(),
+                flat_file: f.into(),
+                song: true,
+                into: 1.0,
+            })
+        };
+        assert!(validate_radio_source(
+            "k",
+            &RadioSource {
+                line: line("sound\\songs\\a.ogg"),
+                ..good.clone()
+            }
+        )
+        .is_ok());
+        assert!(validate_radio_source(
+            "k",
+            &RadioSource {
+                line: line("sound\\..\\x"),
+                ..good.clone()
+            }
+        )
+        .is_err());
+        assert!(validate_radio_source(
+            "k",
+            &RadioSource {
+                line: line("c:\\x.ogg"),
+                ..good
+            }
+        )
+        .is_err());
+    }
 }

@@ -1,15 +1,18 @@
-//! Runtime outline fallback for the interface (docs/spec-notes/fonts.md §2.3).
+//! Runtime outline fallback for the interface (docs/spec-notes/fonts.md §2.3): the system's
+//! fonts for CJK, the built-in sharp font for any other letter the game's fonts have no
+//! picture for.
 
 use bevy::asset::RenderAssetUsages;
 use bevy::image::ImageSampler;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::tasks::{Task, futures::check_ready};
+use bevy::text::{Font, FontSource};
 use fnv_font::Glyph;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use swash::scale::{Render, ScaleContext, Source};
 use swash::{CacheKey, FontDataRef, FontRef, StringId};
 
@@ -21,8 +24,8 @@ static GENERATION: AtomicU32 = AtomicU32::new(1);
 /// Keep the path until layout actually encounters a missing CJK glyph.
 pub fn configure(path: Option<PathBuf>) {
     let _ = PATH.set(path.filter(|path| !path.as_os_str().is_empty()));
-    fnv_font::set_cjk_provider(enabled, |ch, size| {
-        lookup(ch, size).map(|(_, glyph)| glyph.metrics)
+    fnv_font::set_cjk_provider(enabled, |ch, size, bold| {
+        lookup(ch, size, bold).map(|(_, glyph)| glyph.metrics)
     });
 }
 
@@ -115,7 +118,12 @@ fn system_paths() -> Vec<PathBuf> {
 }
 
 struct FontFile {
-    bytes: Vec<u8>,
+    /// The file's bytes, shared with Bevy's text once it draws with them ([`FallbackText`]).
+    font: Font,
+    /// Its asset, held here so that switching the fallback off lets it go.
+    asset: Option<Handle<Font>>,
+    /// The first face's family, as Bevy's text registers it.
+    family: Option<String>,
     // Preserve Swash's cache keys between glyphs. A TTC stores its faces in one file.
     faces: Vec<(u32, CacheKey)>,
 }
@@ -149,22 +157,49 @@ impl FontFile {
             })
             .collect();
         faces.sort_by_key(|(other, _)| *other);
-        (!faces.is_empty()).then(|| Self {
-            bytes,
+        let &(_, (offset, key)) = faces.first()?;
+        let family = family(FontRef {
+            data: &bytes,
+            offset,
+            key,
+        });
+        Some(Self {
+            font: Font::from_bytes(bytes),
+            asset: None,
+            family,
             faces: faces.into_iter().map(|(_, face)| face).collect(),
         })
     }
 
-    fn raster(&self, key: GlyphKey, context: &mut ScaleContext) -> Option<Raster> {
-        self.faces.iter().find_map(|&(offset, font_key)| {
-            let font = FontRef {
-                data: &self.bytes,
-                offset,
-                key: font_key,
-            };
-            raster(font, key, context)
+    fn faces(&self) -> impl Iterator<Item = FontRef<'_>> {
+        self.faces.iter().map(|&(offset, key)| FontRef {
+            data: self.font.data.as_ref(),
+            offset,
+            key,
         })
     }
+
+    fn has(&self, ch: char) -> bool {
+        self.faces().any(|font| font.charmap().map(ch) != 0)
+    }
+
+    fn raster(&self, key: GlyphKey, context: &mut ScaleContext) -> Option<Raster> {
+        self.faces().find_map(|font| raster(font, key, context))
+    }
+}
+
+/// A face's family name: the typographic one before the plain one, English before the
+/// first listed.
+fn family(font: FontRef<'_>) -> Option<String> {
+    let names = font.localized_strings();
+    [StringId::TypographicFamily, StringId::Family]
+        .into_iter()
+        .find_map(|id| {
+            names
+                .find_by_id(id, Some("en"))
+                .or_else(|| names.find_by_id(id, None))
+        })
+        .map(|name| name.chars().collect())
 }
 
 // Two texels per interface unit let the same masks serve scaled and sharp menus.
@@ -178,7 +213,14 @@ pub(crate) fn halo_padding() -> f32 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GlyphKey(char, u16);
+pub struct GlyphKey(char, u16, Cut);
+
+/// Whose glyph it is.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Cut {
+    System,
+    BuiltIn { bold: bool },
+}
 
 pub struct Raster {
     pub metrics: Glyph,
@@ -193,17 +235,22 @@ fn raster(font: FontRef<'_>, key: GlyphKey, context: &mut ScaleContext) -> Optio
         return None;
     }
     // Fit the face's ascender and descender into the primary face's line spacing.
-    let metrics = font.metrics(&[]);
+    let weight = match key.2 {
+        Cut::BuiltIn { bold: true } => crate::vector_font::BOLD,
+        _ => crate::vector_font::REGULAR,
+    };
+    let coords: Vec<_> = font.variations().normalized_coords([("wght", f32::from(weight))]).collect();
+    let metrics = font.metrics(&coords);
     let span = metrics.ascent.abs() + metrics.descent.abs();
     if span == 0.0 || metrics.units_per_em == 0 {
         return None;
     }
     let ppem = f32::from(key.1) * f32::from(metrics.units_per_em) / span;
-    let advance = font.glyph_metrics(&[]).scale(ppem).advance_width(id) / DENSITY;
+    let advance = font.glyph_metrics(&coords).scale(ppem).advance_width(id) / DENSITY;
     if advance < 0.0 {
         return None;
     }
-    let mut scaler = context.builder(font).size(ppem).build();
+    let mut scaler = context.builder(font).size(ppem).normalized_coords(&coords).build();
     let image = Render::new(&[Source::Outline]).render(&mut scaler, id);
     let Some(image) = image else {
         // A fullwidth space has an advance and no ink.
@@ -319,13 +366,43 @@ impl Fallback {
             .iter()
             .find_map(|font| font.raster(key, &mut self.context))
             .map(Arc::new);
-        if glyph.is_none() && self.loading.is_none() {
+        if glyph.is_none() {
+            self.read_next();
+        }
+        self.glyphs.insert(key, glyph.clone());
+        glyph
+    }
+
+    /// Queue the next candidate file, unless one is being read.
+    fn read_next(&mut self) {
+        if self.loading.is_none() {
             if let Some(paths) = self.next.take() {
                 self.start(move || paths.load());
             }
         }
-        self.glyphs.insert(key, glyph.clone());
-        glyph
+    }
+
+    /// The fonts read so far, for Bevy's text. A CJK letter none of them has queues the
+    /// next file.
+    fn sources(&mut self, text: &str, assets: &mut Assets<Font>) -> Vec<FontSource> {
+        let missing = |ch| fnv_font::is_cjk(ch) && !self.fonts.iter().any(|font| font.has(ch));
+        if text.chars().any(missing) {
+            self.read_next();
+        }
+        let mut sources = Vec::new();
+        for file in &mut self.fonts {
+            let handle = match &file.asset {
+                Some(handle) if assets.contains(handle) => handle.clone(),
+                _ => file.asset.insert(assets.add(file.font.clone())).clone(),
+            };
+            // The asset alone stands for every face of a collection, the first region's
+            // first; the family is the face the raster fallback prefers.
+            if file.faces.len() > 1 {
+                sources.extend(file.family.as_deref().map(|name| FontSource::Family(name.into())));
+            }
+            sources.push(FontSource::Handle(handle));
+        }
+        sources
     }
 }
 
@@ -340,23 +417,136 @@ fn with_fallback<T>(f: impl FnOnce(&OnceLock<Mutex<Option<Fallback>>>) -> T) -> 
     }
 }
 
+/// The menus' sharp font, built in, for the letters outside CJK that the game's own fonts have
+/// no picture for (Cyrillic on an English install, `ã` on any) [design, #6511].
+struct Letters {
+    font: FontFile,
+    context: ScaleContext,
+    glyphs: HashMap<GlyphKey, Option<Arc<Raster>>>,
+}
+
+static LETTERS: LazyLock<Mutex<Letters>> = LazyLock::new(|| {
+    let font = FontFile::from_bytes(crate::vector_font::FONT_BYTES.to_vec()).expect("the built-in font reads");
+    Mutex::new(Letters { font, context: ScaleContext::new(), glyphs: HashMap::new() })
+});
+
+impl Letters {
+    fn get(&mut self, key: GlyphKey) -> Option<Arc<Raster>> {
+        let Letters { font, context, glyphs } = self;
+        glyphs.entry(key).or_insert_with(|| font.raster(key, context).map(Arc::new)).clone()
+    }
+}
+
+/// Whether some font of this run draws `ch`: the code page's (a letter its fonts leave empty is
+/// the built-in font's), the built-in one, or for CJK a system font read so far.
+fn drawn(ch: char) -> bool {
+    if ch.is_ascii() || ch.is_whitespace() || fnv_util::text::code_page().code_of(ch).is_some() {
+        return true;
+    }
+    let cjk = enabled();
+    (!(cjk && fnv_font::is_cjk_text(ch)) && LETTERS.lock().unwrap().font.has(ch))
+        || (cjk && with_started(|fallback| fallback.fonts.iter().any(|font| font.has(ch))))
+}
+
+/// Whether every letter of `text` can be drawn now.
+pub fn draws(text: &str) -> bool {
+    text.chars().all(drawn)
+}
+
+/// Keep the words whose letters no font has in English (`fnv_util::words::set_undrawn`), and
+/// queue the next system font while the language's letters are not all found. Called when the
+/// language is chosen and at the start of each frame; it looks again only after a change.
+pub(crate) fn check_words() {
+    static SEEN: Mutex<Option<(&str, u32)>> = Mutex::new(None);
+    let now = (fnv_util::words::language(), revision());
+    if SEEN.lock().unwrap().replace(now) == Some(now) {
+        return;
+    }
+    let missing: std::collections::BTreeSet<char> = fnv_util::words::letters().into_iter().filter(|&ch| !drawn(ch)).collect();
+    if enabled() && !missing.is_empty() {
+        with_started(Fallback::read_next);
+    }
+    if !missing.is_empty() {
+        info!("interface: no font yet for {} letters of {}: the words with them stay English", missing.len(), now.0);
+    }
+    fnv_util::words::set_undrawn(missing);
+}
+
 /// File reads and parsing happen out of this lock. A pending lookup returns immediately
 /// and keeps using the primary face's question mark until the next published result.
-pub fn lookup(ch: char, line: f32) -> Option<(GlyphKey, Arc<Raster>)> {
-    lookup_when_enabled(enabled(), ch, line, |key| {
-        with_fallback(|fallback| {
-            let mut slot = fallback.get_or_init(Mutex::default).lock().unwrap();
-            let fallback = slot.get_or_insert_with(|| {
-                let paths = PATH
-                    .get()
-                    .and_then(Option::as_ref)
-                    .cloned()
-                    .map_or(SourcePaths::System, SourcePaths::Explicit);
-                Fallback::new(Some(paths))
-            });
-            fallback.get(key)
-        })
+/// A letter outside CJK is the built-in font's, ready at once; a sign it lacks (`→`) can still be
+/// a system font's. `bold` is for the built-in font ([`fnv_font::Font::bold_outlines`]).
+pub fn lookup(ch: char, line: f32, bold: bool) -> Option<(GlyphKey, Arc<Raster>)> {
+    let cjk = enabled();
+    if !fnv_font::is_cjk(ch) && !(cjk && fnv_font::is_cjk_text(ch)) {
+        let key = glyph_key(ch, line, Cut::BuiltIn { bold })?;
+        if let Some(glyph) = LETTERS.lock().unwrap().get(key) {
+            return Some((key, glyph));
+        }
+    }
+    lookup_when_enabled(cjk, ch, line, |key| {
+        with_started(|fallback| fallback.get(key))
     })
+}
+
+/// The fallback, set up on its first use.
+fn with_started<T>(f: impl FnOnce(&mut Fallback) -> T) -> T {
+    with_fallback(|fallback| {
+        let mut slot = fallback.get_or_init(Mutex::default).lock().unwrap();
+        f(slot.get_or_insert_with(|| {
+            let paths = PATH
+                .get()
+                .and_then(Option::as_ref)
+                .cloned()
+                .map_or(SourcePaths::System, SourcePaths::Explicit);
+            Fallback::new(Some(paths))
+        }))
+    })
+}
+
+/// A Bevy text (or span) in the menus' sharp font whose CJK letters come from this
+/// fallback (fonts.md §2.3): its `TextFont` names the sharp font, then the fonts read so far.
+#[derive(Component, Clone, Copy, Default)]
+pub struct FallbackText;
+
+type NewText = Or<(Added<FallbackText>, Changed<Text>, Changed<TextSpan>)>;
+type TextOrSpan = AnyOf<(&'static Text, &'static TextSpan)>;
+
+/// Give each [`FallbackText`] its fonts when it is new or changed, and all of them when a
+/// font was read or the fallback went on or off. Before Bevy's text takes in new fonts.
+pub(crate) fn fallback_text(
+    mut seen: Local<u32>,
+    fonts: Option<ResMut<Assets<Font>>>,
+    new: Query<Entity, (With<FallbackText>, NewText)>,
+    mut texts: Query<(Entity, TextOrSpan, &mut TextFont), With<FallbackText>>,
+) {
+    let Some(mut fonts) = fonts else { return };
+    let revision = revision();
+    let all = std::mem::replace(&mut *seen, revision) != revision;
+    if !all && new.is_empty() {
+        return;
+    }
+    let sharp = FontSource::Handle(crate::vector_font::FONT_HANDLE);
+    for (entity, (text, span), mut font) in &mut texts {
+        if !all && !new.contains(entity) {
+            continue;
+        }
+        let text = text.map(|t| t.0.as_str()).or(span.map(|s| s.0.as_str()));
+        let mut sources = if enabled() {
+            with_started(|fallback| fallback.sources(text.unwrap_or_default(), &mut fonts))
+        } else {
+            Vec::new()
+        };
+        let source = if sources.is_empty() {
+            sharp.clone()
+        } else {
+            sources.insert(0, sharp.clone());
+            FontSource::List(sources)
+        };
+        if font.font != source {
+            font.font = source;
+        }
+    }
 }
 
 fn lookup_when_enabled(
@@ -365,14 +555,18 @@ fn lookup_when_enabled(
     line: f32,
     get: impl FnOnce(GlyphKey) -> Option<Arc<Raster>>,
 ) -> Option<(GlyphKey, Arc<Raster>)> {
-    if !enabled || !line.is_finite() || line <= 0.0 {
-        return None;
-    }
-    let key = GlyphKey(
-        ch,
-        (line * DENSITY).round().clamp(1.0, (PAGE / 2) as f32) as u16,
-    );
+    let key = enabled.then(|| glyph_key(ch, line, Cut::System)).flatten()?;
     Some((key, get(key)?))
+}
+
+fn glyph_key(ch: char, line: f32, cut: Cut) -> Option<GlyphKey> {
+    (line.is_finite() && line > 0.0).then(|| {
+        GlyphKey(
+            ch,
+            (line * DENSITY).round().clamp(1.0, (PAGE / 2) as f32) as u16,
+            cut,
+        )
+    })
 }
 
 /// Readiness is published here, before UI systems measure or paint anything.
@@ -400,6 +594,7 @@ pub(crate) fn update(world: &mut World, mut was_enabled: Local<bool>) {
     if loaded {
         GENERATION.fetch_add(1, Ordering::Relaxed);
     }
+    check_words();
     if disabled || loaded {
         crate::pause::letters_changed(world);
         crate::interface::redraw_cjk_lines(world);
@@ -620,6 +815,7 @@ pub(crate) fn halo_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interface::Face;
 
     #[test]
     fn fallback_requires_cjk_capable_code_page_cjk_ui_or_a_path() {
@@ -647,6 +843,110 @@ mod tests {
             calls(1252, "en", Some(Path::new("custom-font.otf")), '中'),
             1
         );
+    }
+
+    /// A font as the game's nine are on an English install: every code has a picture but the
+    /// ones found empty there [observed: the nine `.fnt` files of FalloutNV's archives read,
+    /// 2026-12-24, fonts.md §2.3], and `é` in the capitals font.
+    fn game_font(capitals: bool) -> fnv_font::Font {
+        let empty = "ª«°·º»×œ–—‘’“”„…";
+        let page = fnv_util::text::CodePage::Windows1252;
+        let mut font = crate::interface::plain_font(31.0, 4.0);
+        font.texture = "test".into();
+        for code in 33..=255u8 {
+            let ch = page.char_of(code);
+            let missing = empty.contains(ch) || (!capitals && "Ããõ".contains(ch)) || (capitals && ch.is_lowercase());
+            if !missing {
+                font.glyphs[usize::from(code)] = Glyph { width: 10.0, height: 20.0, ascent: 18.0, uv: [0.0, 0.0, 0.5, 0.5], ..default() };
+            }
+        }
+        font
+    }
+
+    /// #9920: no letter of any shipped language is drawn as `?` or left out, in the game's
+    /// fonts (the Pip-Boy, the tiles and their item cards, Load and Save, Photo Mode: all set
+    /// their words with `interface::set_marked`) and the sharp one. What no font has yet
+    /// (Korean and Chinese without a system font) is not shown in that language.
+    #[test]
+    fn every_letter_of_every_language_has_a_picture_or_its_word_stays_english() {
+        configure(None);
+        assert_eq!(fnv_util::text::code_page(), fnv_util::text::CodePage::Windows1252);
+        let (tables, problems) = fnv_util::words::read_dirs(&[Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lang")]);
+        assert!(problems.is_empty() && tables.len() == 8, "{problems:?}");
+        let m = crate::vector_font::metrics().unwrap();
+        let faces = [game_font(false), game_font(true), crate::vector_font::metric_table(m, 31.0, 36.0, crate::vector_font::REGULAR)];
+        for t in &tables {
+            let system = matches!(t.id.as_str(), "ko" | "zh");
+            for ch in t.letters() {
+                if fnv_font::is_cjk(ch) || (system && !ch.is_alphabetic() && !drawn(ch)) {
+                    assert!(system && !drawn(ch), "{}: {ch:?} without a system font", t.id);
+                    continue;
+                }
+                assert!(drawn(ch), "{}: {ch:?}", t.id);
+                for font in faces.iter().filter(|_| ch.is_alphabetic()) {
+                    let line = &font.lines(&ch.to_string(), None)[0];
+                    let glyph = font.bitmap_glyph(&line.glyphs[0]);
+                    let own = font.extra.contains_key(&ch) || line.glyphs[0].code != b'?';
+                    assert!(own && glyph.advance() > 0.0 || font.outline_glyph(ch).is_some(), "{}: {ch:?} is a question mark", t.id);
+                    assert!(font.texture.is_empty() || glyph.drawn(), "{}: {ch:?} is left out", t.id);
+                    assert_eq!(font.glyph_of(ch).advance(), line.width, "{}: {ch:?} is as wide as measured", t.id);
+                }
+            }
+        }
+    }
+
+    /// #9920: the built-in font's `ã` and `õ` stand between their neighbours, not on the one
+    /// before, in font 7's measures (a picture 25 wide, its ink 6.3 in from each side, each
+    /// letter 15 after the last [observed: `baked-in_monofonto_large.fnt`, fonts.md §2.3]) and
+    /// in a font whose pictures end before their place (font 4's).
+    #[test]
+    fn a_substituted_letter_stands_between_its_neighbours() {
+        configure(None);
+        for (size, width, after, margin, bold) in [(36.0, 25.0, -10.0, 6.3, true), (31.0, 17.0, -2.0, 2.5, false), (36.0, 16.0, 6.0, 1.0, false)] {
+            let mut font = game_font(false);
+            font.size = size;
+            for g in font.glyphs.iter_mut().filter(|g| g.drawn()) {
+                (g.width, g.before, g.after) = (width, 0.0, after);
+            }
+            assert_eq!(font.bold_outlines(), bold);
+            for word in ["ção", "çõe"] {
+                let line = font.lines(word, None).remove(0);
+                let ink: Vec<(f32, f32)> = line
+                    .glyphs
+                    .iter()
+                    .map(|p| {
+                        let (g, m) = (font.bitmap_glyph(p), if font.placed_outline(p).is_some() { 0.0 } else { margin });
+                        (p.x + g.before + m, p.x + g.before + g.width - m)
+                    })
+                    .collect();
+                let (left, right) = (ink[1].0 - ink[0].1, ink[2].0 - ink[1].1);
+                assert!(left > 0.0 && right > 0.0, "{word} at {size}: {ink:?}");
+                assert!((left - right).abs() < 1.5, "{word} at {size}: {left} before, {right} after");
+            }
+        }
+        // The heavier cut is the heavier one.
+        let ink = |bold| lookup('ã', 36.0, bold).unwrap().1.mask.iter().map(|&a| u32::from(a)).sum::<u32>();
+        assert!(ink(true) as f32 > 1.2 * ink(false) as f32);
+    }
+
+    /// The Russian labels as they reach the screen: every letter a picture of the built-in font,
+    /// none the game font's `?`.
+    #[test]
+    fn a_russian_label_is_drawn_without_a_question_mark() {
+        configure(None);
+        for capitals in [false, true] {
+            let mut app = App::new();
+            app.insert_resource(Assets::<Image>::default());
+            let picture = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+            let face = Face { font: game_font(capitals), image: Some((picture.clone(), Vec2::splat(64.0))), vector: None };
+            let line = face.font.lines("Вес ã 5", None).remove(0);
+            app.world_mut().commands().spawn(Node::default()).with_children(|p| crate::interface::set_line(p, &face, &line, 0.0, 30.0, Color::WHITE));
+            app.world_mut().flush();
+            let images: Vec<_> = app.world_mut().query::<&ImageNode>().iter(app.world()).map(|i| i.image.clone()).collect();
+            let own = images.iter().filter(|i| **i == picture).count();
+            // The capitals font has an Ã of its own.
+            assert_eq!((images.len(), own), (5, if capitals { 2 } else { 1 }));
+        }
     }
 
     /// Make one synthetic CJK mapping in the already bundled OFL test font.
@@ -935,7 +1235,7 @@ mod tests {
         assert_eq!(alpha(4, 0), 6, "soft coverage in the added outer texel");
         let mut world = World::new();
         world.init_resource::<Assets<Image>>();
-        let key = GlyphKey('中', 48);
+        let key = GlyphKey('中', 48, Cut::System);
         let ink = image_node(&mut world, key, &glyph, Color::WHITE).unwrap();
         let first = halo_node(&mut world, key, &glyph, Color::BLACK).unwrap();
         let second = halo_node(&mut world, key, &glyph, Color::NONE).unwrap();
@@ -952,21 +1252,21 @@ mod tests {
         let file = FontFile::from_bytes(crate::vector_font::FONT_BYTES.to_vec()).unwrap();
         fallback.fonts.push(file);
         // Use the bundled OFL font to exercise the rasterizer without adding a fixture font.
-        let a = GlyphKey('A', 48);
+        let a = GlyphKey('A', 48, Cut::System);
         let glyph = fallback.get(a).unwrap();
         assert!(glyph.metrics.advance() > 0.0 && glyph.metrics.ascent > 0.0);
         assert!(glyph.mask.iter().any(|&alpha| alpha != 0));
         assert!(Arc::ptr_eq(&glyph, &fallback.get(a).unwrap()));
-        let larger = fallback.get(GlyphKey('A', 96)).unwrap();
+        let larger = fallback.get(GlyphKey('A', 96, Cut::System)).unwrap();
         assert!((larger.metrics.advance() - 2.0 * glyph.metrics.advance()).abs() < 0.01);
-        assert!(fallback.get(GlyphKey('中', 48)).is_none());
+        assert!(fallback.get(GlyphKey('中', 48, Cut::System)).is_none());
 
         let mut world = World::new();
         world.init_resource::<Assets<Image>>();
         let latin = image_node(&mut world, a, &glyph, Color::WHITE).unwrap();
         let again = image_node(&mut world, a, &glyph, Color::BLACK).unwrap();
         assert_eq!((latin.image.clone(), latin.rect), (again.image, again.rect));
-        let cyrillic = GlyphKey('Ж', 48);
+        let cyrillic = GlyphKey('Ж', 48, Cut::System);
         let other = image_node(
             &mut world,
             cyrillic,
@@ -978,10 +1278,140 @@ mod tests {
         assert_ne!(latin.rect, other.rect);
     }
 
+    /// Read `file` on the pool as the next font, as a lookup would, and publish it.
+    fn read_in(app: &mut App, file: FontFile) {
+        with_started(|fallback| {
+            assert!(fallback.loading.is_none());
+            fallback.next = None;
+            fallback.start(move || {
+                Some(LoadedFont {
+                    font: file,
+                    rest: None,
+                })
+            });
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while with_started(|fallback| !fallback.loading.as_ref().unwrap().is_finished()) {
+            assert!(std::time::Instant::now() < until, "font loader did not finish");
+            std::thread::yield_now();
+        }
+        app.update();
+    }
+
+    /// Bevy's own text layout, with no window and no GPU.
+    fn text_app() -> App {
+        use bevy::ui::widget::{measure_text_system, text_system};
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::image::ImagePlugin::default(),
+            bevy::text::TextPlugin,
+        ))
+        .add_systems(First, update)
+        .add_systems(
+            PostUpdate,
+            (
+                fallback_text.before(bevy::text::load_font_assets_into_font_collection),
+                (measure_text_system, text_system)
+                    .chain()
+                    .after(bevy::text::detect_text_needs_rerender),
+            ),
+        );
+        // The test's switch and fallback are this thread's own.
+        app.edit_schedule(PostUpdate, |schedule| {
+            schedule.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
+        });
+        crate::vector_font::ensure_font(&mut app.world_mut().resource_mut::<Assets<Font>>());
+        app
+    }
+
+    /// The glyphs a text was laid out with: each one's font (its bytes' id) and number.
+    fn laid_out(app: &App, text: Entity) -> Vec<(u64, u32)> {
+        let block = app
+            .world()
+            .get::<bevy::text::ComputedTextBlock>(text)
+            .unwrap();
+        let mut glyphs = Vec::new();
+        for line in block.buffer().lines() {
+            for run in line.runs() {
+                for cluster in run.clusters() {
+                    glyphs.extend(cluster.glyphs().map(|g| (run.font().data.id(), g.id)));
+                }
+            }
+        }
+        glyphs
+    }
+
+    #[test]
+    fn a_bevy_text_takes_its_cjk_letters_from_the_fallback_and_the_rest_from_the_sharp_font() {
+        with_enabled_for_test(|| {
+            let mut app = text_app();
+            with_fallback(|state| {
+                *state.get_or_init(Mutex::default).lock().unwrap() = Some(Fallback::new(None));
+            });
+            let sharp_font =
+                TextFont::default().with_font(crate::vector_font::FONT_HANDLE.clone());
+            let layout = TextLayout::no_wrap();
+            let text = app
+                .world_mut()
+                .spawn((Text::new("A"), sharp_font.clone(), layout, FallbackText))
+                .with_child((TextSpan::new("中Ж"), sharp_font.clone(), FallbackText))
+                .id();
+            let plain = app
+                .world_mut()
+                .spawn((Text::new("中"), sharp_font, layout))
+                .id();
+            app.update();
+            let sharp = app
+                .world()
+                .resource::<Assets<Font>>()
+                .get(&crate::vector_font::FONT_HANDLE)
+                .unwrap()
+                .data
+                .id();
+            let before = laid_out(&app, text);
+            assert_eq!(before.len(), 3);
+            assert!(before.iter().all(|(font, _)| *font == sharp));
+            assert_eq!(before[1].1, 0, "no letter while the font is being read");
+
+            let file = test_font();
+            let cjk = file.font.data.id();
+            read_in(&mut app, file);
+            let after = laid_out(&app, text);
+            assert_eq!(after.len(), 3);
+            assert_eq!((after[0], after[2]), (before[0], before[2]));
+            assert_eq!(after[1].0, cjk);
+            assert_ne!(after[1].1, 0, "the letter is drawn");
+            assert_eq!(laid_out(&app, plain), [(sharp, 0)], "only a marked text");
+
+            // Off again: the sharp font alone, and the font's asset let go.
+            TEST_ENABLED.set(false);
+            app.update();
+            assert_eq!(laid_out(&app, text), before);
+            app.update();
+            let fonts = app.world().resource::<Assets<Font>>();
+            assert!(fonts.iter().all(|(_, font)| font.data.id() != cjk));
+        });
+    }
+
+    #[test]
+    fn a_bevy_text_queues_a_file_only_for_a_cjk_letter_no_font_has() {
+        let mut assets = Assets::<Font>::default();
+        let mut fallback = Fallback::new(Some(SourcePaths::Remaining(Vec::new().into_iter())));
+        fallback.fonts.push(test_font());
+        assert_eq!(fallback.sources("Aß中", &mut assets).len(), 1);
+        assert_eq!(fallback.sources("中", &mut assets).len(), 1);
+        assert_eq!(assets.len(), 1, "one asset however often it is asked for");
+        assert!(fallback.next.is_some() && fallback.loading.is_none());
+        fallback.sources("한", &mut assets);
+        assert!(fallback.next.is_none() && fallback.loading.is_some());
+    }
+
     #[test]
     fn a_missing_or_invalid_font_has_no_glyph() {
         let mut fallback = Fallback::new(None);
-        let key = GlyphKey('中', 48);
+        let key = GlyphKey('中', 48, Cut::System);
         assert!(FontFile::from_bytes(vec![0; 32]).is_none());
         assert!(fallback.get(key).is_none());
         assert!(matches!(fallback.glyphs.get(&key), Some(None)));

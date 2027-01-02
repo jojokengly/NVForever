@@ -1,7 +1,7 @@
 //! Code Mods 0.6. Always resolve the worn unit against the game on the
 //! gameplay thread. A guest-supplied form ID alone never selects a copy.
 use super::{gameplay, ownership, Data, ErrorCode, Game, Host};
-use crate::phase5::{Attachment, Command, Loadout};
+use crate::phase5::{Attachment, Command, IdentifiedEquipment, Loadout};
 use fnv_sim::FormId;
 
 wasmtime::component::bindgen!({
@@ -67,39 +67,59 @@ impl Data {
 impl api::Host for Data {
     async fn identity(&mut self, weapon: u32) -> Result<String, String> {
         self.allow_equipment()?;
-        self.game("game.write", move |g| {
-            let w = FormId(weapon);
-            let invalid =
-                || gameplay::error(ErrorCode::InvalidArg, "expected a single equipped weapon");
-            if g.data.sig(w).as_ref() != Some(b"WEAP") {
-                return Err(invalid());
-            }
-            let inv = g
-                .world
-                .inspect_inventory(FormId::PLAYER_REF)
-                .map_err(|_| invalid())?;
-            let id = if let Some(id) = inv.equipment_id(w) {
-                id
-            } else {
+        let (id, newly_tagged) = self
+            .game("game.write", move |g| {
+                let w = FormId(weapon);
+                let invalid =
+                    || gameplay::error(ErrorCode::InvalidArg, "expected a single equipped weapon");
+                if g.data.sig(w).as_ref() != Some(b"WEAP") {
+                    return Err(invalid());
+                }
+                let inv = g
+                    .world
+                    .inspect_inventory(FormId::PLAYER_REF)
+                    .map_err(|_| invalid())?;
+                if let Some(id) = inv.equipment_id(w) {
+                    return Ok((id, None));
+                }
                 if !inv.is_equipped(w) {
                     return Err(invalid());
                 }
+                let (mods, condition) = inv
+                    .groups()
+                    .find(|(item, extra, _)| *item == w && extra.equipped)
+                    .map(|(_, extra, _)| (extra.mods, extra.condition_or_whole()))
+                    .ok_or_else(invalid)?;
                 let mut id = [0u8; 16];
                 getrandom::fill(&mut id)
                     .map_err(|_| gameplay::error(ErrorCode::Failed, "identity unavailable"))?;
                 if id == [0; 16] {
                     return Err(invalid());
                 }
-                g.world
+                let assigned = g
+                    .world
                     .inventory_mut(FormId::PLAYER_REF)
                     .map_err(|_| invalid())?
                     .identify_equipped(w, id)
-                    .ok_or_else(invalid)?
-            };
-            Ok(format!("{:032x}", u128::from_be_bytes(id)))
-        })
-        .await
-        .map_err(|e| e.message)
+                    .ok_or_else(invalid)?;
+                Ok((
+                    assigned,
+                    Some(IdentifiedEquipment {
+                        item: weapon,
+                        mods,
+                        condition,
+                        equipment_id: assigned,
+                    }),
+                ))
+            })
+            .await
+            .map_err(|e| e.message)?;
+        if let Some(event) = newly_tagged {
+            if let Some(scene) = self.scope.state().scene() {
+                scene.record_identified_equipment(event);
+            }
+        }
+        Ok(format!("{:032x}", u128::from_be_bytes(id)))
     }
     async fn set(&mut self, parts: api::Loadout) -> Result<(), String> {
         self.allow_equipment()?;

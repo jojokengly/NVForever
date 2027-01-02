@@ -319,6 +319,9 @@ fn arg_of_with(e: &Element, string: &dyn Fn(&str, bool) -> Option<String>, warn:
     if let Some(src) = e.attr("src") {
         return Arg::Ref { src: Src::parse(src), name: e.attr("trait").unwrap_or("").to_string() };
     }
+    if let Some(name) = e.attr("trait").filter(|name| crate::input::drag_default(name).is_some()) {
+        return Arg::Ref { src: Src::Me, name: name.to_string() };
+    }
     if e.elements().next().is_some() {
         return Arg::Seq(ops_of_with(&e.children, string, warn, string_trait));
     }

@@ -417,7 +417,9 @@ surface's impact material, and plays that IPCT's sounds (combat-rules.md §16).
   (the last two by default, not by name). Terrain has no code and counts as dirt
   [design].
 - **Actors** take their base's Impact Material Type (NPC_ and CREA `NAM4`, the same
-  twelve in the same order [documented: xEdit]), organic without one [design]. Read
+  twelve in the same order [documented: xEdit]), organic without one [design]; Mr.
+  House's and Yes Man's screens, organic by it, count as glass [design, #10555:
+  actor-flags.md §11]. Read
   [observed, load order]: organic 5,565, metal 487, organic bug 318, hollow metal 40,
   organic glow 34, stone 8, grass 3. Before this every actor counted as organic.
 - Destructible and loose objects go through the same path as walls: the impact is
@@ -533,7 +535,7 @@ type for music.rs (`Game::music_requests`, traced `music_asked`; §13).
 Since a sound's file is read on a worker (§7, #1428), a script's sound can still be
 waiting for its file when the script acts on it again. What the original does in these
 cases is not known; NVForever does this [engineering choice; hypothesis for the
-original] (`fnv-game/src/nvse_sound.rs` `SoundState::stop`, `nvf-play/src/sfx.rs`
+original] (`fnv-extender/src/nvse_sound.rs` `SoundState::stop`, `nvf-play/src/sfx.rs`
 `play` and `begin`):
 
 - `PlaySound X; StopSound X` in one frame plays nothing: the stop covers the sounds of X
@@ -672,7 +674,10 @@ not played later. Why: a pointer swept over the settings page's rows asked for o
 frame, and copies asked for within one output block start on the same sample and add up,
 two to five at once, up to +13.7 dB over one copy [observed: issue #8383, measured from a
 player's recording; hypothesis: the block is the output device's buffer, a 46.44 ms
-grid]. 70 ms is longer than `ui_menu_focus.wav` (55 ms) and that block. What the original
+grid]. 70 ms is longer than `ui_menu_focus.wav` (55 ms) and that block. On Linux, whose output takes sound in
+longer blocks, the gap is that block instead (92.9 ms at 44.1 kHz, #8618); PipeWire's
+callbacks can come 128 ms apart now and then, so two moves can still start together there
+once in a while [observed: PipeWire 1.0.5, null sink]. What the original
 does on a fast sweep is not known (observer check 8383-menu-hover-sound-sweep).
 
 All at the listener. The caps (MISC 0x0000000F `Caps001`) name no sound [observed in the
@@ -820,14 +825,19 @@ Counts are of FalloutNV.esm alone [observed] unless they say otherwise.
 8. Intro, outro and incidental sounds go through `crate::sfx` at the listener (the
    effects volume) and are not played with music off [design].
 9. **The Pip-Boy radio** (#3311): while it plays its station the place's music (its
-   marker's set, else the cell's or worldspace's type, and its outgoing crossfades) is
-   turned down to silence over 3 s; it plays on unheard, so when the radio stops it
-   fades back in over 3 s where it has got to. "Plays its station"
+   marker's set, else the cell's or worldspace's type) and battle music (a battle set's
+   loop, a dungeon set's battle stem), and their outgoing crossfades, are turned down to
+   silence over 0.5 s, so the radio is the only music heard, in a fight too; they play on
+   unheard, so when the radio stops they fade back in over 3 s where they have got to.
+   Intro, outro and incidental sounds (items 6 and 8) do not start meanwhile. "Plays its
+   station"
    (`radio::pipboy_holds_music`, `radio::pipboy_line_seen`): on, tuned to a station
    received here, sound on and the player's Radio volume above 0, not at the poker
-   table, the radios not held (the Esc menu, a loading screen), and one of that
+   table, not behind a loading screen (but a travel's, radio.md §8), and one of that
    station's lines or songs heard now or within the last 8 s (the gaps between lines, a
-   file still being read). Heard means played at a level above 0 after the volumes, the
+   file still being read) of the radios' clock. The Esc menu stops that clock, so a radio
+   it has only paused still counts, and the music stays down in the menu and as it
+   closes. Heard means played at a level above 0 after the volumes, the
    Radio While Talking tweak and reception's static; a line at no level, or the
    programme muted outright even between lines (a volume or that tweak at 0, the station
    all static), lets the music back at once, and retuning or switching off forgets the
@@ -836,14 +846,19 @@ Counts are of FalloutNV.esm alone [observed] unless they say otherwise.
    at the edge of its range) and a station out of reception leave the music alone. Only the level the mixer
    is given changes: the player's Music volume, SetMusicState's pause and the layers
    stay as they were. A world receiver (a placed radio, a jukebox, an actor made a
-   radio) does not turn the music down. Battle music keeps its level over the radio: a
-   battle set's loop, and a dungeon set's battle stem, which comes in and goes by its
-   own fade while the explore and suspense stems stay down; so do script music (item 7)
-   and the death and level-up music. Incidental phrases (item 6) are not changed
-   [hypothesis: a player's report says the music should stop while the radio is on;
-   battle music, how fast it goes, whether it resumes or starts again, and static or
-   out of range are observer check 266; design: the 3 s fades, the 8 s hold, resumed
-   rather than started again].
+   radio) does not turn the music down. Script music (item 7) and the death and level-up
+   music keep their level.
+   - Under the radio the original plays neither the place's music nor a battle set's loop,
+     intro and outro, and the Esc menu does not bring them back [observed: p320,
+     Goodsprings, two rounds with the radio on against two with it off; #10983].
+   - With the radio off the original starts the place's track again from its beginning,
+     about 3 s later [observed: p320, seen once: the track was at 4 s, where it would have
+     been at about 34 s]. Ours fades it back in where it has got to: not yet as the
+     original.
+   - A dungeon set's battle stem, incidental sounds, script, death and level-up music, and
+     static or out of range [hypothesis: observer check 266].
+   - The 0.5 s fade out (not measured; a player remembers the original's as much faster
+     than the 3 s ours took before), the 3 s back in and the 8 s hold [design].
 
 Seen [observed 2026-10-11, `nvforever --play`, the owner's load order]:
 - Standing next to Violet (`--cell Goodsprings --pos=-46800,65000,4600 --hour 12`):
@@ -873,10 +888,10 @@ Seen [observed 2026-10-11, `nvforever --play`, the owner's load order]:
   a group, and whether the original plays the intro before the loop or over it.
 - What a dungeon set's "suspense" answers to, and how a controller with both dungeon
   sets and a battle list chooses.
-- What the Pip-Boy radio does to the music (§13.2 item 9): whether battle music cuts in
-  over it, whether the place's music fades or stops, whether it comes back when the
-  radio is turned off, and what static at the edge of a station's radius or a station
-  out of reception does (observer check 266).
+- What the Pip-Boy radio does to the music (§13.2 item 9): how fast the music goes as the
+  radio comes on, what turning the radio off in the middle of a fight does, and what
+  static at the edge of a station's radius, a station out of reception or the Radio volume
+  at 0 does (observer check 266).
 
 ### 13.5 Fallout 3 music (owner, list 5 item 69)
 
@@ -1275,7 +1290,7 @@ Submerged 2,846, Start at Random Position 110. 2,423 keep the attenuation curve
   lapping]. The type is the cell's `XCWT`, else the worldspace's, as for radiation
   (`radiation.rs`); a placed water volume's is its PWAT's.
 - **SOUN 2D** (`nvf_play::sfx`, `nvf_play::ambient`): a sound with the 2D flag played at
-  a place is not panned. Nor does its loudness fall with distance, unless it also has 2D
+  a place is not panned, nor is one with 2D Radius (#9507). Nor does its loudness fall with distance, unless it also has 2D
   Radius: §15.6 (until #3444 it did).
 - **Start at Random Position**: a loop with the flag starts at a random point of its
   file instead of its start [documented: the flag's name].
@@ -1451,11 +1466,45 @@ From the ESM audit (docs/handoff/esm-full-audit-2026-10-24.md, gaps 7, 15, 17). 
   `PlaySound`s, at the listener: `musNVDLC04WarheardExplode` (xx00D0BA, a musical sting)
   with Forward, `NVDLC04QSTMissileLaunchPt3` with the explosion 33 s later. No sound is
   moved with the flying node: Pt2 is 2D, so it has no place [documented, above].
+- **In the original** [observed: capture jobs `p52b_2d_radius_9507` and
+  `p52k_2d_radius_mono_9507`, 2026-12-24, save nvfairport, #9507]. One reference on open
+  ground, moved to 100 to 7,000 units ahead of the player, or to the left, plays each sound
+  with `PlaySound3D`; the level is that of Windows' meter for the game's own output, left
+  and right, over the first 3.3 s of the sound (nothing was recorded). The flags were
+  switched at run time with `SetSoundFlag`, the file and radii staying the same.
+
+  | Flags | Mono file | Stereo file |
+  |---|---|---|
+  | neither | fades with distance, louder on the side it comes from | **as loud at any distance**, on no side |
+  | 2D Radius | **fades with distance, on no side** | **fades with distance, on no side** |
+  | 2D | as loud at any distance, on no side | the same |
+  | 2D and 2D Radius | not checked | fades with distance, on no side |
+
+  - So 2D Radius fades by the distance from the sound's own place, by its radii, and is
+    only not panned; "heard in full anywhere within its radius" is wrong. The Citadel gate's
+    `DRSCitadelMainGateOpen` (0x0007DB63, stereo, 2D Radius) had about two thirds of its near
+    level at 1,000 units, a fifth or less at 2,600, and was lost in the background from 4,200 on; without
+    the flag it kept its full level to 7,000.
+  - A stereo file with neither flag keeps its level too, past its record's maximum
+    distance: seen on `DRSRockDrawerOpen` (0x00174CAA), which the data has so, and on the gate
+    with its flag cleared. That is why the flag is for "stereo files only" [hypothesis].
+  - `DRSVegasDoorOpen` (0x00161EBD, 2D alone, stereo): the same level at 100, 900 and 3,000 units,
+    the last beyond its maximum distance.
+  - Near the source the two mono sounds were a little over twice as loud with either flag
+    as without: `DRSPittEntranceOpen` (0x00092366), `NPCRobotMrHandyAttackSawCake` (0x000A145E).
+  - Not checked: a stereo sound of a placed loop, and one beyond its maximum distance
+    when the sound starts for 2D and 2D Radius together.
 - **As built** (`sfx::no_radii`, `sfx::placed_gain`): a one-shot at a place (object keys,
   PlaySound3D, doors, explosions, random markers in reach; not other actors', below) with
-  2D and without 2D Radius is as loud at any distance [documented, above]. With both flags the radii hold [hypothesis:
-  the radius flag wins; most such records are placed loops with radii]; 2D Radius alone is
-  as before (panned, by its radii).
+  2D and without 2D Radius is as loud at any distance [documented, above]. With both flags the radii hold [observed,
+  above]. 2D Radius, alone or with 2D, is not panned (`sfx::unpanned`, #9507) [observed, above],
+  a placed loop's neither [design: loops were not tried]; both channels of its file play as they are.
+- **A stereo file with neither flag** (#9507): as loud at any distance and on no side when a
+  **script** plays it with `PlaySound3D` [observed, above], unless its reference is in no
+  loaded cell [design: its place may be another space's; there it fades as before]. The rest
+  fade and are panned as before [design, not as the original if the rule is the file's]: objects' sound keys, doors, impacts,
+  explosions, other shots, random markers. Whole from any distance, a mistaken guess there
+  would be heard all the time; `fnvtool world sound-files` lists what they would be.
 - **Kept** [design]: a placed loop (a sound marker, an object's own sound) still sounds
   within its maximum distance and falls toward it whatever its flags: heard from anywhere,
   one marker would sound over its whole worldspace. A Play At Random marker is still only
@@ -1697,3 +1746,10 @@ Clean-room native support for the `BulletSnap.ini` configuration schema (`fnv_co
 ## Wave 6D-10 Live Clean-Room Sound Playback & Stop Timing Baselines
 
 - **`PlaySound` / `PlaySound3D` / `IsSoundPlaying` / `StopSound` / `StopSoundAlt` timing:** at tick 0 (`t0(lp=0,bp=0,ok=0)`), `IsSoundPlaying` reads `0` for `rLoop` (`15511B`), `rBeep` (`174325` via `PlaySound3D`), and `rOk` (`014BF7`, where tick 0 ran `PlaySound rOk 0; StopSound rOk`); at +2 ticks (`t2(lp=0,bpAll=1,bpPC=1,bpDoc=0,ok=1)`), `rLoop` was already `lp=0` before `StopSound rLoop`, `rBeep` was active for omitted source (`bpAll=1`) and `Player` (`bpPC=1`) but not `DocMitchellREF` (`bpDoc=0`), and `rOk` still reported `ok=1`; `StopSoundAlt rBeep Player` returned `r=0` and left `IsSoundPlaying rBeep Player` at `aft=1` (`alt(r=0,aft=1)`), while `StopSound rLoop` left `lp` at `stopSame=0` [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730) + JohnnyGuitarNVSE 528, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_33_sound_play_play3d_isplaying_and_stop_timing` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_33_sound_play_play3d_isplaying_and_stop_timing|t0(lp=0,bp=0,ok=0)|t2(lp=0,bpAll=1,bpPC=1,bpDoc=0,ok=1)|alt(r=0,aft=1)|stopSame=0`; zero DLL, PDB, or third-party source consulted].
+- **Per-reference `StopSoundAlt` and `Loop`-flagged `SOUN` reconciliation:** `StopSoundAlt sound source [fadeTime]` stopped only the targeted reference (`Player` `1 -> 0` by +3 ticks while sibling `0x104C0F` stayed `1`, idle before playback returned `0`, and `fadeTime = 0.05` on `0x104C0F` returned `1` and stopped `0x104C0F` `1 -> 0`) on `0xA538B` (a `SOUN` record whose `SNDD` `Loop` flag is clear, read via `fnv_esm`), while on `0x174325` (the `SOUN` record used in `w6d10_33` above and `sound1`, whose `SNDD` `Loop` flag is set, read via `fnv_esm`) `StopSoundAlt` returned `0` and left `IsSoundPlaying == 1` until JIP `StopSound` stopped it (`1 -> 0`) [observed: Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 + JIP LN NVSE 57.30 + JohnnyGuitarNVSE 5.28, 2026-12-28, isolated clean-room staging, `harness.py emit` run of `sa_03_stop_sound_alt_per_ref` (`tools/capture/nvse/catalogs/stubs_a_stop_sound_alt.json`); zero DLL, PDB, or third-party source consulted]. Generalising the refusal to any `SOUN` whose `SNDD` `Loop` flag (`0x0010`, bit 4) is set — including session changes via `SetSoundFlag` — is `[hypothesis: only 0xA538B (non-Loop) and 0x174325 (Loop) were compared directly; no SetSoundFlag flip control was run on the same SOUN record]`.
+  ```text
+  PROBE|sa_03_stop_sound_alt_per_ref|start(idle=0)
+  PROBE|sa_03_stop_sound_alt_per_ref|pre(p=1,d=1,l=1)|ret(sP=1,sP2=1,sL=0)
+  PROBE|sa_03_stop_sound_alt_per_ref|mid(p=0,d=1,l=1)|fadeD=1
+  PROBE|sa_03_stop_sound_alt_per_ref|end(p=0,d=0,l=0)
+  ```

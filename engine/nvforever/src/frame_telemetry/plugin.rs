@@ -78,7 +78,7 @@ impl Plugin for FrameTelemetryPlugin {
                     .after(crate::frame_pace::ApplyFramePace)
                     .after(crate::window_mode::ApplyWindowMode)
                     .after(crate::world::loading_gate)
-                    .after(crate::handoff::reveal),
+                    .after(crate::handoff::reveal::<crate::world::Streamer>),
                 TelemetrySystems::Collect.after(TelemetrySystems::Producers),
             ),
         )
@@ -391,7 +391,7 @@ fn collect(mut telemetry: ResMut<Telemetry>, inputs: Inputs) {
         session.phase = Some(phase);
     }
     let codemod_ns = inputs.scripts.as_deref().map_or_else(Default::default, |scripts| {
-        nvf_play::codemods::frame_times(scripts, inputs.frame.0)
+        nvf_codemods::codemods::frame_times(scripts, inputs.frame.0)
     });
     capture.frame_at(t_ns, inputs.frame.0, duration_ns, phase, codemod_ns);
     if session.config.gpu && capture.stop_reason().is_none() {

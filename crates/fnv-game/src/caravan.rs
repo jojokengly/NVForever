@@ -1,6 +1,6 @@
 //! Caravan, the card game (docs/spec-notes/caravan.md): the cards (CCRD) and decks (CDCK),
 //! the cards the player owns and the deck they built, the bet, the game's rules and the
-//! opponent. The engine draws the menu (nvf-play `caravan.rs`).
+//! opponent. The engine draws the menu (nvf-minigames `caravan.rs`).
 //!
 //! A game is two [`Side`]s, the player's ([`PLAYER`]) and the opponent's ([`OPPONENT`]),
 //! each with a deck, a hand and three caravans, one per track. [`Game::apply`] carries out

@@ -32,7 +32,7 @@ use bevy::render::render_resource::{
     AddressMode, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
     CachedComputePipelineId, ComputePassDescriptor, ComputePipelineDescriptor, Extent3d,
     FilterMode, Origin3d, PipelineCache, Sampler, SamplerBindingType, SamplerDescriptor,
-    ShaderStages, ShaderType, StorageTextureAccess, TexelCopyBufferLayout, TexelCopyTextureInfo,
+    ShaderStages, StorageTextureAccess, TexelCopyBufferLayout, TexelCopyTextureInfo,
     TextureAspect, TextureDataOrder, TextureDescriptor, TextureDimension, TextureFormat,
     TextureId, TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor,
     TextureViewDimension, UniformBuffer,
@@ -886,12 +886,7 @@ fn write_cubemap_texture(queue: &RenderQueue, gpu: &GpuImage, bytes: &[u8], size
     write_raw_cubemap_texture(queue, &gpu.texture, bytes, size, mips);
 }
 
-#[derive(ShaderType, Clone, Copy, Debug, Default)]
-struct CloudIblUniform {
-    sun_color: Vec4,
-    sun_dir: Vec4,
-    cam_mip: Vec4,
-}
+use nvf_shader_types::CloudIblUniform;
 
 #[derive(Resource)]
 struct CloudIblGpu {
@@ -2301,6 +2296,86 @@ mod tests {
         assert!((up - Vec3::ONE).abs().max_element() < 1e-5, "{up}");
         assert!(up.x > side.x && side.x > down.x && down.x >= 0.0, "up {up}, horizon {side}, down {down}");
         assert!(side.x > 0.45 && side.x < 0.75, "{side}");
+    }
+
+    /// #10284: under the volumetric clouds the sky's cube holds lit cloud edges a texel wide.
+    /// The light toward neighbouring normals must not jump as a few point samples hit or miss
+    /// them (bands over faces and arms): cloud_ibl.wesl `cloud_ibl_diffuse` sums every cell.
+    /// The sum is mirrored here (WGSL does not run in this test) and tied to the shader's text.
+    #[test]
+    fn cloud_light_does_not_jump_between_neighbouring_normals() {
+        let shader = include_str!("cloud_ibl.wesl");
+        let body = &shader[shader.find("fn cloud_ibl_diffuse").unwrap()..shader.find("fn cloud_ibl_specular").unwrap()];
+        assert!(shader.contains("const IBL_CELLS: u32 = 16u;"));
+        assert_eq!(2 * 16, SPECULAR_SIZE, "a cell is 2 x 2 texels of the source");
+        for line in [
+            "for (var face = 0u; face < 6u; face++) {",
+            "for (var y = 0u; y < IBL_CELLS; y++) {",
+            "for (var x = 0u; x < IBL_CELLS; x++) {",
+            "let w = max(dot(n, cell.dir), 0.0) * cell.solid_angle;",
+        ] {
+            assert!(body.contains(line), "cloud_ibl_diffuse reads every cell: {line}");
+        }
+
+        // A lit edge one cell wide and eight tall (made up) on a dim sky, as a cloud's at a low
+        // sun.
+        const CELLS: usize = 16;
+        let cell = |uv: Vec2| {
+            let p = uv * CELLS as f32;
+            (p.x as usize, p.y as usize)
+        };
+        let radiance = |face: u32, x: usize, y: usize| if face == 0 && x == 7 && (2..10).contains(&y) { 10.0 } else { 0.2 };
+        let uv = |x: usize, y: usize| (Vec2::new(x as f32, y as f32) + 0.5) / CELLS as f32;
+        let every_cell = |n: Vec3| {
+            let (mut sum, mut weight) = (0.0, 0.0);
+            for face in 0..6 {
+                for y in 0..CELLS {
+                    for x in 0..CELLS {
+                        let c = uv(x, y);
+                        let r2 = 1.0 + (2.0 * c - 1.0).length_squared();
+                        let w = n.dot(cube_to_world(sample_cube_dir(c.x, c.y, face))).max(0.0) / (r2 * r2.sqrt());
+                        sum += radiance(face, x, y) * w;
+                        weight += w;
+                    }
+                }
+            }
+            sum / weight
+        };
+        // The 32 point samples it replaced, on the same sky.
+        let samples = |n: Vec3| {
+            let (t, b) = tangent_basis(n);
+            let hit = |s: &Vec3| {
+                let l = cube_to_world((t * s.x + b * s.y + n * s.z).normalize());
+                // The +X face alone holds the edge (its u is -z, its v is -y).
+                if l.x < l.y.abs().max(l.z.abs()) {
+                    return 0.2;
+                }
+                let (x, y) = cell(Vec2::new(0.5 - 0.5 * l.z / l.x, 0.5 - 0.5 * l.y / l.x));
+                radiance(0, x.min(CELLS - 1), y.min(CELLS - 1))
+            };
+            filter_samples().diffuse.iter().map(hit).sum::<f32>() / DIFFUSE_SAMPLES as f32
+        };
+        // The most two neighbouring texels of the diffuse map's +X face differ by, of the mean.
+        let worst = |light: &dyn Fn(Vec3) -> f32| {
+            const SIDE: usize = DIFFUSE_SIZE as usize;
+            let v: Vec<f32> = (0..SIDE * SIDE)
+                .map(|i| {
+                    let c = uv(i % SIDE, i / SIDE);
+                    light(cube_to_world(sample_cube_dir(c.x, c.y, 0)))
+                })
+                .collect();
+            let mean = v.iter().sum::<f32>() / v.len() as f32;
+            let across = (0..v.len()).filter(|i| i % SIDE > 0).map(|i| (v[i] - v[i - 1]).abs());
+            let down = (SIDE..v.len()).map(|i| (v[i] - v[i - SIDE]).abs());
+            across.chain(down).fold(0.0, f32::max) / mean
+        };
+        let (new, old) = (worst(&every_cell), worst(&samples));
+        assert!(new < 0.12, "neighbouring texels differ by {new} of the mean");
+        assert!(old > 0.5, "the point samples would have jumped: {old}");
+        // A flat sky keeps its value, so the light's level is as it was.
+        let flat = |n: Vec3| convolve_diffuse(&flat_environment(Vec3::splat(0.2), Vec3::splat(0.2)), n).x;
+        assert!((flat(Vec3::X) - 0.2).abs() < 1e-5);
+        assert!((every_cell(Vec3::NEG_X) - 0.2).abs() < 1e-4, "away from the edge the sky's own level");
     }
 
     /// The aid's accessors read the last rebuild: the diffuse value matches the rebuild's own

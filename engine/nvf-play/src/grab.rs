@@ -40,6 +40,7 @@
 //! after the view is turned to that reference's body) while the view turns right by the
 //! degrees, then let go (or, with `throw`, Use pressed first).
 
+use crate::sim::RefNames as _;
 use crate::activate::pick::REACH;
 use crate::activate::{Target, Targeted};
 use crate::bindings::{Control, ControlInput};
@@ -500,6 +501,11 @@ fn grab(
         watch_falling(g, &phys, dt);
         return;
     };
+    // A script can change the body mass between pickup and throw.
+    if let Some(grip) = phys.world.holding().filter(|grip| grip.on == h.on) {
+        h.mass = grip.mass;
+        h.walks = h.mass > max_run;
+    }
     h.seconds += dt;
     let want = [eye[0] + dir[0] * h.distance, eye[1] + dir[1] * h.distance, eye[2] + dir[2] * h.distance];
     phys.world.set_grip_target(want);

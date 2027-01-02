@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 use wasmtime::component::types::{ComponentItem, Type};
 use wasmtime::component::{Component, HasSelf, Linker, TypedFunc};
-use wasmtime::{Config, Engine, ResourceLimiter, Store, Strategy};
+use wasmtime::{Config, Engine, ResourceLimiter, Store, Strategy, UpdateDeadline};
 
 mod bridge;
 mod epoch;
@@ -54,7 +54,7 @@ pub use ownership::{
     NullScopeAdapter, RecordingScopeAdapter, RetireReason, ScopeAdapter, ScopeError, ScopeEvent,
     ScopeState, ScopeTarget,
 };
-pub use bridge::{ErrorCode, GuestError};
+pub use bridge::{with_active_codemod_world, ErrorCode, GuestError};
 pub use jobs::{
     HostJobError, HostJobId, HostJobOutcome, HostJobSnapshot, HostJobSpec, HostJobStatus,
     HostJobStepCtx, JobTickSummary, OwnerJobMetrics, OwnerJobQuota, DEFAULT_OWNER_STEPS_PER_TICK,
@@ -73,32 +73,16 @@ pub use visual::{
     VisualSkeletonView, VisualVec3, WorldQueryHost,
 };
 mod visual_log;
+mod log_repeat;
+pub use log_repeat::take_failing as take_failing_mods;
+#[cfg(any(test, feature = "test-support"))]
+pub use log_repeat::mark_failing_for_test as mark_failing_mod_for_test;
 mod wasi;
 
 use epoch::{TickerLease, TICKERS};
 use visual_log::{SharedLog, VisualLog};
 
-wasmtime::component::bindgen!({
-    path: "../../schemas/codemod/wit",
-    world: "code-mod-host",
-    imports: {
-        "nvforever:api/forms": async | trappable,
-        "nvforever:api/refs": async | trappable,
-        "nvforever:api/actors": async | trappable,
-        "nvforever:api/inventory": async | trappable,
-        "nvforever:api/quests": async | trappable,
-        "nvforever:api/globals": async | trappable,
-        "nvforever:api/script": async | trappable,
-        "nvforever:api/random": trappable,
-        "nvforever:api/storage": trappable,
-        "nvforever:api/ui": async | trappable,
-        "nvforever:api/config": trappable,
-        "nvforever:api/visual-bones": trappable,
-        "nvforever:api/nif-data": trappable,
-        "nvforever:api/world-query": trappable,
-    },
-    exports: { default: async },
-});
+pub use fnv_codemod_wit::v01::*;
 
 use nvforever::api::{codemod, game_time, log, random, storage, types};
 
@@ -117,9 +101,7 @@ pub const EPOCH_PERIOD: Duration = Duration::from_micros(500);
 /// A visual tick's target (about 1 ms): the frame's visual budget starts a mod's
 /// tick only with this much left.
 const VISUAL_TARGET_EPOCHS: u64 = 2;
-/// Where a visual tick is stopped (about 8 ms of wall time). Wall time includes time
-/// the OS runs other work, so a tick past the target on a busy machine is not stopped:
-/// only a runaway one (#8093).
+/// One visual deadline window (about 8 ms of wall time), renewable once per tick.
 const VISUAL_EPOCHS: u64 = 16;
 /// Cooperative epoch budget (`4 * 500 us`, guaranteed `>= 1.5 ms`, max `2 ms`) in `AudioDecideSet`
 /// so a 50-sound batch completes even at phase boundary while infinite loops trap promptly.
@@ -305,6 +287,7 @@ struct Data {
     audio_hook_categories: std::collections::BTreeSet<String>,
     audio_clamp_warned: bool,
     api: ApiVersion,
+    has_explosion_callback: bool,
     scope: ownership::TierScope,
     /// `motion-kernels` matrices this instance uploaded.
     kernels: crate::motion_kernels::Matrices,
@@ -314,6 +297,8 @@ struct Data {
     call_start_frame_fuel: u64,
     /// Latest guest-reported cooperative job telemetry for F8 diagnostics.
     guest_jobs: jobs::GuestJobTelemetry,
+    /// The mod's log texts counted, so one that repeats is not written each time (#10443).
+    repeats: log_repeat::RepeatLog,
 }
 
 impl types::Host for Data {}
@@ -325,12 +310,21 @@ impl log::Host for Data {
             }
         }
         let id = &self.id;
-        match level {
-            log::Level::Trace => tracing::trace!("codemod[{id}]: {msg}"),
-            log::Level::Debug => tracing::debug!("codemod[{id}]: {msg}"),
-            log::Level::Info => tracing::info!("codemod[{id}]: {msg}"),
-            log::Level::Warn => tracing::warn!("codemod[{id}]: {msg}"),
-            log::Level::Error => tracing::error!("codemod[{id}]: {msg}"),
+        let serious = matches!(level, log::Level::Warn | log::Level::Error);
+        // The same text again is counted, not written each time (log_repeat.rs, #10443).
+        let (line, note) = match self.repeats.note(id, self.api.as_str(), &msg, serious) {
+            log_repeat::Write::Line(note) => (Some(msg), note),
+            log_repeat::Write::Note(note) => (None, Some(note)),
+            log_repeat::Write::Quiet => return,
+        };
+        for text in line.into_iter().chain(note) {
+            match level {
+                log::Level::Trace => tracing::trace!("codemod[{id}]: {text}"),
+                log::Level::Debug => tracing::debug!("codemod[{id}]: {text}"),
+                log::Level::Info => tracing::info!("codemod[{id}]: {text}"),
+                log::Level::Warn => tracing::warn!("codemod[{id}]: {text}"),
+                log::Level::Error => tracing::error!("codemod[{id}]: {text}"),
+            }
         }
     }
 }
@@ -502,6 +496,8 @@ pub struct ComponentInfo {
 
 pub struct Host {
     config_home: Option<PathBuf>,
+    /// The player's chosen language (`lang-v04`); "en" until the engine says.
+    language: String,
     engine: &'static Engine,
     script_engine: &'static Engine,
     linker: Linker<Data>,
@@ -525,7 +521,7 @@ pub struct Host {
     interop_root_caller: Option<String>,
     saved: BTreeMap<String, CodeModSaveState>,
     visual_start: usize,
-    /// Epochs a visual tick may run ([`VISUAL_EPOCHS`]); a test that checks something
+    /// Epochs per visual deadline window ([`VISUAL_EPOCHS`]); a test that checks something
     /// other than time raises it, as the tests share one engine whose epoch every
     /// parallel test's frame advances (#7120).
     visual_epochs: u64,
@@ -628,6 +624,13 @@ fn contain_host_panic<T>(call: impl FnOnce() -> Result<T>) -> Result<T> {
 struct VmDispatch(Arc<Mutex<Host>>);
 
 impl fnv_game::functions::codemod::Runtime for VmDispatch {
+    fn knows(&self, game: &Game<'_>, name: &str) -> bool {
+        // Busy: a code mod is running, and which names it has cannot be read now.
+        self.0.try_lock().map_or(true, |host| {
+            matches!(host.registry.by_name(&game.data.table, name), Some(fnv_game::functions::Kind::CodeMod { .. }))
+        })
+    }
+
     fn gameplay_stage(&self, game: &mut Game<'_>, dt: Option<f32>) {
         if let Ok(mut host) = self.0.try_lock() {
             host.gameplay_stage(game, dt);
@@ -662,7 +665,7 @@ impl fnv_game::functions::codemod::Runtime for VmDispatch {
             host.registry.by_name(&game.data.table, name),
             Some(fnv_game::functions::Kind::CodeMod { .. })
         ) {
-            return Err(format!("unknown code-mod function {name}"));
+            return Err(format!("{}{name}", fnv_game::functions::codemod::UNKNOWN_FUNCTION));
         }
         host.call_function(game, name, ctx, args)
             .map_err(|e| e.to_string())
@@ -687,7 +690,15 @@ impl Host {
         let linker_v02 = v02_linker(engine)?;
         let linker_v03 = v03_linker(engine)?;
         let script_engine = script_host_engine()?;
-        let script_linker_v04 = v04_linker(script_engine)?;
+        let mut script_linker_v04 = v04_linker(script_engine)?;
+        // The interpreter logs recoverable event errors and returns normally to Wasmtime.
+        script_linker_v04
+            .root()
+            .func_wrap("discard-failed-callback", |store, (): ()| {
+                let scope = &store.data().scope;
+                scope.state().discard_failed_callback(&scope.owner);
+                Ok(())
+            })?;
         let linker_v031 = v031_linker(engine)?;
         let linker_v04 = v04_linker(engine)?;
         let cache = cache_trust.and_then(|trust| match Cache::open(trust) {
@@ -699,6 +710,7 @@ impl Host {
         });
         Ok(Self {
             config_home: None,
+            language: crate::lang::ENGLISH.to_owned(),
             engine,
             script_engine,
             linker,
@@ -752,10 +764,8 @@ impl Host {
         self.dev_mode
     }
 
-    /// Tests only: the visual tick's interrupt deadline, in epochs of
-    /// [`EPOCH_PERIOD`] (2 in play, about 1 ms of wall clock). A test that checks
-    /// scheduling rather than the deadline lifts it, so a loaded CI runner that
-    /// pauses the thread for a millisecond does not stop the tier mid-test (#7461).
+    /// Tests only: the visual tick's deadline window, in epochs of [`EPOCH_PERIOD`].
+    /// Scheduling tests lift it so a loaded CI runner does not stop the tier (#7461).
     #[doc(hidden)]
     pub fn set_visual_epochs(&mut self, epochs: u64) {
         self.visual_epochs = epochs;
@@ -807,6 +817,13 @@ impl Host {
         );
         ownership::lock(&self.scope).set_phase2b1(adapter);
         Ok(())
+    }
+
+    /// The player's chosen language, by the id of NVForever's `lang/` files, for the
+    /// mods loaded after this call (`lang-v04`). An id that could not name a file is
+    /// taken as English.
+    pub fn set_language(&mut self, id: &str) {
+        self.language = if crate::lang::valid_language_id(id) { id.to_owned() } else { crate::lang::ENGLISH.to_owned() };
     }
 
     /// Install the Phase 2C engine bridge (`content`, `ai-patrols`, `dialogue-audio`).
@@ -1022,6 +1039,19 @@ impl Host {
         Ok(())
     }
 
+    /// Install the API 0.4 scoped read-only `Data/config/` VFS reader (`vfs-config@0.4.0`).
+    pub fn set_vfs_config_host(
+        &mut self,
+        adapter: Arc<dyn crate::vfs_config::VfsConfigHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "VFS config host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_vfs_config(adapter);
+        Ok(())
+    }
+
     /// Install the Code Mods 0.3.1 live audio control engine bridge (`audio-live`).
     pub fn set_audio_live_host(
         &mut self,
@@ -1227,7 +1257,7 @@ impl Host {
         if motion_exports.contains(&true) && !is_script_host {
             ensure!(
                 api >= ApiVersion::V04,
-                "on-motion-prepare and on-pose-finalize need api = \"0.4\""
+                "on-motion-prepare and on-pose-finalize need api = \"0.4\" or later"
             );
             ensure!(
                 motion_exports == [true, true],
@@ -1290,7 +1320,7 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V04 | ApiVersion::V05 | ApiVersion::V06, false) | (_, true) => {
+            (ApiVersion::V04 | ApiVersion::V041 | ApiVersion::V05 | ApiVersion::V06, false) | (_, true) => {
                 let linker = if is_script_host {
                     &self.script_linker_v04
                 } else {
@@ -1407,7 +1437,7 @@ impl Host {
                     &package.manifest,
                     source.borrow(),
                     game.as_deref_mut(),
-                    extensions::State::from_package(package, &ini)?,
+                    extensions::State::from_package(package, &ini, &self.language)?,
                     reactivate,
                     |engine| TICKERS.acquire(engine),
                 )
@@ -1761,6 +1791,7 @@ impl Host {
             Data {
                 id: id.clone(),
                 api: manifest.api_version()?,
+                has_explosion_callback: false,
                 scope: ownership::TierScope::new(
                     Arc::clone(&self.scope),
                     OwnerScope::new(self.session, id.as_str(), start.generation, tier)
@@ -1775,6 +1806,7 @@ impl Host {
                 motion: tier == TierKind::Motion,
                 kernels: Default::default(),
                 keys: None,
+                repeats: Default::default(),
                 rng,
                 loaded: Arc::clone(&self.loaded),
                 loaded_api: Arc::clone(&self.loaded_api),
@@ -1799,6 +1831,18 @@ impl Host {
         );
         store.limiter(|data| &mut data.limits);
         store.set_epoch_deadline(u64::MAX / 2);
+        if visual {
+            // A single preemption can span many epochs. Renew from the first
+            // checkpoint back in Wasm, before a trap makes the instance unusable.
+            store.epoch_deadline_callback(|mut store| {
+                let grace = store
+                    .data_mut()
+                    .visual_state
+                    .as_mut()
+                    .and_then(|state| state.epoch_grace.take());
+                Ok(grace.map_or(UpdateDeadline::Interrupt, UpdateDeadline::Continue))
+            });
+        }
         store.set_hostcall_fuel(match tier {
             TierKind::Gameplay => GAMEPLAY_HOSTCALL_FUEL,
             TierKind::Motion => MOTION_HOSTCALL_FUEL,
@@ -1824,6 +1868,23 @@ impl Host {
             .get_func(&mut store, "on-event")
             .map(|f| f.typed(&store))
             .transpose()?;
+        // Older guests may already use this name for an unrelated function.
+        // Require a matching signature only when subscribing to explosions.
+        let on_explosion = if !side
+            && store.data().api >= ApiVersion::V02
+            && manifest.permissions.contains("events")
+        {
+            instance
+                .get_func(&mut store, "on-explosion")
+                .and_then(|f| f.typed(&store).ok())
+        } else {
+            None
+        };
+        store.data_mut().has_explosion_callback = on_explosion.is_some();
+        let on_vehicle_hit = instance
+            .get_func(&mut store, "on-vehicle-hit")
+            .map(|f| f.typed(&store))
+            .transpose()?;
         let on_event_v02 = instance
             .get_func(&mut store, "on-event-v02")
             .map(|f| f.typed(&store))
@@ -1842,6 +1903,14 @@ impl Host {
             .transpose()?;
         let on_event_v04 = instance
             .get_func(&mut store, "on-event-v04")
+            .map(|f| f.typed(&store))
+            .transpose()?;
+        let on_coop_revive_event = instance
+            .get_func(&mut store, "on-coop-revive-event")
+            .map(|f| f.typed(&store))
+            .transpose()?;
+        let on_second_action = instance
+            .get_func(&mut store, "on-second-action")
             .map(|f| f.typed(&store))
             .transpose()?;
         let on_interop_call = instance
@@ -1911,10 +1980,15 @@ impl Host {
             let frame = CallFrame::new(self, mod_index);
             bridge.drive(frame.host, game, async {
                 if let Some(files) = start.scripts {
+                    // Scale script-host compile fuel proportionally to script count (capped at 16x
+                    // INIT_FUEL), then restore exact INIT_FUEL before running guest `on_init`.
+                    let compile_fuel = INIT_FUEL.saturating_mul((files.len() as u64).clamp(1, 16));
+                    store.set_fuel(compile_fuel)?;
                     if let Err(message) = script_host::prepare(&instance, &mut store, files).await?
                     {
                         return Ok(Err(message));
                     }
+                    store.set_fuel(INIT_FUEL)?;
                 }
                 if start.check_only {
                     return Ok(Ok(()));
@@ -1949,11 +2023,15 @@ impl Host {
             on_visual_tick,
             call_function,
             on_event,
+            on_explosion,
+            on_vehicle_hit,
             on_event_v02,
             on_event_v03,
             on_pipboy_input,
             on_event_v031,
             on_event_v04,
+            on_coop_revive_event,
+            on_second_action,
             on_interop_call,
             on_pre_damage,
             on_dialogue_choice,
@@ -2464,6 +2542,7 @@ impl Host {
                 call_start_frame_fuel: FRAME_FUEL,
                 guest_jobs: jobs::GuestJobTelemetry::default(),
                 api: ApiVersion::V04,
+                has_explosion_callback: false,
                 scope: ownership::TierScope::new(
                     Arc::new(Mutex::new(ScopeState::default())),
                     OwnerScope::new(
@@ -2481,6 +2560,7 @@ impl Host {
                 motion: false,
                 kernels: Default::default(),
                 keys: None,
+                repeats: Default::default(),
                 rng,
                 loaded: Arc::clone(&self.loaded),
                 loaded_api: Arc::clone(&self.loaded_api),
@@ -2576,7 +2656,7 @@ impl Host {
             manifest,
             source.borrow(),
             Some(game),
-            extensions::State::from_package(package, &ini)?,
+            extensions::State::from_package(package, &ini, &self.language)?,
             true,
             |engine| TICKERS.acquire(engine),
         )
@@ -2687,7 +2767,11 @@ impl Host {
             let Some(tier) = self.mods[index].gameplay.as_ref() else {
                 continue;
             };
-            if tier.on_event_v02.is_none() {
+            if match &wit_event {
+                v02::EventCallback::Standard(_) => tier.on_event_v02.is_none(),
+                v02::EventCallback::Explosion(_) => tier.on_explosion.is_none(),
+                v02::EventCallback::VehicleHit(_) => tier.on_vehicle_hit.is_none(),
+            } {
                 continue;
             }
             let data = tier.store.data();
@@ -2701,6 +2785,21 @@ impl Host {
             }
             if (data.extensions.events_v02_mask & kind_bit) == 0 {
                 continue;
+            }
+            if let v02::EventCallback::VehicleHit(hit) = &wit_event {
+                use crate::owned_handles::{HandleKind, HandleToken};
+                let Some(token) = HandleToken::new(hit.vehicle) else {
+                    continue;
+                };
+                if data
+                    .scope
+                    .state()
+                    .handles()
+                    .get(&data.scope.owner, token, HandleKind::Vehicle)
+                    .is_err()
+                {
+                    continue;
+                }
             }
             let _ = self.run_gameplay(
                 index,
@@ -2860,6 +2959,57 @@ impl Host {
         }
     }
 
+    /// Ready Item was pressed on the reference `mod_id` claimed a second action on
+    /// (`second-action-v04`, #9732): call its `on-second-action`, if it exports one.
+    pub fn dispatch_second_action(&mut self, mod_id: &str, target: u32, game: Option<&mut Game<'_>>) {
+        if !self.call_stack.is_empty() {
+            return;
+        }
+        let Some(index) = self.mods.iter().position(|m| {
+            m.gameplay.as_ref().is_some_and(|tier| {
+                let data = tier.store.data();
+                data.id == mod_id && tier.on_second_action.is_some() && data.api >= ApiVersion::V04 && data.permissions.contains("input.bind")
+            })
+        }) else {
+            return;
+        };
+        let _ = self.run_gameplay(index, game, GuestCall::SecondAction(target));
+    }
+
+    /// Deliver a co-op revive event (`coop-revive-v04`, #9740) to every API 0.4 mod
+    /// that subscribed to its kind and exports `on-coop-revive-event`.
+    pub fn dispatch_coop_revive_event(
+        &mut self,
+        event: crate::phase2c::CoopReviveEvent,
+        game: Option<&mut Game<'_>>,
+    ) {
+        if !self.call_stack.is_empty() {
+            return;
+        }
+        let kind_bit = event.bit();
+        let mut game = game;
+        for index in 0..self.mods.len() {
+            let Some(tier) = self.mods[index].gameplay.as_ref() else {
+                continue;
+            };
+            if tier.on_coop_revive_event.is_none() {
+                continue;
+            }
+            let data = tier.store.data();
+            if data.api < ApiVersion::V04
+                || !data.permissions.contains("events")
+                || (data.extensions.coop_revive_mask & kind_bit) == 0
+            {
+                continue;
+            }
+            let _ = self.run_gameplay(
+                index,
+                game.as_deref_mut(),
+                GuestCall::CoopReviveEvent(v04::to_wit_coop_revive_event(event)),
+            );
+        }
+    }
+
     /// Drain committed interop pub-sub topic deliveries and deliver each to its
     /// subscribed API 0.3 mod (`events` + `interop.call`).
     pub fn drain_interop_topic_events(&mut self, mut game: Option<&mut Game<'_>>) {
@@ -2942,6 +3092,7 @@ impl Host {
             return None;
         }
         let wit_event = v02::to_wit_pre_damage_event(event);
+        let origins = v02::to_wit_damage_origins(event);
         let mut decisions = Vec::new();
         for index in 0..self.mods.len() {
             let Some(tier) = self.mods[index].gameplay.as_ref() else {
@@ -2960,7 +3111,7 @@ impl Host {
             if let Ok((bridge::GuestOutput::PreDamage(decision), _)) = self.run_gameplay(
                 index,
                 game.as_deref_mut(),
-                GuestCall::PreDamage(wit_event),
+                GuestCall::PreDamage(wit_event, origins),
             ) {
                 decisions.push(v02::from_wit_damage_decision(decision));
             }
@@ -3001,7 +3152,15 @@ impl Host {
         ) {
             Ok((bridge::GuestOutput::DialogueChoice(resp), _)) => {
                 let domain = v02::from_wit_dialogue_response(resp);
-                if crate::phase2c::validate_dialogue_response(&domain).is_ok() {
+                let api = self.mods[index]
+                    .gameplay
+                    .as_ref()
+                    .map_or(ApiVersion::V01, |t| t.store.data().api);
+                if crate::phase2a::with_asset_api(api, || {
+                    crate::phase2c::validate_dialogue_response(&domain)
+                })
+                .is_ok()
+                {
                     Some(domain)
                 } else {
                     None
@@ -3284,6 +3443,7 @@ impl Host {
                 Some(game),
                 GuestCall::Function {
                     id,
+                    returns: signature.returns,
                     args: &args,
                     context: &context,
                 },
@@ -3292,14 +3452,7 @@ impl Host {
         let bridge::GuestOutput::Function(value) = returned else {
             unreachable!("function result");
         };
-        let value = bridge::from_wit(value.map_err(GuestError::from)?);
-        if !signature.returns.accepts(&value) {
-            return Err(GuestError::new(
-                types::ErrorCode::WrongType,
-                "code-mod return value does not match its signature",
-            ));
-        }
-        Ok(value)
+        value
     }
 
     fn purge_faulted_boxes(&mut self, game: Option<&mut Game<'_>>) {
@@ -3770,6 +3923,15 @@ impl Host {
                 tier.store.data().scope.begin();
                 let outcome = contain_host_panic(|| {
                     let mut edits = Vec::new();
+                    // Keep one outer transaction for traps, with a savepoint between
+                    // exports, so a Luau error undoes only its own callback.
+                    let mut ran_export = false;
+                    let mut begin_export = |tier: &Tier| {
+                        if ran_export {
+                            tier.store.data().scope.next_callback();
+                        }
+                        ran_export = true;
+                    };
                     if !started.is_empty() && tier.store.data().audio_hook_registered {
                         if let Some(func) = tier.on_sounds_start {
                             let cats = tier.store.data().audio_hook_categories.clone();
@@ -3782,6 +3944,7 @@ impl Host {
                                 }
                             }
                             if !batch.is_empty() {
+                                begin_export(tier);
                                 let (decisions,) = Bridge::without_game(
                                     func.call_async(&mut tier.store, (batch,)),
                                 )?;
@@ -3800,6 +3963,7 @@ impl Host {
                     }
                     if !stopped.is_empty() {
                         if let Some(func) = tier.on_sounds_stop {
+                            begin_export(tier);
                             Bridge::without_game(
                                 func.call_async(&mut tier.store, (stopped.to_vec(),)),
                             )?;
@@ -3807,6 +3971,7 @@ impl Host {
                     }
                     if dt > 0.0 && dt.is_finite() {
                         if let Some(func) = tier.on_audio_tick {
+                            begin_export(tier);
                             Bridge::without_game(func.call_async(&mut tier.store, (dt,)))?;
                         }
                     }
@@ -3886,11 +4051,15 @@ struct Tier {
     bindings: CodeModHost,
     on_visual_tick: Option<TypedFunc<(f32,), ()>>,
     on_event: Option<TypedFunc<(nvforever::api::events::Event,), ()>>,
+    on_explosion: Option<TypedFunc<(v02::events_v02::ExplosionInfo,), ()>>,
+    on_vehicle_hit: Option<TypedFunc<(v02::events_v02::VehicleHitInfo,), ()>>,
     on_event_v02: Option<TypedFunc<(v02::events_v02::EventV02,), ()>>,
     on_event_v03: Option<TypedFunc<(v03::events_v03::EventV03,), ()>>,
     on_pipboy_input: Option<TypedFunc<(String,), ()>>,
     on_event_v031: Option<TypedFunc<(v031::events_v031::ExtensionEvent,), ()>>,
     on_event_v04: Option<v04::EventV04Func>,
+    on_coop_revive_event: Option<TypedFunc<(v04::coop_revive_v04::CoopReviveEvent,), ()>>,
+    on_second_action: Option<TypedFunc<(u32,), ()>>,
     on_interop_call: Option<InteropCallFunc>,
     on_pre_damage: Option<
         TypedFunc<
@@ -3936,6 +4105,8 @@ impl Tier {
             .expect("visual tier requires a tick export");
         if let Some(state) = &mut self.store.data_mut().visual_state {
             state.in_tick = true;
+            // Wasmtime requires a positive extension even for an immediate deadline.
+            state.epoch_grace = Some(epochs.max(1));
         }
         let result = Bridge::without_game(tick.call_async(&mut self.store, (dt,)));
         if let Some(state) = &mut self.store.data_mut().visual_state {

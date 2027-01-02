@@ -37,6 +37,10 @@
 //! | [`a_json_menus_page_fills_from_a_menu_mode_main_loop_callback`] | #5900 | menu-mode callbacks not run | #5905 |
 //! | [`a_save_holding_mcm_stopped_loads_with_mcm_running`] | #6455 | stale state kept in the save | #6458 |
 //! | [`the_unmodded_pause_menu_draws_its_column`] | #6798 | a mod-overlay fix hid the unmodded pause menu | #6800 |
+//!
+//! Two more hold what the log says of a blank page left early (#8720, whose cause its report
+//! could not show): [`a_blank_page_left_early_says_what_was_missing`] and
+//! [`a_blank_page_names_the_error_mcms_script_stopped_with`].
 
 use super::*;
 use crate::script::{with_world, ScriptState};
@@ -153,20 +157,20 @@ Begin Function { }
 End
 "#;
 
-fn sub(sig: &[u8; 4], data: Vec<u8>) -> Subrecord {
+pub(super) fn sub(sig: &[u8; 4], data: Vec<u8>) -> Subrecord {
     Subrecord { sig: *sig, data, extended: false }
 }
 
-fn z(s: &str) -> Vec<u8> {
+pub(super) fn z(s: &str) -> Vec<u8> {
     [s.as_bytes(), &[0]].concat()
 }
 
-fn record(sig: &[u8; 4], id: u32, subs: &[Subrecord]) -> Vec<u8> {
+pub(super) fn record(sig: &[u8; 4], id: u32, subs: &[Subrecord]) -> Vec<u8> {
     let payload = write_subrecords(subs);
     [&sig[..], &(payload.len() as u32).to_le_bytes(), &0u32.to_le_bytes(), &id.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &payload].concat()
 }
 
-fn top(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
+pub(super) fn top(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
     [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), &sig[..], &0i32.to_le_bytes(), &[0; 8], body].concat()
 }
 
@@ -180,7 +184,7 @@ fn tes4() -> Vec<u8> {
 /// (as bytes compiled with the script extender loaded may), so NVForever compiles the
 /// source (`fnv_game::source_compile`), the way `crates/fnv-game/tests/ui_mcm.rs` does.
 /// `kind` 1 a quest script, 0 an object (function) script; `vars` (index, name, 1 integer).
-fn scpt(id: u32, edid: &str, kind: u16, vars: &[(u32, &str, u8)], source: &str) -> Vec<u8> {
+pub(super) fn scpt(id: u32, edid: &str, kind: u16, vars: &[(u32, &str, u8)], source: &str) -> Vec<u8> {
     let st = |op: u16, body: &[u8]| [op.to_le_bytes().to_vec(), (body.len() as u16).to_le_bytes().to_vec(), body.to_vec()].concat();
     let unknown = st(0x7FFF, &0u16.to_le_bytes());
     let end = st(0x11, &[]);
@@ -198,22 +202,22 @@ fn scpt(id: u32, edid: &str, kind: u16, vars: &[(u32, &str, u8)], source: &str) 
 }
 
 /// A start-game-enabled quest with its script, run every frame (delay 0.01).
-fn qust(id: FormId, edid: &str, script: u32) -> Vec<u8> {
+pub(super) fn qust(id: u32, edid: &str, script: u32) -> Vec<u8> {
     let data = [vec![1u8, 0, 0, 0], 0.01f32.to_le_bytes().to_vec()].concat();
-    record(b"QUST", id.0 & 0xFF_FFFF, &[sub(b"EDID", z(edid)), sub(b"SCRI", script.to_le_bytes().to_vec()), sub(b"DATA", data)])
+    record(b"QUST", id, &[sub(b"EDID", z(edid)), sub(b"SCRI", script.to_le_bytes().to_vec()), sub(b"DATA", data)])
 }
 
-fn plugins() -> [fnv_esm::Plugin; 2] {
+fn plugins(mcm_source: &str) -> [fnv_esm::Plugin; 2] {
     let glob = record(b"GLOB", DELAY.0 & 0xFF_FFFF, &[sub(b"EDID", z("McmRegressDelay")), sub(b"FNAM", vec![b'f']), sub(b"FLTV", 0.5f32.to_le_bytes().to_vec())]);
     let flst = record(b"FLST", MCM_MODS.0 & 0xFF_FFFF, &[sub(b"EDID", z("MCMMods"))]);
     let misc = |id: FormId, edid: &str, name: &str| record(b"MISC", id.0 & 0xFF_FFFF, &[sub(b"EDID", z(edid)), sub(b"FULL", z(name))]);
     let scripts = [
-        scpt(MCM_SCRIPT, "McmRegressMenuScript", 1, &[(1, "iMenu", 1), (2, "iCount", 1)], MCM_SOURCE),
+        scpt(MCM_SCRIPT, "McmRegressMenuScript", 1, &[(1, "iMenu", 1), (2, "iCount", 1)], mcm_source),
         scpt(MOD_SCRIPT, "McmRegressModScript", 1, &[(1, "fTimer", 0), (2, "iListed", 1), (3, "fValue", 0)], MOD_SOURCE),
         scpt(JSON_LOOP, "McmRegressJsonLoop", 0, &[], JSON_SOURCE),
     ]
     .concat();
-    let quests = [qust(MCM_QUEST, "MCM", MCM_SCRIPT), qust(MOD_QUEST, "McmRegressMod", MOD_SCRIPT)].concat();
+    let quests = [qust(MCM_QUEST.0 & 0xFF_FFFF, "MCM", MCM_SCRIPT), qust(MOD_QUEST.0 & 0xFF_FFFF, "McmRegressMod", MOD_SCRIPT)].concat();
     let bytes = [
         tes4(),
         top(b"GLOB", &glob),
@@ -297,7 +301,12 @@ fn load_files(g: &mut fnv_game::Game<'_>, mcm_files: bool) {
 
 /// A new game over the stand-in load order, its menu files loaded.
 fn new_game(mcm_files: bool) -> ScriptState {
-    let mut state = ScriptState::over_plugins(&plugins());
+    new_game_with(mcm_files, MCM_SOURCE)
+}
+
+/// [`new_game`] with another script for MCM's part.
+fn new_game_with(mcm_files: bool, mcm_source: &str) -> ScriptState {
+    let mut state = ScriptState::over_plugins(&plugins(mcm_source));
     let g = &mut state.rt.as_mut().unwrap().game;
     g.cfg.frame_seconds = 1.0 / 60.0;
     g.new_game();
@@ -305,11 +314,11 @@ fn new_game(mcm_files: bool) -> ScriptState {
     state
 }
 
-fn game(state: &mut ScriptState) -> &mut fnv_game::Game<'static> {
+pub(super) fn game(state: &mut ScriptState) -> &mut fnv_game::Game<'static> {
     &mut state.rt.as_mut().unwrap().game
 }
 
-fn sim(state: &ScriptState) -> SimState {
+pub(super) fn sim(state: &ScriptState) -> SimState {
     let g = &state.rt.as_ref().unwrap().game;
     let (forms, refs) = (g.world.forms, g.world.placed);
     SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) }
@@ -656,4 +665,78 @@ fn the_unmodded_pause_menu_draws_its_column() {
     g.ui_tree.update_values();
     assert!(mods::pause_overlay_active(&g.ui_tree));
     assert_eq!(pause_column_drawn(state), 0, "a mod's overlay hides the column");
+}
+
+/// #8720, the reports' half: a player who finds the page blank leaves within a second, before
+/// the click's time is up, and the log then said nothing of why. Here the page says it when it
+/// is left: MCM's trigger missing from the start menu (its UIO entry not applied) and the
+/// UIO list that names it; once a visit, whether it was left early or stayed on; and
+/// nothing for a visit whose window opened, one left before the click, or one without MCM.
+#[test]
+fn a_blank_page_left_early_says_what_was_missing() {
+    let mut state = played(false);
+    let g = game(&mut state);
+    let src = files(false).with_loose(r"menus\prefabs\MCM\MCM.xml", MCM_XML).with("uio/public/mcm_regress.txt", "MCM\\MCM.xml::StartMenu\nfalse");
+    let paths = src.files.keys().cloned().collect::<Vec<_>>();
+    ui_loading::load(g, Box::new(src), paths);
+    let mut page = ModsPage::default();
+    for _ in 0..3 {
+        frame(g, &mut page);
+    }
+    assert_eq!(mods::blank_visit(g, &page), None, "left before the click could come");
+    for _ in 0..35 {
+        frame(g, &mut page);
+    }
+    let why = mods::blank_visit(g, &page).expect("a blank page says why");
+    assert!(why.contains("MCM's window did not open") && why.contains("after 38 frames"), "{why}");
+    assert!(why.contains("its trigger is not in the start menu (0 MCM tiles there []"), "{why}");
+    assert!(why.contains("mcm_regress.txt line 1: condition false"), "{why}");
+    // Stayed on: said once, and not again when the page is left.
+    for _ in 0..40 {
+        frame(g, &mut page);
+    }
+    assert!(page.failure_told);
+    assert_eq!(mods::blank_visit(g, &page), None);
+    leave(g, &mut page);
+    assert_eq!(page, ModsPage::default());
+
+    let mut state = played(true);
+    let g = game(&mut state);
+    let mut page = ModsPage::default();
+    assert!(open_page(g, &mut page));
+    for _ in 0..10 {
+        frame(g, &mut page);
+    }
+    assert_eq!(mods::blank_visit(g, &page), None, "MCM's window opened");
+
+    let mut state = ScriptState::over_no_plugins();
+    let g = &mut state.rt.as_mut().unwrap().game;
+    load_files(g, false);
+    let mut page = ModsPage::default();
+    for _ in 0..100 {
+        frame(g, &mut page);
+    }
+    assert_eq!(mods::blank_visit(g, &page), None, "no MCM installed");
+}
+
+/// #8720, the reports' other half: MCM's script stopping with an error on each frame. The log
+/// says a repeated error less and less often (#9619), so a later visit's part of it can
+/// lack the error; the line names it. The script here never ends its first frame, so the
+/// step budget stops it whatever the budget is (#8566).
+#[test]
+fn a_blank_page_names_the_error_mcms_script_stopped_with() {
+    let stuck = MCM_SOURCE.replace("  if iMenu == 1\n    set iCount", "  Label 1\n  set iCount to iCount + 1\n  GoTo 1\n  if iMenu == 1\n    set iCount");
+    let stuck = stuck.replace("  if iMenu == 0\n", "  if iMenu == 9\n");
+    assert!(stuck.contains("GoTo 1") && stuck.contains("iMenu == 9"));
+    let mut state = new_game_with(true, &stuck);
+    let g = game(&mut state);
+    g.world.set_global(DELAY, 0.0).unwrap();
+    let mut page = ModsPage::default();
+    for _ in 0..8 {
+        frame(g, &mut page);
+    }
+    assert!(!page.mcm_open);
+    let why = mods::blank_visit(g, &page).expect("a blank page says why");
+    assert!(why.contains("its trigger was clicked on frame"), "{why}");
+    assert!(why.contains("its script stopped with: step budget of"), "{why}");
 }

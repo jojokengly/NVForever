@@ -3,7 +3,7 @@
 //! - **When it opens**: the player activates a teammate (SetPlayerTeammate 1) that would be
 //!   talked to: the wheel opens instead of the conversation [documented: GECK wiki
 //!   SetPlayerTeammate, "Enables the Companion Wheel (New Vegas)"]. While it is open it is
-//!   the open menu, [`MENU_CODE`] (MenuMode 1075) [hypothesis: the code], and the game is
+//!   the open menu, [`MENU_CODE`] (MenuMode 1075), and the game is
 //!   held behind it like behind the other menus.
 //! - **What its buttons do**: each command but Talk, Use StimPak and Back Up makes the
 //!   companion say the matching topic of the quest VNPCFollowers ([`Command::topic`]), and
@@ -12,7 +12,8 @@
 //!   `CombatStyleMelee` with SetCombatStyle, EvaluatePackage, OpenTeammateContainer, and
 //!   the quest's own bookkeeping (`fFollowerWaitingLeaveDay`) [observed: FalloutNV.esm,
 //!   the lines of FollowersWait, FollowersLetsGo, FollowersTactics…; hypothesis: that the
-//!   wheel says those topics rather than setting the variables itself]. The line goes on
+//!   wheel says those topics]. `FollowerSwitchAggressive` the wheel sets itself, whatever
+//!   the line does [observed: tools/capture/companion_wheel, #11078]. The line goes on
 //!   in real time while the wheel is open ([`Game::update_wheel_line`]): its end script
 //!   (FollowersLetsGo's `Waiting 0` is in its end script) runs when it is over.
 //! - **What the variables then do**: `Waiting` and `IsFollowingLong` choose the companion's
@@ -40,14 +41,13 @@ use serde::Serialize;
 use crate::game::Game;
 
 /// The creature type Robot [documented: xEdit wbCreatureTypeEnum, 6].
-pub(crate) const ROBOT: i64 = 6;
+pub const ROBOT: i64 = 6;
 /// The master's Scrap Metal and Robotics Expert, by Editor ID [observed: FalloutNV.esm].
 pub(crate) const SCRAP_METAL: &str = "SpareParts";
 const ROBOTICS_EXPERT: &str = "RoboticsExpert";
 
-/// The wheel's menu code [hypothesis: the GECK wiki's MenuMode list as remembered: 1075
-/// "Companion Wheel", between the Vigor Tester's 1074 and the trait menu's 1084 which were
-/// observed; no shipped script asks for it].
+/// The wheel's menu code [observed: MenuMode 1075 is 1 while the wheel is open and 0 before
+/// and after, tools/capture/companion_wheel].
 pub const MENU_CODE: u16 = 1075;
 
 /// How far a companion told to back up steps away from the player, game units
@@ -135,8 +135,8 @@ impl Command {
 
     /// The button's words: what picking it does now. The original's words where its screen
     /// was seen showing them [observed: docs/spec-notes/screen-strings-observed.md, companion wheel, #5566]: Be Aggressive,
-    /// Use Stimpak, Wait Here, Talk To, Back Up, Keep Distance, Open Inventory, Use Melee.
-    /// The other states' words are NVForever's, by analogy [design]. FalloutNV.esm's
+    /// Use Stimpak, Wait Here, Talk To, Back Up, Keep Distance, Open Inventory, Use Melee,
+    /// and in the other states Be Passive, Follow Me, Stay Close, Use Ranged. FalloutNV.esm's
     /// `sCWheelUseStimPack` reads "Use StimPak" but the screen shows "Use Stimpak", so the
     /// setting is not read here [observed].
     pub fn label(self, alt: bool) -> &'static str {
@@ -145,7 +145,7 @@ impl Command {
             (Command::AggressivePassive, true) => "Be Passive",
             (Command::UseStimpak, _) => "Use Stimpak",
             (Command::StayFollow, false) => "Wait Here",
-            (Command::StayFollow, true) => "Follow",
+            (Command::StayFollow, true) => "Follow Me",
             (Command::Talk, _) => "Talk To",
             (Command::BackUp, _) => "Back Up",
             (Command::NearFar, false) => "Keep Distance",
@@ -580,9 +580,17 @@ Stimpak {}", now.max(0.0).ceil(), full, carried.map_or(0, |(_, n)| n)));
                 }
                 let name = command.topic(state.alt).expect("a topic");
                 let topic = self.data.by_edid(name).ok_or_else(|| format!("the load order has no topic {name}"))?;
-                Ok(match self.say(c, player, topic, true) {
+                let said = self.say(c, player, topic, true);
+                if let Some(info) = said {
+                    self.run_end_script_now(c, info);
+                }
+                if command == Command::AggressivePassive {
+                    // The wheel sets this one itself: several companions' lines have no script
+                    // that does [observed: tools/capture/companion_wheel, #11078].
+                    self.set_ref_var_named(c, var::AGGRESSIVE, if state.alt { 0.0 } else { 1.0 });
+                }
+                Ok(match said {
                     Some(info) => {
-                        self.run_end_script_now(c, info);
                         if command == Command::OpenInventory {
                             self.companions.trading = Some(c);
                         }
@@ -636,10 +644,22 @@ Stimpak {}", now.max(0.0).ceil(), full, carried.map_or(0, |(_, n)| n)));
         self.is_teammate(actor) && self.ref_var_named(actor, var::AGGRESSIVE).is_some_and(|v| v == 0.0)
     }
 
-    /// Whether `other` fights the player or one of the player's teammates now: in a combat
-    /// state with one of them on its target list.
+    /// Whether `other` has a player or teammate on its combat list. In co-op a
+    /// downed body can still be listed until awareness settles.
     pub fn fights_the_players_side(&self, other: FormId) -> bool {
-        self.awareness.get(other).is_some_and(|a| a.state.in_combat() && a.targets.keys().any(|t| *t == FormId::PLAYER_REF || self.is_teammate(*t)))
+        self.awareness.get(other).is_some_and(|a| a.state.in_combat() && a.targets.keys().any(|&t| self.on_players_side(t)))
+    }
+
+    /// Whether `target` is the player, another player who is here, or a teammate; in co-op
+    /// not a downed player.
+    pub(crate) fn on_players_side(&self, target: FormId) -> bool {
+        if target == FormId::PLAYER_REF {
+            return !self.coop_game || !self.is_dead(target);
+        }
+        if self.coop_game && self.is_coop_actor(target) {
+            return self.present(target) && !self.is_dead(target);
+        }
+        self.is_teammate(target)
     }
 
     /// Whether `actor`'s current package (as last chosen) follows the player.
@@ -652,9 +672,20 @@ Stimpak {}", now.max(0.0).ceil(), full, carried.map_or(0, |(_, n)| n)));
         self.senses.motion.get(&FormId::PLAYER_REF).is_some_and(|m| m.sneaking)
     }
 
-    /// A teammate following the player sneaks while the player sneaks (module notes).
+    /// A teammate following the player mirrors its leader's sneak (module notes).
+    /// Guest-led companions use the stand-in's replicated stance [design].
     pub fn sneaks_with_player(&self, actor: FormId) -> bool {
-        self.is_teammate(actor) && self.player_sneaks() && self.package_follows_player(actor)
+        if !self.is_teammate(actor) || !self.package_follows_player(actor) {
+            return false;
+        }
+        let Some(leader) = self.coop_party.leader_of(actor) else {
+            return self.player_sneaks();
+        };
+        // The host sets force_sneak from the guest's pose even when detection has
+        // no motion sample for the stand-in. A guest link can outlive its stand-in.
+        self.coop_party.stand_ins.get(&leader)
+            .and_then(|stand_in| self.extra.get(stand_in))
+            .is_some_and(|state| state.force_sneak)
     }
 
     /// Each frame: the teammates that start sneaking with the player say

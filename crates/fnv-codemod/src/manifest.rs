@@ -9,7 +9,7 @@ use std::path::{Component, Path};
 /// [`ApiVersion`] names every supported version.
 pub const API_VERSION: &str = "0.1";
 /// Every manifest `api` spelling this host accepts, oldest first.
-pub const API_VERSIONS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4", "0.5", "0.6"];
+pub const API_VERSIONS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4", "0.4.1", "0.5", "0.6"];
 pub const MAX_SCRIPT_FILES: usize = 32;
 pub const MAX_SCRIPT_BYTES: usize = 128 * 1024;
 pub const MAX_TOTAL_SCRIPT_BYTES: usize = 512 * 1024;
@@ -56,7 +56,7 @@ fn safe_relative_script_path(name: &str) -> bool {
 }
 
 /// The code-mod API a manifest selects with `api = "0.1"`, `"0.2"`, `"0.3"`, `"0.3.1"`,
-/// `"0.4"`, `"0.5"`, or `"0.6"`.
+/// `"0.4"`, `"0.4.1"`, `"0.5"`, or `"0.6"`.
 /// Package `version` is independent of this contract version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ApiVersion {
@@ -66,6 +66,9 @@ pub enum ApiVersion {
     V031,
     /// Proposal: the character motion tier (docs/design/code-mods-0.4-animation.md).
     V04,
+    /// The 0.4 tier plus `game:/` game-data asset paths (#8192); no new
+    /// permission or interface version rides on it.
+    V041,
     /// Model-aware presentation and cooperative jobs.
     V05,
     /// Per-instance equipment and weapon effects.
@@ -81,6 +84,7 @@ impl ApiVersion {
             "0.3" => Ok(Self::V03),
             "0.3.1" => Ok(Self::V031),
             "0.4" => Ok(Self::V04),
+            "0.4.1" => Ok(Self::V041),
             "0.5" => Ok(Self::V05),
             "0.6" => Ok(Self::V06),
             _ => bail!("unsupported code-mod API {api}"),
@@ -95,6 +99,7 @@ impl ApiVersion {
             Self::V03 => "0.3",
             Self::V031 => "0.3.1",
             Self::V04 => "0.4",
+            Self::V041 => "0.4.1",
             Self::V05 => "0.5",
             Self::V06 => "0.6",
         }

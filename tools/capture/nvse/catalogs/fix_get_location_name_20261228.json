@@ -1,0 +1,73 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "fix_get_location_name_20261228",
+  "description": "Clean-room live FNV 1.4.0.525 probe for GetLocationName RDAT region priority.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "JohnnyGuitarNVSE": "5.28 (528)"
+  },
+  "batches": [
+    {
+      "id": "b4_get_location_name",
+      "title": "GetLocationName RDAT region priority",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30 + JohnnyGuitar 5.28",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "JohnnyGuitar.dll"
+      ],
+      "default_wait_ticks": 1,
+      "probes": [
+        {
+          "id": "fix_ls_02_getlocationname",
+          "bucket": "A",
+          "extender": "JohnnyGuitar 5.28",
+          "required_plugins": [
+            "JohnnyGuitar.dll",
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/ext-jg5.md",
+          "spec_line": 72,
+          "functions_tested": [
+            "GetLocationName",
+            "SetRegionMapName"
+          ],
+          "claim": "Verify GetLocationName prefers higher RDAT region priority over earlier XCLR region order after SetRegionMapName.",
+          "expected": "Record exterior marker location name before and after SetRegionMapName on lower-priority earlier-XCLR region.",
+          "script_lines": [
+            "ref rGsM = GetFormFromMod \"FalloutNV.esm\" \"0CDF51\"",
+            "ref rGsW = GetFormFromMod \"FalloutNV.esm\" \"123CE3\"",
+            "string_var sInt = Player.GetLocationName",
+            "string_var sExt0 = rGsM.GetLocationName",
+            "int iRm = SetRegionMapName rGsW \"FixLowPrio\"",
+            "string_var sExt1 = rGsM.GetLocationName",
+            "string_var sOut = sv_Construct \"int=[%z]|ext0=[%z]|rm=%.0f|ext1=[%z]\" sInt sExt0 iRm sExt1",
+            "PrintToConsole \"PROBE|fix_ls_02_getlocationname|%z\" sOut",
+            "sv_Destruct sOut",
+            "sv_Destruct sInt",
+            "sv_Destruct sExt0",
+            "sv_Destruct sExt1"
+          ]
+        }
+      ]
+    }
+  ]
+}

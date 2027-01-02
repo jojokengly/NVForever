@@ -38,11 +38,14 @@
 //!   NormalToAlertResponse's lines agree that a noise was heard, StartCombatResponse's
 //!   are a fighter's word of readiness as a fight begins, observed in FalloutNV.esm's
 //!   lines].
-//! - **OnFire, Poisoned** ([`Game::effect_started_lines`], from
-//!   `Game::apply_hit_effect`): when a hit's effect resisted by Fire Resistance or Poison
-//!   Resistance takes hold (not when it only lasts longer) [documented: Combat Tab, "Said
-//!   when an actor gets lit on fire", "when an actor has been poisoned"; hypothesis: the
-//!   resistance tells the two apart].
+//! - **Poisoned** ([`Game::effect_started_lines`], from `Game::apply_hit_effect`): when a
+//!   hit's effect resisted by Poison Resistance takes hold (not when it only lasts longer)
+//!   [documented: Combat Tab, "when an actor has been poisoned"; hypothesis: the resistance
+//!   tells it].
+//! - **OnFire** is not said by itself (from 2026-10-25 to 2026-12-28 it was, as a fire effect
+//!   took hold) [design: owner decision 2026-12-28, #10477: cut from the original game; the
+//!   Combat Tab's "Said when an actor gets lit on fire" says what the topic is for]. A
+//!   script's Say or SayTo of the topic still gets its line.
 //! - **KnockedBack** (from `Game::knock`): knocked down but not unconscious (PushActorAway,
 //!   an explosion's knockdown) [documented: Combat Tab].
 //! - **WeaponIneffective, ArmorIneffective** ([`Game::armour_lines`], from the engine
@@ -52,8 +55,8 @@
 //!   [`ARMOUR_FAILED_DT`] of the hit or less; each at most once per
 //!   [`INEFFECTIVE_SECONDS`] per actor [documented: Combat Tab, "when an actor's weapon
 //!   fails to damage an enemy sufficiently", "when an actor's armor fails to protect them
-//!   sufficiently"; design: the measures, the page gives none]. Every line of the four
-//!   topics above in the masters is a companion's (VNPCFollowers) [observed].
+//!   sufficiently"; design: the measures, the page gives none]. Every line of OnFire,
+//!   Poisoned, KnockedBack and these two in the masters is a companion's (VNPCFollowers) [observed].
 //!
 //! A response with a sound of its own (creature grunts, robot buzzes) plays that sound
 //! instead of the voice: `nvf-play`'s `voice.rs`.
@@ -285,12 +288,10 @@ impl Game<'_> {
     }
 
     /// A hit's effect took hold on `target` (`Game::apply_hit_effect`): one resisted by
-    /// Fire Resistance says OnFire, one by Poison Resistance Poisoned (module notes).
+    /// Poison Resistance says Poisoned; a fire says nothing (module notes, #10477).
     pub(crate) fn effect_started_lines(&mut self, target: FormId, caster: Option<FormId>, applied: &[crate::aid::Applied]) {
-        let resisted = |code: u16| applied.iter().any(|a| !a.extended && self.magic_effect_def(a.effect).is_some_and(|m| m.resistance == Some(code)));
-        if resisted(FIRE_RESISTANCE) {
-            self.combat_line(target, caster, "OnFire");
-        } else if resisted(crate::actor_values::POISON_RESISTANCE) {
+        let poison = Some(crate::actor_values::POISON_RESISTANCE);
+        if applied.iter().any(|a| !a.extended && self.magic_effect_def(a.effect).is_some_and(|m| m.resistance == poison)) {
             self.combat_line(target, caster, "Poisoned");
         }
     }
@@ -447,6 +448,11 @@ impl Game<'_> {
         // A SayTo line goes on to its end, and the actor's OnDeath waits for it
         // (`Game::keeps_saying`, #7372); no Death line over it [hypothesis].
         if self.keeps_saying(actor) {
+            return;
+        }
+        // Nor over a conversation's line that kills its own speaker: in co-op it is said to
+        // its end (`Game::killed_by_own_line`), and one voice says both [design].
+        if self.killed_by_own_line(actor) {
             return;
         }
         self.cut_line(actor);

@@ -130,7 +130,7 @@ impl Path {
 
 /// What the game asks of the stack, taken on its next pump.
 enum Ask {
-    Admit(PeerNo, bool),
+    Admit(PeerNo, bool, u64),
     Ban([u8; 32]),
     Listing { public: bool, title: String, place: String, friendly_fire: bool },
 }
@@ -143,11 +143,61 @@ struct Shared {
     /// A guest: the host's key, once its session is made and the service's key for the host
     /// was the one it answered with (a joined-by-address game has none).
     host_key: Option<[u8; 32]>,
+    /// A guest's last proved direct route to the host.
+    resume: Option<Resume>,
     banned: Vec<[u8; 32]>,
+    /// Keys kicked without a ban, each refused until its time ([`KICK_HOLD`]).
+    kicked: Vec<([u8; 32], Instant, u64)>,
+    /// A queued Let In may clear only kicks made before that answer.
+    kick_serial: u64,
     events: Vec<OnlineEvent>,
     join_error: Option<crate::join_error::JoinError>,
     asks: Vec<Ask>,
 }
+
+/// What a guest's next run needs to go straight back to the host it is with (a load
+/// restarts the game): where the host answers, the key it proved, and this game's local
+/// ports, which the routers on the way still know. The next run shakes hands there again
+/// ([`Stack::guest_again`]) instead of asking the matchmaking service, as guests do after a
+/// host's own load [design].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resume {
+    pub host: SocketAddr,
+    pub host_key: [u8; 32],
+    pub v4: Option<u16>,
+    pub v6: Option<u16>,
+}
+
+impl Resume {
+    /// One line of text, for the next run's environment.
+    pub fn to_text(&self) -> String {
+        format!("{} {} {} {}", self.host, nvf_signal::wire::key_hex(&self.host_key), self.v4.unwrap_or(0), self.v6.unwrap_or(0))
+    }
+
+    /// [`Resume::to_text`] read back; None for anything else.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.split_whitespace();
+        let host: SocketAddr = parts.next()?.parse().ok()?;
+        let hex = parts.next()?;
+        if hex.len() != 64 || !hex.is_ascii() {
+            return None;
+        }
+        let mut host_key = [0u8; 32];
+        for (i, b) in host_key.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+        }
+        let port = |p: Option<&str>| p?.parse::<u16>().ok();
+        let (v4, v6) = (port(parts.next())?, port(parts.next())?);
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self { host, host_key, v4: Some(v4).filter(|p| *p != 0), v6: Some(v6).filter(|p| *p != 0) })
+    }
+}
+
+/// How long a kicked player is refused: as long as a game that was starting again for a
+/// load can take to come back [design].
+pub const KICK_HOLD: Duration = Duration::from_secs(60);
 
 /// Bounds what the game has not read yet.
 const EVENTS_MAX: usize = 256;
@@ -173,7 +223,9 @@ impl Control {
 
     /// The host's answer to player `peer` asking to join ([`OnlineEvent::JoinAsk`]).
     pub fn admit(&self, peer: PeerNo, yes: bool) {
-        lock(&self.0).asks.push(Ask::Admit(peer, yes));
+        let mut s = lock(&self.0);
+        let serial = s.kick_serial;
+        s.asks.push(Ask::Admit(peer, yes, serial));
     }
 
     /// The host's listing in the lobby browser.
@@ -190,6 +242,13 @@ impl Control {
     /// (`None` before the session is made, and for a join by address).
     pub fn host_key(&self) -> Option<[u8; 32]> {
         lock(&self.0).host_key
+    }
+
+    /// A guest: what its next run needs to go straight back to this host ([`Resume`]).
+    /// None before the session is made, and for a host reached through another player or
+    /// a relay: that path is not an address the next run can ask at.
+    pub fn resume(&self) -> Option<Resume> {
+        lock(&self.0).resume
     }
 
     /// Whether `key` is banned in this lobby.
@@ -223,23 +282,39 @@ impl Admission for KeyAdmission {
         true
     }
 
+    fn authenticated_host(&self) -> bool {
+        true
+    }
+
     fn admits_from(&self, _proof: u64, token: u64, from: SocketAddr) -> Admit {
         let s = lock(&self.shared);
         match s.keys.get(&from) {
             Some(k) if s.banned.contains(k) => Admit::Banned,
+            Some(k) if token_of(k) == token && s.kicked.iter().any(|(c, until, _)| c == k && Instant::now() < *until) => Admit::Kicked,
             Some(k) if token_of(k) == token => Admit::Yes,
             _ => Admit::No,
         }
     }
 
-    fn ban(&mut self, at: SocketAddr) -> bool {
+    fn key_at(&self, at: SocketAddr) -> Option<[u8; 32]> {
+        lock(&self.shared).keys.get(&at).copied()
+    }
+
+    fn kick_key(&mut self, key: [u8; 32], ban: bool) -> bool {
         let mut s = lock(&self.shared);
-        let Some(key) = s.keys.get(&at).copied() else { return false };
-        if !s.banned.contains(&key) {
-            s.banned.push(key);
-            s.asks.push(Ask::Ban(key));
+        if ban {
+            if !s.banned.contains(&key) {
+                s.banned.push(key);
+                s.asks.push(Ask::Ban(key));
+            }
+        } else {
+            let now = Instant::now();
+            s.kicked.retain(|(k, until, _)| *k != key && now < *until);
+            s.kick_serial += 1;
+            let serial = s.kick_serial;
+            s.kicked.push((key, now + KICK_HOLD, serial));
         }
-        true
+        ban
     }
 }
 
@@ -270,6 +345,9 @@ struct Inner {
     hs_sent: HashMap<SocketAddr, Instant>,
     /// The address its session with the host is at.
     host_path: Option<SocketAddr>,
+    /// The only key taken as the host's, when this run goes straight back to the host of
+    /// the run before it ([`Stack::guest_again`]).
+    pin: Option<[u8; 32]>,
     /// Where the checks found the host (an online code).
     online_path: Option<SocketAddr>,
     host_heard: Option<Instant>,
@@ -297,6 +375,7 @@ impl Inner {
             waiting: VecDeque::new(),
             hs_sent: HashMap::new(),
             host_path: None,
+            pin: None,
             online_path: None,
             host_heard: None,
             host_lost: false,
@@ -386,7 +465,12 @@ impl Inner {
         for a in asks {
             let Some(o) = self.online.as_mut() else { continue };
             match a {
-                Ask::Admit(peer, yes) => o.admit(peer, yes),
+                Ask::Admit(peer, yes, serial) => {
+                    // Let in again by the host: an earlier kick no longer holds.
+                    if let Some(key) = o.admit(peer, yes) {
+                        lock(&self.shared).kicked.retain(|(k, _, kick)| *k != key || *kick > serial);
+                    }
+                }
                 Ask::Ban(key) => o.ban(key),
                 Ask::Listing { public, title, place, friendly_fire } => o.set_listing(public, &title, &place, friendly_fire),
             }
@@ -523,6 +607,15 @@ impl Inner {
             }
             self.open(&bytes, from, now);
         }
+        if let Some(host) = self.host_path {
+            let resume = self.secure.remote_key(host).filter(|_| matches!(Path::of(host), Path::Lan | Path::Direct)).map(|host_key| Resume {
+                host,
+                host_key,
+                v4: self.socks.local_v4_port_to(host),
+                v6: self.socks.local_addr_v6().map(|a| a.port()),
+            });
+            lock(&self.shared).resume = resume;
+        }
     }
 
     /// A guest: a packet of a player it relays, to the host in a frame (module notes).
@@ -541,10 +634,14 @@ impl Inner {
 
     /// A packet from `from` (a relayed game: its stand-in address), opened on its session.
     fn open(&mut self, bytes: &[u8], from: SocketAddr, now: Instant) {
+        // Only the host may answer an incoming handshake. Guest relay traffic
+        // has already been forwarded by drain.
+        if !self.host && crate::noise::kind_of(bytes) == Some(crate::noise::KIND_HS1) {
+            return;
+        }
         match self.secure.open(bytes, from, now) {
             Opened::Message { bytes, from } => self.message(bytes, from, now),
             Opened::Handshake { send, made } => {
-                // A guest takes no handshake it did not start (it hosts nothing).
                 for (to, p) in send {
                     self.route(&p, to);
                 }
@@ -552,7 +649,8 @@ impl Inner {
                 let Some(key) = self.secure.remote_key(at) else { return };
                 if !self.host {
                     // With an online code, the host is the key the service gave: no other.
-                    let pinned = self.online.as_ref().and_then(Online::host_key);
+                    // Going straight back after a load, it is the key the run before proved.
+                    let pinned = self.pin.or_else(|| self.online.as_ref().and_then(Online::host_key));
                     if pinned.is_some_and(|want| want != key) {
                         self.secure.forget(at);
                         self.event(OnlineEvent::Note(format!("{at} answered with key {}, not the host's: ignored", crate::noise::fingerprint(&key))));
@@ -592,6 +690,13 @@ impl Inner {
     }
 
     fn message(&mut self, bytes: Vec<u8>, from: SocketAddr, now: Instant) {
+        // Roaming can replace another route, even on a helper's relay frame.
+        // Update the outer route before a relay frame returns or opens its inner packet.
+        if self.host {
+            if let Some(key) = self.secure.remote_key(from) {
+                lock(&self.shared).keys.insert(from, key);
+            }
+        }
         if let Some(rest) = bytes.strip_prefix(&RELAY_TAG) {
             let Some((&sub, inner)) = rest.split_first() else { return };
             if self.host {
@@ -617,12 +722,6 @@ impl Inner {
             return;
         }
         if self.host {
-            // A session that roamed to a new address keeps its key there.
-            let mut s = lock(&self.shared);
-            if let (std::collections::hash_map::Entry::Vacant(e), Some(k)) = (s.keys.entry(from), self.secure.remote_key(from)) {
-                e.insert(k);
-            }
-            drop(s);
             self.inbox.push_back((bytes, from));
             return;
         }
@@ -648,6 +747,14 @@ impl Stack {
     /// A guest's stack on `socks`; `lobby` is the address code's key (0 for none).
     pub fn guest(socks: Sockets, me: Identity, lobby: u32) -> (Self, Control) {
         let (i, c) = Inner::new(socks, me, false, Some(lobby));
+        (Self(i.into()), c)
+    }
+
+    /// A guest's stack that goes straight back to the host of the run before it (a load
+    /// restarted the game, [`Resume`]): only a host that proves `host_key` is taken.
+    pub fn guest_again(socks: Sockets, me: Identity, host_key: [u8; 32]) -> (Self, Control) {
+        let (mut i, c) = Inner::new(socks, me, false, Some(0));
+        i.pin = Some(host_key);
         (Self(i.into()), c)
     }
 
@@ -857,6 +964,25 @@ mod tests {
     }
 
     #[test]
+    fn direct_ip_checks_the_lobby_password_over_noise() {
+        for (required, entered, expected) in [
+            ("secret", "secret", Event::Welcomed(1)),
+            ("secret", "wrong", Event::WrongPassword),
+            ("secret", "", Event::WrongPassword),
+            ("", "", Event::Welcomed(1)),
+        ] {
+            let (mut host, _ctl, at) = host_session();
+            host.set_password(required);
+            let me = Identity::generate();
+            let mut guest = guest_session(at, &me, token_of(&me.public()));
+            guest.set_password(entered);
+            let (he, ge) = run(&mut host, &mut guest, |events| events.contains(&expected));
+            assert!(ge.contains(&expected), "expected {expected:?}, got {ge:?}");
+            assert_eq!(he.iter().any(|e| matches!(e, Event::Joined { .. })), expected == Event::Welcomed(1));
+        }
+    }
+
+    #[test]
     fn a_guest_joins_over_noise_and_the_host_knows_its_key() {
         let (mut host, ctl, at) = host_session();
         let me = Identity::generate();
@@ -867,6 +993,79 @@ mod tests {
         let g_at = guest.local_addr().unwrap();
         let g_at = SocketAddr::from((Ipv4Addr::LOCALHOST, g_at.port()));
         assert_eq!(ctl.key_at(g_at), Some(me.public()));
+    }
+
+    /// A guest's load: its next run takes the same local port and shakes hands with the
+    /// host's address again. The host knows the player by its key and gives it its place
+    /// back, with no service and no question in between.
+    #[test]
+    fn a_guests_next_run_goes_straight_back_to_its_host() {
+        let socks = Sockets::host(0, Scope::Loopback).unwrap();
+        let (stack, _host_ctl) = Stack::host(socks, Identity::generate(), None);
+        let (at, host_key) = (stack.local_addr().unwrap(), stack.identity().public());
+        let adm = stack.admission();
+        let mut host = Session::host_on(Box::new(stack), Box::new(adm));
+        let me = Identity::generate();
+        let (stack, ctl) = Stack::guest(Sockets::guest(&[at]).unwrap(), me.clone(), 0);
+        assert_eq!(ctl.resume(), None, "nothing to go back to before the session is made");
+        let adm = stack.admission();
+        let mut guest = Session::join_on(Box::new(stack), Box::new(adm), &[at], 0, "Guest", token_of(&me.public()));
+        let (_, ge) = run(&mut host, &mut guest, |e| e.contains(&Event::Welcomed(1)));
+        assert!(ge.contains(&Event::Welcomed(1)), "{ge:?}");
+        let r = ctl.resume().expect("joined: the way back is known");
+        assert_eq!((r.host, r.host_key), (at, host_key));
+        assert_eq!(r.v4, guest.local_addr().ok().map(|a| a.port()));
+        // Handed to the next run as text, and read back the same.
+        assert_eq!(Resume::parse(&r.to_text()), Some(r));
+        for bad in ["", "127.0.0.1:1", "127.0.0.1:1 zz 1 0", &format!("{} extra", r.to_text())] {
+            assert_eq!(Resume::parse(bad), None, "{bad:?}");
+        }
+        // The old run ends without a goodbye; the new one is on its port.
+        drop(guest);
+        let socks = Sockets::guest_on(&[r.host], r.v4.unwrap(), 0).unwrap();
+        let (stack, ctl) = Stack::guest_again(socks, me.clone(), r.host_key);
+        let adm = stack.admission();
+        let mut guest = Session::join_on(Box::new(stack), Box::new(adm), &[r.host], 0, "Guest", token_of(&me.public()));
+        let (_, ge) = run(&mut host, &mut guest, |e| e.iter().any(|e| matches!(e, Event::Welcomed(_))));
+        assert!(ge.contains(&Event::Welcomed(1)), "the same player, in its place again: {ge:?}");
+        assert_eq!(ctl.resume().map(|r| r.host), Some(at), "and the run after it can go back too");
+    }
+
+    /// A direct route may use a retained birthday-punch socket instead of the main port.
+    #[test]
+    fn a_guests_next_run_reuses_the_kept_punch_port() {
+        let (mut host, _, at) = host_session();
+        let me = Identity::generate();
+        let socks = Sockets::guest(&[at]).unwrap();
+        let [port]: [u16; 1] = socks.open_extras(1, 1).try_into().expect("one spare loopback socket");
+        assert_ne!(socks.local_addr().unwrap().port(), port);
+        socks.close_extras(1, Some((port, at)));
+        let (stack, ctl) = Stack::guest(socks, me.clone(), 0);
+        let adm = stack.admission();
+        let mut guest = Session::join_on(Box::new(stack), Box::new(adm), &[at], 0, "Guest", token_of(&me.public()));
+        let (_, events) = run(&mut host, &mut guest, |e| e.contains(&Event::Welcomed(1)));
+        assert!(events.contains(&Event::Welcomed(1)), "{events:?}");
+        assert_eq!(ctl.resume().and_then(|r| r.v4), Some(port));
+    }
+
+    /// Going straight back, only the host the run before was with is taken: something else
+    /// answering at that address by another key is not the host.
+    #[test]
+    fn going_back_takes_no_host_by_another_key() {
+        let (mut host, _ctl, at) = host_session();
+        let me = Identity::generate();
+        let (stack, ctl) = Stack::guest_again(Sockets::guest(&[at]).unwrap(), me.clone(), Identity::generate().public());
+        let adm = stack.admission();
+        let mut guest = Session::join_on(Box::new(stack), Box::new(adm), &[at], 0, "Guest", token_of(&me.public()));
+        let mut notes = Vec::new();
+        let (he, ge) = run(&mut host, &mut guest, |_| {
+            notes.extend(ctl.events());
+            !notes.is_empty()
+        });
+        assert!(notes.iter().any(|e| matches!(e, OnlineEvent::Note(n) if n.contains("not the host's"))), "{notes:?}");
+        assert!(!ge.iter().any(|e| matches!(e, Event::Welcomed(_))), "{ge:?}");
+        assert!(!he.iter().any(|e| matches!(e, Event::Joined { .. })), "{he:?}");
+        assert_eq!(ctl.resume(), None);
     }
 
     #[test]
@@ -899,6 +1098,147 @@ mod tests {
         let mut third = guest_session(at, &other, token_of(&other.public()));
         let (_, ge) = run(&mut host, &mut third, |e| e.iter().any(|e| matches!(e, Event::Welcomed(_))));
         assert!(ge.iter().any(|e| matches!(e, Event::Welcomed(_))), "{ge:?}");
+    }
+
+    #[test]
+    fn a_kick_follows_the_admitted_key_when_the_address_is_reused() {
+        use crate::net::{decode, encode, Msg};
+        use crate::seam::{memory::Hub, Transport};
+        for ban in [false, true] {
+            let hub = Hub::new();
+            let at = SocketAddr::from(([10, 0, 0, 1], 1));
+            let old = SocketAddr::from(([10, 0, 0, 2], 2));
+            let new = SocketAddr::from(([10, 0, 0, 2], 3));
+            let shared = Arc::new(Mutex::new(Shared::default()));
+            let adm = KeyAdmission { shared: shared.clone() };
+            let mut host = Session::host_on(Box::new(hub.endpoint(at)), Box::new(adm));
+            let (a, b) = ([1; 32], [2; 32]);
+            lock(&shared).keys.insert(old, a);
+            let hello = Msg::Hello { token: token_of(&a), lobby: 0, proof: 1, name: "A".into(), offer: Default::default() };
+            hub.endpoint(old).send_to(&encode(&hello), at).unwrap();
+            let now = Instant::now();
+            host.tick(now);
+            // B finishes its handshake on A's old port but has no slot yet.
+            host.set_password("secret");
+            let mut other = hub.endpoint(old);
+            lock(&shared).keys.insert(old, b);
+            let hello = Msg::Hello { token: token_of(&b), lobby: 0, proof: 1, name: "B".into(), offer: Default::default() };
+            other.send_to(&encode(&hello), at).unwrap();
+            host.tick(now);
+            let mut buf = [0; 1500];
+            let (n, _) = other.recv_from(&mut buf).unwrap().unwrap();
+            assert!(matches!(decode(&buf[..n]), Some(Msg::PasswordRequest { .. })));
+            assert!(host.kick(1, ban));
+            while let Some((n, _)) = other.recv_from(&mut buf).unwrap() {
+                assert!(!matches!(decode(&buf[..n]), Some(Msg::Kicked { .. })));
+            }
+            lock(&shared).keys.insert(new, a);
+            let adm = KeyAdmission { shared };
+            assert_eq!(adm.admits_from(1, token_of(&a), new), if ban { Admit::Banned } else { Admit::Kicked });
+            assert_eq!(adm.admits_from(1, token_of(&b), old), Admit::Yes);
+        }
+    }
+
+    #[test]
+    fn a_roaming_helpers_relay_frame_refreshes_the_occupied_route() {
+        let socks = Sockets::host(0, Scope::Loopback).unwrap();
+        let at = socks.local_addr().unwrap();
+        let (mut host, ctl) = Inner::new(socks, Identity::generate(), true, None);
+        let mut helper = Secure::new(Identity::generate());
+        let old = SocketAddr::from(([10, 0, 0, 2], 2));
+        let new = SocketAddr::from(([10, 0, 0, 2], 3));
+        let now = Instant::now();
+        let first = helper.initiate(at, now);
+        let Opened::Handshake { send, .. } = host.secure.open(&first, old, now) else { panic!("message 2") };
+        let Opened::Handshake { send, .. } = helper.open(&send[0].1, at, now) else { panic!("message 3") };
+        host.open(&send[0].1, old, now);
+        lock(&ctl.0).keys.insert(new, [7; 32]);
+        let mut frame = RELAY_TAG.to_vec();
+        frame.push(PEER_SUB);
+        let packet = helper.seal(at, &frame).unwrap().pop().unwrap();
+        host.open(&packet, new, now);
+        assert_eq!(ctl.key_at(new), Some(helper.identity().public()));
+        assert!(host.inbox.is_empty());
+    }
+
+    #[test]
+    fn let_in_only_clears_an_earlier_kick_of_that_key() {
+        let (mut stack, ctl) = Stack::host(Sockets::host(0, Scope::Loopback).unwrap(), Identity::generate(), None);
+        let mut adm = stack.admission();
+        let key = [3; 32];
+        let at = SocketAddr::from(([10, 0, 0, 2], 2));
+        lock(&ctl.0).keys.insert(at, key);
+        stack.0.get_mut().online = Some(Online::with_join_request(1, key));
+        ctl.admit(1, true);
+        adm.kicked(at);
+        stack.0.get_mut().pump(Instant::now());
+        assert_eq!(adm.admits_from(1, token_of(&key), at), Admit::Kicked);
+        stack.0.get_mut().online = Some(Online::with_join_request(2, key));
+        ctl.admit(2, false);
+        stack.0.get_mut().pump(Instant::now());
+        assert_eq!(adm.admits_from(1, token_of(&key), at), Admit::Kicked);
+        stack.0.get_mut().online = Some(Online::with_join_request(3, [4; 32]));
+        ctl.admit(3, true);
+        stack.0.get_mut().pump(Instant::now());
+        assert_eq!(adm.admits_from(1, token_of(&key), at), Admit::Kicked);
+        stack.0.get_mut().online = Some(Online::with_join_request(4, key));
+        ctl.admit(4, true);
+        stack.0.get_mut().pump(Instant::now());
+        assert_eq!(adm.admits_from(1, token_of(&key), at), Admit::Yes);
+    }
+
+    #[test]
+    fn a_joining_guest_does_not_answer_incoming_handshakes() {
+        let socks = Sockets::host(0, Scope::Loopback).unwrap();
+        let at = socks.local_addr().unwrap();
+        let (mut guest, _) = Inner::new(socks, Identity::generate(), false, Some(0));
+        let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        other.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let now = Instant::now();
+        let first = Secure::new(Identity::generate()).initiate(at, now);
+        guest.open(&first, other.local_addr().unwrap(), now);
+        let err = other.recv_from(&mut [0; 1500]).unwrap_err();
+        assert!(matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut));
+        assert!(guest.host_path.is_none());
+    }
+
+    /// A kick while the guest's game was starting again for a load: the old run never
+    /// hears it, and the new run's way straight back is refused.
+    #[test]
+    fn a_kick_holds_over_the_way_back_for_a_while() {
+        let (mut host, ctl, at) = host_session();
+        let me = Identity::generate();
+        let mut guest = guest_session(at, &me, token_of(&me.public()));
+        run(&mut host, &mut guest, |e| e.iter().any(|e| matches!(e, Event::Welcomed(_))));
+        drop(guest);
+        assert!(host.kick(1, false));
+        host.set_password("secret");
+
+        let mut again = guest_session(at, &me, token_of(&me.public()));
+        let (he, ge) = run(&mut host, &mut again, |e| e.iter().any(|e| matches!(e, Event::Kicked { .. })));
+        assert!(ge.contains(&Event::Kicked { banned: false }), "{ge:?}");
+        assert!(!he.iter().any(|e| matches!(e, Event::Joined { .. })), "{he:?}");
+
+        // The time is up: admission still needs the password.
+        for k in &mut lock(&ctl.0).kicked {
+            k.1 = Instant::now();
+        }
+        let mut wrong = guest_session(at, &me, token_of(&me.public()));
+        let (_, ge) = run(&mut host, &mut wrong, |e| e.contains(&Event::WrongPassword));
+        assert!(ge.contains(&Event::WrongPassword), "{ge:?}");
+        let mut later = guest_session(at, &me, token_of(&me.public()));
+        later.set_password("secret");
+        let (_, ge) = run(&mut host, &mut later, |e| e.iter().any(|e| matches!(e, Event::Welcomed(_))));
+        assert!(ge.iter().any(|e| matches!(e, Event::Welcomed(_))), "{ge:?}");
+
+        // A ban still outlasts it.
+        assert!(host.kick(1, true));
+        for k in &mut lock(&ctl.0).kicked {
+            k.1 = Instant::now();
+        }
+        let mut banned = guest_session(at, &me, token_of(&me.public()));
+        let (_, ge) = run(&mut host, &mut banned, |e| e.iter().any(|e| matches!(e, Event::Kicked { .. })));
+        assert!(ge.contains(&Event::Kicked { banned: true }), "{ge:?}");
     }
 
     #[test]

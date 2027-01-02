@@ -34,10 +34,11 @@ use bevy::prelude::*;
 
 pub mod binding;
 pub mod capture;
-pub(crate) mod device;
+pub mod device;
+mod focus;
 pub mod resolver;
 pub mod pointer;
-pub use device::{ActionButtons, LiveKeys, PageKeys, ActionPads, InputSwitchPlugin, InputSwitchSystems, SwitchingInput, TouchDeviceSwitch, PlatformInputGate, PlatformInputSystems};
+pub use device::{ActionButtons, LiveKeys, PageKeys, TakingKeys, ActionPads, InputSwitchPlugin, InputSwitchSystems, SwitchingInput, TouchDeviceSwitch, PlatformInputGate, PlatformInputSystems};
 
 /// A controller input a control can be bound to: a button, or the left stick pushed one
 /// way (the movement controls).
@@ -1063,12 +1064,72 @@ pub(crate) fn update_stick_buttons(pads: Query<&Gamepad>, mut s: ResMut<StickBut
 #[derive(Resource, Debug, Default)]
 pub struct MenuKeys {
     held: Vec<KeyCode>,
+    /// Whether the menu they are held in repeats a held push sideways
+    /// ([`sideways_repeats`]), as [`menu_keys`] found it this frame.
+    sideways: bool,
+    /// This frame's Esc is a controller's B (its back button in a menu), not Start.
+    back: bool,
+    /// What the triggers and bumpers pressed this frame move an open "How many?" by
+    /// ([`Self::amount_percent`]).
+    amount: i32,
 }
+
+/// What a controller's bumpers and triggers move "How many?" by, in percent of the most it
+/// can be: the right ones raise it, the left ones lower it [observed: #10070, the reporter's
+/// play of the original, in the crafting, selling and transferring boxes].
+const AMOUNT_BUTTONS: [(GamepadButton, i32); 4] = [
+    (GamepadButton::RightTrigger2, 25),
+    (GamepadButton::LeftTrigger2, -25),
+    (GamepadButton::RightTrigger, 10),
+    (GamepadButton::LeftTrigger, -10),
+];
 
 impl MenuKeys {
     /// Whether a controller's button or stick holds `k` down now.
     pub fn holds(&self, k: KeyCode) -> bool {
         self.held.contains(&k)
+    }
+
+    /// Whether the menu open now repeats a held push sideways ([`sideways_repeats`]):
+    /// there `crate::key_repeat` leaves a held Left or Right repeating.
+    pub fn repeats_sideways(&self) -> bool {
+        self.sideways
+    }
+
+    /// Say, for the tests, that the menu open repeats a held push sideways:
+    /// [`menu_keys`] reads that from the script runtime's open menu, which a test with no
+    /// game data cannot build (which menu it is: [`sideways_repeats`] and its test).
+    #[cfg(test)]
+    pub(crate) fn repeat_sideways_for_test(&mut self) {
+        self.sideways = true;
+    }
+
+    /// Whether this frame's Esc was pressed by a controller's B rather than Start (or the
+    /// keyboard): in the Pip-Boy B puts it away and Start opens the pause menu over it
+    /// (`crate::pipboy::esc_pauses`, #8986) [design].
+    pub fn esc_is_back(&self) -> bool {
+        self.back
+    }
+
+    /// What the controller's triggers and bumpers pressed this frame move an open "How
+    /// many?" by, in percent of the most it can be ([`AMOUNT_BUTTONS`]; 0: none pressed).
+    /// The keys they stand in for (Page Up, Page Down) are not the box's then
+    /// (`crate::menu::quantity_jump`).
+    pub fn amount_percent(&self) -> i32 {
+        self.amount
+    }
+
+    /// The menu keys of a frame in which a controller holds `held` and its bumpers and
+    /// triggers ask for `amount` percent, for tests.
+    #[cfg(test)]
+    pub(crate) fn with_amount(held: &[KeyCode], amount: i32) -> MenuKeys {
+        MenuKeys { held: held.to_vec(), amount, ..Default::default() }
+    }
+
+    /// Menu keys whose Esc is (or is not) a controller's B, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_back(back: bool) -> MenuKeys {
+        MenuKeys { back, ..Default::default() }
     }
 }
 
@@ -1119,12 +1180,8 @@ pub const POKER_BETWEEN_HANDS: usize = 1;
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct MenuPages<'w> {
     pip: Option<Res<'w, crate::pipboy::PipBoy>>,
-    caravan: Option<Res<'w, crate::caravan::CaravanScreen>>,
-    blackjack: Option<Res<'w, crate::blackjack::BlackjackScreen>>,
-    roulette: Option<Res<'w, crate::roulette::RouletteScreen>>,
-    slots: Option<Res<'w, crate::slots::SlotsScreen>>,
+    minigames: Option<Res<'w, crate::minigame_hooks::MinigameState>>,
     lockpick: Option<Res<'w, crate::lockpick::LockpickScreen>>,
-    poker: Option<Res<'w, crate::poker::PokerScreen>>,
     stats: Option<Res<'w, crate::pipboy::stats::StatsView>>,
     items: Option<Res<'w, crate::menu::ActiveMenu>>,
     hotkey: Option<Res<'w, crate::pipboy::hotkey_panel::HotkeyHold>>,
@@ -1139,17 +1196,15 @@ impl MenuPages<'_> {
 
     /// Where the menus are, the game's top menu being `code`.
     pub fn at(&self, code: Option<u16>) -> MenuAt {
-        if let Some(s) = self.poker.as_ref().and_then(|p| p.0.as_ref()) {
-            return s.hint_at();
+        if let Some(at) = self.minigames.as_ref().and_then(|m| m.poker_hint) {
+            return at;
         }
-        if let Some(s) = self.caravan.as_ref().and_then(|c| c.0.as_ref()).filter(|_| code == Some(crate::caravan::MENU_CARAVAN)) {
-            return s.hint_at();
+        if let Some(at) = self.minigames.as_ref().and_then(|m| m.caravan_hint).filter(|_| code == Some(crate::minigame_hooks::MENU_CARAVAN)) {
+            return at;
         }
-        let help = self.blackjack.as_ref().is_some_and(|b| b.0.as_ref().is_some_and(|s| s.help.is_some()))
-            || self.roulette.as_ref().is_some_and(|b| b.0.as_ref().is_some_and(|s| s.help.is_some()))
-            || self.slots.as_ref().is_some_and(|b| b.0.as_ref().is_some_and(|s| s.help.is_some()))
-            || self.lockpick.as_ref().is_some_and(|b| b.0.as_ref().is_some_and(|s| s.help.is_some()))
-            // "How many?" over an item menu: the D-pad steps the amount, LT and RT by ten, A
+        let help = self.lockpick.as_ref().is_some_and(|b| b.0.as_ref().is_some_and(|s| s.help.is_some()))
+            // "How many?" over an item menu: the D-pad steps the amount, the triggers
+            // and bumpers by a share of the most (`AMOUNT_BUTTONS`), A
             // is Ok and B Cancel, its keys through the shared buttons, not the menu's own
             // (the container's D-pad changes the category) [design, #1827].
             || self.items.as_ref().is_some_and(|a| a.0.as_ref().is_some_and(|m| m.quantity.is_some()));
@@ -1318,6 +1373,12 @@ pub(crate) fn menu_taken_buttons(at: MenuAt, wasd: bool) -> (Vec<GamepadButton>,
     (taken, own)
 }
 
+/// Run the controller-to-key translation in downstream tests without the full pad plugin.
+#[cfg(feature = "test-support")]
+pub fn add_menu_keys_for_test(app: &mut App) {
+    app.init_resource::<MenuKeys>().add_systems(PreUpdate, menu_keys);
+}
+
 /// Press and release the keys the controller's buttons stand for, after the input
 /// systems have read the keyboard (so a menu sees a just-pressed key this frame). A key
 /// goes down only as its button does (a button still held from before, as after binding
@@ -1339,8 +1400,13 @@ pub(crate) fn menu_keys(
     let open = menu_open_at(state.as_deref(), paused.as_deref(), top, &pages);
     let in_menu = open.is_some();
     let mut want: Vec<KeyCode> = Vec::new();
+    let mut sideways = false;
+    let mut amount = 0;
     if on {
         let at = open.unwrap_or_else(|| pages.at(top));
+        // What `crate::key_repeat` needs of the menu, while `at` is in hand: whether a held
+        // push sideways repeats there (`MenuKeys::repeats_sideways`).
+        sideways = in_menu && sideways_repeats(at);
         // [design, #2312] Consume the opening edge as well as every modal frame.
         // The raw pad reader owns A/B and directions; no page/list action may leak.
         let panel = in_menu && at.code == Some(fnv_game::game::menus::INVENTORY) && at.tab != HELP_PAGE
@@ -1355,12 +1421,20 @@ pub(crate) fn menu_keys(
                 }
             }
             if in_menu {
+                amount = AMOUNT_BUTTONS.iter().filter(|(b, _)| pads.iter().any(|g| g.just_pressed(*b))).map(|(_, p)| p).sum();
                 if let Some(s) = sticks.as_ref() {
                     stick_keys(stick_menu_keys(at, pages.wasd()), &pads.filter_sticks(s), &mk.held, &mut want);
                 }
             }
         }
     }
+    // B's Esc, not Start's: a new press of Esc with B pressed this frame and Start not.
+    let back = on
+        && want.contains(&KeyCode::Escape)
+        && !mk.held.contains(&KeyCode::Escape)
+        && pads.iter().any(|g| g.just_pressed(GamepadButton::East))
+        && !pads.iter().any(|g| g.just_pressed(GamepadButton::Start));
+    mk.back = back;
     for k in mk.held.clone() {
         if !want.contains(&k) && !switching.as_ref().is_some_and(|s| s.physical_key_pressed(k)) {
             keys.release(k);
@@ -1372,6 +1446,8 @@ pub(crate) fn menu_keys(
         }
     }
     mk.held = want;
+    mk.sideways = sideways;
+    mk.amount = amount;
 }
 
 /// The left stick's directions and the D-pad buttons they stand for in the menus that take
@@ -1424,8 +1500,9 @@ const STICK_DPAD: [(StickDir, GamepadButton, KeyCode); 4] = [
 ///
 /// A push counts past [`STICK_PRESS`] (the left stick's dead zone, [`LEFT_STICK_DEAD`] or the
 /// player's, taken off first),
-/// one step a push. Held, Up and Down repeat as a held arrow key does and Left and Right do
-/// not, a push sideways being one step of a value (`crate::key_repeat`).
+/// one step a push. Held, Up and Down repeat as a held arrow key does; Left and Right only
+/// in the menus [`sideways_repeats`] names (the level-up menu), a push sideways being one
+/// step of a value elsewhere (`crate::key_repeat`).
 pub fn menu_stick(at: MenuAt) -> bool {
     use fnv_game::game::menus;
     let Some(code) = at.code else { return false };
@@ -1468,7 +1545,8 @@ pub(crate) fn stick_menu_keys(at: MenuAt, wasd: bool) -> Option<[(StickDir, KeyC
 /// Add to `want` the keys the left stick `s` holds down ([`menu_keys`]): a key goes down
 /// as its direction is pushed past [`STICK_PRESS`] and stays down while it is held
 /// (`held`, the keys down last frame), so a held push is one press (`crate::key_repeat`
-/// repeats a held Up or Down). None where the menu does not take the stick (`keys`
+/// repeats a held Up or Down, and a held Left or Right where [`sideways_repeats`] says it
+/// does). None where the menu does not take the stick (`keys`
 /// `None`, [`stick_menu_keys`]).
 fn stick_keys(keys: Option<[(StickDir, KeyCode); 4]>, s: &StickButtons, held: &[KeyCode], want: &mut Vec<KeyCode>) {
     let Some(keys) = keys else { return };
@@ -1485,8 +1563,9 @@ fn stick_keys(keys: Option<[(StickDir, KeyCode); 4]>, s: &StickButtons, held: &[
 /// and a press of the key with no keyboard press behind it, which is the controller's
 /// D-pad ([`menu_keys`] presses the arrow keys and sends no keyboard event) [issue #1910:
 /// in the original D-pad left removes a point and right adds one on the level-up skills
-/// page and the SPECIAL page, owner's play on a controller]. A held D-pad does not
-/// repeat [design].
+/// page and the SPECIAL page, owner's play on a controller]. A held D-pad or stick
+/// repeats only in the menus [`sideways_repeats`] names; in the others it is one step a
+/// push [design].
 pub(crate) fn sideways(typed: &[bevy::input::keyboard::KeyboardInput], keys: &ButtonInput<KeyCode>) -> Vec<bool> {
     use bevy::input::keyboard::Key;
     let mut out: Vec<bool> = typed
@@ -1505,6 +1584,25 @@ pub(crate) fn sideways(typed: &[bevy::input::keyboard::KeyboardInput], keys: &Bu
         }
     }
     out
+}
+
+/// Whether a held push sideways of the D-pad or the left stick repeats in the menu `at`, as
+/// a held arrow key does (`crate::key_repeat`), instead of giving one step however long it
+/// is held ([`sideways`]).
+///
+/// Only the level-up menu (1027), whose skill rows raise and lower while Left or Right is
+/// held [documented: the rows' `repeathorizontal`, docs/spec-notes/levelup.md §2]: a level
+/// hands out a dozen points and the player would otherwise push once for each [issue
+/// #9088]. Every other menu keeps one step a push, the Vigor Tester and the SPECIAL page
+/// (1048) above all: their rows carry `repeathorizontal` too, but a repeat there moved an
+/// attribute by several points at one push, so a held push is one step there [design,
+/// #3640, after #1910 and #2313; the `stick-vigor-pad` smoke test].
+///
+/// The level-up menu's perks page is not told from its skills page here: [`MenuAt`]'s `tab`
+/// carries the Pip-Boy's tab, not this menu's page. Left and Right do nothing on the perks
+/// page (`crate::levelup`), so what repeats there is nothing.
+pub fn sideways_repeats(at: MenuAt) -> bool {
+    at.code == Some(fnv_game::game::menus::LEVEL_UP)
 }
 
 /// The key a controller button stands in for in a menu ([`menu_keys`]'s tables), when the
@@ -1564,8 +1662,31 @@ thread_local! {
     static LABELS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static OWN_LABELS: std::cell::Cell<Option<Labels>> = const { std::cell::Cell::new(None) };
+}
+
+/// Until the guard drops, this thread has labels of its own, which [`set_labels`] on this
+/// thread changes: for another crate's tests, where [`labels`] is one value for them all.
+/// The app's systems must run on this thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn labels_at(l: Labels) -> impl Drop {
+    struct Restore(Option<Labels>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OWN_LABELS.set(self.0);
+        }
+    }
+    Restore(OWN_LABELS.replace(Some(l)))
+}
+
 /// The names hints use now ([`Labels`]).
 pub fn labels() -> Labels {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(l) = OWN_LABELS.get() {
+        return l;
+    }
     #[cfg(not(test))]
     {
         Labels::of(LABELS.load(std::sync::atomic::Ordering::Relaxed))
@@ -1578,6 +1699,11 @@ pub fn labels() -> Labels {
 
 /// Set the names hints use (by [`sync_labels`] each frame; by a test on its own thread).
 pub fn set_labels(l: Labels) {
+    #[cfg(any(test, feature = "test-support"))]
+    if OWN_LABELS.get().is_some() {
+        OWN_LABELS.set(Some(l));
+        return;
+    }
     #[cfg(not(test))]
     LABELS.store(l.code(), std::sync::atomic::Ordering::Relaxed);
     #[cfg(test)]
@@ -1679,16 +1805,6 @@ pub(crate) fn menu_button(pads: &crate::pad::ActionPads, bindings: Option<&crate
     bindings.is_some_and(|b| b.device == crate::bindings::InputDevice::Controller) && pads.iter().any(|g| g.just_pressed(button))
 }
 
-/// A controller's arrival and departure, in the log.
-fn log_pads(added: Query<(Entity, Option<&Name>), Added<Gamepad>>, mut gone: RemovedComponents<Gamepad>) {
-    for (e, name) in &added {
-        info!("controller: {} connected ({e})", name.map_or("a controller", |n| n.as_str()));
-    }
-    for e in gone.read() {
-        info!("controller: {e} disconnected");
-    }
-}
-
 pub struct PadPlugin;
 
 impl Plugin for PadPlugin {
@@ -1706,6 +1822,10 @@ impl Plugin for PadPlugin {
             .init_resource::<capture::PadCapture>()
             .add_message::<bevy::window::CursorMoved>()
             .add_systems(PreUpdate, (track_pad, update_stick_buttons, menu_keys, sync_labels).chain().after(InputSystems).after(device::automatic))
+            // What was held as the window lost the focus, or as a controller went, is let go
+            // (docs/design/controller.md §1b): before the device switch and every reader.
+            .add_message::<bevy::window::WindowFocused>()
+            .add_systems(PreUpdate, focus::follow.after(InputSystems).before(device::InputSwitchSystems::Switch))
             // The binding kinds (docs/design/controller.md §2a): after the switching filter,
             // before every reader (Update).
             .add_systems(PreUpdate, resolver::resolve.after(update_stick_buttons).after(device::automatic))
@@ -1720,7 +1840,7 @@ impl Plugin for PadPlugin {
             .add_systems(PreUpdate, crate::bindings::step_key_taps.after(InputSystems).after(device::automatic))
             // The pointer sleeps with the controller (#2310): before UI focus and picking read it.
             .add_systems(PreUpdate, pointer::follow.after(InputSystems).after(device::automatic).before(bevy::ui::UiSystems::Focus).before(bevy::picking::PickingSystems::ProcessInput))
-            .add_systems(Update, (log_pads, load_pad_glyphs.before(crate::PlaySet::Ui)));
+            .add_systems(Update, (focus::log_pads, load_pad_glyphs.before(crate::PlaySet::Ui)));
         crate::settings::add_choice_list(
             app,
             crate::settings::Setting {
@@ -1784,8 +1904,41 @@ mod tests {
         keys.press(KeyCode::ArrowLeft);
         keys.clear();
         assert_eq!(sideways(&[typed(KeyCode::ArrowLeft, Key::ArrowLeft, true)], &keys), vec![false]);
-        // A D-pad held from before presses nothing again.
+        // A D-pad held from before presses nothing again: where a held push repeats
+        // (`sideways_repeats`) the repeat arrives as a fresh press of the key
+        // (`crate::key_repeat`), which the lines above count.
         assert!(sideways(&[], &keys).is_empty());
+    }
+
+    /// Issue #9088: on the level-up menu a held push sideways repeats, as its skill rows'
+    /// `repeathorizontal` says; #3640: no other menu repeats one, the Vigor Tester and the
+    /// SPECIAL page (1048) least of all, where a repeat spent several points at a push.
+    #[test]
+    fn only_the_level_up_menu_repeats_a_held_push_sideways() {
+        use fnv_game::game::menus;
+        assert!(sideways_repeats(at_menu(menus::LEVEL_UP)));
+        for code in [
+            menus::LOVE_TESTER,
+            menus::TAG_SKILLS,
+            menus::TRAITS,
+            menus::STATS,
+            menus::INVENTORY,
+            menus::BARTER,
+            menus::CONTAINER,
+            menus::MAP,
+            menus::SLEEP_WAIT,
+            menus::MESSAGE,
+            menus::DIALOGUE,
+            menus::LOCKPICK,
+            crate::terminal::MENU_TERMINAL,
+        ] {
+            assert!(!sideways_repeats(at_menu(code)), "menu {code}");
+        }
+        assert!(!sideways_repeats(PAUSE_AT), "the pause menu");
+        assert!(!sideways_repeats(MenuAt::default()), "no menu");
+        // A menu that repeats a held push sideways takes the left stick as the D-pad, or
+        // the stick would give one step where the D-pad repeats.
+        assert!(menu_stick(at_menu(menus::LEVEL_UP)));
     }
 
     /// Issue #2313: in the Vigor Tester, the SPECIAL page (the tag-skill menu's code) and
@@ -1885,7 +2038,9 @@ mod tests {
 
     /// Issue #6521: in the pause menu (a list menu) the left stick held down steps once,
     /// then after `crate::key_repeat`'s delay repeats as a held arrow key does; a push in
-    /// the dead zone presses nothing; held sideways it is one step, no repeat.
+    /// the dead zone presses nothing; held sideways it is one step, no repeat (#3640; the
+    /// level-up menu, the one menu that repeats a held push sideways, is
+    /// `a_held_push_sideways_repeats_on_the_level_up_menu`).
     #[test]
     fn the_left_stick_held_in_a_list_repeats_down_but_not_sideways() {
         use bevy::time::TimeUpdateStrategy;
@@ -1934,6 +2089,131 @@ mod tests {
         assert!(frames(&mut app, 2).is_empty());
         set(&mut app, GamepadAxis::LeftStickX, 1.0);
         assert_eq!(frames(&mut app, 20), vec![KeyCode::ArrowRight]);
+    }
+
+    /// Issue #9088: on the level-up menu the left stick (and the D-pad, which presses the
+    /// same key) held sideways steps once, then repeats as a held arrow key does, so a
+    /// level's points can be spent without a push each; in the other menus it stays one
+    /// step a push (#3640).
+    ///
+    /// Which menu repeats is `only_the_level_up_menu_repeats_a_held_push_sideways`:
+    /// [`menu_keys`] reads the open menu from the script runtime, which this test has no
+    /// game data to build, so the menu's answer is given here instead, in a system between
+    /// [`menu_keys`] and `crate::key_repeat::repeat`.
+    #[test]
+    fn a_held_push_sideways_repeats_on_the_level_up_menu() {
+        use bevy::time::TimeUpdateStrategy;
+        use std::time::Duration;
+        #[derive(Resource, Default)]
+        struct Presses(Vec<KeyCode>);
+        // Whether the menu open repeats a held push sideways: on, it stands for the
+        // level-up menu, off for the menus that give one step a push.
+        #[derive(Resource, Default)]
+        struct Repeating(bool);
+        fn count(keys: Res<ButtonInput<KeyCode>>, mut seen: ResMut<Presses>) {
+            seen.0.extend(keys.get_just_pressed().copied());
+        }
+        fn menu(r: Res<Repeating>, mut mk: ResMut<MenuKeys>) {
+            if r.0 {
+                mk.repeat_sideways_for_test();
+            }
+        }
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::input::InputPlugin, InputSwitchPlugin, crate::key_repeat::KeyRepeatPlugin));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(50)));
+        app.init_resource::<crate::bindings::Bindings>().init_resource::<MenuKeys>().init_resource::<StickButtons>().init_resource::<Presses>().init_resource::<Repeating>();
+        {
+            let mut b = app.world_mut().resource_mut::<crate::bindings::Bindings>();
+            b.device = crate::bindings::InputDevice::Controller;
+            b.automatic_input_switching = false;
+        }
+        app.insert_resource(crate::pause::Paused(true));
+        app.add_systems(
+            PreUpdate,
+            (update_stick_buttons, menu_keys, menu).chain().after(bevy::input::InputSystems).after(device::automatic).before(crate::key_repeat::repeat),
+        );
+        app.add_systems(Update, count);
+        let pad = app.world_mut().spawn(Gamepad::default()).id();
+        let set = |app: &mut App, axis, v| app.world_mut().get_mut::<Gamepad>(pad).unwrap().analog_mut().set(axis, v);
+        let frames = |app: &mut App, n| {
+            for _ in 0..n {
+                app.update();
+            }
+            std::mem::take(&mut app.world_mut().resource_mut::<Presses>().0)
+        };
+        frames(&mut app, 2);
+        // On the level-up menu: pushed right, one step at once, none more before the repeat
+        // delay (0.4 s) ...
+        app.world_mut().resource_mut::<Repeating>().0 = true;
+        set(&mut app, GamepadAxis::LeftStickX, 1.0);
+        assert_eq!(frames(&mut app, 1), vec![KeyCode::ArrowRight]);
+        assert!(frames(&mut app, 6).is_empty(), "no second step within 0.3 s");
+        // ... then a step each 0.1 s while held: 1 s more is about ten.
+        let repeats = frames(&mut app, 20);
+        assert!(repeats.iter().all(|k| *k == KeyCode::ArrowRight));
+        assert!((9..=11).contains(&repeats.len()), "{} repeats", repeats.len());
+        // Let go: nothing. The same push in a menu that gives one step a push (the Vigor
+        // Tester, the SPECIAL page, the list menus): one step, however long it is held.
+        set(&mut app, GamepadAxis::LeftStickX, 0.0);
+        assert!(frames(&mut app, 2).is_empty());
+        app.world_mut().resource_mut::<Repeating>().0 = false;
+        set(&mut app, GamepadAxis::LeftStickX, 1.0);
+        assert_eq!(frames(&mut app, 20), vec![KeyCode::ArrowRight]);
+    }
+
+    /// Issue #9088: a repeat begun on the level-up skills page stops the moment the menu
+    /// under it stops allowing sideways repeats, even though the push is never let go: the
+    /// pause menu or the SPECIAL page opened over it keeps the key in [`MenuKeys::held`],
+    /// so a repeat left running would step that menu's value every 0.1 s, which #3640
+    /// forbids.
+    #[test]
+    fn a_repeat_under_way_stops_when_the_menu_stops_allowing_it() {
+        use bevy::time::TimeUpdateStrategy;
+        use std::time::Duration;
+        #[derive(Resource, Default)]
+        struct Presses(Vec<KeyCode>);
+        #[derive(Resource, Default)]
+        struct Repeating(bool);
+        fn count(keys: Res<ButtonInput<KeyCode>>, mut seen: ResMut<Presses>) {
+            seen.0.extend(keys.get_just_pressed().copied());
+        }
+        fn menu(r: Res<Repeating>, mut mk: ResMut<MenuKeys>) {
+            if r.0 {
+                mk.repeat_sideways_for_test();
+            }
+        }
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::input::InputPlugin, InputSwitchPlugin, crate::key_repeat::KeyRepeatPlugin));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(50)));
+        app.init_resource::<crate::bindings::Bindings>().init_resource::<MenuKeys>().init_resource::<StickButtons>().init_resource::<Presses>().init_resource::<Repeating>();
+        {
+            let mut b = app.world_mut().resource_mut::<crate::bindings::Bindings>();
+            b.device = crate::bindings::InputDevice::Controller;
+            b.automatic_input_switching = false;
+        }
+        app.insert_resource(crate::pause::Paused(true));
+        app.add_systems(
+            PreUpdate,
+            (update_stick_buttons, menu_keys, menu).chain().after(bevy::input::InputSystems).after(device::automatic).before(crate::key_repeat::repeat),
+        );
+        app.add_systems(Update, count);
+        let pad = app.world_mut().spawn(Gamepad::default()).id();
+        let set = |app: &mut App, axis, v| app.world_mut().get_mut::<Gamepad>(pad).unwrap().analog_mut().set(axis, v);
+        let frames = |app: &mut App, n| {
+            for _ in 0..n {
+                app.update();
+            }
+            std::mem::take(&mut app.world_mut().resource_mut::<Presses>().0)
+        };
+        frames(&mut app, 2);
+        // Held right on the level-up page: the first step, then repeats under way.
+        app.world_mut().resource_mut::<Repeating>().0 = true;
+        set(&mut app, GamepadAxis::LeftStickX, 1.0);
+        assert_eq!(frames(&mut app, 1), vec![KeyCode::ArrowRight]);
+        assert!(!frames(&mut app, 12).is_empty(), "the repeat is under way");
+        // Another menu comes up over it and the push is never let go: no further step.
+        app.world_mut().resource_mut::<Repeating>().0 = false;
+        assert!(frames(&mut app, 20).is_empty(), "a repeat must not step the menu over it");
     }
 
     #[test]
@@ -2419,5 +2699,20 @@ mod tests {
         ] {
             assert!(fields.contains(&required), "{guid} missing {required} in {line}");
         }
+    }
+
+    /// A guard's labels change on their own thread alone and end with it (#10210).
+    #[test]
+    fn a_threads_own_labels_stay_its_own() {
+        set_labels(Labels::Xbox);
+        {
+            let _labels = labels_at(Labels::Keys);
+            assert_eq!(labels(), Labels::Keys);
+            set_labels(Labels::PlayStation);
+            assert_eq!(labels(), Labels::PlayStation);
+            assert_eq!(std::thread::spawn(labels).join().unwrap(), Labels::Keys);
+        }
+        assert_eq!(labels(), Labels::Xbox);
+        set_labels(Labels::Keys);
     }
 }

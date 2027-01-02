@@ -29,6 +29,8 @@ pub struct Status {
     pub bound: usize,
     pub ready: usize,
     pub pipelines: Vec<usize>,
+    /// Of `pipelines`, those still compiling (`<id> <label>`) while a raise is held for them.
+    pub missing: Vec<String>,
     pub gpu_meshes: usize,
     pub slabs: usize,
     pub specialized: usize,
@@ -61,6 +63,8 @@ struct Input {
     camera: Option<MainEntity>,
     visible: bool,
     diagnostic: bool,
+    /// A real raise is held for its pipelines (not the start's hidden draw).
+    held: bool,
 }
 
 pub fn setup(app: &mut App) {
@@ -87,6 +91,7 @@ fn extract(
     camera: Extract<Query<Entity, With<nvf_play::PlayerCamera>>>,
 ) {
     input.visible = !pip.pose_hidden && pip.warming.is_none() && pip.on_arm() && matches!(pip.phase, Phase::Raising | Phase::Up);
+    input.held = pip.warming.as_ref().is_some_and(|w| !w.covered);
     input.entities.clear();
     input.camera = camera.single().ok().map(MainEntity::from);
     if pip.on_arm() && (pip.warming.is_some() || pip.phase == Phase::Raising || input.diagnostic) {
@@ -128,6 +133,9 @@ fn observe(params: Observe) {
     let Observe { input, shared, probe, instances, materials, allocators, prepass, cache, mesh_instances, meshes, allocator, main } = params;
     let mut status = Status { shapes: input.entities.len(), ..default() };
     let mut pipelines = HashSet::<CachedRenderPipelineId>::new();
+    // Ready, or failed for good (`pipeline_gate` says so once): its draw stays skipped however
+    // long the raise is held.
+    let settled = |id: CachedRenderPipelineId| !crate::pipeline_gate::waited_for(cache.get_render_pipeline_state(id));
     for &e in &input.entities {
         let mut mesh_ready = false;
         if let Some(mesh) = mesh_instances.render_mesh_queue_data(e) {
@@ -145,13 +153,13 @@ fn observe(params: Observe) {
             status.queued += 1;
             status.opaque += usize::from(opaque);
             pipelines.insert(pipeline);
-            loaded = cache.get_render_pipeline(pipeline).is_some();
+            loaded = settled(pipeline);
         }
         // [design: bevy_pbr/prepass/mod.rs] Depth and colour own separate caches.
         for (_, entries) in prepass.iter().filter(|(v, _)| Some(v.main_entity) == input.camera) {
             if let Some(&(_, pipeline, _)) = entries.get(&e) {
                 pipelines.insert(pipeline);
-                loaded &= cache.get_render_pipeline(pipeline).is_some();
+                loaded &= settled(pipeline);
             }
         }
         let Some(instance) = instances.instances.get(&e) else { continue };
@@ -163,6 +171,14 @@ fn observe(params: Observe) {
     }
     status.pipelines = pipelines.iter().map(|p| p.id()).collect();
     status.pipelines.sort_unstable();
+    // A held raise's pipelines go ahead of everything else waiting to compile: behind a start's
+    // or a new place's backlog they ran the hold to its cap [observed: player logs of 0.10.2,
+    // #10436: 14 asked, the raise held 3 s]. Named only while held, then the order is as asked.
+    let mut compiling: Vec<_> = pipelines.iter().copied().filter(|&p| input.held && !settled(p)).collect();
+    compiling.sort_unstable_by_key(|p| p.id());
+    cache.nvf_compile_first(&compiling);
+    let label = |p: &CachedRenderPipelineId| cache.pipelines().nth(p.id()).map_or("(not made yet)", |c| crate::pipeline_gate::label(&c.descriptor));
+    status.missing = compiling.iter().map(|p| format!("{} {}", p.id(), label(p))).collect();
     *shared.0.lock().expect("Pip-Boy render status") = status;
 }
 

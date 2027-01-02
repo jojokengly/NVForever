@@ -15,7 +15,8 @@
 //!   (`sKarmaMinorGained` … and their `…Image` settings) and plays `UIKarmaUp` or
 //!   `UIKarmaDown` [observed: the settings and sounds in FalloutNV.esm; hypothesis: which
 //!   is used when, a change of `fKarmaModKillingEvilActor` or more being "major"].
-//! - **Reputation**: a seen theft or kill adds infamy with the victim's reputations
+//! - **Reputation**: a seen theft or kill adds infamy with the victim's reputations, a
+//!   kill's once for each of the victim's factions that names one
 //!   (`fnv_game::functions::crime_infamy`, noted as `Note::Infamy`).
 //! - **Log**: `crime:` lines for each crime, warning and karma change, and a
 //!   `crime summary` at exit.
@@ -192,6 +193,17 @@ fn name(g: &fnv_game::Game, id: FormId) -> String {
     }
 }
 
+/// The corner message for a karma change of `asked`, major from `major` on: its GMSTs (text
+/// and image) and sound.
+fn karma_message(asked: f64, major: f64) -> (&'static str, &'static str, &'static str) {
+    match (asked > 0.0, asked.abs() >= major) {
+        (true, true) => ("sKarmaMajorGained", "sKarmaMajorGainedImage", "UIKarmaUp"),
+        (true, false) => ("sKarmaMinorGained", "sKarmaMinorGainedImage", "UIKarmaUp"),
+        (false, true) => ("sKarmaMajorLost", "sKarmaMajorLostImage", "UIKarmaDown"),
+        (false, false) => ("sKarmaMinorLost", "sKarmaMinorLostImage", "UIKarmaDown"),
+    }
+}
+
 /// Log what the game noted; karma changes on screen and heard.
 fn show_notes(
     mut script: Option<ResMut<ScriptState>>,
@@ -212,26 +224,22 @@ fn show_notes(
     let major = g.crime_settings().killing_evil.abs();
     for n in notes {
         match n {
-            Note::Karma { change, now, why } => {
+            Note::Karma { change, asked, now, why } => {
                 stats.karma_changes += 1;
                 stats.karma_first.get_or_insert(now - change);
                 stats.karma_last = Some(now);
-                info!("crime: karma {change:+} for {why}, now {now}");
+                let cut = if asked == change { String::new() } else { format!(" ({asked:+} asked, at the limit)") };
+                info!("crime: karma {change:+} for {why}, now {now}{cut}");
                 // The player's tweak keeps karma quiet [design: docs/design/tweaks.md].
-                if change == 0.0 || tweaks.as_ref().is_some_and(|t| t.no_karma_messages) {
+                if asked == 0.0 || tweaks.as_ref().is_some_and(|t| t.no_karma_messages) {
                     continue;
                 }
-                let (text, image, sound) = match (change > 0.0, change.abs() >= major) {
-                    (true, true) => ("sKarmaMajorGained", "sKarmaMajorGainedImage", "UIKarmaUp"),
-                    (true, false) => ("sKarmaMinorGained", "sKarmaMinorGainedImage", "UIKarmaUp"),
-                    (false, true) => ("sKarmaMajorLost", "sKarmaMajorLostImage", "UIKarmaDown"),
-                    (false, false) => ("sKarmaMinorLost", "sKarmaMinorLostImage", "UIKarmaDown"),
-                };
-                let setting = |n: &str| match sim.forms.settings.get(&n.to_ascii_lowercase()) {
+                let (text, image, sound) = karma_message(asked, major);
+                let setting = |n: &str| match sim.world.setting_value(n) {
                     Some(fnv_sim::settings::Setting::Str(s)) => Some(s.clone()),
                     _ => None,
                 };
-                let line = setting(text).unwrap_or_else(|| if change > 0.0 { "You gained Karma".into() } else { "You lost Karma".into() });
+                let line = setting(text).unwrap_or_else(|| if asked > 0.0 { "You gained Karma".into() } else { "You lost Karma".into() });
                 if let Some(c) = corner.as_deref_mut() {
                     c.push(Corner { text: line, icon: setting(image).map(|i| i.to_ascii_lowercase()), ..Corner::default() });
                 }
@@ -282,6 +290,10 @@ fn show_notes(
             Note::TakeBackEnded { actor, given_back, attacked } => {
                 let how = if given_back { "the player gave the item up" } else if attacked { "it turned on the player" } else { "it can no longer try" };
                 info!("crime: {}'s take-back ended: {how}", name(g, actor));
+            }
+            // Every NPC the player kills, karma or not: the verdict and its reason (#9702).
+            Note::KillJudged { victim, alignment, karma, why, .. } => {
+                info!("crime: the player killed {} ({}), karma {karma:+}: {why}", name(g, victim), alignment.name());
             }
             Note::NoAlarm { door, cell } => info!("crime: the player came through {door}, a No Alarm door, into {}: no trespass alarm there", g.data.name(cell)),
         }

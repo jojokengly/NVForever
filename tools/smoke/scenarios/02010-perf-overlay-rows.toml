@@ -2,7 +2,7 @@
 name = "perf-overlay-rows"
 source = "engine/nvforever/src/perf_overlay/ (issue #1868): --fps shows the performance overlay with its default rows, and the settings page turns on the rows that are off by default (the frame graph, the frame split, the loaded counts) and picks the slowest frame for the frame rate row; each row logs its first reading. This run keeps no INI, so the split had no GPU timestamps from the start: its GPU part is matched as optional (and is absent on a device without timestamp queries)"
 areas = ["renderer", "settings"]
-paths = ["engine/nvforever/src/perf_overlay/*", "engine/nvforever/src/stress_sample.rs", "engine/nvforever/src/settings.rs", "engine/nvforever/src/frame_pace.rs", "engine/nvforever/src/memory_budget.rs"]
+paths = ["engine/nvforever/src/perf_overlay/*", "engine/nvforever/src/stress_sample.rs", "engine/nvf-platform/src/settings.rs", "engine/nvforever/src/platform_rows.rs", "engine/nvforever/src/frame_pace.rs", "engine/nvf-platform/src/memory_budget.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:14", NVF_PLAY_TEST_SETTINGS = "11:fps-counter-graph,11.5:fps-counter-split,12:fps-counter-loaded,12.5:fps-counter-low=Slowest frame" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--fps"]
 run_seconds = 18

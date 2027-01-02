@@ -7,7 +7,7 @@
 use crate::common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::awareness::{State, Target};
-use fnv_game::detection::{Band, Detection};
+use fnv_game::detection::{Band, Detection, SneakState};
 use fnv_game::game::{Game, GameConfig};
 use fnv_game::GameData;
 use fnv_script::FunctionTable;
@@ -95,7 +95,7 @@ fn fixture() -> Fixture {
 /// its position falls in) and the 5×5 around it loaded.
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.new_game();
     assert_eq!(g.cell_of(FormId::PLAYER_REF), Some(FormId(HOME)));
     g.player_entered(Some(FormId(HOME)));
@@ -177,4 +177,60 @@ fn a_forced_target_decides_the_danger_as_the_snapshot_reads_it() {
     assert_eq!(g.fighting_target_of(OTHER), Some(FORCED));
     assert!(!g.fights_player(OTHER), "forced onto another actor: not the player's fight");
     assert_eq!(pc_detection_state(&mut g), 2.0, "GetPCDetectionState agrees: detected, no danger");
+}
+
+/// #9519: a neutral that half-hears the player (band Noticed) and searches for nobody is
+/// neither the sneak word's caution nor GetPCDetectionState's: both read hidden.
+#[test]
+fn a_neutral_that_only_notices_the_player_is_no_caution() {
+    let f = fixture();
+    let mut g = game(&f);
+    let t = g.time;
+    g.detection.record(OTHER, FormId::PLAYER_REF, Detection { value: -18.8, band: Band::Noticed, ..Detection::default() }, t);
+    assert_eq!(g.awareness.state(OTHER), State::Normal);
+    assert_eq!(g.player_sneak_state(), (SneakState::Hidden, None));
+    assert_eq!(pc_detection_state(&mut g), 0.0);
+}
+
+/// GetPCDetectionState reads the sneak word's state in each of the four, the worst first,
+/// and caution is a search, whatever the band now (observed in the original: it stays 1
+/// with the player hidden again until the Alert ends, npc-behaviour-compare.md §17.2).
+#[test]
+fn get_pc_detection_state_reads_the_sneak_words_state() {
+    let f = fixture();
+    let mut g = game(&f);
+    let both = |g: &mut Game, state: SneakState, who: Option<FormId>, code: f64| {
+        assert_eq!(g.player_sneak_state(), (state, who));
+        assert_eq!(pc_detection_state(g), code, "{state:?}");
+    };
+    both(&mut g, SneakState::Hidden, None, 0.0);
+    detects_player(&mut g, OTHER);
+    both(&mut g, SneakState::Detected, Some(OTHER), 2.0);
+    let t = g.time;
+    let a = g.awareness.actors.entry(FORCED).or_default();
+    a.state = State::Alert;
+    a.targets.insert(FormId::PLAYER_REF, Target { band: Band::Hidden, value: -100.0, at: [0.0; 3], detected: None, hidden_since: Some(t) });
+    both(&mut g, SneakState::Caution, Some(FORCED), 1.0);
+    fights(&mut g, OTHER, FormId::PLAYER_REF);
+    both(&mut g, SneakState::Danger, Some(OTHER), 3.0);
+}
+
+/// A fighter that has turned its back still knows of the player (#9215), but the sneak word
+/// goes by detection: no danger until it detects the player again.
+#[test]
+fn a_foe_that_only_still_knows_of_the_player_is_no_danger() {
+    let f = fixture();
+    let mut g = game(&f);
+    fights(&mut g, OTHER, FormId::PLAYER_REF);
+    detects_player(&mut g, OTHER);
+    assert_eq!(g.player_sneak_state(), (SneakState::Danger, Some(OTHER)));
+    let turned = Detection { value: -7.7, band: Band::Noticed, ..Detection::default() };
+    let t = g.time;
+    g.detection.record(OTHER, FormId::PLAYER_REF, turned, t);
+    let a = g.awareness.actors.get_mut(&OTHER).unwrap();
+    a.held.insert(FormId::PLAYER_REF);
+    a.targets.get_mut(&FormId::PLAYER_REF).unwrap().band = Band::Noticed;
+    assert_eq!(a.combat_target().map(|(id, _)| id), Some(FormId::PLAYER_REF), "it still knows of the player");
+    assert_eq!(g.fighting_target_of(OTHER), None);
+    assert_eq!(g.player_sneak_state(), (SneakState::Hidden, None));
 }

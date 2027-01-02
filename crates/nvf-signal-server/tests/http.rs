@@ -88,9 +88,14 @@ fn a_join_through_the_server() {
     assert_eq!(next(&mut host), serde_json::json!({"type":"left","peer":1}));
     // The host's bye ends the lobby.
     send(&mut host, serde_json::json!({"type":"bye"}));
-    std::thread::sleep(Duration::from_millis(200));
+    // The host's socket thread ends the lobby after the bye is read, so a fixed wait could be
+    // too short on a busy machine (#10512): wait for it, up to 10 s.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while server.lobbies() != 0 {
+        assert!(std::time::Instant::now() < deadline, "the bye never ended the lobby");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(http(at, "GET", &format!("/v1/lobbies/{code}"), "").0, 404);
-    assert_eq!(server.lobbies(), 0);
 }
 
 #[test]

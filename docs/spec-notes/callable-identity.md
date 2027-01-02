@@ -64,7 +64,10 @@ package after restore must still exclude the restored owned lambda handles.
 references, and loaded script records are eligible regardless of numeric prefix
 [hypothesis: that the original keeps a script record's callbacks across a load whatever
 its load-order index, like the existing low-index rule; not observed].
-Owned lambda callbacks remain scoped to their existing game lifetime. Engine regressions
+Owned lambda callbacks remain scoped to their existing game lifetime, except the
+SetEventHandler handlers written in a loaded script: they go with their registration to the
+loaded game, under the handle its save has for the same function or a new one
+(ext-events.md §3, #10828). Engine regressions
 cover registration through the compiler, the real Game hit recorder and callback
 execution, ordinary UDFs, captured lambdas, filters, receivers, snapshot identity and
 deferred calls. Further controls exercise source and source-less loaded bytecode,

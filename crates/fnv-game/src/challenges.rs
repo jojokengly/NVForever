@@ -220,6 +220,12 @@ impl Game<'_> {
                 self.challenge_step(c, 1.0);
             }
         }
+        self.challenge_damage(weapon, part, dealt);
+    }
+
+    /// The player dealt `dealt` damage with `weapon` to the body part `part`.
+    pub(crate) fn challenge_damage(&mut self, weapon: Option<FormId>, part: Option<u32>, dealt: f64) {
+        let data = self.data;
         if dealt <= 0.0 {
             return;
         }
@@ -233,8 +239,13 @@ impl Game<'_> {
 
     /// The player knocked `target` down.
     pub(crate) fn challenge_knockdown(&mut self, target: FormId) {
-        let data = self.data;
         let weapon = self.player_weapon_on(target);
+        self.challenge_knockdown_with(target, weapon);
+    }
+
+    /// Use the weapon that caused the fall, even if the guest has switched since.
+    pub(crate) fn challenge_knockdown_with(&mut self, target: FormId, weapon: Option<FormId>) {
+        let data = self.data;
         let base = crate::functions::base_of(self, target);
         for c in self.challenge_list(kind::HIT_ENEMY) {
             let d = &data.challenge_defs[&c];
@@ -352,9 +363,12 @@ impl Game<'_> {
             s.times = s.times.saturating_add(1);
             tracing::info!("challenge: {name} {goal}/{goal}, completed");
             self.challenge_queue.rewards.push(c);
+            if self.coop_replaying {
+                self.challenge_queue.replayed.insert(c);
+            }
             self.challenge_queue.notices.push(Notice::Completed { challenge: c });
             self.count_stat(crate::misc_stats::CHALLENGES_COMPLETED, 1.0);
-            self.jg_event(crate::nvse_jip3::JgEvent::ChallengeComplete, Some(c));
+            (crate::ext_calls::EXTENDER.jg_event)(self, crate::ext_state::nvse_jip3::JgEvent::ChallengeComplete, Some(c));
         } else {
             self.player.challenges.entry(c).or_default().progress = after;
             let crossed = interval > 0 && after / interval > before / interval;
@@ -379,7 +393,10 @@ impl Game<'_> {
             let Some(script) = self.data.script_of_base(c) else { continue };
             let key = crate::game::InstKey::Challenge { challenge: c };
             let ctx = crate::game::RunCtx { self_ref: Some(FormId::PLAYER_REF), action_ref: None, quest: None };
+            let outer = self.coop_replaying;
+            self.coop_replaying |= self.challenge_queue.replayed.remove(&c);
             self.run_event(key, script, crate::game::event::SCRIPT_EFFECT_START, None, ctx);
+            self.coop_replaying = outer;
             self.instances.remove(&key);
         }
     }
@@ -404,6 +421,10 @@ impl Game<'_> {
 #[derive(Debug, Clone, Default)]
 pub struct Queue {
     pub rewards: Vec<FormId>,
+    /// [design] Of `rewards`, those a co-op claims replay completed: their scripts run
+    /// muted like the replayed stages, so no XP is paid for them (#8804). A perk the
+    /// script adds is still added.
+    pub replayed: std::collections::BTreeSet<FormId>,
     pub notices: Vec<Notice>,
 }
 

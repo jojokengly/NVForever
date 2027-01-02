@@ -7,7 +7,7 @@ use crate::common;
 
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
-use fnv_game::anim_state::{AnimAction, AnimState, MoveDir};
+use fnv_game::anim_state::{jump_group, AnimAction, AnimState, MoveDir, WeaponClip};
 use fnv_game::game::{Game, GameConfig, RunCtx};
 use fnv_game::GameData;
 use fnv_script::vm::XVal;
@@ -92,7 +92,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     let mut xml = String::from("<menu name=\"HUDMainMenu\"><rect name=\"Probe\">");
     for key in [
@@ -117,6 +117,40 @@ fn run_src(g: &mut Game<'_>, src: &str) -> XVal {
 
 fn q(g: &mut Game<'_>, body: &str) -> XVal {
     run_src(g, &format!("Begin Function {{ }}\n{body}\nEnd\n"))
+}
+
+#[test]
+fn loop_group_source_queues_only_known_groups_on_actors() {
+    use fnv_game::anims::Start;
+
+    let f = fixture();
+    let mut g = game(&f);
+    g.anims.driven = true;
+    for (args, start) in [
+        ("Forward 3", Start::Normal),
+        ("Forward 3 0", Start::Normal),
+        ("Forward 3 1", Start::Immediate),
+        ("Forward 3 2", Start::ImmediateLoop),
+    ] {
+        q(&mut g, &format!("TestActorA.LoopGroup {args}"));
+        let r = g.anims.requests.pop().unwrap();
+        assert_eq!((r.on, r.group, r.passes, r.start), (FormId(ACTOR_A), 3, Some(3), start));
+        assert_eq!(r.name.as_deref(), Some("Forward"));
+        assert_eq!(g.anims.playing(r.on), Some(3));
+    }
+    let words: [String; 3] = ["Backward".into(), "4".into(), "2".into()];
+    let call = fnv_game::functions::console::call_words(&mut g, Some(FormId(ACTOR_B)), "LoopGroup", &words, "console").unwrap();
+    assert_eq!(call.opcode, 0x1014);
+    let r = g.anims.requests.pop().unwrap();
+    assert_eq!((r.on, r.group, r.passes, r.start), (FormId(ACTOR_B), 4, Some(4), Start::ImmediateLoop));
+    g.anims.set_playing(r.on, None);
+
+    q(&mut g, "TestActiRef.LoopGroup Forward 2 1");
+    q(&mut g, "TestActorB.LoopGroup 65535 2 1");
+    q(&mut g, "TestActorB.LoopGroup Forward 0");
+    assert!(g.anims.requests.is_empty());
+    assert_eq!(g.anims.playing(FormId(ACTOR_B)), None);
+    assert_eq!(g.anims.asked(FormId(ACTI_REF)), None);
 }
 
 fn ui(g: &Game<'_>, key: &str) -> f64 {
@@ -329,4 +363,163 @@ fn playgroup_fires_from_script_and_locomotion_with_keywords_and_literal_zero() {
     q(&mut g, "TestActorB.PlayGroup Idle 1");
     assert_eq!(ui(&g, "eq_n"), 1.0, "removed Equip handler must not fire");
     assert_eq!(ui(&g, "idle_n"), 2.0, "removed Idle handler must not fire");
+}
+
+/// The body's jumps, landings, and draws and put-aways of the weapon reach
+/// SetOnPlayGroupEventHandler, once each (#10037).
+#[test]
+fn playgroup_fires_for_jumps_landings_and_the_weapon() {
+    let f = fixture();
+    let mut g = game(&f);
+    for name in ["JumpLoop", "JumpLoopForward", "JumpLand", "JumpLandForward", "JumpLandLeft", "Equip", "Unequip", "FastForward"] {
+        q(&mut g, &format!("SetUIFloat \"HUDMainMenu/Probe/_{name}_n\" 0\nSetUIFloat \"HUDMainMenu/Probe/_{name}_code\" 0"));
+        q(
+            &mut g,
+            &format!(
+                "SetOnPlayGroupEventHandler (Begin Function {{int grp}}\n\
+                   SetUIFloat \"HUDMainMenu/Probe/_{name}_n\" ((GetUIFloat \"HUDMainMenu/Probe/_{name}_n\") + 1)\n\
+                   SetUIFloat \"HUDMainMenu/Probe/_{name}_code\" grp\n\
+                 End) 1 TestActorA {name}"
+            ),
+        );
+    }
+    let seen = |g: &Game<'_>, name: &str| (ui(g, &format!("{name}_n")), ui(g, &format!("{name}_code")));
+    let run = |jump, action| AnimState { moving: MoveDir::Forward, group: Some("FastForward"), jump, action, ..Default::default() };
+    let a = FormId(ACTOR_A);
+
+    g.set_anim_state(a, run(None, None));
+    for _ in 0..3 {
+        g.set_anim_state(a, run(Some(jump_group(false, MoveDir::Forward)), None));
+    }
+    assert_eq!(seen(&g, "JumpLoopForward"), (1.0, 236.0), "held, it fires once");
+    assert_eq!(seen(&g, "JumpLoop").0, 0.0, "the plain loop is another group");
+    g.set_anim_state(a, run(Some(jump_group(false, MoveDir::None)), None));
+    g.set_anim_state(a, run(Some(jump_group(false, MoveDir::Forward)), None));
+    assert_eq!((seen(&g, "JumpLoopForward").0, seen(&g, "JumpLoop").0), (1.0, 0.0), "turning in the air is the same jump");
+    g.set_anim_state(a, run(Some(jump_group(true, MoveDir::Forward)), Some(AnimAction::WaitForSpecialIdle)));
+    g.set_anim_state(a, run(Some(jump_group(true, MoveDir::Left)), Some(AnimAction::WaitForSpecialIdle)));
+    assert_eq!(seen(&g, "JumpLandForward"), (1.0, 241.0));
+    assert_eq!(seen(&g, "JumpLandLeft").0, 0.0, "turning while landing starts no second landing");
+    g.set_anim_state(a, run(None, None));
+    assert_eq!(seen(&g, "FastForward"), (1.0, 7.0), "the movement group went on under the jump");
+    g.set_anim_state(a, run(Some(jump_group(false, MoveDir::None)), None));
+    g.set_anim_state(a, run(Some(jump_group(true, MoveDir::None)), None));
+    assert_eq!((seen(&g, "JumpLoop"), seen(&g, "JumpLand")), ((1.0, 228.0), (1.0, 229.0)));
+
+    for action in [AnimAction::Equip, AnimAction::Equip, AnimAction::Unequip] {
+        g.set_anim_state(a, run(None, Some(action)));
+    }
+    assert_eq!((seen(&g, "Equip"), seen(&g, "Unequip")), ((1.0, 24.0), (1.0, 25.0)));
+
+    g.set_anim_state(FormId(ACTOR_B), run(Some(jump_group(false, MoveDir::Forward)), None));
+    assert_eq!(seen(&g, "JumpLoopForward").0, 1.0, "another actor's jump is not this one's");
+}
+
+/// `SetOnPlayGroupEventHandler` hears each weapon clip that starts: every shot, a held
+/// loop once, a round-by-round reload's opening and its rounds once, and a block (#10037).
+#[test]
+fn playgroup_fires_for_each_attack_reload_and_block_clip() {
+    let f = fixture();
+    let mut g = game(&f);
+    for name in ["AttackRight", "AttackRightIS", "ReloadA", "ReloadX", "ReloadXStart", "JamA", "BlockIdle", "BlockHit"] {
+        q(&mut g, &format!("SetUIFloat \"HUDMainMenu/Probe/_{name}_n\" 0\nSetUIFloat \"HUDMainMenu/Probe/_{name}_code\" 0"));
+        q(
+            &mut g,
+            &format!(
+                "SetOnPlayGroupEventHandler (Begin Function {{int grp}}\n\
+                   SetUIFloat \"HUDMainMenu/Probe/_{name}_n\" ((GetUIFloat \"HUDMainMenu/Probe/_{name}_n\") + 1)\n\
+                   SetUIFloat \"HUDMainMenu/Probe/_{name}_code\" grp\n\
+                 End) 1 TestActorA {name}"
+            ),
+        );
+    }
+    let seen = |g: &Game<'_>, name: &str| (ui(g, &format!("{name}_n")), ui(g, &format!("{name}_code")));
+    let play = |n: u32, name: &str, action| AnimState { group: Some("Idle"), weapon_play: Some((n, name.into())), action: Some(action), ..Default::default() };
+    let a = FormId(ACTOR_A);
+
+    g.set_anim_state(a, play(1, "AttackRight", AnimAction::Attack));
+    assert_eq!(seen(&g, "AttackRight").0, 0.0, "under way when it came into view");
+    for (n, action) in [(2, AnimAction::Attack), (2, AnimAction::AttackReturn), (3, AnimAction::Attack), (3, AnimAction::Attack)] {
+        g.set_anim_state(a, play(n, "AttackRight", action));
+    }
+    assert_eq!(seen(&g, "AttackRight"), (2.0, 32.0), "two shots; a clip running on tells nothing");
+    g.set_anim_state(a, play(4, "attackrightis", AnimAction::Attack));
+    assert_eq!(seen(&g, "AttackRightIS"), (1.0, 35.0), "without case");
+
+    // Two magazines in a row; the action reads as a reload before the clip starts.
+    g.set_anim_state(a, play(4, "attackrightis", AnimAction::Reload));
+    for n in [5, 5, 6] {
+        g.set_anim_state(a, play(n, "ReloadA", AnimAction::Reload));
+    }
+    assert_eq!(seen(&g, "ReloadA"), (2.0, 177.0), "each magazine");
+    for reload in 1..3 {
+        g.set_anim_state(a, play(reload * 10, "ReloadXStart", AnimAction::ReloadOpen));
+        for round in 1..4 {
+            g.set_anim_state(a, play(reload * 10 + round, "ReloadX", AnimAction::Reload));
+        }
+    }
+    assert_eq!((seen(&g, "ReloadXStart"), seen(&g, "ReloadX")), ((2.0, 174.0), (2.0, 197.0)), "each once a reload");
+    g.set_anim_state(a, play(40, "JamA", AnimAction::Jam));
+    assert_eq!(seen(&g, "JamA"), (1.0, 200.0));
+
+    let block = |p: Option<(u32, &str)>| AnimState { group: Some("Idle"), weapon_play: p.map(|(n, s)| (n, s.into())), action: Some(AnimAction::Block), ..Default::default() };
+    for p in [None, None, Some((41, "BlockHit")), Some((41, "BlockHit")), None] {
+        g.set_anim_state(a, block(p));
+    }
+    assert_eq!((seen(&g, "BlockIdle"), seen(&g, "BlockHit")), ((1.0, 170.0), (1.0, 171.0)));
+}
+
+/// The animation getters read the weapon clip playing beside the body's own: a shot, a
+/// reload, a jam, a block, and a jump.
+#[test]
+fn getters_read_the_weapon_clip_playing() {
+    let f = fixture();
+    let mut g = game(&f);
+    let a = FormId(ACTOR_A);
+    let mut ask = |g: &mut Game<'_>, call: &str| {
+        q(g, &format!("SetUIFloat \"HUDMainMenu/Probe/_got\" (TestActorA.{call})"));
+        ui(g, "got")
+    };
+    let state = |action: Option<AnimAction>, clip: Option<(&str, &str, f32)>| AnimState {
+        group: Some("Idle"),
+        clip: Some(r"characters\_male\locomotion\mtidle.kf".into()),
+        action,
+        weapon_clip: clip.map(|(path, group, time)| WeaponClip { path: path.into(), group: group.into(), time }),
+        ..Default::default()
+    };
+    let shot = r"characters\_male\1hpattackrightis.kf";
+    let rows = |calls: &[(&str, f64)], g: &mut Game<'_>, ask: &mut dyn FnMut(&mut Game<'_>, &str) -> f64, when: &str| {
+        for (call, want) in calls {
+            assert_eq!(ask(g, call), *want, "{when}: {call}");
+        }
+    };
+    g.set_anim_state(a, state(Some(AnimAction::Attack), Some((shot, "AttackRightIS", 0.25))));
+    rows(&[
+        ("IsAnimPlaying AttackRightIS", 1.0), ("IsAnimPlaying Idle", 1.0), ("IsAnimPlaying AttackRight", 0.0),
+        ("IsAnimPlayingAlt \"AttackRightIS\"", 1.0), ("GetSequenceAnimGroup 4", 35.0), ("GetSequenceAnimGroup 0", 0.0),
+        ("IsAnimSequencePlaying \"Characters/_Male/1hpAttackRightIS.kf\"", 1.0), ("GetAnimCurrentTime \"Characters/_Male/1hpAttackRightIS.kf\"", 0.25),
+        ("IsAnimPlayingEx 3", 1.0), ("IsAnimPlayingEx 3 2", 1.0), ("IsAnimPlayingEx 3 1", 0.0), ("IsAnimPlayingEx 3 0 4", 1.0), ("IsAnimPlayingEx 3 0 1", 0.0),
+        ("IsAnimPlayingEx 4", 0.0), ("IsAnimPlayingEx 5", 0.0),
+    ], &mut g, &mut ask, "a sighted shot");
+    // The clip's last frames, once the attack's action is over.
+    g.set_anim_state(a, state(None, Some((shot, "AttackRightIS", 0.6))));
+    rows(&[("IsAnimPlaying AttackRightIS", 1.0), ("GetSequenceAnimGroup 4", 35.0), ("IsAnimPlayingEx 3", 1.0)], &mut g, &mut ask, "a shot's end");
+    g.set_anim_state(a, state(Some(AnimAction::Reload), Some((r"characters\_male\1hpreloada.kf", "ReloadA", 1.0))));
+    rows(&[("IsAnimPlaying ReloadA", 1.0), ("GetSequenceAnimGroup 4", 177.0), ("IsAnimPlayingEx 4", 1.0), ("IsAnimPlayingEx 3", 0.0), ("IsAnimPlaying AttackRightIS", 0.0)], &mut g, &mut ask, "a reload");
+    g.set_anim_state(a, state(Some(AnimAction::Jam), Some((r"characters\_male\1hpjama.kf", "JamA", 0.1))));
+    rows(&[("IsAnimPlayingEx 5", 1.0), ("IsAnimPlayingEx 4", 0.0), ("GetSequenceAnimGroup 4", 200.0)], &mut g, &mut ask, "a jam");
+    g.set_anim_state(a, state(Some(AnimAction::Block), None));
+    rows(&[("IsAnimPlaying BlockIdle", 1.0), ("IsAnimPlayingEx 1 3", 1.0)], &mut g, &mut ask, "a block held");
+    g.set_anim_state(a, AnimState { jump: Some("JumpLoopForward"), ..state(None, None) });
+    rows(&[("IsAnimPlayingEx 2 5", 1.0), ("IsAnimPlaying JumpLoopForward", 1.0)], &mut g, &mut ask, "a jump");
+    // A draw clip under a name of its own, and a weapon clip with no body clip told.
+    g.set_anim_state(a, state(Some(AnimAction::Equip), Some((r"characters\_male\mydraw.kf", "", 0.1))));
+    rows(&[("IsAnimPlaying Equip", 1.0), ("IsAnimPlayingAlt \"Equip\"", 1.0), ("GetSequenceAnimGroup 4", 24.0)], &mut g, &mut ask, "a draw");
+    g.set_anim_state(a, AnimState { group: None, clip: None, ..state(None, Some((r"characters\_male\1hpreloada.kf", "ReloadA", 1.0))) });
+    rows(&[("IsAnimPlaying ReloadA", 1.0), ("IsAnimPlayingEx 4", 1.0)], &mut g, &mut ask, "a reload alone");
+    let by_type = |g: &mut Game<'_>, t: u32| q(g, &format!("SetFunctionValue (Sv_Length (TestActorA.GetAnimPathBySequenceType {t}))"));
+    assert_eq!(by_type(&mut g, 0), XVal::Num(0.0), "the body's slot stays empty");
+    assert!(matches!(by_type(&mut g, 4), XVal::Num(n) if n > 0.0));
+    g.set_anim_state(a, state(None, None));
+    rows(&[("IsAnimPlayingEx 2 5", 0.0), ("IsAnimPlaying AttackRightIS", 0.0), ("IsAnimPlayingEx 3", 0.0), ("GetSequenceAnimGroup 4", -1.0)], &mut g, &mut ask, "standing");
 }

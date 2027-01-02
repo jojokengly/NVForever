@@ -462,6 +462,8 @@ pub struct NifSurfaceBlendColour {
     pub refract: bool,
     pub decal: bool,
     pub hard_edges: bool,
+    /// [`NifSurface::clear_black`].
+    pub clear_black: bool,
     pub shade_light: bool,
     pub depth_write: bool,
     pub first_person: bool,
@@ -526,7 +528,7 @@ pub struct NifSurfaceBlendUniform {
 
 impl From<&NifSurfaceBlendColour> for NifSurfaceBlendUniform {
     fn from(s: &NifSurfaceBlendColour) -> Self {
-        NifSurfaceBlendUniform { falloff: s.falloff, alpha_cut: s.alpha_cut, add_whole: s.add_whole, refraction: s.refraction * REFRACTION_SCREEN, fire_period: s.fire_period, emissive_rule: s.emissive_rule, holes: s.holes, holes_edge: s.holes_edge, soft: s.soft, pipboy_a: s.pipboy_a, pipboy_b: s.pipboy_b, terrain: Vec4::new(if crate::terrain_sampling::repeat_valid(s.terrain_repeat) { s.terrain_repeat } else { 0.0 }, s.metal_gain, 0.0, 0.0), mesh_terrain: s.mesh_terrain, mesh_terrain_origin: s.mesh_terrain_origin, mesh_terrain_widths: s.mesh_terrain_widths }
+        NifSurfaceBlendUniform { falloff: s.falloff, alpha_cut: s.alpha_cut, add_whole: s.add_whole, refraction: s.refraction * REFRACTION_SCREEN, fire_period: s.fire_period, emissive_rule: s.emissive_rule, holes: s.holes, holes_edge: s.holes_edge, soft: s.soft.with_w(if s.clear_black { 1.0 } else { 0.0 }), pipboy_a: s.pipboy_a, pipboy_b: s.pipboy_b, terrain: Vec4::new(if crate::terrain_sampling::repeat_valid(s.terrain_repeat) { s.terrain_repeat } else { 0.0 }, s.metal_gain, 0.0, 0.0), mesh_terrain: s.mesh_terrain, mesh_terrain_origin: s.mesh_terrain_origin, mesh_terrain_widths: s.mesh_terrain_widths }
     }
 }
 
@@ -541,6 +543,8 @@ impl From<&NifSurfaceBlend> for NifSurfaceBlendKey {
 impl From<&NifSurfaceBlendColour> for NifSurfaceBlendKey {
     fn from(s: &NifSurfaceBlendColour) -> Self {
         Self(NifSurfaceKey {
+            first_person_cloak: false,
+            field_layer: false,
             decal: s.decal,
             refract: s.refract,
             hard_edges: s.hard_edges,
@@ -568,6 +572,8 @@ impl From<&NifSurfaceBlendColour> for NifSurfaceBlendKey {
             hdr: crate::nif_material::hdr_output(),
             // An actor's head is never blended into the landscape.
             shadow_both_sides: false,
+            may_discard: crate::nif_material::may_discard(s.alpha_cut, s.holes)
+                || crate::nif_material::first_person_depth_cut_eligible(s.first_person, s.depth_write, s.refract),
         }, s.mesh_terrain_layout)
     }
 }
@@ -695,6 +701,7 @@ impl NifSurfaceBlendColour {
             refract: source.refract,
             decal: source.decal,
             hard_edges: source.hard_edges,
+            clear_black: source.clear_black,
             shade_light: source.shade_light,
             depth_write: source.depth_write,
             first_person: source.first_person,

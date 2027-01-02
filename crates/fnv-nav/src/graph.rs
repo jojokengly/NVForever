@@ -204,6 +204,9 @@ pub struct NavGraph {
     /// reads these as one-way links between walkable areas, so it keeps to the door
     /// routing instead of one search over every space [design, #5547].
     pub(crate) ledge_down_edges: Vec<(u32, u8)>,
+    /// Every ledge-up edge (triangle, edge): the climbs that join walkable areas for an
+    /// actor allowed over ledges ([`crate::reach::Drops`], #9493).
+    pub(crate) ledge_up_edges: Vec<(u32, u8)>,
     /// Lock data of door references (authored XLOC; the game updates it as doors are
     /// unlocked, [`NavGraph::set_door_lock`]).
     pub door_locks: HashMap<u32, DoorLock>,
@@ -248,15 +251,20 @@ pub struct NavGraph {
     /// A number no other obstacle state of this process had, taken anew at every change
     /// of `obstacles` ([`NavGraph::obstacles_stamp`]); 0 while none was learnt.
     pub(crate) obstacles_stamp: u64,
+    /// The references of `obstacles` as placed, for [`NavGraph::fit_obstacles`].
+    pub(crate) obstacles_placed: HashMap<u32, crate::obstacles::Obstacle>,
     /// How many enabled obstacles cut each triangle; empty when none does. A cut
     /// triangle takes no part in paths ([`NavGraph::usable`]).
     pub cut: Vec<u16>,
+    /// The triangles under a high solid part of an enabled obstacle, closed to large
+    /// creatures ([`crate::obstacles::ObstacleCut::overhead`]).
+    pub(crate) cut_overhead: std::collections::HashSet<u32>,
     /// Triangle indices in global order per space, built with the area labels [design].
     pub(crate) area_triangles: HashMap<Space, Vec<u32>>,
     /// Retired area IDs available for reuse during space-scoped rebuilds [design].
     free_areas: Vec<u32>,
     /// Spaces with any non-boundary edge crossing into a different space [design].
-    cross_space_edges: HashSet<Option<Space>>,
+    pub(crate) cross_space_edges: HashSet<Option<Space>>,
     /// Triangle lists of each space's buckets ([`BUCKET`]-unit squares).
     pub(crate) buckets: HashMap<Space, HashMap<(i32, i32), Vec<u32>>>,
     /// Existing-triangle `(tri, edge)` links patched to `EdgeKind::Portal` by each
@@ -265,6 +273,11 @@ pub struct NavGraph {
     /// The walkable areas joined by every drop and door, built on first use and dropped
     /// whenever the areas are labelled again ([`crate::reach`], #3273).
     pub(crate) drop_door_links_cache: std::sync::OnceLock<crate::reach::DropDoorLinks>,
+    /// Ground some kind of actor cannot leave, found by a long search and dropped with the
+    /// areas ([`crate::ground`], #10300).
+    pub(crate) grounds: crate::ground::Grounds,
+    /// [`NavGraph::ways_stamp`].
+    pub(crate) ways_stamp: u64,
     pub stats: BuildStats,
 }
 
@@ -513,6 +526,9 @@ impl NavGraph {
                 if kind == EdgeKind::LedgeDown {
                     g.ledge_down_edges.push((t, e as u8));
                 }
+                if kind == EdgeKind::LedgeUp {
+                    g.ledge_up_edges.push((t, e as u8));
+                }
                 if !g.tris[n as usize].next.contains(&t) {
                     g.links_into.entry(n).or_default().push((t, e as u8));
                 }
@@ -612,6 +628,7 @@ impl NavGraph {
     /// navmeshes or joining doors.
     pub fn compute_areas(&mut self) {
         self.drop_door_links_cache.take();
+        self.ways_changed();
         self.area = vec![NONE; self.tris.len()];
         self.area_space.clear();
         self.free_areas.clear();
@@ -685,6 +702,7 @@ impl NavGraph {
             return;
         }
         self.drop_door_links_cache.take();
+        self.ways_changed();
         if self.area.len() != self.tris.len()
             || dirty_spaces.iter().any(|space| self.cross_space_edges.contains(&Some(*space)))
         {
@@ -797,6 +815,7 @@ impl NavGraph {
     /// Set (or clear) a door's lock: the game calls this when a door is unlocked or
     /// locked at run time.
     pub fn set_door_lock(&mut self, door: u32, lock: Option<DoorLock>) {
+        self.ways_changed();
         match lock {
             Some(l) => self.door_locks.insert(door, l),
             None => self.door_locks.remove(&door),
@@ -817,6 +836,9 @@ impl NavGraph {
         }
         let changed = now != self.minimal_use_doors;
         self.minimal_use_doors = now;
+        if changed {
+            self.ways_changed();
+        }
         changed
     }
 
@@ -852,6 +874,9 @@ impl NavGraph {
                 }
             }
         }
+        if !out.is_empty() {
+            self.ways_changed();
+        }
         out
     }
 
@@ -881,6 +906,9 @@ impl NavGraph {
             } else if !present && self.disabled_doors.insert(d) {
                 out.gone.push(d);
             }
+        }
+        if !out.is_empty() {
+            self.ways_changed();
         }
         out
     }
@@ -914,6 +942,12 @@ impl NavGraph {
     pub fn usable(&self, t: u32) -> bool {
         let tri = &self.tris[t as usize];
         !tri.has(tri_flags::DELETED) && self.meshes[tri.mesh as usize].enabled && self.cut.get(t as usize).is_none_or(|&c| c == 0)
+    }
+
+    /// Whether triangle `t` is closed to large creatures: flagged "No Large Creatures", or
+    /// under a high part of an enabled obstacle [design, #9535].
+    pub fn closed_to_large(&self, t: u32) -> bool {
+        self.tris[t as usize].has(tri_flags::NO_LARGE_CREATURES) || self.cut_overhead.contains(&t)
     }
 
     /// Enable or disable a navmesh (`EnableNavMesh` / `DisableNavmesh`). Returns false
@@ -1020,6 +1054,13 @@ impl NavGraph {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// The centre nearest to `p`, straight through space, among the usable triangles of `space`
+    /// whose bounds may come within `radius` of it horizontally.
+    pub fn nearest_centre(&self, space: Space, p: [f32; 3], radius: f32) -> Option<[f32; 3]> {
+        let away = |c: &[f32; 3]| (0..3).map(|k| (c[k] - p[k]).powi(2)).sum::<f32>();
+        self.triangles_near(space, p[0], p[1], radius).into_iter().filter(|&t| self.usable(t)).map(|t| self.centre(t)).min_by(|a, b| away(a).total_cmp(&away(b)))
     }
 
     /// The cover edges ([`CoverEdge`]) of usable cover triangles of `space` whose middle
@@ -1302,7 +1343,7 @@ mod area_tests {
                 200 => Some((100, [210.0, 10.0, 0.0], 0.0, outside)),
                 _ => None,
             });
-            g.obstacles.insert(300, ObstacleCut { tris: vec![1], enabled: false, placed_enabled: false, cover: 0.0, spread: 0.0 });
+            g.obstacles.insert(300, ObstacleCut { tris: vec![1], overhead: Vec::new(), enabled: false, placed_enabled: false, cover: 0.0, spread: 0.0 });
             g
         };
         let (mut partial, mut full) = (build(), build());

@@ -1,0 +1,39 @@
+# Fallout: New Vegas 1.4.0.525, xNVSE 6.4.8, December 31, 2026. Printed by hardcore_carry_over.py as it stands.
+# JIP LN 57.30 was loaded in fresh, same-session, restart-1 and restart-2 for its mouse clicks, not in saves and load-over-load.
+# Neither Fallout.ini nor FalloutPrefs.ini changed in any job. Tries in which the game was not in front printed nothing and were run again (one each in
+# same-session, restart-1 and load-over-load). The driver's own GetVATSValue lines and the closing 'Bye.' are left out.
+
+===== saves =====
+## test save
+IsHardcore? >> 0.000000
+## after SetHardcore 1
+IsHardcore? >> 1.000000
+
+===== fresh =====
+## new game
+IsHardcore? >> 0.000000
+GetInCell >> 1.00
+
+===== same-session =====
+## Hardcore save loaded
+IsHardcore? >> 1.000000
+## new game
+IsHardcore? >> 1.000000
+GetInCell >> 1.00
+
+===== restart-1 =====
+## Hardcore save loaded
+IsHardcore? >> 1.000000
+
+===== restart-2 =====
+## new game
+IsHardcore? >> 0.000000
+GetInCell >> 1.00
+
+===== load-over-load =====
+## Hardcore save
+IsHardcore? >> 1.000000
+## other save
+IsHardcore? >> 0.000000
+## Hardcore save again
+IsHardcore? >> 1.000000

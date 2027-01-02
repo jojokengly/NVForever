@@ -14,7 +14,9 @@
 //!   actor that holds a usable weapon (#7228) looks only while its target is farther
 //!   than [`ENGAGED_DISTANCE`], takes a weapon of the class it holds only for a gain of
 //!   [`ARMED_GAIN`] in damage per second, and sets off only when the way there along the
-//!   navmesh is within [`ARMED_WAY`]; an unarmed actor keeps the plain rule. Before
+//!   navmesh is within [`ARMED_WAY`]; an unarmed actor keeps the plain rule. The player's
+//!   teammate keeps its own weapon: it looks only with no usable one, and takes no
+//!   ammunition from a body (owner 2027-01-01, #10132). Before
 //!   looking, a weapon that does not fire at its target's distance gives way to a
 //!   carried one of its class that does (`Game::take_up_for_distance`); an explosive
 //!   weapon with its target too close for its blast, after a while, to one of any class
@@ -27,14 +29,15 @@
 //!   after the last it holds the weapon it went for. A stop it has no way to, that is
 //!   gone, or a fetch longer than [`FETCH_SECONDS`] is given up for this fight; so is the
 //!   fetch of an actor that holds a usable weapon once its target comes within
-//!   [`ENGAGED_DISTANCE`].
+//!   [`ENGAGED_DISTANCE`]. Held up on the way with the item within its reach
+//!   ([`held_up`], [`within_reach`]), it takes it from where it is.
 
 use crate::alert::Search;
 use crate::carry::{Activity, AiEvent};
 use crate::{goal, Ai};
 use fnv_game::game::Game;
 use fnv_game::idles::IdleSource;
-use fnv_game::rearm::{Fetch, Leg, Rank, Take};
+use fnv_game::rearm::{Fetch, Holder, Leg, Rank, Take};
 use fnv_nav::{NavGraph, Place};
 use fnv_sim::forms::ItemKind;
 use fnv_sim::FormId;
@@ -71,6 +74,31 @@ pub const PICKUP_SECONDS: f64 = 0.6;
 /// [design: about an arm's reach beyond the navmesh point nearest the item].
 pub const ARRIVE_WITHIN: f32 = 160.0;
 
+/// An actor on its way to a stop that has got no nearer along its path for this long,
+/// seconds, takes the item from where it is when it is within its reach
+/// ([`within_reach`]): what holds it up is what the item lies on or behind, and pressing
+/// on until [`FETCH_SECONDS`] gave the item up from an arm's length [design, #9899].
+pub const HELD_UP_SECONDS: f64 = 2.5;
+/// Getting nearer by less than this is not getting nearer, game units [design].
+pub const NEARER: f32 = 16.0;
+/// How far above or below its feet an actor held up reaches, game units [design: a
+/// person's height and an arm].
+pub const REACH_UP: f32 = 192.0;
+
+/// Whether an item at `at` is within the reach of an actor held up at `feet`.
+pub fn within_reach(feet: [f32; 3], at: [f32; 3]) -> bool {
+    flat(feet, at) <= ARRIVE_WITHIN && (at[2] - feet[2]).abs() <= REACH_UP
+}
+
+/// The least of the way left so far and since when, with `left` of it left at `now`; and
+/// whether the actor has been held up ([`HELD_UP_SECONDS`]).
+pub fn held_up(nearest: Option<(f32, f64)>, left: f32, now: f64) -> ((f32, f64), bool) {
+    match nearest {
+        Some((best, since)) if left > best - NEARER => ((best, since), now - since >= HELD_UP_SECONDS),
+        _ => ((left, now), false),
+    }
+}
+
 /// A weapon found and the stops to have it.
 struct Found {
     weapon: FormId,
@@ -81,6 +109,19 @@ struct Found {
 
 fn flat(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+/// Whether `r` lies too far from `feet` to be looked at, by its position alone. `false` for
+/// one whose position is not known: [`Ai::look_for_weapon`] leaves it out itself.
+pub(crate) fn out_of_reach(game: &Game, r: FormId, feet: [f32; 3], reach: f32) -> bool {
+    let at = match game.world.peek(r) {
+        Some(s) => s.pos,
+        None => match game.world.placed.get(r) {
+            Some(p) => p.pos,
+            None => return false,
+        },
+    };
+    flat(at, feet) > reach || (at[2] - feet[2]).abs() > REACH_HEIGHT
 }
 
 /// Whether a weapon of rank `found` is worth a fetch over `held` (`None`: no usable
@@ -174,7 +215,7 @@ impl Ai {
         }
         let Some(found) = self.look_for_weapon(game, actor) else { return false };
         let first = found.legs[0];
-        game.rearms.fetches.insert(actor, Fetch { weapon: found.weapon, rank: found.rank, legs: found.legs.clone(), since: now, busy_until: None });
+        game.rearms.fetches.insert(actor, Fetch { weapon: found.weapon, rank: found.rank, legs: found.legs.clone(), since: now, busy_until: None, nearest: None });
         let Some(way) = self.walk_to_leg(game, nav, actor, first) else {
             self.drop_fetch(game, actor, first.from, "no way there");
             return false;
@@ -198,6 +239,11 @@ impl Ai {
         let w = &self.agents[&actor].walker;
         let feet = Place { space: w.space, pos: w.feet };
         let held = game.held_rank(actor);
+        // A companion keeps its own weapon, and leaves the bodies' ammunition alone (#10132).
+        let teammate = game.is_teammate(actor);
+        if teammate && held.is_some() {
+            return None;
+        }
         let reach = if held.is_none() { UNARMED_REACH } else { ARMED_REACH };
         let given_up = game.rearms.given_up.get(&actor).cloned().unwrap_or_default();
         let actor_base = game.world.placed.get(actor).map(|p| p.base);
@@ -206,6 +252,11 @@ impl Ai {
         let mut ammo: Vec<Leg> = Vec::new();
         let forms = game.world.forms;
         for r in crate::errand::cells_around(game, feet, reach) {
+            // Nearly all that the cells round it hold lies out of reach, and where a
+            // reference lies is the cheapest to ask, so that comes first [engineering choice].
+            if out_of_reach(game, r, feet.pos, reach) {
+                continue;
+            }
             if r == actor || given_up.contains(&r) || !game.present(r) {
                 continue;
             }
@@ -246,7 +297,7 @@ impl Ai {
                                 let c = best.entry(item).or_insert(0.0);
                                 *c = c.max(extra.condition_or_whole());
                             }
-                            Some(ItemKind::Ammo) if n > 0 => rounds.push(item),
+                            Some(ItemKind::Ammo) if n > 0 && !teammate => rounds.push(item),
                             _ => {}
                         }
                     }
@@ -268,6 +319,8 @@ impl Ai {
             }
         }
         let mut out: Option<Found> = None;
+        // Its combat style and skills are asked once for all the weapons found.
+        let mut holder = Holder::default();
         for (weapon, condition, leg) in weapons {
             let accepted = game.accepted_ammo(weapon);
             let mut legs = vec![leg];
@@ -283,7 +336,7 @@ impl Ai {
                     legs.push(source);
                 }
             }
-            let Some(rank) = game.weapon_rank(actor, weapon, condition, true) else { continue };
+            let Some(rank) = game.weapon_rank_by(actor, &mut holder, weapon, condition, true) else { continue };
             if !worth_fetching(rank, held) {
                 continue;
             }
@@ -309,6 +362,7 @@ impl Ai {
         let (_, point) = nav.nearest(space, leg.at, 256.0)?;
         (a.walker.speed, a.walk_pace) = (speed, None);
         let way = a.walker.go_to(nav, Place { space, pos: point }, &params).ok()?.length;
+        a.walker.reach_for = Some(leg.at);
         a.activity = Activity::Travelling;
         a.trip_started = now;
         a.trip_from = a.walker.travelled;
@@ -332,6 +386,7 @@ impl Ai {
                 return true;
             }
             f.busy_until = None;
+            f.nearest = None;
             let Some(next) = f.legs.first().copied() else {
                 game.rearms.fetches.remove(&actor);
                 // What it holds now: what it fetched (an actor never outfitted may already
@@ -360,6 +415,11 @@ impl Ai {
             self.drop_fetch(game, actor, leg.from, "its target is near");
             return false;
         }
+        // A companion that came by a usable weapon on the way, as from the player (#10132).
+        if game.is_teammate(actor) && game.held_rank(actor).is_some() && game.held_weapon(actor).is_some_and(|(w, _)| w != f.weapon) {
+            self.drop_fetch(game, actor, leg.from, "a companion keeps its own weapon");
+            return false;
+        }
         if !game.leg_open(actor, &leg) {
             self.drop_fetch(game, actor, leg.from, "it is gone");
             return false;
@@ -370,7 +430,15 @@ impl Ai {
         }
         let a = &self.agents[&actor];
         if a.activity == Activity::Travelling {
-            return true;
+            // Held up within reach of the item it is there; waiting for a door it is not
+            // held up.
+            let left = a.walker.follower.as_ref().map_or(0.0, |w| w.left(feet));
+            let (nearest, held) = held_up(f.nearest.filter(|_| a.waiting_at.is_none()), left, now);
+            f.nearest = Some(nearest);
+            if !held || !within_reach(feet, leg.at) {
+                game.rearms.fetches.insert(actor, f);
+                return true;
+            }
         }
         // The walk ended: there, or as near as it got.
         let feet = a.walker.feet;
@@ -414,6 +482,23 @@ impl Ai {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #9899: an actor held up beside the rock its item lies on takes it; one walking the
+    /// long way round to it, getting on, does not take it through the wall.
+    #[test]
+    fn an_actor_held_up_within_reach_is_there_and_one_getting_on_is_not() {
+        let (n, held) = held_up(None, 60.0, 10.0);
+        assert_eq!((n, held), ((60.0, 10.0), false));
+        // Pressed about, never 16 nearer.
+        let (n, held) = held_up(Some(n), 50.0, 12.0);
+        assert_eq!((n, held), ((60.0, 10.0), false));
+        assert!(held_up(Some(n), 90.0, 12.5).1);
+        // Getting nearer starts the count again.
+        assert_eq!(held_up(Some(n), 40.0, 12.6), ((40.0, 12.6), false));
+        // The smoke scenario's rock: 147 above the feet, 46 off.
+        assert!(within_reach([-47078.0, 64822.0, 4534.0], [-47068.0, 64777.0, 4679.0]));
+        assert!(!within_reach([0.0; 3], [0.0, 0.0, 300.0]) && !within_reach([0.0; 3], [200.0, 0.0, 0.0]));
+    }
 
     #[test]
     fn look_phases_spread_battle_actors_over_the_second() {

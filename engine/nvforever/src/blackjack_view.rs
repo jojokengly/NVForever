@@ -1,7 +1,7 @@
-//! The blackjack table (`nvf_play::blackjack`, docs/spec-notes/blackjack.md §6): the
+//! The blackjack table (`nvf_minigames::blackjack`, docs/spec-notes/blackjack.md §6): the
 //! game's models of the casino's table, the dealer's cards and the player's two hands,
 //! drawn by a camera of their own into a picture the menu shows behind its text
-//! ([`nvf_play::blackjack::BlackjackView`]).
+//! ([`nvf_minigames::blackjack::BlackjackView`]).
 //!
 //! - The table is the casino's MOD3 model (`NV_Blackjack-Table<x>.NIF`); the cards are
 //!   `NV_Blackjack-Dealer.NIF`, `-Hand1.NIF` and `-Hand2.NIF`, seven cards each, all at the
@@ -43,7 +43,7 @@ use fnv_game::blackjack::{Card, Seat};
 use nvf_assets::anim_play::Clip;
 use nvf_assets::model::{ModelCtx, Rig};
 use nvf_assets::nif_material::NifMaterial;
-use nvf_play::blackjack::{BlackjackScreen, BlackjackView, Shown, Session};
+use nvf_minigames::blackjack::{BlackjackScreen, BlackjackView, Shown, Session};
 use nvf_play::pause::AidTime;
 use std::collections::HashMap;
 
@@ -187,7 +187,7 @@ struct Drawn {
     across: Vec3,
     materials: HashMap<(Entity, Card), Handle<NifMaterial>>,
     warned: bool,
-    /// The table stands where the world's does (`nvf_play::blackjack::Session::table_ref`):
+    /// The table stands where the world's does (`nvf_minigames::blackjack::Session::table_ref`):
     /// the game's own camera looks from here (Bevy space) [design].
     camera_at: Option<Transform>,
     /// The world's own drawing of that table, hidden meanwhile (entity, visibility before).
@@ -339,7 +339,7 @@ fn show(
             let player = sim.world.peek(fnv_sim::FormId::PLAYER_REF).map(|p| Vec3::from(p.pos))?;
             let staff = crate::roulette_view::in_the_way(sim, play, &mut models, t);
             info!("blackjack view: at {t} ({path}); {} things at the table hidden: {staff:?}", staff.len());
-            let twins = nvf_play::roulette::table_twins(sim, Some(play), t, "blackjack").into_iter().chain(staff).collect();
+            let twins = nvf_minigames::roulette::table_twins(sim, Some(play), t, "blackjack").into_iter().chain(staff).collect();
             Some(WorldTable { root, place, bounds, player: place.inverse().transform_point3(player), twins })
         });
         if !build(&mut commands, s, &mut models, &window, &mut drawn, world.as_ref()) {
@@ -356,7 +356,7 @@ fn show(
         table_camera.set_if_neq(crate::roulette_view::TableCamera(Some((at, FOV_DEG))));
     }
     let now = time.elapsed_secs();
-    pose(&drawn.models, &s.shown, s.discard.as_ref(), s.reveal, now, model_of, &mut transforms, &mut visibility);
+    pose(&drawn.models, &s.shown, s.discard.as_ref(), s.reveal, now, s.speed, model_of, &mut transforms, &mut visibility);
     // The arrow at the hand being played, after a split.
     let split = s.table.hands.len() == 2 && s.table.phase == fnv_game::blackjack::Phase::Playing;
     for (i, a) in drawn.arrows.iter().enumerate() {
@@ -527,6 +527,7 @@ fn pose(
     discard: Option<&(f32, Vec<Shown>)>,
     reveal: Option<f32>,
     now: f32,
+    speed: nvf_play::casino_speed::CasinoSpeed,
     slot: fn(Seat) -> usize,
     transforms: &mut Query<&mut Transform>,
     visibility: &mut Query<&mut Visibility>,
@@ -536,13 +537,13 @@ fn pose(
     if let Some((since, cards)) = discard {
         for c in cards {
             if let Some(m) = on_table.get_mut(slot(c.seat)).filter(|_| c.index < 7) {
-                m[c.index] = Some((-1.0, Some(now - since)));
+                m[c.index] = Some((-1.0, Some(speed.clock(now - since))));
             }
         }
     }
     for c in shown {
         if let Some(m) = on_table.get_mut(slot(c.seat)).filter(|_| c.index < 7 && now >= c.since) {
-            m[c.index] = Some((now - c.since, None));
+            m[c.index] = Some((speed.clock(now - c.since), None));
         }
     }
     for (m, slots) in models.iter().zip(&on_table) {
@@ -567,7 +568,7 @@ fn pose(
                     //, so the pause after it is the logic's.
                     let clip = m.clip("Dealer_Reveal");
                     let own = clip.map_or(1.0, |c| (c.stop - c.start) / c.frequency.max(1e-3));
-                    let t = (now - reveal.unwrap_or(now)) * own / nvf_play::blackjack::REVEAL_SECONDS;
+                    let t = (now - reveal.unwrap_or(now)) * own / speed.scale(nvf_minigames::blackjack::REVEAL_SECONDS);
                     let mut tr = sampled(&m.rig, clip, card.node, clip_time(clip, t));
                     tr.translation += card.spread;
                     tr

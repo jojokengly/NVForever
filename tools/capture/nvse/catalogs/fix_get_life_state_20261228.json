@@ -1,0 +1,136 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "fix_get_life_state_20261228",
+  "description": "Clean-room live FNV 1.4.0.525 probe for GetLifeState states and precedence.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "JohnnyGuitarNVSE": "5.28 (528)"
+  },
+  "batches": [
+    {
+      "id": "b3_get_life_state",
+      "title": "GetLifeState states and precedence",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30 + JohnnyGuitar 5.28",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "JohnnyGuitar.dll"
+      ],
+      "default_wait_ticks": 1,
+      "probes": [
+        {
+          "id": "fix_ls_01_getlifestate",
+          "bucket": "A",
+          "extender": "JohnnyGuitar 5.28",
+          "required_plugins": [
+            "JohnnyGuitar.dll",
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/ext-jg6.md",
+          "spec_line": 73,
+          "functions_tested": [
+            "GetLifeState"
+          ],
+          "claim": "Verify GetLifeState on alive, fatigue knockdown, push knockdown, dying (after PushActorAway+Kill), dead, SetUnconscious 1/0, restrained, and non-actor ref.",
+          "expected": "Record GetLifeState across alive, fatigue, push, dying, dead, unconscious, restrained, and non-actor.",
+          "script_lines": [
+            "ref rBase = GetFormFromMod \"FalloutNV.esm\" \"2E29D\"",
+            "ref rDr = GetFormFromMod \"FalloutNV.esm\" \"103E37\"",
+            "ref rT = Player.PlaceAtMe rBase 1 120 0",
+            "Player.AuxVarSetRef \"*fix_ls_t\" rT",
+            "rT.SetAV Health 500",
+            "Player.AuxVarSetFlt \"*fix_ls_0\" (rT.GetLifeState)",
+            "Player.AuxVarSetFlt \"*fix_ls_non\" (rDr.GetLifeState)",
+            "rT.SetRestrained 1",
+            "Player.AuxVarSetFlt \"*fix_ls_rest\" (rT.GetLifeState)",
+            "rT.SetUnconscious 1",
+            "Player.AuxVarSetFlt \"*fix_ls_unc\" (rT.GetLifeState)",
+            "rT.SetUnconscious 0",
+            "rT.SetRestrained 0",
+            "rT.DamageAV Fatigue 500",
+            "ref rT2 = Player.PlaceAtMe rBase 1 160 0",
+            "Player.AuxVarSetRef \"*fix_ls_t2\" rT2",
+            "rT2.SetAV Health 500",
+            "rT2.Kill",
+            "Player.AuxVarSetFlt \"*fix_ls_d_ls\" (rT2.GetLifeState)",
+            "Player.AuxVarSetFlt \"*fix_ls_d_d\" (rT2.GetDead)"
+          ],
+          "wait_ticks_after": 2,
+          "extra_steps": [
+            {
+              "suffix": "s1_push",
+              "wait_ticks": 1,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*fix_ls_t\"",
+                "Player.AuxVarSetFlt \"*fix_ls_fat\" (rT.GetLifeState)",
+                "Player.AuxVarSetFlt \"*fix_ls_fkn\" (rT.GetKnockedState)",
+                "rT.RestoreAV Fatigue 500",
+                "Player.PushActorAway rT 10"
+              ]
+            },
+            {
+              "suffix": "s2_kill",
+              "wait_ticks": 2,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*fix_ls_t\"",
+                "Player.AuxVarSetFlt \"*fix_ls_psh\" (rT.GetLifeState)",
+                "rT.Kill",
+                "Player.AuxVarSetFlt \"*fix_ls_k0\" (rT.GetLifeState)"
+              ]
+            },
+            {
+              "suffix": "s3_done",
+              "wait_ticks": 1,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*fix_ls_t\"",
+                "ref rT2 = Player.AuxVarGetRef \"*fix_ls_t2\"",
+                "int iK1 = rT.GetLifeState",
+                "rT2.SetUnconscious 1",
+                "int iDU = rT2.GetLifeState",
+                "int iDD = rT2.GetDead",
+                "rT2.SetUnconscious 0",
+                "int iDU0 = rT2.GetLifeState",
+                "rT.Disable",
+                "rT.MarkForDelete",
+                "rT2.Disable",
+                "rT2.MarkForDelete",
+                "int i0 = Player.AuxVarGetFlt \"*fix_ls_0\"",
+                "int iNon = Player.AuxVarGetFlt \"*fix_ls_non\"",
+                "int iR = Player.AuxVarGetFlt \"*fix_ls_rest\"",
+                "int iU = Player.AuxVarGetFlt \"*fix_ls_unc\"",
+                "int iF = Player.AuxVarGetFlt \"*fix_ls_fat\"",
+                "int iFK = Player.AuxVarGetFlt \"*fix_ls_fkn\"",
+                "int iP = Player.AuxVarGetFlt \"*fix_ls_psh\"",
+                "int iK0 = Player.AuxVarGetFlt \"*fix_ls_k0\"",
+                "int iDLs = Player.AuxVarGetFlt \"*fix_ls_d_ls\"",
+                "int iDD0 = Player.AuxVarGetFlt \"*fix_ls_d_d\"",
+                "string_var sOut = sv_Construct \"init=%.0f,non=%.0f,r=%.0f,u=%.0f|fat=%.0f(kn=%.0f),psh=%.0f|dye(%.0f,%.0f)\" i0 iNon iR iU iF iFK iP iK0 iK1",
+                "let sOut := sOut + (sv_Construct \"|dead(ls=%.0f,d=%.0f)|du(ls=%.0f,d=%.0f,u0=%.0f)\" iDLs iDD0 iDU iDD iDU0)",
+                "PrintToConsole \"PROBE|fix_ls_01_getlifestate|%z\" sOut",
+                "sv_Destruct sOut"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -55,7 +55,10 @@ cargo metadata --manifest-path examples/codemods/cape/Cargo.toml --locked --form
 python3 tools/codemod_wasm/license_inputs.py "$out"/*-metadata.json --output "$out"
 
 export CARGO_TARGET_DIR="$RUNNER_TEMP/codemod-wasm-luau"
-export LUAU_CXXFLAGS="-fexceptions -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false $prefix"
+# Luau casts a table's number key to int and compares it back. Out of int's range that is
+# undefined, and the compiler dropped the check: a value stored under a created
+# reference's id (0xFF......) read back as nil. The flag gives the cast a defined result.
+export LUAU_CXXFLAGS="-fno-strict-float-cast-overflow -fexceptions -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false $prefix"
 export CFLAGS_wasm32_wasip2="-fwasm-exceptions -mllvm -wasm-use-legacy-eh=false $prefix"
 export CXXFLAGS_wasm32_wasip2="$LUAU_CXXFLAGS"
 export RUSTFLAGS="$base_flags -L native=$WASI_SDK_PATH/share/wasi-sysroot/lib/wasm32-wasip2/eh -L native=$WASI_SDK_PATH/share/wasi-sysroot/lib/wasm32-wasip2 -l static=c++abi -l static=unwind"

@@ -26,6 +26,48 @@
 //! or the warning `intro: <n> pipelines not ready after <s> s; the opening goes on without
 //! them`.
 //!
+//! **Nothing of the world shows from New Game until the opening hides it itself** (#8457, a
+//! player report: the room drawn piece by piece before the film, and for about 1.1 s after
+//! the film was skipped). Three rules, all checked from the log:
+//!
+//! - *The cover is drawable before the world's view is.* The film's root (black, the
+//!   picture on it) is an interface node, and the interface of a view is drawn with a
+//!   pipeline of that view's own format [documented: bevy_ui_render 0.20.1 `pipeline.rs`,
+//!   `UiPipelineKey::target_format`]. Under the main menu the interface is drawn by the
+//!   menu's own camera (nvforever `menu_view`); the world's camera has another format, so
+//!   its interface pipeline was first asked for in the frame it came back on, behind the
+//!   room's hundred pipelines, and until it was compiled no interface was drawn over the
+//!   world's view: 5.0 and 6.3 s on a cold driver cache, 0.84 s on a warm one [observed
+//!   2026-12-19, main e50da1877d, `NVF_PLAY_TEST_PIPELINE_LOG`: `pipeline 131 asked:
+//!   ui_pipeline` right after `main menu: 3D view on again`, and a screenshot of the window
+//!   0.25 s and 3 s into the film that is the view's flat clear colour]. Now the interface
+//!   pipelines of the formats a view can have are asked for at start-up, and the menu's
+//!   camera keeps drawing the film until they are ready (nvforever `cover_audit`,
+//!   `menu_view`); the opening's gate counts its frames from the view coming on
+//!   ([`Intro::view_still_off`]).
+//! - *The black stays until the opening hides the world.* A film that is over (skipped or
+//!   played out) leaves its black root up, the picture taken off it: one node from New
+//!   Game on, never one taken down and another put up. Once the pipeline gate is passed the
+//!   game runs under it, and the black comes down only when the grade has hidden the world
+//!   for [`REVEAL_HIDDEN_FRAMES`] frames ([`WorldHidden`], from nvforever `imagespace`: a
+//!   fade that covers the picture, or a black screen; in the base game the opening's
+//!   WhiteISFX and MQ08AllBlackedOutISFX, which came 0.07 to 0.2 s after the opening began
+//!   here and 1.1 s after in the report), or after [`REVEAL_CAP_SECS`] of running game
+//!   without it, so a load order whose opening never hides the world is not left black
+//!   (the pause menu's time is not counted). Under the running game the black is below the
+//!   menus ([`REVEAL_Z`]), so the pause menu shows over it.
+//! - *It is counted.* While a cover is wanted ([`CoverWanted`]) the render world counts the
+//!   frames the world's view was drawn and those in which the cover was not drawable over
+//!   it ([`CoverWatch`], nvforever `cover_audit`); the lines below say both.
+//!
+//! Log: `intro: first picture <s> s after New Game: black until then; world view drawn in
+//! <n> frame(s), uncovered in <u>`; `intro: black cover down <s> s after the opening began:
+//! the world is hidden by <what>; world view drawn in <n> frame(s) since New Game,
+//! uncovered in <u>`, or the warning `intro: nothing hid the world in <s> s of the opening;
+//! the black cover comes down without it (fallback); …`; a few frames later, when the
+//! render world's last counts are in, `intro: cover audit: world view drawn in <n> frame(s)
+//! under the cover, uncovered in <u>`.
+//!
 //! **PlayBink** (`fnv_game::functions::misc::play_bink`, docs/spec-notes/bink-films.md):
 //! a film a script asks for plays once the player is in the world and no menu, loading
 //! screen or other film is up, full screen over everything, with its sound. The game is
@@ -89,6 +131,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::audio::{ChannelCount, Decodable, Sample, SampleRate, Source};
 use crate::audio_out::{stop_sound, AddAudioSource, StopReason};
 use bevy::prelude::*;
+use bevy::render::extract_resource::ExtractResource;
 #[cfg(feature = "intro-video")]
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::window::PrimaryWindow;
@@ -99,7 +142,7 @@ use infinitier_bik_decoder::{BikOutputFormat, BikPixels, BikStreamingDecoder};
 use nvf_assets::GameData;
 use std::collections::VecDeque;
 use std::num::NonZero;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(feature = "intro-video")]
 use std::sync::mpsc::sync_channel;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -174,6 +217,119 @@ impl Film {
     }
 }
 
+/// What hides the world on the screen this frame, when the grade does (module notes): a
+/// fade that covers the picture or a black screen, in words for the log. Written each frame
+/// by nvforever `imagespace`; never the engine's own white before the scripts have started.
+#[derive(Resource, Debug, Default, Clone, PartialEq)]
+pub struct WorldHidden(pub Option<String>);
+
+/// The interface node that must cover the world this frame: a film's root, or the black
+/// after the intro (module notes). Extracted, so the render world checks the node of the
+/// frame it draws.
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, ExtractResource)]
+#[extract_app(bevy::render::RenderApp)]
+pub struct CoverWanted(pub Option<Entity>);
+
+#[derive(Default)]
+struct CoverCounts {
+    drawn: AtomicU32,
+    uncovered: AtomicU32,
+    interface_ready: AtomicBool,
+}
+
+/// The render world's count of the cover (module notes; nvforever `cover_audit`). A clone
+/// lives in each world; what the main world reads may be a frame or two old.
+#[derive(Resource, Clone, Default)]
+pub struct CoverWatch(Arc<CoverCounts>);
+
+impl CoverWatch {
+    /// Frames the world's view was drawn to the window while a cover was wanted.
+    pub fn drawn(&self) -> u32 {
+        self.0.drawn.load(Ordering::Relaxed)
+    }
+
+    /// Of those, the frames the cover was not drawable over it.
+    pub fn uncovered(&self) -> u32 {
+        self.0.uncovered.load(Ordering::Relaxed)
+    }
+
+    /// The interface pipelines of every format a view can have are compiled: a view that
+    /// comes on now has its interface drawn from its first frame.
+    pub fn interface_ready(&self) -> bool {
+        self.0.interface_ready.load(Ordering::Relaxed)
+    }
+
+    /// One render frame with the world's view drawn while a cover was wanted.
+    pub fn note_frame(&self, covered: bool) {
+        self.0.drawn.fetch_add(1, Ordering::Relaxed);
+        if !covered {
+            self.0.uncovered.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_interface_ready(&self, ready: bool) {
+        self.0.interface_ready.store(ready, Ordering::Relaxed);
+    }
+}
+
+/// Seconds of running game the black stays up after the opening began while nothing hides
+/// the world, before it comes down anyway (module notes) [engineering choice: the base
+/// game's opening hid the world 0.07 to 0.2 s after it began here and 1.1 s after in the
+/// report of #8457; about four times that].
+pub const REVEAL_CAP_SECS: f64 = 5.0;
+
+/// Frames in a row the grade must hide the world before the black comes down: the first is
+/// the frame the grade was worked out, which may be drawn after this one's interface
+/// [engineering choice].
+pub const REVEAL_HIDDEN_FRAMES: u32 = 2;
+
+/// The black's layer once the game runs under it: over the HUD, under every menu (the
+/// dialogue menu and the Pip-Boy's shade are at 90, the main and pause menus at 100 and
+/// 110), where a held game's black is at 250 with the film.
+pub const REVEAL_Z: i32 = 89;
+
+/// Why the black came down after the opening began.
+#[derive(Debug, Clone, PartialEq)]
+enum RevealBy {
+    /// The grade hides the world: what does, in words.
+    Hidden(String),
+    /// Nothing did for [`REVEAL_CAP_SECS`] of running game.
+    Cap,
+}
+
+/// The black kept up over the running opening until the opening hides the world itself
+/// (module notes).
+#[derive(Debug, Default)]
+struct Reveal {
+    /// Real seconds since the opening began, and those of them the game ran (not held by
+    /// the pause menu or another menu).
+    since: f64,
+    ran: f64,
+    /// Frames in a row the grade has hidden the world.
+    hidden: u32,
+}
+
+impl Reveal {
+    /// This frame: `dt` real seconds passed, the game `held` or running, the grade hiding
+    /// the world (`hidden`) or not. `Some` when the black comes down.
+    fn step(&mut self, dt: f64, held: bool, hidden: Option<&str>) -> Option<RevealBy> {
+        self.since += dt;
+        match hidden {
+            Some(what) => {
+                self.hidden += 1;
+                if self.hidden >= REVEAL_HIDDEN_FRAMES {
+                    return Some(RevealBy::Hidden(what.to_string()));
+                }
+            }
+            None => self.hidden = 0,
+        }
+        if !held {
+            self.ran += dt;
+        }
+        (self.ran >= REVEAL_CAP_SECS).then_some(RevealBy::Cap)
+    }
+}
+
 /// Frames after New Game before the opening reads the pipeline gate (module notes): the
 /// world camera goes on in the frame after it (nvforever `menu_view`), the render world asks
 /// for the view's pipelines in the frame it draws, and its count reaches the main world a
@@ -182,14 +338,8 @@ impl Film {
 pub const OPENING_GATE_FRAMES: u32 = 6;
 
 /// Real seconds the opening waits without one more pipeline ready before it goes on without
-/// them. Not the loading screens' [`crate::loading::PIPELINE_CAP_SECS`] (15 s): on DX12 with
-/// FXC one mesh pipeline took 14.9 s to create, and the cheap ones queued behind such
-/// compiles another 15.4 s, so no pipeline came for 15.3 s while all were compiling
-/// [observed 2026-12-10, smoke new-game-pipeline-gate-dx12 with NVF_PLAY_TEST_PIPELINE_LOG,
-/// RTX 4070, `pbr_multiply_mesh_pipeline`]. Pipelines Bevy keeps retrying are dropped by the
-/// gate itself (nvforever `pipeline_gate`), so this guards only a compile that never returns
-/// [engineering choice: four such compiles].
-pub const OPENING_STALL_SECS: f64 = 60.0;
+/// them: as long as a loaded save's screen waits, for the reason given there (#7294, #10203).
+pub const OPENING_STALL_SECS: f64 = crate::loading::START_PIPELINE_CAP_SECS;
 
 /// What the opening does this frame while it waits for the world's pipelines.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -219,13 +369,15 @@ struct OpeningWait {
     /// A loading screen was asked for, and asked down again.
     covered: bool,
     uncovering: bool,
-    /// Black over the window until the loading screen is up or the opening begins.
+    /// Black over the window, from the film's end until the opening hides the world
+    /// (module notes); under the loading screen while one is up (`lowered`).
     black: Option<Entity>,
+    lowered: bool,
 }
 
 impl OpeningWait {
     fn new(asked_frame: u32, now: f64, black: Option<Entity>) -> Self {
-        OpeningWait { asked_frame, since: now, least: None, progress_at: now, waited: false, quiet: None, covered: false, uncovering: false, black }
+        OpeningWait { asked_frame, since: now, least: None, progress_at: now, waited: false, quiet: None, covered: false, uncovering: false, black, lowered: false }
     }
 
     /// This frame's step, from the gate: `busy` whether any pipeline is still compiling,
@@ -263,8 +415,17 @@ pub struct Intro {
     playing: Option<Playing>,
     /// After the intro: the opening held until the world's pipelines are ready.
     opening: Option<OpeningWait>,
+    /// The opening runs under the black until it hides the world itself (module notes).
+    reveal: Option<(Reveal, Entity)>,
     /// The frame New Game was chosen (`PlayIntro::asked_frame`).
     asked_frame: u32,
+    /// The last frame the world's view was still off after New Game ([`Intro::view_still_off`]).
+    view_off_frame: Option<u32>,
+    /// Real time New Game was chosen, and the cover's counts then (drawn, uncovered).
+    asked_at: f64,
+    audit_base: (u32, u32),
+    /// The frame the cover's last counts are logged in, once the black is down.
+    audit_due: Option<u32>,
     skip_after: Option<f32>,
     shot_at: Option<f32>,
     /// Films scripts asked for, waiting for the world.
@@ -290,6 +451,45 @@ impl Intro {
 
     pub fn is_playing(&self) -> bool {
         self.playing.is_some()
+    }
+
+    /// The interface node that covers the world now: a film's root, or the black after
+    /// the intro ([`CoverWanted`]).
+    pub fn cover(&self) -> Option<Entity> {
+        self.playing.as_ref().map(|p| p.root).or_else(|| self.opening.as_ref().and_then(|w| w.black)).or_else(|| self.reveal.as_ref().map(|r| r.1))
+    }
+
+    /// The world's view is still off in `frame`, after New Game (nvforever `menu_view`,
+    /// which waits for the view's interface pipelines): the opening's gate counts its
+    /// frames from the view coming on, not from New Game.
+    pub fn view_still_off(&mut self, frame: u32) {
+        self.view_off_frame = Some(frame);
+    }
+
+    /// The cover's counts since New Game (drawn, uncovered), for the log.
+    fn audit(&self, watch: Option<&CoverWatch>) -> Option<(u32, u32)> {
+        watch.map(|w| (w.drawn().wrapping_sub(self.audit_base.0), w.uncovered().wrapping_sub(self.audit_base.1)))
+    }
+
+    /// New Game was chosen in `frame`, at `now`.
+    fn asked(&mut self, frame: u32, now: f64, watch: Option<&CoverWatch>) {
+        self.intro_shown = true;
+        self.asked_frame = frame;
+        self.view_off_frame = None;
+        self.asked_at = now;
+        self.audit_base = watch.map_or((0, 0), |w| (w.drawn(), w.uncovered()));
+        self.audit_due = None;
+    }
+
+    /// Take down the black kept over a running opening (`reveal`), if it is up: a New Game
+    /// leaves that opening (peer review on #8939). A load and a return to the main menu
+    /// start nvforever again (`crate::save::LoadRequest`, `crate::pause::MainMenuRequest`),
+    /// which takes it down with everything else.
+    fn drop_reveal(&mut self, commands: &mut Commands, why: &str) {
+        if let Some((r, black)) = self.reveal.take() {
+            commands.entity(black).try_despawn();
+            info!("intro: black cover down {:.2} s after the opening began: {why}", r.since);
+        }
     }
 
     /// A film plays, or the opening after the intro still waits for the world's pipelines
@@ -422,11 +622,12 @@ impl Plugin for IntroPlugin {
         let script_films = !crate::test_aid::Unattended::from_env().0 || std::env::var("NVF_PLAY_TEST_FILMS").is_ok_and(|v| v.trim() == "1");
         let film = crate::game_start::GameStart::of_app(app).intro;
         app.insert_resource(Intro { skip_after: aid("NVF_PLAY_TEST_INTRO_SKIP"), shot_at: aid("NVF_PLAY_TEST_INTRO_SHOT"), script_films, film, ..default() })
+            .init_resource::<CoverWanted>()
             .add_message::<PlayIntro>()
             .add_audio_source::<IntroSound>()
             // After the main menu's choice, so New Game's PlayIntro is read and the film's
             // black cover spawned in the frame the menu is taken down (#6233).
-            .add_systems(Update, (take_films, start, play, open).chain().in_set(PlaySet::Ui).after(crate::main_menu::MenuChoice));
+            .add_systems(Update, (take_films, start, play, open, reveal, want_cover).chain().in_set(PlaySet::Ui).after(crate::main_menu::MenuChoice));
     }
 }
 
@@ -450,10 +651,26 @@ fn begin_game(paused: &mut Paused, next: &mut NextState<PlayState>, console: Opt
 }
 
 /// The intro is over (or there is none): the opening waits for the world's pipelines behind
-/// black, put up in this frame so no frame of the world shows (module notes).
-fn hold_opening(intro: &mut Intro, commands: &mut Commands, now: f64) {
-    let black = commands.spawn((Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, BackgroundColor(Color::BLACK), GlobalZIndex(250), bevy::ui::FocusPolicy::Block)).id();
+/// black. `root` is the film's root, black already, which stays up with its picture taken
+/// off; without a film the black is put up in this frame, so no frame of the world shows
+/// (module notes).
+fn hold_opening(intro: &mut Intro, commands: &mut Commands, now: f64, root: Option<Entity>) {
+    let black = match root {
+        Some(root) => {
+            commands.entity(root).despawn_related::<Children>().insert(bevy::ui::FocusPolicy::Block);
+            root
+        }
+        None => commands.spawn((Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, BackgroundColor(Color::BLACK), GlobalZIndex(250), bevy::ui::FocusPolicy::Block)).id(),
+    };
     intro.opening = Some(OpeningWait::new(intro.asked_frame, now, Some(black)));
+}
+
+/// ", uncovered" counts for a log line, or that nothing counts them.
+fn audit_text(audit: Option<(u32, u32)>, since: &str) -> String {
+    match audit {
+        Some((drawn, uncovered)) => format!("world view drawn in {drawn} frame(s){since}, uncovered in {uncovered}"),
+        None => "no cover audit in this program".to_string(),
+    }
 }
 
 /// The opening after the intro: held until the world's pipelines are ready (module notes).
@@ -467,15 +684,23 @@ fn open(
     mut paused: ResMut<Paused>,
     mut next: ResMut<NextState<PlayState>>,
     mut console: Option<ResMut<crate::console::Console>>,
+    (hidden, watch): (Option<Res<WorldHidden>>, Option<Res<CoverWatch>>),
 ) {
+    let view_off = intro.view_off_frame;
     let Some(w) = intro.opening.as_mut() else { return };
     let now = real.elapsed_secs_f64();
     let frame = frame.map_or(u32::MAX, |f| f.0);
+    // The world's view came on later than New Game (it waited for its interface pipelines):
+    // the gate's frames count from then.
+    if let Some(off) = view_off.filter(|off| off.wrapping_sub(w.asked_frame) < u32::MAX / 2) {
+        w.asked_frame = off;
+    }
     let (busy, waiting, active) = loading.as_deref().map_or((false, 0, false), |l| (l.pipelines_busy, l.pipelines_waiting, l.active()));
-    // The loading screen is up over the black: the black goes.
-    if active && w.covered {
-        if let Some(b) = w.black.take() {
-            commands.entity(b).despawn();
+    // The loading screen is up: the black goes under it, and is there when it comes down.
+    if active && w.covered && !w.lowered {
+        w.lowered = true;
+        if let Some(b) = w.black {
+            commands.entity(b).insert(GlobalZIndex(REVEAL_Z));
         }
     }
     if w.uncovering {
@@ -513,11 +738,62 @@ fn open(
             }
         }
     }
-    if let Some(b) = w.black.take() {
-        commands.entity(b).despawn();
-    }
+    // The game runs; the black stays, under the menus, until the opening hides the world
+    // (`reveal`). A program with no grade to say so takes it down now.
+    let black = w.black.take();
     intro.opening = None;
+    if let Some(b) = black {
+        if hidden.is_some() {
+            commands.entity(b).insert((GlobalZIndex(REVEAL_Z), bevy::ui::FocusPolicy::Pass));
+            intro.reveal = Some((Reveal::default(), b));
+        } else {
+            commands.entity(b).despawn();
+            info!("intro: black cover down as the opening begins (nothing in this program says when the world is hidden); {}", audit_text(intro.audit(watch.as_deref()), " since New Game"));
+            intro.audit_due = Some(frame.wrapping_add(AUDIT_LAG_FRAMES));
+        }
+    }
     begin_game(&mut paused, &mut next, console.as_deref_mut());
+}
+
+/// Frames after the black came down before the cover's counts are logged a last time: the
+/// render world's counts reach the main world a frame or two late.
+const AUDIT_LAG_FRAMES: u32 = 4;
+
+/// The black over the running opening: down once the opening hides the world, or after
+/// [`REVEAL_CAP_SECS`] (module notes). Then the cover's last counts.
+fn reveal(
+    mut intro: ResMut<Intro>,
+    real: Res<Time<Real>>,
+    frame: Option<Res<bevy::diagnostic::FrameCount>>,
+    paused: Res<Paused>,
+    hidden: Option<Res<WorldHidden>>,
+    watch: Option<Res<CoverWatch>>,
+    mut commands: Commands,
+) {
+    let frame = frame.map_or(0, |f| f.0);
+    if intro.audit_due.is_some_and(|due| frame.wrapping_sub(due) < u32::MAX / 2) {
+        intro.audit_due = None;
+        info!("intro: cover audit: {}", audit_text(intro.audit(watch.as_deref()), " under the cover"));
+    }
+    let audit = intro.audit(watch.as_deref());
+    let Some((r, black)) = intro.reveal.as_mut() else { return };
+    let Some(by) = r.step(real.delta_secs_f64(), paused.0, hidden.as_deref().and_then(|h| h.0.as_deref())) else { return };
+    let counts = audit_text(audit, " since New Game");
+    match by {
+        RevealBy::Hidden(what) => info!("intro: black cover down {:.2} s after the opening began: the world is hidden by {what}; {counts}", r.since),
+        RevealBy::Cap => warn!("intro: nothing hid the world in {REVEAL_CAP_SECS:.1} s of the opening; the black cover comes down without it (fallback); {counts}"),
+    }
+    commands.entity(*black).despawn();
+    intro.reveal = None;
+    intro.audit_due = Some(frame.wrapping_add(AUDIT_LAG_FRAMES));
+}
+
+/// The node that must cover the world this frame, for the render world's count.
+fn want_cover(intro: Res<Intro>, mut wanted: ResMut<CoverWanted>) {
+    let cover = CoverWanted(intro.cover());
+    if *wanted != cover {
+        *wanted = cover;
+    }
 }
 
 /// The game goes on after a scripted film.
@@ -542,32 +818,113 @@ fn world_free(state: &State<PlayState>, paused: &Paused, loading: &crate::loadin
 
 /// Without the decoder: straight to the opening; scripted films are passed over.
 #[cfg(not(feature = "intro-video"))]
-fn start(mut asked: MessageReader<PlayIntro>, mut intro: ResMut<Intro>, mut commands: Commands, real: Res<Time<Real>>) {
+fn start(mut asked: MessageReader<PlayIntro>, mut intro: ResMut<Intro>, mut commands: Commands, real: Res<Time<Real>>, watch: Option<Res<CoverWatch>>) {
     if let Some(a) = asked.read().last() {
         match &intro.film {
             Some(f) => info!("intro: not built in (cargo feature intro-video); {f} is not played"),
             None => info!("intro: none ({} is empty)", crate::game_start::INTRO_KEY),
         }
-        intro.intro_shown = true;
-        intro.asked_frame = a.asked_frame;
-        hold_opening(&mut intro, &mut commands, real.elapsed_secs_f64());
+        intro.asked(a.asked_frame, real.elapsed_secs_f64(), watch.as_deref());
+        intro.drop_reveal(&mut commands, "a new game");
+        hold_opening(&mut intro, &mut commands, real.elapsed_secs_f64(), None);
     }
     for f in std::mem::take(&mut intro.queue) {
         info!("film: {}: not built in (cargo feature intro-video); the game goes on", f.path);
     }
 }
 
+#[cfg(any(feature = "intro-video", test))]
+const MAX_BIK_DIM: u32 = 8192;
+#[cfg(any(feature = "intro-video", test))]
+const MAX_BIK_FRAMES: u32 = 1_000_000;
+#[cfg(any(feature = "intro-video", test))]
+const MAX_BIK_AUDIO_TRACKS: u32 = 64;
+#[cfg(any(feature = "intro-video", test))]
+const MAX_BIK_FRAME_BYTES: u64 = 64 << 20;
+#[cfg(any(feature = "intro-video", test))]
+const BIK_HEADER_BYTES: usize = 44;
+/// Maximum buffered decoded PCM samples (~10 s of 48 kHz stereo).
+#[cfg(any(feature = "intro-video", test))]
+const MAX_SOUND_SAMPLES: usize = 960_000;
+
+/// Validate a 44-byte Bink v1 header before `BikStreamingDecoder::new` allocates from its counts.
+#[cfg(any(feature = "intro-video", test))]
+fn validate_bik_header(header: &[u8; BIK_HEADER_BYTES], actual_len: u64) -> Result<(), String> {
+    let u32_at = |offset: usize| -> u32 { u32::from_le_bytes(header[offset..offset + 4].try_into().expect("4-byte header field")) };
+    let sig = &header[0x00..0x04];
+    // `BIKk` carries an extra 4-byte header field before audio tables not handled by `infinitier_bik_decoder 0.0.14`.
+    if !matches!(sig, b"BIKb" | b"BIKf" | b"BIKg" | b"BIKh" | b"BIKi") {
+        return Err(format!("unsupported Bink signature {sig:02X?}"));
+    }
+    let declared_len = u64::from(u32_at(0x04)) + 8;
+    let frame_count = u32_at(0x08);
+    if !(1..=MAX_BIK_FRAMES).contains(&frame_count) {
+        return Err(format!("film frame count {frame_count} out of range"));
+    }
+    let max_frame_size = u64::from(u32_at(0x0C));
+    let frame_cap = actual_len.min(declared_len).min(MAX_BIK_FRAME_BYTES);
+    if max_frame_size > frame_cap {
+        return Err(format!("film max frame size {max_frame_size} exceeds limit {frame_cap}"));
+    }
+    // 0x10..0x14: duplicate frame count, ignored.
+    let width = u32_at(0x14);
+    let height = u32_at(0x18);
+    if !(1..=MAX_BIK_DIM).contains(&width) || !(1..=MAX_BIK_DIM).contains(&height) {
+        return Err(format!("film size {width}x{height} out of range"));
+    }
+    let fps_num = u32_at(0x1C);
+    let fps_den = u32_at(0x20);
+    if fps_num == 0 || fps_den == 0 {
+        return Err(format!("film frame rate {fps_num}/{fps_den} is invalid"));
+    }
+    // 0x24..0x28: video_flags, preserved.
+    let num_tracks = u32_at(0x28);
+    if num_tracks > MAX_BIK_AUDIO_TRACKS {
+        return Err(format!("film audio track count {num_tracks} out of range"));
+    }
+    // Do not require the optional +4 trailing sentinel byte; the decoder tolerates its absence.
+    let min_bytes = (BIK_HEADER_BYTES as u64)
+        .checked_add(u64::from(num_tracks) * 12)
+        .and_then(|n| n.checked_add(u64::from(frame_count) * 4))
+        .ok_or_else(|| "film header table size overflow".to_string())?;
+    if min_bytes > actual_len {
+        return Err(format!("film header tables ({min_bytes} bytes) exceed file size ({actual_len} bytes)"));
+    }
+    Ok(())
+}
+
+/// Append interleaved PCM samples into `queue` without exceeding [`MAX_SOUND_SAMPLES`]
+/// or splitting a multi-channel sample frame. Returns `true` if any samples were dropped.
+#[cfg(any(feature = "intro-video", test))]
+fn push_sound_samples(queue: &mut VecDeque<i16>, samples: &[i16], channels: usize) -> bool {
+    let ch = channels.max(1);
+    let free = MAX_SOUND_SAMPLES.saturating_sub(queue.len());
+    let take = (free - (free % ch)).min(samples.len());
+    queue.extend(&samples[..take]);
+    take < samples.len()
+}
+
 /// Open a loose film file for decoding.
 #[cfg(feature = "intro-video")]
 fn open_film(data: Option<&GameData>, file: &str) -> Result<(std::path::PathBuf, BikStreamingDecoder<std::io::BufReader<std::fs::File>>), String> {
+    use std::io::{Read, Seek, SeekFrom};
     let path = data.ok_or_else(|| "no game data".to_string())?.vfs.loose_path(file).ok_or_else(|| "not a loose file in the game's Data folder".to_string())?;
-    let f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let mut f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let actual_len = f.metadata().map_err(|e| e.to_string())?.len();
+    let mut hdr = [0u8; BIK_HEADER_BYTES];
+    f.read_exact(&mut hdr).map_err(|e| format!("failed to read film header: {e}"))?;
+    validate_bik_header(&hdr, actual_len)?;
+    f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let name = path.file_name().map_or_else(|| file.to_string(), |n| n.to_string_lossy().into_owned());
-    let d = BikStreamingDecoder::new(std::io::BufReader::with_capacity(1 << 20, f), &name).map_err(|e| e.to_string())?.with_output_format(BikOutputFormat::Rgba);
+    let d = nvf_assets::guard::guarded(|| {
+        BikStreamingDecoder::new(std::io::BufReader::with_capacity(1 << 20, f), &name)
+            .map(|dec| dec.with_output_format(BikOutputFormat::Rgba))
+            .map_err(|e| e.to_string())
+    })?;
     // A broken header's size would ask the GPU for a texture it refuses (Bevy then closes
     // the game) or for gigabytes of frame: such a film is not played.
     let (w, h) = (d.width(), d.height());
-    if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) {
+    if !(1..=MAX_BIK_DIM).contains(&w) || !(1..=MAX_BIK_DIM).contains(&h) {
         return Err(format!("film size {w}x{h} out of range"));
     }
     Ok((path, d))
@@ -575,7 +932,7 @@ fn open_film(data: Option<&GameData>, file: &str) -> Result<(std::path::PathBuf,
 
 /// What [`start`] reads besides the film: the state, the loading screen, the frame and the real clock.
 #[cfg(feature = "intro-video")]
-type StartClock<'w> = (Res<'w, State<PlayState>>, Res<'w, Loading>, Res<'w, bevy::diagnostic::FrameCount>, Res<'w, Time<Real>>);
+type StartClock<'w> = (Res<'w, State<PlayState>>, Res<'w, Loading>, Res<'w, bevy::diagnostic::FrameCount>, Res<'w, Time<Real>>, Option<Res<'w, CoverWatch>>);
 
 #[cfg(feature = "intro-video")]
 #[allow(clippy::too_many_arguments)]
@@ -587,25 +944,25 @@ fn start(
     mut commands: Commands,
     mut paused: ResMut<Paused>,
     mut next: ResMut<NextState<PlayState>>,
-    (state, loading, frame, real): StartClock,
+    (state, loading, frame, real, watch): StartClock,
 ) {
     if intro.playing.is_some() || intro.opening.is_some() {
         return;
     }
     let asked = asked.read().last().copied();
     let (film, opened) = if let Some(a) = asked {
-        intro.intro_shown = true;
-        intro.asked_frame = a.asked_frame;
+        intro.asked(a.asked_frame, real.elapsed_secs_f64(), watch.as_deref());
+        intro.drop_reveal(&mut commands, "a new game");
         let Some(file) = intro.film.clone() else {
             info!("intro: none ({} is empty)", crate::game_start::INTRO_KEY);
-            hold_opening(&mut intro, &mut commands, real.elapsed_secs_f64());
+            hold_opening(&mut intro, &mut commands, real.elapsed_secs_f64(), None);
             return;
         };
         match open_film(data.as_deref(), &file) {
             Ok(x) => (Film::Intro, x),
             Err(e) => {
                 warn!("intro: {file}: {e}");
-                hold_opening(&mut intro, &mut commands, real.elapsed_secs_f64());
+                hold_opening(&mut intro, &mut commands, real.elapsed_secs_f64(), None);
                 return;
             }
         }
@@ -649,6 +1006,7 @@ fn start(
         .name("nvf-film".into())
         .spawn(move || {
             let mut i = 0u32;
+            let mut audio_overflow_logged = false;
             while !s.stop.load(Ordering::Relaxed) {
                 // A panic in the decoder (a broken film) ends the film, logged, rather
                 // than the game (guard.rs).
@@ -658,8 +1016,14 @@ fn start(
                             if let Ok(mut f) = s.format.lock() {
                                 f.get_or_insert((a.channels, a.sample_rate));
                             }
-                            if let Ok(mut q) = s.sound.lock() {
-                                q.extend(a.samples);
+                            let dropped = if let Ok(mut q) = s.sound.lock() {
+                                push_sound_samples(&mut q, &a.samples, usize::from(a.channels))
+                            } else {
+                                false
+                            };
+                            if dropped && !audio_overflow_logged {
+                                audio_overflow_logged = true;
+                                warn!("film: audio buffer full ({MAX_SOUND_SAMPLES} samples); dropping excess PCM samples");
                             }
                         }
                         if let BikPixels::Rgba(px) = fr.video.pixels {
@@ -717,6 +1081,7 @@ fn play(
     mut commands: Commands,
     mut paused: ResMut<Paused>,
     mut next: ResMut<NextState<PlayState>>,
+    watch: Option<Res<CoverWatch>>,
 ) {
     let keys = keys.snapshot();
     let mouse = mouse.snapshot();
@@ -724,8 +1089,9 @@ fn play(
     let shot_at = intro.shot_at;
     let party_skip = intro.party_skip;
     let asked = std::mem::take(&mut intro.skip_asked);
-    let Some(p) = intro.playing.as_mut() else { return };
     let now = real.elapsed_secs_f64();
+    let (asked_at, audit) = (intro.asked_at, intro.audit(watch.as_deref()));
+    let Some(p) = intro.playing.as_mut() else { return };
     // The sound starts with the first frame shown, once its format is known.
     if p.sound.is_none() {
         let format = p.shared.format.lock().ok().and_then(|f| *f);
@@ -766,6 +1132,11 @@ fn play(
             let size = img.texture_descriptor.size;
             if px.len() == size.width as usize * size.height as usize * 4 {
                 img.data = Some(px);
+                // The intro's first picture, logged in the frame it is put up (peer review
+                // on #8939): what covered the world until now was the film's black.
+                if !p.frame_uploaded && p.film == Film::Intro {
+                    info!("intro: first picture {:.2} s after New Game: black until then; {}", now - asked_at, audit_text(audit, ""));
+                }
                 p.frame_uploaded = true;
             }
         }
@@ -810,11 +1181,15 @@ fn play(
             stop_sound(&mut commands, e, StopReason::Film);
         }
     }
-    commands.entity(p.root).despawn();
+    let root = p.root;
     let film = intro.playing.take().map(|p| p.film);
     match film {
-        Some(Film::Script(_)) => resume_game(&mut paused, &mut next),
-        _ => hold_opening(&mut intro, &mut commands, now),
+        Some(Film::Script(_)) => {
+            commands.entity(root).despawn();
+            resume_game(&mut paused, &mut next);
+        }
+        // The intro's black root stays up as the opening's black.
+        _ => hold_opening(&mut intro, &mut commands, now, Some(root)),
     }
 }
 
@@ -875,6 +1250,115 @@ mod tests {
     }
 
     #[test]
+    fn the_black_over_the_running_opening_comes_down_when_the_world_is_hidden_or_at_the_cap() {
+        let white = Some("a fade over the whole picture (WhiteISFX)");
+        let mut r = Reveal::default();
+        assert_eq!(r.step(0.016, false, None), None, "the world would show: the black stays");
+        assert_eq!(r.step(0.016, false, white), None, "one frame hidden is not enough");
+        assert_eq!(r.step(0.016, false, None), None, "and a frame not hidden starts the count again");
+        for _ in 1..REVEAL_HIDDEN_FRAMES {
+            assert_eq!(r.step(0.016, false, white), None);
+        }
+        assert_eq!(r.step(0.016, false, white), Some(RevealBy::Hidden("a fade over the whole picture (WhiteISFX)".into())));
+        // An opening that never hides the world: the cap, in seconds of running game.
+        let mut r = Reveal::default();
+        for _ in 0..100 {
+            assert_eq!(r.step(1.0, true, None), None, "the pause menu's time is not counted");
+        }
+        let mut t = 0.0;
+        while t + 0.5 < REVEAL_CAP_SECS {
+            assert_eq!(r.step(0.5, false, None), None, "{t} s");
+            t += 0.5;
+        }
+        assert_eq!(r.step(0.5, false, None), Some(RevealBy::Cap));
+        // Hidden under a held game still takes it down.
+        let mut r = Reveal::default();
+        for _ in 1..REVEAL_HIDDEN_FRAMES {
+            assert_eq!(r.step(0.016, true, white), None);
+        }
+        assert!(matches!(r.step(0.016, true, white), Some(RevealBy::Hidden(_))));
+    }
+
+    /// The app the opening's systems run in, the film just over: its black root with the
+    /// picture on it, the game held.
+    fn after_the_film() -> (App, Entity, Entity) {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .init_state::<PlayState>()
+            .insert_resource(Paused(true))
+            .init_resource::<WorldHidden>()
+            .init_resource::<CoverWanted>()
+            .add_systems(Update, (open, reveal, want_cover).chain());
+        let root = app.world_mut().spawn((Node::default(), BackgroundColor(Color::BLACK), GlobalZIndex(250))).id();
+        let picture = app.world_mut().spawn((IntroPicture, ChildOf(root))).id();
+        let mut intro = Intro::default();
+        hold_opening(&mut intro, &mut app.world_mut().commands(), 0.0, Some(root));
+        app.world_mut().flush();
+        app.insert_resource(intro);
+        (app, root, picture)
+    }
+
+    #[test]
+    fn the_films_black_stays_up_after_a_skip_until_the_opening_hides_the_world() {
+        let (mut app, root, picture) = after_the_film();
+        assert!(app.world().get_entity(picture).is_err(), "the picture is off the black");
+        assert_eq!(app.world().resource::<Intro>().cover(), Some(root), "the film's own root is the black: no node swapped");
+        // The pipeline gate passes (nothing compiles here): the game runs, the black stays.
+        for _ in 0..OPENING_GATE_FRAMES + 2 {
+            app.update();
+        }
+        assert!(!app.world().resource::<Paused>().0, "the opening began");
+        assert!(!app.world().resource::<Intro>().holds_game());
+        for _ in 0..30 {
+            app.update();
+            assert!(app.world().get_entity(root).is_ok(), "no blackout yet: the world would show");
+        }
+        assert_eq!(app.world().get::<GlobalZIndex>(root), Some(&GlobalZIndex(REVEAL_Z)), "under the menus now");
+        assert_eq!(*app.world().resource::<CoverWanted>(), CoverWanted(Some(root)));
+        // The opening's own blackout is on the screen.
+        app.world_mut().resource_mut::<WorldHidden>().0 = Some("a fade over the whole picture (WhiteISFX, MQ08AllBlackedOutISFX)".into());
+        app.update();
+        assert!(app.world().get_entity(root).is_ok(), "not on the first frame of it");
+        for _ in 1..REVEAL_HIDDEN_FRAMES {
+            app.update();
+        }
+        assert!(app.world().get_entity(root).is_err(), "the black is down");
+        assert_eq!(*app.world().resource::<CoverWanted>(), CoverWanted(None));
+    }
+
+    #[test]
+    fn an_opening_that_never_hides_the_world_loses_the_black_at_the_cap() {
+        let (mut app, root, _) = after_the_film();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::from_millis(250)));
+        let mut frames = 0;
+        while app.world().get_entity(root).is_ok() {
+            app.update();
+            frames += 1;
+            assert!(frames < 200, "the black never came down");
+        }
+        let ran = f64::from(frames) * 0.25;
+        assert!((REVEAL_CAP_SECS..REVEAL_CAP_SECS + 4.0).contains(&ran), "down {ran} s in");
+        assert!(!app.world().resource::<Paused>().0);
+    }
+
+    #[test]
+    fn the_opening_gate_counts_its_frames_from_the_view_coming_on() {
+        let (mut app, root, _) = after_the_film();
+        // The view waits for its interface pipelines: still off, frame after frame.
+        for _ in 0..3 * OPENING_GATE_FRAMES {
+            let frame = app.world().resource::<bevy::diagnostic::FrameCount>().0;
+            app.world_mut().resource_mut::<Intro>().view_still_off(frame);
+            app.update();
+            assert!(app.world().resource::<Intro>().holds_game(), "frame {frame}: the gate is not read with the view off");
+        }
+        for _ in 0..OPENING_GATE_FRAMES + 2 {
+            app.update();
+        }
+        assert!(!app.world().resource::<Intro>().holds_game());
+        assert!(app.world().get_entity(root).is_ok());
+    }
+
+    #[test]
     fn the_film_fits_inside_the_window_with_black_around_it() {
         let (s, o) = contain(Vec2::new(1280.0, 720.0), Vec2::new(1280.0, 800.0));
         assert_eq!(s, Vec2::new(1280.0, 720.0));
@@ -932,6 +1416,96 @@ mod tests {
         tx.send((0, vec![11, 22, 33, 255])).unwrap(); app.update();
         assert!(app.world().resource::<Intro>().frame_ready());
         assert_eq!(app.world().resource::<Assets<Image>>().get(&image).unwrap().data.as_deref(), Some([11, 22, 33, 255].as_slice()));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bik_header(sig: &[u8; 4], declared_minus_8: u32, frames: u32, max_frame: u32, w: u32, h: u32, fps_num: u32, fps_den: u32, tracks: u32) -> [u8; BIK_HEADER_BYTES] {
+        let mut hdr = [0u8; BIK_HEADER_BYTES];
+        hdr[0x00..0x04].copy_from_slice(sig);
+        hdr[0x04..0x08].copy_from_slice(&declared_minus_8.to_le_bytes());
+        hdr[0x08..0x0C].copy_from_slice(&frames.to_le_bytes());
+        hdr[0x0C..0x10].copy_from_slice(&max_frame.to_le_bytes());
+        hdr[0x10..0x14].copy_from_slice(&frames.to_le_bytes());
+        hdr[0x14..0x18].copy_from_slice(&w.to_le_bytes());
+        hdr[0x18..0x1C].copy_from_slice(&h.to_le_bytes());
+        hdr[0x1C..0x20].copy_from_slice(&fps_num.to_le_bytes());
+        hdr[0x20..0x24].copy_from_slice(&fps_den.to_le_bytes());
+        hdr[0x28..0x2C].copy_from_slice(&tracks.to_le_bytes());
+        hdr
+    }
+
+    #[test]
+    fn validate_bik_header_accepts_valid_bink_v1_headers_and_missing_sentinel() {
+        for sig in [b"BIKb", b"BIKf", b"BIKg", b"BIKh", b"BIKi"] {
+            let hdr = bik_header(sig, 1000, 10, 128, 1280, 720, 30, 1, 1);
+            assert!(validate_bik_header(&hdr, 1008).is_ok(), "{sig:?}");
+        }
+        // Zero audio tracks and exact table size without the optional +4 sentinel byte.
+        let hdr = bik_header(b"BIKi", 500, 5, 32, 320, 240, 24, 1, 0);
+        assert!(validate_bik_header(&hdr, (BIK_HEADER_BYTES + 5 * 4) as u64).is_ok());
+        // Small declared-length difference is tolerated when max_frame_size and tables fit.
+        let hdr = bik_header(b"BIKi", 992, 2, 100, 64, 64, 30, 1, 1);
+        assert!(validate_bik_header(&hdr, 1024).is_ok());
+        let hdr = bik_header(b"BIKi", 1200, 2, 100, 64, 64, 30, 1, 1);
+        assert!(validate_bik_header(&hdr, 1024).is_ok());
+        // Exact boundary limits.
+        let hdr = bik_header(b"BIKi", 100, 1, 64, MAX_BIK_DIM, MAX_BIK_DIM, 1, 1, MAX_BIK_AUDIO_TRACKS);
+        assert!(validate_bik_header(&hdr, (BIK_HEADER_BYTES as u64) + u64::from(MAX_BIK_AUDIO_TRACKS) * 12 + 4).is_ok());
+    }
+
+    #[test]
+    fn validate_bik_header_rejects_invalid_and_oversized_fields() {
+        assert!(validate_bik_header(&bik_header(b"KB2i", 1000, 1, 64, 64, 64, 30, 1, 0), 1008).is_err(), "bad signature");
+        assert!(validate_bik_header(&bik_header(b"BIKk", 1000, 1, 64, 64, 64, 30, 1, 0), 1008).is_err(), "BIKk 48-byte header unsupported");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, 0, 64, 30, 1, 0), 1008).is_err(), "width 0");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, MAX_BIK_DIM + 1, 64, 30, 1, 0), 1008).is_err(), "width too large");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, 64, 0, 30, 1, 0), 1008).is_err(), "height 0");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, 64, MAX_BIK_DIM + 1, 30, 1, 0), 1008).is_err(), "height too large");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 0, 64, 64, 64, 30, 1, 0), 1008).is_err(), "frame_count 0");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 8_000_000, MAX_BIK_FRAMES + 1, 64, 64, 64, 30, 1, 0), 8_000_008).is_err(), "frame_count too large");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, 64, 64, 30, 1, MAX_BIK_AUDIO_TRACKS + 1), 10_000).is_err(), "tracks 65");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, 64, 64, 30, 1, u32::MAX), 10_000).is_err(), "tracks u32::MAX");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 600, 64, 64, 30, 1, 0), 500).is_err(), "max_frame_size > actual_len");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 400, 1, 500, 64, 64, 30, 1, 0), 1000).is_err(), "max_frame_size > declared_len");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 100 << 20, 1, (MAX_BIK_FRAME_BYTES as u32) + 1, 64, 64, 30, 1, 0), 100 << 20).is_err(), "max_frame_size > 64 MiB");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, 64, 64, 0, 1, 0), 1008).is_err(), "fps_num 0");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, 64, 64, 30, 0, 0), 1008).is_err(), "fps_den 0");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 10, 64, 64, 64, 30, 1, 2), (BIK_HEADER_BYTES + 2 * 12 + 10 * 4 - 1) as u64).is_err(), "truncated tables");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, 64, 64, 30, 1, 1), (BIK_HEADER_BYTES + 12 - 1) as u64).is_err(), "truncated track table");
+    }
+
+    #[test]
+    fn push_sound_samples_is_bounded_channel_aligned_and_fifo() {
+        let mut q = VecDeque::new();
+        assert!(!push_sound_samples(&mut q, &[1, 2, 3, 4], 2));
+        assert_eq!(q.iter().copied().collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+
+        // Fill to exactly MAX_SOUND_SAMPLES.
+        q.clear();
+        q.extend(std::iter::repeat_n(7i16, MAX_SOUND_SAMPLES - 4));
+        assert!(!push_sound_samples(&mut q, &[10, 20, 30, 40], 2));
+        assert_eq!(q.len(), MAX_SOUND_SAMPLES);
+
+        // Partial stereo fit with odd free slots must not enqueue half a frame.
+        q.clear();
+        q.extend(std::iter::repeat_n(0i16, MAX_SOUND_SAMPLES - 3));
+        assert!(push_sound_samples(&mut q, &[11, 22, 33, 44], 2));
+        assert_eq!(q.len(), MAX_SOUND_SAMPLES - 1);
+        assert_eq!(q.iter().rev().take(2).copied().collect::<Vec<_>>(), vec![22, 11]);
+
+        // Full queue and repeated overflow drop without growing.
+        assert!(push_sound_samples(&mut q, &[55, 66], 2));
+        assert!(push_sound_samples(&mut q, &[77, 88], 2));
+        assert_eq!(q.len(), MAX_SOUND_SAMPLES - 1);
+
+        // Draining frees capacity and preserves FIFO order.
+        for _ in 0..4 {
+            q.pop_front();
+        }
+        assert!(!push_sound_samples(&mut q, &[91, 92, 93, 94], 2));
+        assert_eq!(q.len(), MAX_SOUND_SAMPLES - 1);
+        let tail: Vec<i16> = q.iter().rev().take(6).copied().collect();
+        assert_eq!(tail, vec![94, 93, 92, 91, 22, 11]);
     }
 
 }

@@ -1,3 +1,4 @@
+// Modified by NVForever: a removed collider can leave a sleeping body asleep; see README.nvforever.md.
 //! Contact/intersection pair lifecycle: collider removal, user-change handling,
 //! pair insertion/removal in the interaction graphs (with persistent
 //! solver-structure mirroring), and broad-phase event registration.
@@ -8,7 +9,7 @@ use super::{
 };
 use crate::alloc_prelude::*;
 use crate::dynamics::solver::solver_contact_graph::GraphPos;
-use crate::dynamics::{IslandManager, RigidBodySet};
+use crate::dynamics::{IslandManager, RigidBodyHandle, RigidBodySet};
 use crate::geometry::{
     BroadPhasePairEvent, ColliderChanges, ColliderGraphIndex, ColliderHandle, ColliderPair,
     ColliderSet, CollisionEvent, ContactManifoldData, ContactPair, InteractionGraph,
@@ -19,6 +20,13 @@ use crate::prelude::CollisionEventFlags;
 use parry::utils::hashmap::HashMap;
 
 impl NarrowPhase {
+    /// The removal of `collider`, before the next step, does not wake `body` if that is
+    /// asleep: it stays where it is with nothing under it. Another collider removed beside
+    /// it wakes it as ever, unless told the same.
+    pub fn removal_leaves_asleep(&mut self, collider: ColliderHandle, body: RigidBodyHandle) {
+        self.leaves_asleep.push((collider, body));
+    }
+
     /// Maintain the narrow-phase internal state by taking collider removal into account.
     #[profiling::function]
     pub fn handle_user_changes(
@@ -53,6 +61,7 @@ impl NarrowPhase {
                     .unwrap_or(graph_idx.contact_graph_index);
 
                 self.remove_collider(
+                    *collider,
                     intersection_graph_id,
                     contact_graph_id,
                     islands.as_deref_mut(),
@@ -64,6 +73,8 @@ impl NarrowPhase {
                 );
             }
         }
+
+        self.leaves_asleep.clear();
 
         self.handle_user_changes_on_colliders(
             islands,
@@ -77,6 +88,7 @@ impl NarrowPhase {
     #[profiling::function]
     pub(crate) fn remove_collider(
         &mut self,
+        removed: ColliderHandle,
         intersection_graph_id: ColliderGraphIndex,
         contact_graph_id: ColliderGraphIndex,
         mut islands: Option<&mut IslandManager>,
@@ -90,11 +102,19 @@ impl NarrowPhase {
         if let Some(islands) = islands.as_deref_mut() {
             for (a, b, pair) in self.contact_graph.interactions_with(contact_graph_id) {
                 if let Some(parent) = colliders.get(a).and_then(|c| c.parent.as_ref()) {
-                    islands.wake_up(bodies, parent.handle, true)
+                    let left = self.leaves_asleep.contains(&(removed, parent.handle))
+                        && bodies.get(parent.handle).is_some_and(|rb| rb.is_sleeping());
+                    if !left {
+                        islands.wake_up(bodies, parent.handle, true)
+                    }
                 }
 
                 if let Some(parent) = colliders.get(b).and_then(|c| c.parent.as_ref()) {
-                    islands.wake_up(bodies, parent.handle, true)
+                    let left = self.leaves_asleep.contains(&(removed, parent.handle))
+                        && bodies.get(parent.handle).is_some_and(|rb| rb.is_sleeping());
+                    if !left {
+                        islands.wake_up(bodies, parent.handle, true)
+                    }
                 }
 
                 if pair
