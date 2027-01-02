@@ -1155,6 +1155,13 @@ impl ModelCache {
         self.node_strings.insert((path, "prn".into()), Arc::new(parents));
     }
 
+    /// Supply a prepared model without a game archive.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn insert_test_model(&mut self, path: &str, model: PreparedModel) {
+        self.map.insert(fnv_vfs::normalize(path), Some(Arc::new(model)));
+    }
+
     pub fn billboard(&self, id: u32) -> Option<Option<MeshAndMaterial>> {
         self.billboards.get(&id).cloned()
     }

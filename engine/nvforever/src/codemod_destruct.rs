@@ -6,7 +6,6 @@
 //! disable and real `NavGraph::remove_runtime_region` navmesh invalidation for both target
 //! kinds, and owner/handle-scoped retirement cleanup.
 
-use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
 use bevy::prelude::*;
 use fnv_sim::FormId;
 use nvf_codemods::codemod_p2a::Phase2aBridge;
@@ -490,17 +489,16 @@ fn spawn_and_sync_destructibles(
     mut nav: Option<ResMut<crate::nav::NavState>>,
     mut state: ResMut<CodemodDestructAssets>,
     mut asset_cache: Option<ResMut<crate::codemod_gltf_pbr::CodemodAssetCache>>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    nif_ctx: crate::codemod_content::CodemodNifCtx,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut pbr_materials: Option<ResMut<Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>>,
-    mut images: ResMut<Assets<Image>>,
-    mut inverse_bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
     mut ref_visuals: Query<(Entity, &RefVisual, &GlobalTransform, &mut Visibility)>,
     mut prop_visuals: Query<(&Transform, &mut Visibility), Without<RefVisual>>,
 ) {
     let Some(bridge) = bridge else {
         return;
     };
+    let mut assets = nif_ctx.into_assets();
 
     // 0. Ensure every live destructible `PropHandle` with `disable_collision_on_breach`
     // has a real, distinct static Rapier collider registered in `PhysState`.
@@ -572,7 +570,29 @@ fn spawn_and_sync_destructibles(
                 .or_default()
                 .extend(hidden);
         }
-        let spawned_root = if let Some(p2a) = p2a.as_deref() {
+        let spawned_root = if crate::codemod_content::is_nif_asset_path(&swap.replacement_asset) {
+            match crate::codemod_content::spawn_game_nif(
+                &mut commands,
+                &mut assets,
+                &swap.replacement_asset,
+                transform,
+                Visibility::Inherited,
+                None,
+            ) {
+                Ok((root, _)) => Some(root),
+                Err(err) => {
+                    warn!(
+                        "codemod_destruct: failed to load replacement NIF {:?} for {}: {}",
+                        swap.replacement_asset, swap.owner_mod_id, err
+                    );
+                    if let Some(origs) = state.hidden_originals.remove(&handle_raw) {
+                        restore_hidden_entities(origs, &mut ref_visuals, &mut prop_visuals);
+                    }
+                    None
+                }
+            }
+        } else if let Some(p2a) = p2a.as_deref() {
+            let (meshes, images, inverse_bindposes) = assets.split_for_gltf();
             match crate::codemod_gltf::load_and_spawn_gltf(
                 &mut commands,
                 p2a,
@@ -582,11 +602,11 @@ fn spawn_and_sync_destructibles(
                 transform,
                 Visibility::Inherited,
                 asset_cache.as_deref_mut(),
-                &mut meshes,
+                meshes,
                 &mut materials,
                 pbr_materials.as_deref_mut(),
-                &mut images,
-                Some(&mut inverse_bindposes),
+                images,
+                inverse_bindposes,
             ) {
                 Ok((root, _)) => Some(root),
                 Err(err) => {
@@ -666,10 +686,33 @@ fn spawn_and_sync_destructibles(
 
     // 4. Bounded visible debris chunks backed by real Rapier dynamic rigid bodies.
     for spawn in bridge.drain_pending_debris() {
-        let (mesh, mat) = ensure_shard_assets(&mut state, &mut meshes, &mut materials);
         let count = spawn.debris.chunk_count;
         let base_pos = Vec3::from_array(spawn.impact_point);
         let base_imp = Vec3::from_array(spawn.impulse) * spawn.debris.impulse_scale;
+        let chunk_asset = spawn.debris.chunk_asset.as_deref();
+        let preloaded_nif = if let Some(path) =
+            chunk_asset.filter(|p| crate::codemod_content::is_nif_asset_path(p))
+        {
+            match assets.load_nif(path) {
+                Ok(model) => Some(model),
+                Err(err) => {
+                    warn!(
+                        "codemod_destruct: failed to load debris NIF {:?} for {}: {}; skipping debris spawn",
+                        path, spawn.owner_mod_id, err
+                    );
+                    bridge.release_debris_budget(count as usize);
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let wants_gltf = chunk_asset.is_some_and(|p| {
+            let lower = p.to_ascii_lowercase();
+            lower.ends_with(".glb") || lower.ends_with(".gltf")
+        });
+        let mut gltf_failed = false;
+        let mut fallback_assets: Option<(Handle<Mesh>, Handle<StandardMaterial>)> = None;
         for i in 0..count {
             let angle = (i as f32 / count.max(1) as f32) * std::f32::consts::TAU;
             let scatter = Vec3::new(angle.cos() * 48.0, angle.sin() * 48.0, 96.0);
@@ -678,17 +721,65 @@ fn spawn_and_sync_destructibles(
                 p.world
                     .spawn_debris_box(base_pos.to_array(), [6.0, 5.0, 4.0], linvel.to_array())
             });
+            let chunk_tf = Transform::from_translation(nvf_play::space::to_bevy(base_pos.to_array()));
+            let chunk_meta = CodemodDebrisChunk {
+                owner_mod_id: spawn.owner_mod_id.clone(),
+                owner_generation: spawn.owner_generation,
+                handle: spawn.handle.get(),
+                phys_body_id,
+                remaining_secs: spawn.debris.lifetime_secs,
+            };
+            if let Some(ref model) = preloaded_nif {
+                let (root, _) = crate::codemod_content::spawn_prepared_nif(
+                    &mut commands,
+                    chunk_tf,
+                    Visibility::Inherited,
+                    None,
+                    model,
+                );
+                commands.entity(root).insert(chunk_meta);
+                continue;
+            }
+            if wants_gltf && !gltf_failed {
+                if let (Some(path), Some(p2a)) = (chunk_asset, p2a.as_deref()) {
+                    let (meshes, images, inverse_bindposes) = assets.split_for_gltf();
+                    match crate::codemod_gltf::load_and_spawn_gltf(
+                        &mut commands,
+                        p2a,
+                        &spawn.owner_mod_id,
+                        path,
+                        None,
+                        chunk_tf,
+                        Visibility::Inherited,
+                        asset_cache.as_deref_mut(),
+                        meshes,
+                        &mut materials,
+                        pbr_materials.as_deref_mut(),
+                        images,
+                        inverse_bindposes,
+                    ) {
+                        Ok((root, _)) => {
+                            commands.entity(root).insert(chunk_meta);
+                            continue;
+                        }
+                        Err(err) => {
+                            warn!(
+                                "codemod_destruct: failed to load debris glTF {:?} for {}: {}; falling back to box shard",
+                                path, spawn.owner_mod_id, err
+                            );
+                            gltf_failed = true;
+                        }
+                    }
+                }
+            }
+            let (mesh, mat) = fallback_assets
+                .get_or_insert_with(|| ensure_shard_assets(&mut state, assets.meshes_mut(), &mut materials))
+                .clone();
             commands.spawn((
-                Mesh3d(mesh.clone()),
-                MeshMaterial3d(mat.clone()),
-                Transform::from_translation(nvf_play::space::to_bevy(base_pos.to_array())),
-                CodemodDebrisChunk {
-                    owner_mod_id: spawn.owner_mod_id.clone(),
-                    owner_generation: spawn.owner_generation,
-                    handle: spawn.handle.get(),
-                    phys_body_id,
-                    remaining_secs: spawn.debris.lifetime_secs,
-                },
+                Mesh3d(mesh),
+                MeshMaterial3d(mat),
+                chunk_tf,
+                chunk_meta,
             ));
         }
     }
@@ -1012,7 +1103,7 @@ mod tests {
         app.init_resource::<Assets<Mesh>>();
         app.init_resource::<Assets<StandardMaterial>>();
         app.init_resource::<Assets<Image>>();
-        app.init_resource::<Assets<SkinnedMeshInverseBindposes>>();
+        app.init_resource::<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>();
 
         let prop_bevy_pos = nvf_play::space::to_bevy([100.0, 100.0, 20.0]);
         let prop_entity = app
@@ -1144,7 +1235,7 @@ mod tests {
         app.init_resource::<Assets<Mesh>>();
         app.init_resource::<Assets<StandardMaterial>>();
         app.init_resource::<Assets<Image>>();
-        app.init_resource::<Assets<SkinnedMeshInverseBindposes>>();
+        app.init_resource::<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>();
 
         let ent_a = app
             .world_mut()
@@ -1221,6 +1312,339 @@ mod tests {
         assert_eq!(
             assets.resolve_nav_region_id_at(target, Some(space_a), Some(pos)),
             None
+        );
+    }
+
+    #[test]
+    fn missing_nif_stage_replacement_restores_original_and_spawns_no_cuboid() {
+        use nvf_codemods::codemod_p2a::fnv_codemod::modifiers::{
+            InstanceGeneration, OwnerScope, SessionEpoch, TierKind,
+        };
+        use nvf_codemods::codemod_p2a::fnv_codemod::phase4b::{
+            DestructibleSpec, FractureStage, Phase4bCommand, Phase4bHost,
+        };
+
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "destruct-nif-missing",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let tok = HandleToken::new(777).unwrap();
+        let p4b = Phase4bBridge::new();
+        p4b.execute(Phase4bCommand::RegisterDestructible {
+            owner: owner.clone(),
+            token: tok,
+            target: DestructTarget::WorldRef(0x5555),
+            spec: DestructibleSpec {
+                max_hp: 100.0,
+                stages: vec![FractureStage {
+                    hp_threshold: 0.5,
+                    replacement_asset: Some("game:/meshes/missing_dlc_test.nif".into()),
+                    sound_asset: None,
+                    vfx_id: None,
+                }],
+                debris: None,
+                disable_collision_on_breach: false,
+                invalidate_navmesh: false,
+            },
+        })
+        .unwrap();
+
+        let mut app = App::new();
+        app.insert_resource(p4b.clone())
+            .init_resource::<CodemodDestructAssets>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .add_systems(Update, spawn_and_sync_destructibles);
+
+        let orig = app
+            .world_mut()
+            .spawn((
+                RefVisual(0x5555),
+                GlobalTransform::from(Transform::IDENTITY),
+                Visibility::Inherited,
+            ))
+            .id();
+
+        p4b.execute(Phase4bCommand::FractureProp {
+            owner,
+            token: tok,
+            impact_point: [0.0; 3],
+            impulse: [0.0; 3],
+            damage: 60.0,
+        })
+        .unwrap();
+        app.update();
+
+        assert_eq!(
+            *app.world().get::<Visibility>(orig).unwrap(),
+            Visibility::Inherited,
+            "missing replacement NIF must restore original visual visibility"
+        );
+        let repl_count = app
+            .world_mut()
+            .query::<&CodemodDestructReplacement>()
+            .iter(app.world())
+            .count();
+        assert_eq!(repl_count, 0, "missing replacement NIF must not spawn a placeholder");
+    }
+
+    fn debris_nif_test_app(game_dir: &std::path::Path, bridge: Phase4bBridge) -> App {
+        let schema = fnv_nif::Schema::load_dir(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif"),
+        )
+        .unwrap();
+        let vfs = fnv_vfs::Vfs::open(game_dir, &[]).unwrap();
+        let mut app = App::new();
+        app.insert_resource(nvf_assets::GameData::new(
+            std::sync::Arc::new(vfs),
+            std::sync::Arc::new(schema),
+        ))
+        .insert_resource(bridge)
+        .init_resource::<PhysState>()
+        .init_resource::<CodemodDestructAssets>()
+        .init_resource::<nvf_assets::model::ModelCache>()
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<Assets<nvf_assets::NifMaterial>>()
+        .init_resource::<Assets<Image>>()
+        .init_resource::<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>()
+        .init_resource::<nvf_assets::TextureCache>()
+        .add_systems(Update, spawn_and_sync_destructibles);
+        app
+    }
+
+    fn register_and_fracture_debris(
+        p4b: &Phase4bBridge,
+        mod_id: &str,
+        tok_id: u64,
+        ref_id: u32,
+        chunk_count: u32,
+        chunk_asset: Option<&str>,
+    ) {
+        use nvf_codemods::codemod_p2a::fnv_codemod::modifiers::{
+            InstanceGeneration, OwnerScope, SessionEpoch, TierKind,
+        };
+        use nvf_codemods::codemod_p2a::fnv_codemod::phase4b::{
+            DebrisSpec, DestructibleSpec, Phase4bCommand, Phase4bHost,
+        };
+
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            mod_id,
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let tok = HandleToken::new(tok_id).unwrap();
+        p4b.execute(Phase4bCommand::RegisterDestructible {
+            owner: owner.clone(),
+            token: tok,
+            target: DestructTarget::WorldRef(ref_id),
+            spec: DestructibleSpec {
+                max_hp: 10.0,
+                stages: vec![],
+                debris: Some(DebrisSpec {
+                    chunk_count,
+                    chunk_asset: chunk_asset.map(str::to_owned),
+                    impulse_scale: 1.0,
+                    lifetime_secs: 5.0,
+                }),
+                disable_collision_on_breach: false,
+                invalidate_navmesh: false,
+            },
+        })
+        .unwrap();
+        p4b.execute(Phase4bCommand::FractureProp {
+            owner,
+            token: tok,
+            impact_point: [0.0, 0.0, 10.0],
+            impulse: [0.0, 0.0, 50.0],
+            damage: 25.0,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn missing_nif_debris_spawns_no_box_body_or_quota_leak() {
+        let game_dir = tempfile::tempdir().unwrap();
+        let p4b = Phase4bBridge::new();
+        register_and_fracture_debris(
+            &p4b,
+            "destruct-debris-missing",
+            901,
+            0x6001,
+            4,
+            Some("game:/meshes/missing_debris.nif"),
+        );
+        assert_eq!(p4b.active_debris_budget_used(), 4);
+
+        let mut app = debris_nif_test_app(game_dir.path(), p4b.clone());
+        app.update();
+
+        assert_eq!(
+            app.world_mut()
+                .query::<&CodemodDebrisChunk>()
+                .iter(app.world())
+                .count(),
+            0,
+            "missing debris NIF must spawn 0 debris entities"
+        );
+        assert_eq!(
+            app.world_mut()
+                .query::<&Mesh3d>()
+                .iter(app.world())
+                .count(),
+            0,
+            "missing debris NIF must spawn 0 placeholder cuboid meshes"
+        );
+        assert_eq!(
+            p4b.active_debris_budget_used(),
+            0,
+            "missing debris NIF must release all reserved debris quota"
+        );
+        let mut phys = app.world_mut().resource_mut::<PhysState>();
+        assert!(phys.world.debris_pose(1).is_none());
+        assert_eq!(
+            phys.world.spawn_debris_box([0.0; 3], [1.0; 3], [0.0; 3]),
+            Some(1),
+            "missing debris NIF must allocate 0 Rapier debris bodies"
+        );
+    }
+
+    #[test]
+    fn corrupt_nif_debris_spawns_no_box_body_or_quota_leak() {
+        let game_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(game_dir.path().join("meshes")).unwrap();
+        std::fs::write(
+            game_dir.path().join("meshes/corrupt_debris.nif"),
+            b"NOT A VALID NIF",
+        )
+        .unwrap();
+
+        let p4b = Phase4bBridge::new();
+        register_and_fracture_debris(
+            &p4b,
+            "destruct-debris-corrupt",
+            902,
+            0x6002,
+            3,
+            Some("game:/meshes/corrupt_debris.nif"),
+        );
+        assert_eq!(p4b.active_debris_budget_used(), 3);
+
+        let mut app = debris_nif_test_app(game_dir.path(), p4b.clone());
+        app.update();
+
+        assert_eq!(
+            app.world_mut()
+                .query::<&CodemodDebrisChunk>()
+                .iter(app.world())
+                .count(),
+            0,
+            "corrupt debris NIF must spawn 0 debris entities"
+        );
+        assert_eq!(
+            app.world_mut()
+                .query::<&Mesh3d>()
+                .iter(app.world())
+                .count(),
+            0,
+            "corrupt debris NIF must spawn 0 placeholder cuboid meshes"
+        );
+        assert_eq!(
+            p4b.active_debris_budget_used(),
+            0,
+            "corrupt debris NIF must release all reserved debris quota"
+        );
+        let mut phys = app.world_mut().resource_mut::<PhysState>();
+        assert!(phys.world.debris_pose(1).is_none());
+        assert_eq!(
+            phys.world.spawn_debris_box([0.0; 3], [1.0; 3], [0.0; 3]),
+            Some(1),
+            "corrupt debris NIF must allocate 0 Rapier debris bodies"
+        );
+    }
+
+    #[test]
+    fn none_chunk_asset_still_spawns_procedural_debris_boxes() {
+        let game_dir = tempfile::tempdir().unwrap();
+        let p4b = Phase4bBridge::new();
+        register_and_fracture_debris(&p4b, "destruct-debris-proc", 903, 0x6003, 3, None);
+        assert_eq!(p4b.active_debris_budget_used(), 3);
+
+        let mut app = debris_nif_test_app(game_dir.path(), p4b.clone());
+        app.update();
+
+        let body_ids: Vec<u64> = app
+            .world_mut()
+            .query::<&CodemodDebrisChunk>()
+            .iter(app.world())
+            .map(|c| c.phys_body_id.expect("procedural shard must have a Rapier body"))
+            .collect();
+        assert_eq!(body_ids.len(), 3, "chunk_asset: None must spawn all procedural box shards");
+        assert_eq!(
+            app.world_mut()
+                .query::<&Mesh3d>()
+                .iter(app.world())
+                .count(),
+            3
+        );
+        assert_eq!(p4b.active_debris_budget_used(), 3);
+        let phys = app.world().resource::<PhysState>();
+        for id in body_ids {
+            assert!(
+                phys.world.debris_pose(id).is_some(),
+                "procedural debris body {id} must exist in PhysWorld"
+            );
+        }
+    }
+
+    #[test]
+    fn double_dot_filename_missing_nif_debris_spawns_no_box_body_or_quota_leak() {
+        let game_dir = tempfile::tempdir().unwrap();
+        let p4b = Phase4bBridge::new();
+        register_and_fracture_debris(
+            &p4b,
+            "destruct-debris-doubledot",
+            904,
+            0x6004,
+            3,
+            Some("game:/meshes/part..v2.nif"),
+        );
+        assert_eq!(p4b.active_debris_budget_used(), 3);
+
+        let mut app = debris_nif_test_app(game_dir.path(), p4b.clone());
+        app.update();
+
+        assert_eq!(
+            app.world_mut()
+                .query::<&CodemodDebrisChunk>()
+                .iter(app.world())
+                .count(),
+            0,
+            "missing double-dot debris NIF must spawn 0 debris entities"
+        );
+        assert_eq!(
+            app.world_mut()
+                .query::<&Mesh3d>()
+                .iter(app.world())
+                .count(),
+            0,
+            "missing double-dot debris NIF must spawn 0 placeholder cuboid meshes"
+        );
+        assert_eq!(
+            p4b.active_debris_budget_used(),
+            0,
+            "missing double-dot debris NIF must release all reserved debris quota"
+        );
+        let mut phys = app.world_mut().resource_mut::<PhysState>();
+        assert!(phys.world.debris_pose(1).is_none());
+        assert_eq!(
+            phys.world.spawn_debris_box([0.0; 3], [1.0; 3], [0.0; 3]),
+            Some(1),
+            "missing double-dot debris NIF must allocate 0 Rapier debris bodies"
         );
     }
 }

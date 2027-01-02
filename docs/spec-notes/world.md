@@ -2538,16 +2538,16 @@ Textures2.bsa`, `Fallout - Misc.bsa`, DLC archives]:
     day and black at night; their shader sets bit 29 too. In game they are warm yellow
     by day.
 
-  The renderer resolves XEMI to a region's weather or the light's colour times its fade.
+  The renderer resolves XEMI to a region's weather or a light's colour ("A light as the
+  source" below).
   The region's weather is the one on screen when the region lists it, else the region's
   highest-chance weather (the only one before 2026-10-24); while the sky fades between
   weathers, the colour fades from the outgoing weather's pick to the incoming one's
   [hypothesis: a region's weather is rolled only where the camera stands, so a region the
   camera is not in shows its likeliest; `fnv_world::lighting::RegionEmittance::shown`;
-  headless callers without a sky get the highest-chance weather]. The light's
-  colour times its fade (the GECK tutorials: emittance takes the light's colour and
-  brightness, level-design.md section 2) and scales by its sunlight colour at the current
-  hour (that colour times fade for a LIGH): the surface colour of unlit shapes with bit 29, the emitted light of lit ones,
+  headless callers without a sky get the highest-chance weather]. The source
+  scales by its sunlight colour at the current hour (a LIGH by its own colour): the surface
+  colour of unlit shapes with bit 29, the emitted light of lit ones,
   and the colour of LIGH references [hypothesis]. A lit shape with bit 29 and a glow
   map whose own emissive colour is black takes the source's colour in its place, at its own multiplier
   and through its glow map [hypothesis: scaled, black stays black, and lit windows and neon
@@ -2573,7 +2573,8 @@ Textures2.bsa`, `Fallout - Misc.bsa`, DLC archives]:
   | Gomorrah's courtyard panes (`gamorrahwindows.nif`, black × 2), 21:00 | (232, 201, 154) | (173, 169, 156) |
   | A Hoover Dam ceiling lamp (black × 1) | (242, 183, 86) | (186, 136, 65) |
 
-  Gomorrah's panes and the ceiling lamp are too dark; why is not known. The Tops' panes sit a
+  Gomorrah's panes and the ceiling lamp are too dark. For the lamp it was mostly its light's
+  fade ("A light as the source" below); for the panes, why is not known. The Tops' panes sit a
   few pixels off between the two games, which lowers their mean here; in the middle of a pane
   both show white.
 
@@ -2620,6 +2621,23 @@ Textures2.bsa`, `Fallout - Misc.bsa`, DLC archives]:
   same driven material (2026-10-23): the Strip's 32 street lamp beams
   (`StripLightBeamAct`, enable parents 0x0013BAE1-3, switched on at night) name the light
   `stripStreetLight` (0x0012762B, colour (150, 198, 102), fade 4) and had drawn white.
+  Once Enable faded its reference in they were white again [observed in NVForever: the gate at
+  the Strip's north end, `TheStripWorldNew`, 22:00, eye at (-250, 8600, 1268), heading 185]:
+  the shape took its colour while it wore the fade's see-through copy, and the fade gave back
+  the uncoloured material at its end, two seconds on. Since 2026-12-31 the driven material goes
+  beneath the fade (`nvf_play::fade::queue_followed`): the see-through copy is made from it
+  while it fades in, and the mesh is given it at the end. That the original colours such a
+  shape during the fade too is [hypothesis]. `dormant_emittance_survey` counts the references
+  this can reach.
+  In the original, switched off and on again by their enable parents, the beams come back in
+  the light's yellow-green [observed, 2027-01-01, unmodified game, two beams]: by the Tops
+  (0x0013BA1B) one adds (43, 43, 25) to the night sky, at the gate (0x0015DB0B) another
+  (20, 20, 12). NVForever added (68, 57, 54) and (27, 23, 20), whitish. With the driven
+  material beneath the fade it adds (80, 80, 48) and (31, 32, 16): the right hue, too strong.
+  With the light's fade left out as well (#11161) it is (44, 44, 26) and (18, 18, 9), and the
+  beam by the Tops has the original's width (tools/capture/script_beams, `measure.py`). The
+  lamp heads are bright yellow in the original and duller in NVForever in every case; why was
+  not looked into.
   The Prospector Saloon's window models `indfxlightrays01`, `indfxlightraysleft01` and
   `indfxlightraysnleftsm01` contain unlit additive shapes with bit 29 set. Their flat cards
   share a sweep direction. Vertex alpha rises from zero near the window, peaks around
@@ -2627,6 +2645,60 @@ Textures2.bsa`, `Fallout - Misc.bsa`, DLC archives]:
   vertex positions and colours read from the NIFs in Fallout - Meshes.bsa]. The geometry
   and emittance source are enough to identify beam candidates. See the [beam census
   design](../design/room-beams.md) for this engine's selection rules.
+
+  **A light as the source** (2026-12-30): a surface takes the light's colour and not its fade.
+  The Freeside street lamp's beam model (`scol\freesidelightbeam.nif`, reference 0x00175A20)
+  names the lamp's own light, FreesideLight 0x001759D6, whose fade is above 1
+  [observed: FalloutNV.esm, read with `fnvtool`]. Test plugins gave that light one made-up value
+  at a time. Mean colour of three boxes in the same picture of the original [observed; measured by
+  [tools/capture/emittance_fade](../../tools/capture/emittance_fade/README.md)]:
+
+  | The light | lamp head | beam | lit wall |
+  |---|---|---|---|
+  | fade 0 | (173, 160, 161) | (18, 16, 20) | (47, 42, 48) |
+  | unchanged | (179, 168, 169) | (18, 16, 20) | (55, 48, 54) |
+  | fade 4 | (183, 173, 174) | (18, 16, 20) | (63, 54, 60) |
+  | colour (40, 80, 254) | (53, 73, 174) | (5, 7, 20) | (49, 44, 54) |
+
+  The wall shows that each change reached the light itself. The GECK tutorials say that
+  emittance takes a light's colour and brightness (level-design.md section 2); for these
+  surfaces the brightness is not its fade.
+
+  NVForever's boxes from the same eye, without a plugin: head (110, 105, 117), beam (29, 26, 31)
+  and wall (55, 49, 53) with the fade in; (100, 94, 103), (21, 19, 24) and (55, 49, 53) without
+  it [observed: 1d0825dd83, and 6482a2872f with the change]. The beam is still a little stronger than the original's and
+  the head darker; why is not known.
+
+  Measured are three unlit additive shapes of one model. That lit shapes follow the same rule
+  is a [hypothesis]. The Hoover Dam lamp in the table above (`lightceilingvault01.nif`, a light
+  of a fade below 1) fits it: its lamp pixels were (207, 149, 71) with the fade in and are
+  (227, 172, 79) without it, against the original's (242, 183, 86) [observed: 6482a2872f
+  without and with the change; the table's row is of an older commit]. The 1 to 3 pixels around it, (113, 76, 39),
+  are now brighter than the original's (92, 64, 33).
+
+  The cave fungus (`nvfungusstalk01.nif` to `06`) names a light of a fade above 1 and does not
+  change: a clip keys its emissive colour, and such a shape keeps its keys and takes no source
+  (`rig_materials`). Two pictures in Ruby Hill Mine, before and after, are the same to the last
+  pixel [observed]. What the original does there was not compared.
+
+  The street lamp beams that scripts switch on (`fxlightbeamnvstrip.nif`) do not change yet
+  either: they fade in, and the fade then gives them back the material they had before they took
+  their source's colour, so they are drawn white [observed: the Strip's gate at 22:00, the same
+  before and after; the cause is read from fade.rs]. In the original, from the same eye and
+  hour, no beam can be made out at the gate. One is there under the flickering lamp by the Tops:
+  between a picture with it lit and one with it dark, its cone adds (31, 32, 19), a yellow-green
+  and not white [observed, 2026-12-31: `cone.py` in tools/capture/emittance_fade].
+
+  The rule's reach, base game and DLC [observed, 2026-12-31, `emittance_fade_survey`]: 3,969
+  references name a light whose fade is not 1 and have such a shape, 3,352 of them with unlit
+  shapes (66 models) and 617 with lit ones (19 models). 3,281 become dimmer, most of them glow
+  cards and light beams; 65 more are the beams scripts switch on, which do not change yet.
+  623 become brighter: 400 vault lamps, 101 other lit lamps and shacks and 122 beams, glows and
+  unlit lamps. No fade is 0 or below, so none goes from dark to lit. Another 2,107 references
+  have shapes keyed by a clip (2,075 of them cave fungus) and 7 have lit shapes without light of
+  their own: the source colours neither.
+
+  A light that names a light keeps colour × fade [hypothesis: not compared].
 
   Doc Mitchell's house (GSDocMitchellHouse 0x00103DF9) [observed, 2026-12-19, `fnvtool esm
   decode` of FalloutNV.esm]: the eight window pieces (NVCraftsmanRmCorInWindow…, e.g.

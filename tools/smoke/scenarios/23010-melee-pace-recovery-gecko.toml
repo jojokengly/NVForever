@@ -13,5 +13,6 @@ expect = [
   { re = 'npc combat: 0xFF000000 recovers from its blows for (?P<n>[\d.]+) s', range = [0.1, 0.35], all = true, label = "it recovers for its own, short Hold Timer" },
   { re = 'npc combat: 0xFF000000 goes on its combo with \w+ \(blow (?P<n>\d+)\)', range = [2, 3], all = true, label = "its combos end after 3 blows" },
   { re = 'npc melee pace: \d+ blows began a new run \(median [\d.]+ s, least (?P<n>[\d.]+) s\)', range = [1.25, 30], label = "no new run sooner than the base 1.2 s plus its least Hold Timer (0.71 before the clip rest)" },
+  { re = 'npc melee pace: .*?, (?P<n>\d+) went on a combo', range = [1, 6], label = "few of its blows go on a combo (#9452: about one in seven; about half before)" },
   { re = 'npc melee pace: .*; (?P<n>\d+) recoveries after a run of blows', range = [3, 100], label = "recoveries counted in the pace summary" },
 ]
