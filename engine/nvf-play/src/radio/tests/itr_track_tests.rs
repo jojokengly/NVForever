@@ -12,7 +12,7 @@ fn itr_radio_track_reports_decoded_pipboy_tracks_and_resets_after_load() {
     rt.game.run_source(TRACK_HANDLER, Default::default()).unwrap();
 
     let station = (FormId(0x801), 0x800);
-    let mut playing = HashMap::from([(PIPBOY, playing_line(station.1, 0.5))]);
+    let mut playing = HashMap::from([(PIPBOY, playing_line(0.5))]);
     let mut want = Want {
         key: PIPBOY, station: station.1, track: Track::Line { info: FormId(1), part: 0 },
         path: "radio/a.wav".into(), level: 0.5, into: 0.0, response: Some((FormId(1), 0, false)),
@@ -60,7 +60,7 @@ fn itr_radio_track_reports_decoded_pipboy_tracks_and_resets_after_load() {
         key: 0x900, station: 0x820, track: want.track.clone(), path: "radio/ambient.wav".into(),
         level: 0.5, into: 0.0, response: want.response, at: Some([0.0; 3]),
     };
-    let mut receiver = playing_line(ambient.station, 0.5);
+    let mut receiver = playing_line(0.5);
     receiver.track = ambient.track.clone();
     receiver.file.clone_from(&ambient.path);
     playing.insert(ambient.key, receiver);
@@ -87,7 +87,7 @@ fn itr_radio_track_skips_muted_world_and_table_receivers() {
         rt.game.run_source(TRACK_HANDLER, Default::default()).unwrap();
 
         let station = 0x800;
-        let receiver = playing_line(station, 0.5);
+        let receiver = playing_line(0.5);
         let want = Want {
             key, station, track: receiver.track.clone(), path: receiver.file.clone(),
             level: 0.5, into: 0.0, response: Some((FormId(1), 0, false)), at,
@@ -117,7 +117,7 @@ fn itr_radio_track_skips_songs_with_play_music_off() {
     let station = 0x800;
     let speaker = |b| (b == station).then_some(0x801);
     for song in [true, false] {
-        let mut receiver = playing_line(station, 0.5);
+        let mut receiver = playing_line(0.5);
         receiver.song = song;
         let want = Want {
             key: 0x900, station, track: receiver.track.clone(), path: receiver.file.clone(),
@@ -290,7 +290,7 @@ fn itr_radio_natural_end_chains_next_queued_and_looped_tracks_while_station_line
 }
 
 #[test]
-fn itr_radio_leaves_conversations_alone_handles_utf8_and_holds_music() {
+fn itr_radio_leaves_conversations_alone_and_handles_utf8() {
     // 1. UTF-8 character straddling byte 6 must not panic.
     assert_eq!(itr_radio_vfs_path("musiqé.ogg"), "sound\\musiqé.ogg");
     assert_eq!(itr_radio_vfs_path("sound\\musiqé.ogg"), "sound\\musiqé.ogg");
@@ -307,12 +307,20 @@ fn itr_radio_leaves_conversations_alone_handles_utf8_and_holds_music() {
     assert!(radio.itr_injected.is_none(), "queue waits while conversation is active");
     assert_eq!(rt.game.other.itr.radio_queue.len(), 1, "skip did not pop queue during conversation");
 
-    // 3. pipboy_line_gain counts Track::Injected so game music stays held past MUSIC_HOLD.
-    let mut inj_playing = playing_line(station, 0.8);
-    inj_playing.track = Track::Injected { seq: 1, path: "sound\\songs\\a.ogg".into() };
-    inj_playing.injected = true;
-    let playing = HashMap::from([(PIPBOY, inj_playing)]);
-    assert_eq!(pipboy_line_gain(&playing, Some((FormId(0x801), station)), 0.5), Some(0.4));
+    // 3. In the Esc menu the clock runs to the injected track's end and no further, the
+    // station's own line under it or not.
+    radio.itr_injected = Some(ItrInjected {
+        station,
+        raw_path: "songs/a.ogg".into(),
+        vfs_path: "sound\\songs\\a.ogg".into(),
+        seq: 1,
+        started: 0.0,
+        duration: Some(10.0),
+    });
+    for _ in 0..12 {
+        radio.run_through_travel(station, 1.0);
+    }
+    assert_eq!(radio.clock, 10.0);
 
     // 4. clear_itr_injected drops active injected playback on save load.
     radio.itr_injected = Some(ItrInjected {

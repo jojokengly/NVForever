@@ -1376,7 +1376,7 @@ fn p1_session(
     (script, play, mut coop): GameParts,
     (mut split, mut save_asks, layout): (ResMut<SplitScreen>, MessageWriter<nvf_play::save::SaveRequest>, Res<SplitLayout>),
     mut corner: Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
-    (reaper, handoff): (Res<P2Reaper>, Option<Res<crate::handoff::Handoff>>),
+    (reaper, handoff, save_cfg): (Res<P2Reaper>, Option<Res<crate::handoff::Handoff>>, Option<Res<nvf_play::save::SaveConfig>>),
 ) {
     let now = time.elapsed_secs();
     // A load hands this game over to a new run: from the moment it is started, player 2's
@@ -1472,7 +1472,7 @@ fn p1_session(
         P1State::Hosting => {
             // Player 2's character is made from this game's newest save: a game with none (a new
             // game) saves one first.
-            let saves = fnv_install::EngineHome::user().map(|h| h.saves());
+            let saves = save_cfg.as_deref().and_then(|c| c.dir.clone()).or_else(|| fnv_install::EngineHome::user().map(|h| h.saves()));
             if saves.as_deref().and_then(newest_save).is_none() {
                 if !p1.asked_save {
                     p1.asked_save = true;
@@ -1510,7 +1510,7 @@ fn p1_session(
                     if game.is_none() {
                         return;
                     }
-                    match start_p2(&p1.dir, p2_half, game.as_ref()) {
+                    match start_p2(&p1.dir, p2_half, game.as_ref(), saves.as_deref()) {
                         Ok(child) => p1.p2_child = Some(child),
                         Err(e) => {
                             warn!("split: player 2's game not started: {}", e.why);
@@ -1679,7 +1679,7 @@ struct PremadeData {
 /// ([`p2_join`]), in its own home on player 2's half. Its saves are the premades
 /// ([`premade_saves`]), and it starts on its main menu, black, with the Load Game page up
 /// ([`p2_picker`]), so player 2 picks one there.
-fn start_p2(dir: &Path, (at, size): (IVec2, UVec2), game: Option<&PremadeData>) -> Result<std::process::Child, NotStarted> {
+fn start_p2(dir: &Path, (at, size): (IVec2, UVec2), game: Option<&PremadeData>, saves_dir: Option<&Path>) -> Result<std::process::Child, NotStarted> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let home = dir.join("p2-home");
     let mine = fnv_install::EngineHome::user().ok_or_else(|| NotStarted::from("no home folder".to_string()))?;
@@ -1691,7 +1691,8 @@ fn start_p2(dir: &Path, (at, size): (IVec2, UVec2), game: Option<&PremadeData>) 
     if mine.plugins_file().is_file() {
         let _ = std::fs::copy(mine.plugins_file(), theirs.plugins_file());
     }
-    let made = premade_saves(&mine.saves(), &theirs, game)?;
+    let src_saves = saves_dir.map(Path::to_path_buf).unwrap_or_else(|| mine.saves());
+    let made = premade_saves(&src_saves, &theirs, game)?;
     let args = p2_args(&crate::command_line(), dir, (at, size));
     // What player 2's game writes before its log is up (a refused command line, a game
     // folder it cannot use) and its console after, where player 1's game can read it
@@ -2059,6 +2060,7 @@ fn read_base(host_saves: &Path, plugins: &[fnv_save::PluginEntry]) -> Result<Bas
 /// Takes this game's own co-op and split arguments out of a command line for player 2's
 /// (it joins the lobby `p1.txt` names, whatever lobby this game's own line asks for).
 fn strip_coop_args(args: &mut Vec<String>) {
+    let has_mo2 = args.iter().any(|a| a == "--mo2" || a.starts_with("--mo2="));
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -2067,6 +2069,7 @@ fn strip_coop_args(args: &mut Vec<String>) {
         match name {
             "--split" => i += 1,
             "--host" | "--join" | "--coop-name" | "--split-p2" => i += if a.contains('=') { 1 } else { 2 },
+            "--profile" if !has_mo2 => i += if a.contains('=') { 1 } else { 2 },
             _ => {
                 out.push(a.clone());
                 i += 1;
@@ -3332,6 +3335,33 @@ mod tests {
         let mut a: Vec<String> = ["--play", "--split", "--host", "47960", "--coop-name=Host", "--data", "D"].map(String::from).to_vec();
         strip_coop_args(&mut a);
         assert_eq!(a, ["--play", "--data", "D"]);
+    }
+
+    #[test]
+    fn p2_args_strips_launcher_profile_but_keeps_mo2_profile() {
+        let half = (IVec2::new(0, 720), UVec2::new(2560, 720));
+        let dir = Path::new(r"C:\home\split");
+
+        let launcher = p2_args(
+            &["--play", "--profile", "Courier", "--data", "D"].map(String::from),
+            dir,
+            half,
+        );
+        assert!(!launcher.iter().any(|a| a == "--profile" || a == "Courier"), "{launcher:?}");
+
+        let launcher_eq = p2_args(
+            &["--play", "--profile=Courier", "--data", "D"].map(String::from),
+            dir,
+            half,
+        );
+        assert!(!launcher_eq.iter().any(|a| a.starts_with("--profile")), "{launcher_eq:?}");
+
+        let mo2 = p2_args(
+            &["--play", "--mo2", r"C:\MO2", "--profile", "Viva", "--data", "D"].map(String::from),
+            dir,
+            half,
+        );
+        assert!(mo2.windows(2).any(|w| w == ["--profile", "Viva"]), "{mo2:?}");
     }
 
     /// A game started with no arguments (a shortcut) has `--play` only on
