@@ -3,7 +3,7 @@
 Usage: python run_original.py COPY [JOB ...] [--jip-defaults] [--device NAME] [--prepare]
 
 COPY is a folder made as tools/capture/casino_luck/README.md says (steps 1 to 3): xNVSE and JIP LN, no other plugin.
-JOB: full (default), extra, guns, worn, wear, wear2, wear3, short. The game closes by itself after each.
+JOB: full (default), extra, guns, worn, wear, wear2, wear3, short, and make_targets.py's aim, blasts. The game closes by itself after each.
 A job with armed troopers is played in parts, a new start of the game after each trooper, because the original often crashed
 in the case after one: guns in four parts, wear2 in three, wear3 in two. The other jobs are one start each.
 Every JIP LN game patch is switched off, unless --jip-defaults is given. --prepare writes the files and starts nothing.
@@ -27,11 +27,20 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 
-def load(name, path):
-    """A module by its file: casino_luck has a make_scripts.py too."""
+def load(name, path, **imports):
+    """A module by its file: casino_luck has a make_scripts.py too. `imports` are what its own plain imports find, only while it loads."""
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    before = {k: sys.modules.get(k) for k in imports}
+    sys.modules.update(imports)
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        for k, old in before.items():
+            if old is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = old
     return module
 
 
@@ -40,9 +49,11 @@ sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != HERE]
 run_repeat = load("casino_run_repeat", HERE.parent / "casino_luck/run_repeat.py")
 make_scripts = load("creature_dt_make_scripts", HERE / "make_scripts.py")
 analyze = load("creature_dt_analyze", HERE / "analyze.py")
+make_targets = load("creature_dt_make_targets", HERE / "make_targets.py", make_scripts=make_scripts)
+analyze_targets = load("creature_dt_analyze_targets", HERE / "analyze_targets.py", make_targets=make_targets)
 
 GAME, LAUNCHER = "FalloutNV.exe", "FalloutNVLauncher.exe"
-JOBS = ("full", "extra", "guns", "worn", "wear", "wear2", "wear3", "short")
+JOBS = ("full", "extra", "guns", "worn", "wear", "wear2", "wear3", "short", *make_targets.JOBS)
 TRIES = 3   # starts of a job or part, when the game crashes in the middle of it
 # As in the runs in counts/: real speed, and no autosaves.
 SETTINGS = {"General": {**run_repeat.SETTINGS["General"], "iFPSClamp": "0"}, "Display": run_repeat.SETTINGS["Display"],
@@ -109,6 +120,10 @@ def stop_at_launcher(before, games):
              + " Check that sD3DDevice in the copy's FalloutPrefs.ini is the name of your graphics card (--device sets it).")
 
 
+def scripts_of(job):
+    return make_targets if job in make_targets.JOBS else make_scripts
+
+
 def prepare(game, job, jip_defaults, device, cases=None):
     default, kept = game / "Fallout_default.ini", game / "Fallout_default.ini.before-creature-dt"
     if not kept.exists():
@@ -119,7 +134,7 @@ def prepare(game, job, jip_defaults, device, cases=None):
         (game / name).write_bytes(text.encode("cp1252"))
     for old in (game / "Data/NVSE/user_defined_functions").glob("lk_*.gek"):
         old.unlink()
-    make_scripts.main(game, job, cases=cases)
+    scripts_of(job).main(game, job, cases=cases)
     ini = game / "Data/NVSE/Plugins/jip_nvse.ini"
     if jip_defaults:
         ini.unlink(missing_ok=True)
@@ -143,6 +158,8 @@ def play(game, name):
 
 def verdict(log):
     """How many cases gave a result, and which did not."""
+    if log.name.startswith(tuple(f"creaturedt-{job}" for job in make_targets.JOBS)):
+        return analyze_targets.verdict(log)
     cases, shown = analyze.read(log)
     bad = [f"{c['name']} ({why})" for c in cases.values() if (why := analyze.not_valid(c))]
     failed = sum(x.startswith("FAIL ") for x in shown)
@@ -196,7 +213,7 @@ def main(args):
     device = find_device(game, given)
     for job in jobs:
         name = job + ("-jip-defaults" if "--jip-defaults" in args else "")
-        parts = make_scripts.parts(job)
+        parts = scripts_of(job).parts(job)
         if "--prepare" in args or len(parts) == 1:
             prepare(game, job, "--jip-defaults" in args, device)
             if "--prepare" not in args:
