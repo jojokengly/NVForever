@@ -308,7 +308,7 @@ impl App {
             || self.mod_recycle.is_some()
             || self.separator_at.is_some()
             || self.separator_edit.is_some()
-            || self.profile_delete_ask
+            || self.profile_delete_ask.is_some()
             || self.apply_ask
             || self.home_job.is_some()
     }
