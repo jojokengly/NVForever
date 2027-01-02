@@ -953,42 +953,52 @@ fn register_display(app: &mut App) {
 }
 
 fn register_frame_cap(app: &mut App) {
-    // A list of the limits [design: the menu overhaul]; the INI's older slider part loads.
+    // A list of the presets with direct numeric typing [design: the menu overhaul + numeric FPS
+    // cap input]; any integer in MIN_CAP..=MAX_CAP (or 0 / Off) and the INI's older slider part
+    // load cleanly.
     add_choice_list(
         app,
         Setting {
             key: "frame-cap",
             group: GROUP_PICTURE,
             label: "Frame rate limit",
-            note: "At most this many frames a second (Off: no limit of its own). A lower limit keeps the computer cooler and quieter.",
+            note: "At most this many frames a second (Off: no limit of its own). Pick a preset or type any number (15-1000, or 0 for Off).",
             switches: "",
             get: |_| false,
             set: |_, _| {},
             slider: None,
         },
-        ChoiceList { names: |_| frame_cap_names(), chosen: frame_cap_chosen, pick: take_frame_cap, save: frame_cap_chosen, load: take_frame_cap, ask_keep: false },
+        ChoiceList { names: |_| frame_cap_names(), chosen: frame_cap_chosen, pick: take_frame_cap, save: frame_cap_chosen, load: load_frame_cap, ask_keep: false },
     );
+    nvf_play::settings::set_choice_typed(app, "frame-cap");
 }
 
-/// The Frame Rate Limit row's choices: Off, then each limit.
+/// The Frame Rate Limit row's preset choices: Off, then each limit.
 fn frame_cap_names() -> Vec<String> {
-    frame_pace::CAPS.iter().map(|&c| if c == 0 { "Off".to_string() } else { c.to_string() }).collect()
+    frame_pace::CAPS.iter().map(|&c| nvf_play::settings_layout::menu::format_frame_cap(c)).collect()
 }
 
 fn frame_cap_chosen(w: &World) -> String {
-    let cap = w.resource::<FramePace>().cap;
-    frame_cap_names()[frame_pace::CAPS.iter().position(|&c| c == cap).unwrap_or(0)].clone()
+    nvf_play::settings_layout::menu::format_frame_cap(w.resource::<FramePace>().cap)
 }
 
-/// The limit `text` names (or an older slider's part stands for).
+/// The limit `text` names for direct numeric entry (clamping typed `"1"` to `MIN_CAP`).
 fn take_frame_cap(w: &mut World, text: &str) -> bool {
-    match nvf_play::settings::choice_of(text, &frame_cap_names(), |v| choice_index(v, frame_pace::CAPS.len())) {
-        Some(i) => {
-            w.resource_mut::<FramePace>().cap = frame_pace::CAPS[i];
-            true
-        }
-        None => false,
-    }
+    let Some(cap) = nvf_play::settings_layout::menu::parse_frame_cap(text) else {
+        return false;
+    };
+    w.resource_mut::<FramePace>().cap = cap;
+    true
+}
+
+/// The limit `text` names when loading `NVForever.ini` (preserving legacy stored `"1"`
+/// as `144` FPS).
+fn load_frame_cap(w: &mut World, text: &str) -> bool {
+    let Some(cap) = nvf_play::settings_layout::menu::parse_stored_frame_cap(text) else {
+        return false;
+    };
+    w.resource_mut::<FramePace>().cap = cap;
+    true
 }
 
 /// The frame rate counter's rows, listed under its switch (issue #1868; the
@@ -5700,6 +5710,74 @@ fps-counter=1
         assert_eq!(nvf_play::settings::flip(app.world_mut(), bloom), Some(false));
         app.update();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "the INI is never written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_cap_row_accepts_custom_numeric_caps_clamps_bounds_and_keeps_legacy_floats() {
+        let mut app = App::new();
+        app.insert_resource(FramePace { sync: DisplaySync::Vsync, cap: 0 });
+        register_frame_cap(&mut app);
+        let row = app.world().resource::<Settings>().index("frame-cap").unwrap();
+        assert!(app.world().resource::<Settings>().choice_typed(row));
+        assert_eq!(nvf_play::settings::note_over_budget(app.world().resource::<Settings>().list()[row].note), None);
+
+        // Arbitrary custom numeric FPS caps round-trip without snapping back to Off.
+        for (input, want_cap, want_text) in [
+            ("138", 138, "138"),
+            ("165", 165, "165"),
+            ("240", 240, "240"),
+            ("72", 72, "72"),
+            ("0", 0, "Off"),
+            ("Off", 0, "Off"),
+        ] {
+            assert!(take_frame_cap(app.world_mut(), input), "{input}");
+            assert_eq!(app.world().resource::<FramePace>().cap, want_cap, "{input}");
+            assert_eq!(frame_cap_chosen(app.world()), want_text, "{input}");
+        }
+
+        // Clamping out-of-range positive integers on direct entry; legacy stored "1" stays 144.
+        assert!(take_frame_cap(app.world_mut(), "1"));
+        assert_eq!(app.world().resource::<FramePace>().cap, frame_pace::MIN_CAP);
+        assert!(load_frame_cap(app.world_mut(), "1"));
+        assert_eq!(app.world().resource::<FramePace>().cap, 144);
+        assert!(take_frame_cap(app.world_mut(), "5"));
+        assert_eq!(app.world().resource::<FramePace>().cap, frame_pace::MIN_CAP);
+        assert_eq!(frame_cap_chosen(app.world()), frame_pace::MIN_CAP.to_string());
+        assert!(take_frame_cap(app.world_mut(), "9999"));
+        assert_eq!(app.world().resource::<FramePace>().cap, frame_pace::MAX_CAP);
+        assert_eq!(frame_cap_chosen(app.world()), frame_pace::MAX_CAP.to_string());
+
+        // Invalid text is rejected without mutating the current cap.
+        assert!(take_frame_cap(app.world_mut(), "138"));
+        for bad in ["abc", "-10", "", "   ", "138fps!", "1.5"] {
+            assert!(!take_frame_cap(app.world_mut(), bad), "{bad:?}");
+            assert_eq!(app.world().resource::<FramePace>().cap, 138, "cap unchanged after {bad:?}");
+        }
+
+        // Legacy float INI slider values still load identically.
+        for (legacy, want) in [("0.00", 0), ("0.20", 30), ("0.40", 60), ("0.60", 90), ("0.80", 120), ("1.00", 144)] {
+            assert!(take_frame_cap(app.world_mut(), legacy), "{legacy}");
+            assert_eq!(app.world().resource::<FramePace>().cap, want, "{legacy}");
+        }
+
+        // Full settings::pick + INI round-trip preserves custom cap "138".
+        let dir = std::env::temp_dir().join(format!("nvf-frame-cap-ini-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("NVForever.ini");
+        app.insert_resource(SettingsFile(Some(path.clone())));
+        assert!(nvf_play::settings::pick(app.world_mut(), row, "138"));
+        assert_eq!(app.world().resource::<FramePace>().cap, 138);
+        let ini = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(fnv_install::ini_get(&ini, nvf_play::settings::SECTION, "frame-cap").as_deref(), Some("138"));
+        let mut reloaded = App::new();
+        reloaded.insert_resource(FramePace { sync: DisplaySync::Vsync, cap: 0 });
+        reloaded.insert_resource(SettingsFile(Some(path.clone())));
+        register_frame_cap(&mut reloaded);
+        nvf_play::settings::apply_stored(reloaded.world_mut());
+        assert_eq!(reloaded.world().resource::<FramePace>().cap, 138);
+        assert_eq!(frame_cap_chosen(reloaded.world()), "138");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
