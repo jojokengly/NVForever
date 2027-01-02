@@ -391,8 +391,8 @@ pub trait HitSteps {
 /// `floor_share` of `floor_base` [observed 2026-12-29, the game without JIP LN's patches,
 /// the player at DR 20, 30, 40 or 70 as the target: a radscorpion's and a deathclaw's
 /// blows, 10mm and laser hits, docs/spec-notes/damage-armour.md §2; hypothesis: every other
-/// weapon, target and DR]. Returns (what is left, the floor); the hit deals the greater.
-/// Explosions keep a rule of their own ([`blast_hit`]).
+/// weapon, target and DR]. Explosions go through it too ([`blast_hit`]). Returns (what is
+/// left, the floor); the hit deals the greater.
 pub fn dr_then_dt(damage: f32, floor_base: f32, dt: f32, dr: f32, floor_share: f32) -> (f32, f32) {
     (damage * (1.0 - dr / 100.0) - dt, floor_base * floor_share)
 }
@@ -651,9 +651,11 @@ pub struct BlastHit {
 /// the entry points of [`hit`], in its order, and none of the weapon formula's: an
 /// explosion has its own damage, so no skill, condition, critical or body part
 /// (docs/spec-notes/perk-entry-points.md §2) [design; hypothesis: that the original runs
-/// these entries in this order]. Its armour is not a hit's: DT comes off first, and DR cuts
-/// what is left, the floor too [design: no blast on a target with both was measured,
-/// docs/spec-notes/damage-armour.md §5].
+/// these entries in this order]. Its armour is a hit's ([`dr_then_dt`]): DR first, then DT,
+/// and DR does not cut the floor [observed 2026-12-31, the game without JIP LN's patches: a
+/// frag grenade's and a frag mine's blast at DR 50 with DT 20 and 200, the grenade's on an
+/// NPC and on the player, the mine's on the player, docs/spec-notes/damage-armour.md §2;
+/// hypothesis: every other explosion, target and DR].
 pub fn blast_hit(r: &Rules, t: &CombatTuning, damage: f32, dt: f32, dr: f32, attacker: &dyn PerkHooks, target: &dyn PerkHooks) -> BlastHit {
     blast_hit_with_steps(r, t, damage, (dt, dr), attacker, target, &mut NoSteps)
 }
@@ -668,8 +670,8 @@ pub fn blast_hit_with_steps<S: HitSteps>(r: &Rules, t: &CombatTuning, damage: f3
     let dt = (target.dt_defender(dt) - attacker.dt_attacker(0.0)).max(0.0);
     let dr = armour.1.clamp(0.0, r.max_armor_rating);
     let dt = steps.dt_calc(&mut run, dt, dr);
-    let (through, floor) = (run.damage - dt, run.floor_base * t.dt_floor);
-    run.damage = through.max(floor) * (1.0 - dr / 100.0);
+    let (through, floor) = dr_then_dt(run.damage, run.floor_base, dt, dr, t.dt_floor);
+    run.damage = through.max(floor);
     if through > floor {
         steps.after_armour(&mut run);
     }

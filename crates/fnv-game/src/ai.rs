@@ -149,9 +149,9 @@ pub const PACKAGE_INTERVAL: f64 = 20.0;
 pub const UNLOADED_PACKAGE_INTERVAL: f64 = 120.0;
 
 /// How often one in the loaded area does that stands at the end of a Travel package with Must
-/// Reach Location, seconds ([`Game::looks_for_a_package`]) [observed, #11069, jobs p380 to p384:
-/// it had its new package within 0.05 s of the script's change of state, over waits of 14 to
-/// 27 s; design: a few looks a second rather than one a frame, for their cost].
+/// Reach Location or Must Complete, seconds ([`Game::looks_for_a_package`]) [observed, #11069,
+/// #5333, jobs p380 to p384 and p536: it had its new package within 0.05 s of the script's
+/// change of state, over waits of 6 to 27 s; design: a few looks a second rather than one a frame, for their cost].
 pub const FINISHED_REACH_INTERVAL: f64 = 0.2;
 
 impl<'a> Game<'a> {
@@ -1584,7 +1584,7 @@ impl<'a> Game<'a> {
             let extra_look = self.looks_for_a_package(a);
             self.update_package(a);
             // Doors kept locked or unlocked while the actor is at the package's location. A
-            // new package's were done as it began; the extra looks at the end of a Must Reach
+            // new package's were done as it began; the extra looks at the end of such a
             // travel leave them to the turn they would have without those, or a lock the
             // player picked would be back at once [design, #11069].
             let doors_due = !extra_look || self.extra.get(&a).and_then(|e| e.location_doors_at).is_none_or(|at| now >= at + interval);
@@ -1606,7 +1606,7 @@ impl<'a> Game<'a> {
     }
 
     /// How long after a choice of `a`'s the next one comes.
-    fn package_pace(&self, a: FormId, interval: f64) -> f64 {
+    fn package_pace(&mut self, a: FormId, interval: f64) -> f64 {
         if !self.loaded_cells_hold(a) {
             UNLOADED_PACKAGE_INTERVAL + 2.0 * NEWCOMER_SCAN
         } else if self.looks_for_a_package(a) {
@@ -1621,24 +1621,42 @@ impl<'a> Game<'a> {
         self.loaded_cells.is_empty() || self.cell_of(a).is_some_and(|c| self.loaded_cells.contains(&c))
     }
 
-    /// Whether `actor` has finished a Travel package with Must Reach Location and so looks for
-    /// another all the time, not at its turn of [`PACKAGE_INTERVAL`] [observed, #11069: two
-    /// guards at the end of PACK 0x0101000E and 0x0101000D changed at once; at the end of
-    /// 0x01010015, a Travel without the flag, at their turn; hypothesis: that this flag is what
-    /// tells them apart, the packages differ in others too]. Not one under way, nor a package
+    /// Whether `actor` has finished a Travel package with Must Reach Location or Must Complete
+    /// and so looks for another all the time, not at its turn of [`PACKAGE_INTERVAL`]
+    /// [observed, job p536: a guard at the end of PACK 0x0101000E changed at once with either
+    /// flag alone, three times each, and at its turn with neither; #11069 before it]. Only
+    /// Travel was measured. Not one under way, nor a package
     /// given up or whose actor a script moved off (it would be taken up again at every look),
     /// nor a script package, which has its own hold [design]. Nor one with a random roll
-    /// among its packages' conditions: every look would roll again, and the trooper of the
+    /// among its packages' conditions that counts just now ([`Game::package_would_roll`]): every look would roll again, and the trooper of the
     /// Silver Rush warehouse (NPC_ 0x00173FB5), all of whose packages are such travels, would
     /// never stand still [design: what the original does there was not measured].
-    fn looks_for_a_package(&self, actor: FormId) -> bool {
-        self.extra.get(&actor).is_some_and(|e| {
+    fn looks_for_a_package(&mut self, actor: FormId) -> bool {
+        let finished = self.extra.get(&actor).is_some_and(|e| {
             e.package_goal_met
                 && !e.package_invalidated
                 && !e.package_relocated
                 && e.script_package.is_none()
-                && e.current_package.and_then(|p| self.package_def(&p)).is_some_and(|d| d.ty == PackageType::Travel && d.has(flags::MUST_REACH_LOCATION))
-        }) && !self.package_list(actor).iter().any(|p| self.package_rolls(p))
+                && e.current_package.and_then(|p| self.package_def(&p)).is_some_and(|d| d.ty == PackageType::Travel && (d.has(flags::MUST_REACH_LOCATION) || d.has(flags::MUST_COMPLETE)))
+        });
+        finished && !self.package_list(actor).into_iter().any(|p| self.package_would_roll(actor, p))
+    }
+
+    /// Whether choosing `package` for `actor` comes down to its random roll just now: it has
+    /// one and its other conditions pass. One for a dead actor only, as the steelyard slave's
+    /// (PACK 0x0800B18A of The Pitt), rolls nothing for a living one (#5333). Conditions
+    /// joined by OR are not taken apart: such a package counts as one that rolls [design].
+    fn package_would_roll(&mut self, actor: FormId, package: FormId) -> bool {
+        if !self.package_rolls(&package) {
+            return false;
+        }
+        let Some(def) = self.package_def(&package) else { return false };
+        if def.conditions.iter().any(|c| c.or) {
+            return true;
+        }
+        let others: Vec<_> = def.conditions.iter().filter(|c| c.function != GET_RANDOM_PERCENT).cloned().collect();
+        let target = self.package_target(actor, def);
+        self.conditions_pass(&others, Some(actor), target, &format!("PACK {package}"))
     }
 
     /// Whether `package` has a random roll among its conditions.
@@ -1672,7 +1690,8 @@ impl<'a> Game<'a> {
         // One the periodic choice has not seen yet, or passes over (disabled), still gets
         // its first or overdue choice as soon as it does.
         if self.extra.get(&actor).is_some_and(|e| e.package_due.is_some()) && self.may_choose_by_turn(actor) {
-            self.set_package_due(actor, self.time + self.package_pace(actor, interval));
+            let due = self.time + self.package_pace(actor, interval);
+            self.set_package_due(actor, due);
         }
     }
 

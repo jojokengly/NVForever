@@ -797,6 +797,18 @@ tyre-smoke columns, 23 of the 89 small boulders and 20 of the 36 force-field glo
 among them. They now emit as render streaming's do (`world::spawn_emitters` under the
 script-drawn root).
 
+One drawn with its own nodes (a rig: sequences, loose parts that fall) has its add-on nodes
+on those (`particles::ride_addons`, #8302), as render streaming's rigs do. The branches
+torn off at Calvert Mansion's blast (`dlc04havokbranchbunch01.nif`, Point Lookout) are
+five loose bodies with nine add-on nodes of one name, `AddOnNode14` (the small fire), below
+them or the root [observed: `fnvtool nif decode`]. Their fires hung about 300 units up,
+where the file has the branches, until the branches were removed some 50 s after they
+fell [observed: our frames, 2027-01-02]. A node whose name others share goes at its place
+below the nearest node above it with a name of its own, or below the root [hypothesis: that
+the original's fires ride on the branches; a Havok body moves its node and what hangs
+below it].
+Render streaming (world.rs) still puts every add-on node of one name on the first [open].
+
 ### 7.5 The rising B-29: a script-drawn rig's sequences drive its emitters (2026-10-25)
 
 The B-29 of Volare! (`VMS15RisingPlaneREF` 00105868, `meshesehicles2929_riseanim.nif`)
@@ -824,7 +836,7 @@ keys, read without the lone value as a key, said always on. §6.7 (a drawn model
 sequence drives its emitters, a lone value is a key) needs the emitter beside the rig's
 `GroupRig`; a script-drawn rig with named sequences carries a `ScriptDrawnRig` on its rig
 root, where `object_anims` builds that `GroupRig`. Now such a model's own systems emit from
-the rig root (`particles::script_drawn_rig`; its add-on nodes stay on the holder), so in
+the rig root (`particles::script_drawn_rig`; its add-on nodes stayed on the holder until #8302, §7.4), so in
 `Idle` the plane sprays nothing and in `Forward` the spray comes at its keys' times, the
 drips from where `b29Root` is. Smoke `b29-spray-follows-sequence`: the detonator plays `Forward` (#710), the plane emits by it, and `wFlingL01` is born 50 times, its 150 a second for the 0.33 s its keys give [observed 2026-10-25]. Whether the original
 shows anything in `Idle` was not checked against the game (no frame of the rise yet).

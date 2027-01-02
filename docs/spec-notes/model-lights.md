@@ -81,6 +81,11 @@ whenever `IsAnimPlaying` is 0, and on load. Nothing plays `Forward` or `Backward
   "Light on surfaces in display values") [hypothesis, as the model colour of a black DATA
   colour, world.md §8];
   its brightness stays the record's fade.
+- A light a script enables after its cell was loaded (one that starts disabled, or whose
+  enable parent does) gets a rig drawn by `nvf-play` `script_draw.rs`, and its light
+  follows that rig the same way (`script_drawn_light_rigs`, #11416) [design]. It stays a
+  child of its cell and is put where the node is each frame, for a Disable despawns the rig
+  and the next Enable draws a new one.
 - A light whose two colours are black but whose model drives it is now drawn (black until
   its keys light it): the Nuka-Cola blink light was not drawn before.
 - Log: `model lights: <n> following their models, <m> coloured by a playing clip`.

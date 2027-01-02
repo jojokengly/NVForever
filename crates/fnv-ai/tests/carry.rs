@@ -3004,6 +3004,31 @@ fn a_walk_to_someone_goes_where_they_have_gone() {
     }
 }
 
+/// With a radius of its own, the one walked to moves a little way out of it and stands: it is
+/// gone up to again, once, and the distance the next package asks for is met (Sheriff Simms
+/// stood two units too far from Burke, who had sat down, and never confronted him, #5333).
+#[test]
+fn a_walk_to_someone_goes_up_again_when_they_stand_just_out_of_its_radius() {
+    let mut f = fixture();
+    f.data.package_defs.get_mut(&FormId(P_HUNT)).unwrap().location.as_mut().unwrap().radius = 100;
+    let mut s = sim(&f, &[R_HUNTER]);
+    let at = |s: &mut Sim, x: f32| {
+        let p = s.game.world.get(FormId::PLAYER_REF).unwrap();
+        (p.cell, p.pos) = (Some(FormId(CELL_A)), [x, 150.0, 0.0]);
+    };
+    at(&mut s, 300.0);
+    s.run(10.0);
+    let x = s.feet(R_HUNTER)[0];
+    assert!((200.0..=201.0).contains(&x), "at the edge of the radius: {x}");
+    let trips = |s: &Sim| s.events(R_HUNTER).iter().filter(|e| matches!(e, AiEvent::Trip { .. })).count();
+    let before = trips(&s);
+    at(&mut s, 303.0);
+    s.run(10.0);
+    assert!(dist(s.feet(R_HUNTER), [303.0, 150.0, 0.0]) <= 100.0, "{:?}", s.feet(R_HUNTER));
+    assert_eq!(trips(&s), before + 1, "{:?}", s.events(R_HUNTER));
+    assert_eq!(s.ai.agents[&FormId(R_HUNTER)].activity, Activity::There);
+}
+
 /// On the way to someone, and at them already, it waits while there is no way to them, and
 /// goes on once there is one: its package is not set aside for a game hour (review of
 /// #11307).
@@ -5297,6 +5322,48 @@ fn a_creature_keeps_its_length_off_a_target_that_backs_away_and_stops() {
             assert!(nearest < 94.0, "backing away at {speed}, {dt} s a frame: it does close in, to {nearest}");
         }
     }
+}
+
+/// #9452: a creature walks up to a target a little out of its reach, and runs to one
+/// farther off, then all the way.
+#[test]
+fn a_creature_walks_up_to_a_near_target_and_runs_to_a_far_one() {
+    use fnv_ai::alert::{creature_pace, CREATURE_RUN_BEYOND};
+    let edge = 80.0 + CREATURE_RUN_BEYOND;
+    assert_eq!(creature_pace(43.0, 339.0, 85.0, 80.0, false, false), 43.0);
+    assert_eq!(creature_pace(43.0, 339.0, edge, 80.0, false, false), 43.0);
+    assert_eq!(creature_pace(43.0, 339.0, edge + 1.0, 80.0, false, false), 339.0);
+    assert_eq!(creature_pace(43.0, 339.0, 85.0, 80.0, true, false), 339.0, "once running it runs on");
+    assert_eq!(creature_pace(0.0, 339.0, 85.0, 80.0, false, false), 339.0, "one with no walk");
+    assert_eq!(creature_pace(43.0, 20.0, 85.0, 80.0, false, false), 20.0, "slowed below its walk");
+    assert_eq!(creature_pace(43.0, 339.0, 85.0, 80.0, false, true), 339.0, "a target that keeps leaving is run after");
+}
+
+/// #9452: a player who keeps walking away is leaving; one a blow pushes back, for about a
+/// second, is not, nor one who comes closer or walks round the creature.
+#[test]
+fn a_target_that_keeps_moving_away_is_leaving_and_a_pushed_one_is_not() {
+    use fnv_ai::alert::Leaving;
+    // The target's speed (x away from the creature, y across) at each time, for 6 s.
+    let longest = |walk: f32, speed: &dyn Fn(f64) -> [f32; 2]| {
+        let (mut l, mut at, mut left) = (None, [80.0f32, 0.0, 0.0], 0);
+        for i in 0..360 {
+            let now = f64::from(i) / 60.0;
+            let v = speed(now);
+            at = [at[0] + v[0] / 60.0, at[1] + v[1] / 60.0, 0.0];
+            let m = Leaving::on(l, FormId(0x14), [0.0; 3], at, walk, now);
+            left += i32::from(m.keeps_on(now));
+            l = Some(m);
+        }
+        left
+    };
+    assert!(longest(43.0, &|_| [69.0, 0.0]) > 240, "walking backwards");
+    assert!(longest(43.0, &|_| [40.0, 0.0]) > 240, "sneaking backwards, a little slower than the creature walks");
+    // A push a blow every 2 s: 170 units/s falling to none over a second.
+    assert_eq!(longest(43.0, &|t| [170.0 * (1.0 - t % 2.0).max(0.0) as f32, 0.0]), 0, "pushed");
+    assert_eq!(longest(43.0, &|_| [0.0, 0.0]), 0, "standing");
+    assert_eq!(longest(43.0, &|_| [-5.0, 0.0]), 0, "coming closer");
+    assert_eq!(longest(43.0, &|t| [0.0, if t % 2.0 < 1.0 { 60.0 } else { -60.0 }]), 0, "to and fro across");
 }
 
 #[test]

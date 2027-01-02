@@ -139,7 +139,8 @@
 //!   a blow, or a combo of [`MAX_COMBO_BLOWS`], its next melee decision first waits a
 //!   time drawn from its style's Hold Timer, as a hold (with the maneuver decision);
 //!   a blow decided in its clip's `a:` window goes on the combo without one [design: a
-//!   style whose Attack % reaches 100 otherwise struck every 1.2 s while in reach].
+//!   style whose Attack % reaches 100 otherwise struck every 1.2 s while in reach]. Only
+//!   about one creature's blow in seven goes on ([`CREATURE_COMBO_CHANCE`], #9452).
 //!
 //! - **Swimming** (#7535): a melee fighter whose character swims strikes no blow, power
 //!   attacks and lunges included, and blocks none, until it wades or stands again
@@ -263,6 +264,17 @@ pub const STRIKE_SECONDS: f32 = 1.2;
 /// its next melee decision ([`owes_recovery`], #6083) [design: right, left, right; the
 /// original's rule for how long an NPC chains is not documented].
 pub const MAX_COMBO_BLOWS: u32 = 3;
+/// The chance that a creature's blow goes on to a combo at its clip's `a:` key (#9452),
+/// rolled once a blow; without it the creature recovers as after a run of blows
+/// ([`owes_recovery`]). Fitted to the pace of fights in the open [design]: there 28 of 204
+/// blows of eight creatures in the original, power attacks included, that found the player
+/// within reach at the key (the distance nine in ten of that fight's swings began from) were
+/// followed by one at it [observed: campaigns `creature_blows` and `creature_idles`,
+/// 2026-12-28, combat-rules.md §10.2]. Too low where the player can't be pushed away, as
+/// with a wall behind them: the original goes on far more often there (known gap, #9452).
+/// One chance for every creature is a simplification [design], and what decides it in the
+/// original is not known. People always go on (the owner's request of 2026-10-16).
+pub const CREATURE_COMBO_CHANCE: f32 = 0.14;
 /// The hold and the recovery of a fighter without a combat style, seconds [design].
 const DEFAULT_HOLD: (f32, f32) = (0.5, 1.5);
 
@@ -289,6 +301,12 @@ fn owes_recovery(recover: bool, swing: Option<&NpcSwing>) -> bool {
 /// attack (#6083: a power attack cut in at the key began a new run without a recovery).
 fn in_combo_window(swing: Option<&NpcSwing>) -> bool {
     swing.is_some_and(|s| !s.power && s.run < MAX_COMBO_BLOWS && s.next().is_some())
+}
+
+/// Whether a creature's new blow goes on to a combo at its clip's `a:` key
+/// ([`CREATURE_COMBO_CHANCE`]).
+fn creature_chains(rng: &mut u64) -> bool {
+    next_unit(rng) < CREATURE_COMBO_CHANCE
 }
 
 /// Seconds of its last swing still to play before its recovery begins (#6083): to the
@@ -890,15 +908,23 @@ struct NpcSwing {
     /// key or end. A person's keeps the base timing (module notes; the maintainer's
     /// decision of 2026-11-18 on #2971).
     creature: bool,
+    /// Whether it may go on to a combo at its clip's `a:` key: always for a person, by
+    /// [`CREATURE_COMBO_CHANCE`] for a creature, rolled as the blow began.
+    chains: bool,
 }
 
 impl NpcSwing {
     /// The next decision's wait once the clip is known: a creature's waits for the clip
     /// (`SwingClip::ready_in`, shared with scripted melee); a person's is the base wait,
-    /// brought forward by an earlier `a:` key (`SwingClip::person_ready_in`).
+    /// brought forward by an earlier `a:` key (`SwingClip::person_ready_in`). A creature's
+    /// blow that does not chain waits as one without a key, for its clip's end, so nothing
+    /// (a dodge, a block) is decided in mid-swing.
     fn ready_in(&self, base_left: f32) -> f32 {
         match self.clip {
-            Some(c) if self.creature => c.ready_in(self.t, base_left, self.speed),
+            Some(c) if self.creature => {
+                let chain = c.chain.filter(|_| self.chains);
+                crate::attack_anims::SwingClip { chain, ..c }.ready_in(self.t, base_left, self.speed)
+            }
             Some(c) => c.person_ready_in(self.t, base_left),
             None => base_left,
         }
@@ -918,9 +944,10 @@ impl NpcSwing {
     }
 
     /// What a blow begun now goes on with: the group its `a:` key named, between that key
-    /// and the clip's end, both at the blow's rate (`SwingClip::next_at`).
+    /// and the clip's end, both at the blow's rate (`SwingClip::next_at`); nothing for a
+    /// blow that does not chain.
     fn next(&self) -> Option<fnv_combat::melee::NextAttack> {
-        if self.power {
+        if self.power || !self.chains {
             return None;
         }
         self.clip?.next_at(self.t, self.rate())
@@ -1055,6 +1082,8 @@ pub struct Fighters {
     people_power_rng: u64,
     /// The combo swings' variant rolls' own sequence, as `stance_rng`.
     swing_rng: u64,
+    /// The creatures' combo rolls' own sequence ([`CREATURE_COMBO_CHANCE`]), as `stance_rng`.
+    combo_rng: u64,
     /// The maneuver decision's and rushes' own sequence, as `stance_rng` (§17).
     maneuver_rng: u64,
     /// The power rolls of creatures' lunges on the run (`lunge_band`), a sequence of their own
@@ -2519,6 +2548,9 @@ pub(crate) fn fight(
     }
     if f.swing_rng == 0 {
         f.swing_rng = 0x9E37_79B9_7F4A_7C15;
+    }
+    if f.combo_rng == 0 {
+        f.combo_rng = 0xA076_1D64_78BD_642F;
     }
     if f.lunge_rng == 0 {
         f.lunge_rng = 0x94D0_49BB_1331_11EB;
@@ -4692,7 +4724,8 @@ pub(crate) fn fight(
                         f.stats.longest_combo = f.stats.longest_combo.max(run);
                         times.swings.remove(&id);
                         let creature = matches!(arm, Arm::Creature(..));
-                        fighter.swing = Some(NpcSwing { t: 0.0, clip: None, run, power: power.is_some(), speed, creature });
+                        let chains = !creature || creature_chains(&mut f.combo_rng);
+                        fighter.swing = Some(NpcSwing { t: 0.0, clip: None, run, power: power.is_some(), speed, creature, chains });
                         fighter.recover = true;
                         let since = fighter.last_blow_at.replace(clock).map(|at| clock - at);
                         if let Some(gap) = since {
@@ -5550,7 +5583,7 @@ mod tests {
                 for elapsed in [0.02, 0.15, 0.35] {
                     let base_left = (STRIKE_SECONDS / speed - elapsed).max(0.0);
                     // A creature waits for the clip's key or end.
-                    let sw = NpcSwing { t: elapsed, clip: Some(clip), run: 1, power: false, speed, creature: true };
+                    let sw = NpcSwing { t: elapsed, clip: Some(clip), run: 1, power: false, speed, creature: true, chains: true };
                     let left = sw.ready_in(base_left);
                     assert!((left - (earliest / speed - elapsed).max(0.0)).abs() < 1e-5, "{key:?}, {len}, x{speed}, t={elapsed}: {left}");
                     // A person keeps the base, brought forward only by an earlier key at
@@ -5562,7 +5595,7 @@ mod tests {
             }
         }
         assert_eq!(NpcSwing::default().ready_in(0.7), 0.7);
-        let ended = NpcSwing { t: 2.0, clip: Some(SwingClip { hit: 0.4, chain: None, len: 1.5 }), run: 1, power: true, speed: 1.0, creature: true };
+        let ended = NpcSwing { t: 2.0, clip: Some(SwingClip { hit: 0.4, chain: None, len: 1.5 }), run: 1, power: true, speed: 1.0, creature: true, chains: true };
         assert_eq!(ended.ready_in(0.0), 0.0);
     }
 
@@ -5578,7 +5611,7 @@ mod tests {
         let keyed = SwingClip { hit: 0.30, chain: Some((0.63, NextAttack::Left)), len: 1.43 };
         let keyless = SwingClip { chain: None, ..keyed };
         let base = STRIKE_SECONDS / 2.0;
-        let swing = |clip, speed, t: f32, creature| NpcSwing { t, clip: Some(clip), run: 1, power: false, speed, creature };
+        let swing = |clip, speed, t: f32, creature| NpcSwing { t, clip: Some(clip), run: 1, power: false, speed, creature, chains: true };
         let at = |clip, speed, t: f32, creature| swing(clip, speed, t, creature).ready_in((STRIKE_SECONDS / speed - t).max(0.0));
         // A creature at x2: the key comes at 0.315 s, not at 0.63 s (the 1x key).
         assert!((at(keyed, 2.0, 0.05, true) - (0.315 - 0.05)).abs() < 1e-5, "{}", at(keyed, 2.0, 0.05, true));
@@ -5615,7 +5648,7 @@ mod tests {
             assert_eq!(swing(keyed, speed, 0.0, false).ends_at(), 1.43);
         }
         // A power attack never goes on a combo, at any speed.
-        assert_eq!(NpcSwing { t: 0.4, clip: Some(keyed), run: 1, power: true, speed: 2.0, creature: true }.next(), None);
+        assert_eq!(NpcSwing { t: 0.4, clip: Some(keyed), run: 1, power: true, speed: 2.0, creature: true, chains: true }.next(), None);
     }
 
     /// The maintainer's decision of 2026-11-18 on #2971: a person's next melee decision
@@ -5627,7 +5660,7 @@ mod tests {
         use fnv_combat::melee::NextAttack;
         // Synthetic late-key clip: a:L at 1.3 s of 1.5 [design].
         let late = SwingClip { hit: 0.4, chain: Some((1.3, NextAttack::Left)), len: 1.5 };
-        let mut sw = NpcSwing { t: 0.0, clip: None, run: 1, power: false, speed: 1.0, creature: false };
+        let mut sw = NpcSwing { t: 0.0, clip: None, run: 1, power: false, speed: 1.0, creature: false, chains: true };
         let mut strike_in = STRIKE_SECONDS;
         // As `fight` does: count down, then apply the clip once it arrives.
         let dt = 0.05;
@@ -5656,18 +5689,44 @@ mod tests {
         let clip = crate::attack_anims::SwingClip { hit: 0.30, chain: Some((0.63, NextAttack::Left)), len: 1.43 };
         // People and creatures alike.
         for creature in [false, true] {
-            let at = |t| NpcSwing { t, clip: Some(clip), run: 1, power: false, speed: 1.0, creature }.next();
+            let at = |t| NpcSwing { t, clip: Some(clip), run: 1, power: false, speed: 1.0, creature, chains: true }.next();
             assert_eq!(at(0.5), None);
             assert_eq!(at(0.63), Some(NextAttack::Left));
             assert_eq!(at(1.4), Some(NextAttack::Left));
             assert_eq!(at(1.5), None);
             // Before its clip started, or a clip without an `a:` key: a new run.
-            assert_eq!(NpcSwing { t: 0.7, clip: None, run: 1, power: false, speed: 1.0, creature }.next(), None);
-            assert_eq!(NpcSwing { t: 0.7, clip: Some(crate::attack_anims::SwingClip { chain: None, ..clip }), run: 1, power: false, speed: 1.0, creature }.next(), None);
+            assert_eq!(NpcSwing { t: 0.7, clip: None, run: 1, power: false, speed: 1.0, creature, chains: true }.next(), None);
+            assert_eq!(NpcSwing { t: 0.7, clip: Some(crate::attack_anims::SwingClip { chain: None, ..clip }), run: 1, power: false, speed: 1.0, creature, chains: true }.next(), None);
         }
-        let power = NpcSwing { t: 0.7, clip: Some(clip), run: 1, power: true, speed: 1.0, creature: true };
+        let power = NpcSwing { t: 0.7, clip: Some(clip), run: 1, power: true, speed: 1.0, creature: true, chains: true };
         assert_eq!(power.next(), None);
         assert_eq!(power.ready_in(0.5), 0.0);
+    }
+
+    /// #9452: a creature's blow that does not chain is followed by a recovery from its
+    /// clip's end, not by a blow at the `a:` key; a person's always may go on.
+    #[test]
+    fn a_creatures_blow_seldom_goes_on_a_combo() {
+        use fnv_combat::melee::NextAttack;
+        let clip = crate::attack_anims::SwingClip { hit: 0.30, chain: Some((0.63, NextAttack::Left)), len: 1.43 };
+        let chains = NpcSwing { t: 0.63, clip: Some(clip), run: 1, power: false, speed: 1.0, creature: true, chains: true };
+        let alone = NpcSwing { chains: false, ..chains };
+        assert!(in_combo_window(Some(&chains)) && !owes_recovery(true, Some(&chains)));
+        for t in [0.63, 1.0, 1.4] {
+            let alone = NpcSwing { t, ..alone };
+            assert_eq!(alone.next(), None);
+            assert!(!in_combo_window(Some(&alone)) && owes_recovery(true, Some(&alone)));
+        }
+        // One that chains decides at the key; one that does not at its clip's end, or at
+        // the base pace after a shorter clip.
+        assert_eq!(NpcSwing { t: 0.0, ..chains }.ready_in(STRIKE_SECONDS), 0.63);
+        assert_eq!(NpcSwing { t: 0.0, ..alone }.ready_in(STRIKE_SECONDS), 1.43);
+        let short = NpcSwing { t: 0.0, clip: Some(crate::attack_anims::SwingClip { len: 1.0, ..clip }), ..alone };
+        assert_eq!(short.ready_in(STRIKE_SECONDS), STRIKE_SECONDS);
+        // About one in seven, over many blows.
+        let mut rng = 0xA076_1D64_78BD_642F;
+        let went = (0..10_000).filter(|_| creature_chains(&mut rng)).count() as f32 / 10_000.0;
+        assert!((went - CREATURE_COMBO_CHANCE).abs() < 0.02, "{went}");
     }
 
     /// #9836: a fire gecko stood at its flame's own distance, where its own attack was
@@ -5703,7 +5762,7 @@ mod tests {
     fn a_run_of_blows_ends_in_a_recovery() {
         use fnv_combat::melee::NextAttack;
         let clip = crate::attack_anims::SwingClip { hit: 0.30, chain: Some((0.63, NextAttack::Left)), len: 1.43 };
-        let swing = |t, run| NpcSwing { t, clip: Some(clip), run, power: false, speed: 1.0, creature: false };
+        let swing = |t, run| NpcSwing { t, clip: Some(clip), run, power: false, speed: 1.0, creature: false, chains: true };
         // Nothing struck since the last hold: no recovery.
         assert!(!owes_recovery(false, None));
         assert!(!owes_recovery(false, Some(&swing(1.2, 1))));

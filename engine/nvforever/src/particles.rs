@@ -1061,18 +1061,70 @@ pub fn configure_draw_set(app: &mut App) {
 /// its own nodes and named sequences (a `ScriptDrawnRig` on its rig's root, where
 /// `object_anims` puts its `GroupRig`) emits its own systems from that root instead
 /// ([`script_drawn_rig`]), so its sequences drive them (§6.7, §7.5: the rising B-29).
-fn script_drawn(mut commands: Commands, mut models: ModelCtx, added: Query<(Entity, &ScriptDrawnRoot, &ScriptDrawnModel), Added<ScriptDrawnModel>>) {
-    for (e, root, path) in &added {
+///
+/// The add-on nodes of one drawn with its own nodes go on those ([`ride_addons`]), so
+/// their fires move with what carries them.
+#[allow(clippy::type_complexity)]
+fn script_drawn(
+    mut commands: Commands,
+    mut models: ModelCtx,
+    added: Query<(Entity, &ScriptDrawnRoot, &ScriptDrawnModel, Option<&Children>), Added<ScriptDrawnModel>>,
+    rigs: Query<(Entity, &nvf_play::RefNodes)>,
+) {
+    for (e, root, path, below) in &added {
         let Some(model) = models.model(&path.0) else { continue };
-        // script_draw's rule for a `ScriptDrawnRig`: a rig with named sequences.
-        if model.particles && model.rig.as_ref().is_some_and(|rig| !rig.groups.is_empty()) {
-            // Its add-on nodes only here; its own systems are the rig root's.
-            let addons_only = nvf_assets::model::PreparedModel { particles: false, ..(*model).clone() };
+        let rig = below.into_iter().flatten().find_map(|c| rigs.get(*c).ok());
+        // script_draw's rule for a `ScriptDrawnRig`: a rig with named sequences. Its own
+        // systems are the rig root's.
+        let grouped = model.rig.as_ref().is_some_and(|rig| !rig.groups.is_empty());
+        let particles = model.particles && !grouped;
+        if let Some((rig_root, rig)) = rig {
+            let riding = ride_addons(&mut commands, root.0, &model.nodes, rig_root, &rig.nodes);
+            if riding > 0 {
+                info!("particles: {:08X} {}: {riding} add-on node(s) move with the drawn nodes", root.0, path.0);
+            }
+            let own = nvf_assets::model::PreparedModel { particles, nodes: Vec::new(), ..(*model).clone() };
+            crate::world::spawn_emitters(&mut commands, e, root.0, &own, &path.0, Affine3A::IDENTITY);
+        } else if grouped {
+            let addons_only = nvf_assets::model::PreparedModel { particles, ..(*model).clone() };
             crate::world::spawn_emitters(&mut commands, e, root.0, &addons_only, &path.0, Affine3A::IDENTITY);
         } else {
             crate::world::spawn_emitters(&mut commands, e, root.0, &model, &path.0, Affine3A::IDENTITY);
         }
     }
+}
+
+/// Put the add-on nodes among a model's `nodes` (those below its root) on the node
+/// entities reference `r` is drawn with (`drawn`, by name; `root` is the model's root):
+/// each on its own entity, or, when its name is not its alone (the nine `AddOnNode14` of
+/// Calvert Mansion's falling branches), at its place below the nearest node above it
+/// that has such a name, the root at last. Before, they stayed where the file has them
+/// and the branches' fires burned in the air after the branches had fallen (#8302).
+/// Returns how many were put.
+fn ride_addons(commands: &mut Commands, r: u32, nodes: &[nvf_assets::model::ModelNode], root: Entity, drawn: &HashMap<String, Entity>) -> usize {
+    let mut named: HashMap<&str, usize> = HashMap::new();
+    for name in nodes.iter().filter_map(|n| n.name.as_deref()) {
+        *named.entry(name).or_default() += 1;
+    }
+    // `drawn` keeps one entity per name, whichever node came first there: a repeated name
+    // does not say which node it is.
+    let entity = |i: usize| nodes[i].name.as_deref().filter(|n| named.get(n) == Some(&1)).and_then(|n| drawn.get(n)).copied();
+    let mut put = 0;
+    for (i, n) in nodes.iter().enumerate() {
+        let Some(index) = n.addon else { continue };
+        let own = entity(i);
+        let (mut at, mut local, mut carrier) = (Some(i), Affine3A::IDENTITY, own);
+        while let (Some(n), None) = (at, carrier) {
+            local = nodes[n].local * local;
+            at = nodes[n].parent;
+            carrier = at.and_then(entity);
+        }
+        let carrier = carrier.unwrap_or(root);
+        let e = if own.is_some() { carrier } else { commands.spawn((Transform::from_matrix(Mat4::from(local)), Visibility::Inherited, ChildOf(carrier))).id() };
+        place_addon(commands, e, r, nodes, i, index);
+        put += 1;
+    }
+    put
 }
 
 /// A script-drawn rig with named sequences: its model's own systems emit from the rig's
@@ -1954,6 +2006,50 @@ pub(crate) mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
     use nvf_assets::particles::{Emitter, Strip};
+
+    /// Issue #8302: the add-on nodes of a model drawn with its own nodes go where those
+    /// go. Calvert Mansion's branches have nine of one name, on the branches and on the
+    /// root: each burns where the file has it, not all on one, and falls with its carrier.
+    #[test]
+    fn add_on_nodes_ride_on_the_nodes_that_carry_them() {
+        use nvf_assets::model::ModelNode;
+        let node = |name: &str, parent, at: Vec3, addon| ModelNode { name: Some(name.into()), parent, local: Affine3A::from_translation(at), billboard: None, addon, damage_stages: None };
+        let (x, y) = (Vec3::X, Vec3::Y);
+        // As `model_nodes` lists them: the root left out, its children first.
+        let nodes = [
+            node("one", None, x * 100.0, None),
+            node("two", None, x * 200.0, None),
+            node("fire", None, y * 5.0, Some(14)),
+            node("spark", None, y * 6.0, Some(14)),
+            node("fire", Some(0), y, Some(14)),
+            node("fire", Some(0), y * 2.0, Some(14)),
+            node("twig", Some(1), y * 10.0, None),
+            node("fire", Some(6), y * 3.0, Some(14)),
+        ];
+        let mut world = World::new();
+        let root = world.spawn(Transform::from_xyz(0.0, 0.0, -300.0)).id();
+        let mut child = |of: Entity, at: Vec3| world.spawn((Transform::from_translation(at), ChildOf(of))).id();
+        // The branches have fallen, "one" further than "two".
+        let (one, two) = (child(root, Vec3::new(100.0, 0.0, -500.0)), child(root, Vec3::new(200.0, 0.0, -400.0)));
+        let (fire, spark) = (child(one, y), child(root, y * 6.0));
+        // "twig" has no entity of its own: its fire hangs from the branch above it. The
+        // entity kept for "fire" is the first branch's, not the first of `nodes`.
+        let drawn: HashMap<String, Entity> = [("one", one), ("two", two), ("fire", fire), ("spark", spark)].map(|(n, e)| (n.to_string(), e)).into();
+        assert_eq!(ride_addons(&mut world.commands(), 7, &nodes, root, &drawn), 5);
+        world.flush();
+        let mut at = world
+            .run_system_once(move |fires: Query<(Entity, &AddonEmitter)>, transforms: Query<&Transform>, parents: Query<&ChildOf>| {
+                fires.iter().map(|(e, a)| {
+                    assert_eq!((a.index, a.placed), (14, Some(7)));
+                    game_affine(e, &transforms, &parents, Entity::PLACEHOLDER).translation.to_array().map(|v| v.round() as i32)
+                }).collect::<Vec<[i32; 3]>>()
+            })
+            .unwrap();
+        at.sort();
+        assert_eq!(at, [[0, 5, -300], [0, 6, -300], [100, 1, -800], [100, 2, -800], [200, 13, -700]]);
+        assert!(world.get::<AddonEmitter>(spark).is_some(), "a name of its own: on its own entity");
+        assert_eq!(ride_addons(&mut world.commands(), 7, &nodes[..2], root, &drawn), 0, "no add-on node");
+    }
 
     pub(crate) fn test_def(strip: Option<Strip>) -> ParticleSystemDef {
         ParticleSystemDef { alpha_twice: false,
