@@ -1036,6 +1036,19 @@ impl Host {
         Ok(())
     }
 
+    /// Attach the `soft-body@0.4.0` host adapter.
+    pub fn set_soft_body_host(
+        &mut self,
+        adapter: Arc<dyn crate::soft_body::SoftBodyHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "soft-body host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_soft_body(adapter);
+        Ok(())
+    }
+
     /// Install the Code Mods 0.3.1 live audio control engine bridge (`audio-live`).
     pub fn set_audio_live_host(
         &mut self,

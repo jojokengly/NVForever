@@ -98,7 +98,7 @@ fn pipboy_rigid_hierarchy_keeps_root_and_children_aligned_under_scripted_reset()
         layers: Vec::new(),
         hidden_shapes: Vec::new(),
         hidden_indices: Vec::new(),
-        allow_partial_skin: false,
+        allow_partial_skin: false, partial_skin_rules: None,
         by_ancestor: false,
         no_shadow: false,
     };

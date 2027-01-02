@@ -240,7 +240,7 @@ fn spawn_rig(
         meshes: vec![],
         hidden_shapes: vec![],
         hidden_indices: vec![],
-        allow_partial_skin: false,
+        allow_partial_skin: false, partial_skin_rules: None,
         by_ancestor: false,
         no_shadow: false,
     }];

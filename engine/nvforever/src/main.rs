@@ -89,6 +89,7 @@ mod codemod_render_fx;
 mod surface_sim;
 mod surface_weather;
 mod weather_curtains;
+mod soft_body;
 mod view_hold;
 mod nif_attachments;
 mod extra_camera;
@@ -2471,6 +2472,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             // The Vigor Tester's machine: its camera and lights, the room behind it.
             app.add_plugins(vigor_view::VigorViewPlugin);
             app.add_plugins((player_body::PlayerBodyPlugin { first_person_body: args.first_person_body, weapon_sway: !args.no_weapon_sway, head_bob: args.head_bob, weapon_lower: !args.no_weapon_lower, true_iron_sights: !args.no_true_iron_sights, third_motion: args.third_person_motion }, stealth_field::StealthFieldPlugin, pipboy_arm::PipBoyArmPlugin, deaths::DeathsPlugin, limbs::LimbsPlugin, ragdoll::RagdollPlugin, swing_traps::SwingTrapsPlugin, (wrecks::WrecksPlugin, loose_skeletons::LooseSkeletonsPlugin), shot_fx::ShotFxPlugin, particles::ParticlesPlugin, dismember::DismemberPlugin, grass_fire_fx::GrassFireFxPlugin, pipboy_check::PipBoyCheckPlugin));
+            app.add_plugins(soft_body::SoftBodyPlugin);
             // Advanced Movement's parts are off unless switched on, Advanced Recoil on
             // [design: the owner, 2026-11-16, "make sure all advanced
             // movement features are off by default except the improved/advanced recoil"];
@@ -3343,6 +3345,13 @@ fn install_code_mods(
         let bridge4c_world = nvf_codemods::codemod_p4c_world::Phase4cWorldBridge::new();
         launch.set_phase4c_world_bridge(bridge4c_world.clone());
         app.insert_resource(bridge4c_world);
+        let soft_body_bridge = app
+            .world()
+            .get_resource::<nvf_codemods::codemod_soft_body::SoftBodyBridgeResource>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_soft_body_bridge(soft_body_bridge.clone());
+        app.insert_resource(soft_body_bridge);
         let unattended =
             std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(nvf_play::drives_run));
         let mcm_cfg = app

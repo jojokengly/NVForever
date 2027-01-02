@@ -406,7 +406,7 @@ fn cape_from(bytes: Vec<u8>, missing: &[&str]) -> (FixtureAssets, PartUse) {
         meshes: Vec::new(),
         hidden_shapes: Vec::new(),
         hidden_indices: Vec::new(),
-        allow_partial_skin: false,
+        allow_partial_skin: false, partial_skin_rules: None,
         by_ancestor: false,
         no_shadow: false,
     };

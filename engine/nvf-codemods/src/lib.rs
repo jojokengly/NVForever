@@ -26,6 +26,7 @@ pub mod codemod_p4c_bridge;
 pub mod codemod_p4c_procedural;
 pub mod codemod_p4c_world;
 pub mod codemod_script_shims;
+pub mod codemod_soft_body;
 pub mod codemods;
 pub mod hooks_impl;
 

@@ -34,6 +34,7 @@ pub mod phase4c_bridge;
 pub mod phase4c_procedural;
 pub mod phase4c_world;
 pub mod script_shims;
+pub mod soft_body;
 pub mod surface_weather;
 mod plan;
 mod runtime;

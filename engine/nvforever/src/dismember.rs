@@ -1714,7 +1714,7 @@ mod tests {
             let drawn = world.resource_mut::<Assets<Mesh>>().add(dismember_mesh(&cpu, &partitions, |p| !p.cap));
             let Some(VertexAttributeValues::Float32x3(at)) = cpu.attribute(Mesh::ATTRIBUTE_POSITION) else { unreachable!() };
             let shaped = Some(Arc::new(at.iter().map(|p| [p[0], p[1], p[2] + FACE]).collect::<Vec<_>>()));
-            let limb = LimbShape { cap: false, partitions: Arc::new(partitions), cpu: Arc::new(cpu), shaped, bones: joints.iter().map(|&j| names[j].to_string()).collect(), binds: Some(binds.clone()) };
+            let limb = LimbShape { cap: false, partitions: Arc::new(partitions), cpu: Arc::new(cpu), shaped, bones: joints.iter().map(|&j| names[j].to_string()).collect(), binds: Some(binds.clone()), is_skin: false };
             world.spawn((RefVisual(CHET), limb, Mesh3d(drawn), MeshMaterial3d(Handle::<NifMaterial>::default()), SkinnedMesh { inverse_bindposes: binds, joints: joints.iter().map(|&j| nodes[j]).collect() })).id()
         };
         let shapes = [

@@ -1179,7 +1179,7 @@ mod tests {
         let handle = world.resource_mut::<Assets<Mesh>>().add(mesh);
         world.spawn((
             RefVisual(actor_id),
-            LimbShape { cap: false, partitions: Arc::new(Vec::new()), cpu, shaped: None, bones: Vec::new(), binds: None },
+            LimbShape { cap: false, partitions: Arc::new(Vec::new()), cpu, shaped: None, bones: Vec::new(), binds: None, is_skin: false },
             Mesh3d(handle),
             GlobalTransform::IDENTITY,
             InheritedVisibility::VISIBLE,

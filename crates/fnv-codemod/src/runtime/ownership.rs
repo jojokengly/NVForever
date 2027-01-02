@@ -291,6 +291,7 @@ pub struct ScopeState {
     phase3_1_assets: Option<Arc<dyn Phase3_1AssetsHost>>,
     vfs_config: Option<Arc<dyn crate::vfs_config::VfsConfigHost>>,
     script_shims: Option<Arc<dyn crate::script_shims::ScriptShimsHost>>,
+    soft_body: Option<Arc<dyn crate::soft_body::SoftBodyHost>>,
     audio_live: Option<Arc<dyn AudioLiveHost>>,
     audio_live_rules: AudioLiveRuleTracker,
     new_sounds_this_frame: BTreeMap<String, usize>,
@@ -337,6 +338,7 @@ impl ScopeState {
             phase3_1_assets: None,
             vfs_config: None,
             script_shims: None,
+            soft_body: None,
             audio_live: None,
             audio_live_rules: AudioLiveRuleTracker::default(),
             new_sounds_this_frame: BTreeMap::new(),
@@ -532,6 +534,14 @@ impl ScopeState {
 
     pub(super) fn script_shims(&self) -> Option<Arc<dyn crate::script_shims::ScriptShimsHost>> {
         self.script_shims.clone()
+    }
+
+    pub(super) fn set_soft_body(&mut self, host: Arc<dyn crate::soft_body::SoftBodyHost>) {
+        self.soft_body = Some(host);
+    }
+
+    pub(super) fn soft_body(&self) -> Option<Arc<dyn crate::soft_body::SoftBodyHost>> {
+        self.soft_body.clone()
     }
 
     pub(super) fn drain_phase3_1_events(&self) -> Vec<crate::phase3_1_world::ExtensionEvent> {
@@ -2950,6 +2960,9 @@ impl ScopeState {
         }
         if let Some(script_shims) = &self.script_shims {
             script_shims.retire_owner(owner);
+        }
+        if let Some(soft_body) = &self.soft_body {
+            soft_body.retire_owner(owner);
         }
         self.audio_live_rules.retire_owner(owner);
         if let Some(audio_live) = &self.audio_live {

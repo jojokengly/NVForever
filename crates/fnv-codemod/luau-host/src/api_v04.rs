@@ -11,15 +11,17 @@ use nvforever_codemod::v02::weather_sky::Rgb;
 use nvforever_codemod::v031::BodyVisibility;
 use nvforever_codemod::v04::{
     anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04, events_v04, external_bridge,
-    forms_v04, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04, world_destruct, ActorCue,
-    BatchInstance, BlitOp, CameraKeyframe, CanvasOp, CellDefSpec, CircleOp, CutsceneSpec,
-    CutsceneState, DebrisSpec, DestructTarget, DestructibleSpec, DialogueChoiceSpec,
-    DialogueCloseReason, DialogueLayout, DialogueSceneSpec, DialogueStageSpec, EventV04,
-    EventV04Kind, FractureStage, HeightfieldSpec, HttpHeader, HttpMethod, HttpRequestSpec,
-    LightingVolumeShape, LightingVolumeSpec, LineOp, MusicStem, MusicStemsSpec, ProceduralMeshSpec,
+    forms_v04, procedural_gfx, radio_audio, soft_body, vfx_render_v04, world_builder_v04,
+    world_destruct, ActorCue, BatchInstance, BlitOp, BodyFitSpec, BudgetSpec, CameraKeyframe,
+    CanvasOp, CellDefSpec, ChannelBoneSpec, CircleOp, ContactSpec, CutsceneSpec, CutsceneState,
+    DebrisSpec, DestructTarget, DestructibleSpec, DialogueChoiceSpec, DialogueCloseReason,
+    DialogueLayout, DialogueSceneSpec, DialogueStageSpec, EventV04, EventV04Kind, FractureStage,
+    HeightfieldSpec, HttpHeader, HttpMethod, HttpRequestSpec, LightingVolumeShape,
+    LightingVolumeSpec, LineOp, MusicStem, MusicStemsSpec, PrimaryChannelSpec, ProceduralMeshSpec,
     ProxyShape, RadioStationSpec, RadioTrack, RadioTransmitter, RectOp, ReflectionProbeSpec, Rgba8,
-    RigProxySpec, StaticBatchSpec, StaticChunkSpec, SubtitleCue, TextOp, TextureBindTarget,
-    VatsPartSpec, VatsTarget, Vec2, WorldspaceSpec, WsMessage,
+    RigProxySpec, SecondaryChannelSpec, SoftBodyDebugMode, SoftBodyProfile, StaticBatchSpec,
+    StaticChunkSpec, SubtitleCue, TextOp, TextureBindTarget, VatsPartSpec, VatsTarget, Vec2,
+    WorldspaceSpec, WsMessage,
 };
 
 fn ok_u64(_lua: &Lua, v: u64) -> Result<MultiValue> {
@@ -251,6 +253,7 @@ pub fn install(lua: &Lua) -> Result<()> {
     install_forms_and_ui(lua)?;
     install_vfs_config(lua)?;
     install_script_shims(lua)?;
+    install_soft_body(lua)?;
     install_forms_v04(lua, &nvf)?;
     let hud: Table = nvf.get("hud_overlay")?;
     hud.set(
@@ -1342,6 +1345,301 @@ fn install_script_shims(lua: &Lua) -> Result<()> {
         })?,
     )?;
     lua.globals().set("script_shims", m)?;
+    Ok(())
+}
+
+fn opt_subtable(t: &Table, key: &str) -> Result<Option<Table>> {
+    match t.get::<Value>(key)? {
+        Value::Nil => Ok(None),
+        Value::Table(sub) => Ok(Some(sub)),
+        _ => Err(Error::runtime(format!("{key:?} must be a table"))),
+    }
+}
+
+fn parse_primary_channel(t: Option<&Table>) -> Result<PrimaryChannelSpec> {
+    let Some(t) = t else {
+        return Ok(PrimaryChannelSpec {
+            enabled: false,
+            frequency: 0.0,
+            damping: 0.0,
+            side_damping: 0.0,
+            motion: 0.0,
+            gravity: 0.0,
+            max_angle: 0.0,
+            swirl: 0.0,
+            swirl_damping: 0.85,
+            turn: 1.0,
+            bounce: 0.0,
+            bounce_frequency: 0.0,
+            bounce_damping: 0.0,
+            bounce_limit: 0.0,
+            bounce_floor: 0.0,
+            sag: 0.0,
+            front: 0.0,
+            front_lag: 0.0,
+            squish: 0.0,
+            spread: 0.0,
+            volume: 0.0,
+            accel_clamp: 0.0,
+            lock_scale: false,
+        });
+    };
+    let frequency = opt_f32(t, "frequency")?.unwrap_or(0.0);
+    Ok(PrimaryChannelSpec {
+        enabled: opt_bool(t, "enabled")?.unwrap_or(false),
+        frequency,
+        damping: opt_f32(t, "damping")?.unwrap_or(0.0),
+        side_damping: opt_f32(t, "side_damping")?.unwrap_or(0.0),
+        motion: opt_f32(t, "motion")?.unwrap_or(0.0),
+        gravity: opt_f32(t, "gravity")?.unwrap_or(0.0),
+        max_angle: opt_f32(t, "max_angle")?.unwrap_or(0.0),
+        swirl: opt_f32(t, "swirl")?.unwrap_or(0.0),
+        swirl_damping: opt_f32(t, "swirl_damping")?.unwrap_or(0.85),
+        turn: opt_f32(t, "turn")?.unwrap_or(1.0),
+        bounce: opt_f32(t, "bounce")?.unwrap_or(0.0),
+        bounce_frequency: opt_f32(t, "bounce_frequency")?.unwrap_or(frequency * 1.4),
+        bounce_damping: opt_f32(t, "bounce_damping")?.unwrap_or(0.0),
+        bounce_limit: opt_f32(t, "bounce_limit")?.unwrap_or(0.0),
+        bounce_floor: opt_f32(t, "bounce_floor")?.unwrap_or(0.0),
+        sag: opt_f32(t, "sag")?.unwrap_or(0.0),
+        front: opt_f32(t, "front")?.unwrap_or(0.0),
+        front_lag: opt_f32(t, "front_lag")?.unwrap_or(0.0),
+        squish: opt_f32(t, "squish")?.unwrap_or(0.0),
+        spread: opt_f32(t, "spread")?.unwrap_or(0.0),
+        volume: opt_f32(t, "volume")?.unwrap_or(0.0),
+        accel_clamp: opt_f32(t, "accel_clamp")?.unwrap_or(0.0),
+        lock_scale: opt_bool(t, "lock_scale")?.unwrap_or(false),
+    })
+}
+
+fn parse_secondary_channel(t: Option<&Table>) -> Result<SecondaryChannelSpec> {
+    let Some(t) = t else {
+        return Ok(SecondaryChannelSpec {
+            enabled: false,
+            frequency: 0.0,
+            damping: 0.0,
+            motion: 0.0,
+            swirl: 0.0,
+            max_shift: 0.0,
+            gravity: 0.0,
+            twist: 0.0,
+            weight: 0.0,
+        });
+    };
+    Ok(SecondaryChannelSpec {
+        enabled: opt_bool(t, "enabled")?.unwrap_or(false),
+        frequency: opt_f32(t, "frequency")?.unwrap_or(0.0),
+        damping: opt_f32(t, "damping")?.unwrap_or(0.0),
+        motion: opt_f32(t, "motion")?.unwrap_or(0.0),
+        swirl: opt_f32(t, "swirl")?.unwrap_or(0.0),
+        max_shift: opt_f32(t, "max_shift")?.unwrap_or(0.0),
+        gravity: opt_f32(t, "gravity")?.unwrap_or(0.0),
+        twist: opt_f32(t, "twist")?.unwrap_or(0.0),
+        weight: opt_f32(t, "weight")?.unwrap_or(0.0),
+    })
+}
+
+fn parse_contact_spec(t: Option<&Table>) -> Result<ContactSpec> {
+    let Some(t) = t else {
+        return Ok(ContactSpec {
+            body_contact: true,
+            world_contact: true,
+            inter_part_contact: true,
+            arm_size: 0.0,
+            weapon_size: 0.0,
+            arm_give: 0.0,
+            arm_lift: 1.0,
+            arm_force: 0.0,
+            max_push: 0.0,
+            max_squash: 0.0,
+            max_dent_alive: 0.0,
+            max_dent_fallen: 0.0,
+            corpse_collision: false,
+            recoil: 0.0,
+        });
+    };
+    Ok(ContactSpec {
+        body_contact: opt_bool(t, "body_contact")?.unwrap_or(true),
+        world_contact: opt_bool(t, "world_contact")?.unwrap_or(true),
+        inter_part_contact: opt_bool(t, "inter_part_contact")?.unwrap_or(true),
+        arm_size: opt_f32(t, "arm_size")?.unwrap_or(0.0),
+        weapon_size: opt_f32(t, "weapon_size")?.unwrap_or(0.0),
+        arm_give: opt_f32(t, "arm_give")?.unwrap_or(0.0),
+        arm_lift: opt_f32(t, "arm_lift")?.unwrap_or(1.0),
+        arm_force: opt_f32(t, "arm_force")?.unwrap_or(0.0),
+        max_push: opt_f32(t, "max_push")?.unwrap_or(0.0),
+        max_squash: opt_f32(t, "max_squash")?.unwrap_or(0.0),
+        max_dent_alive: opt_f32(t, "max_dent_alive")?.unwrap_or(0.0),
+        max_dent_fallen: opt_f32(t, "max_dent_fallen")?.unwrap_or(0.0),
+        corpse_collision: opt_bool(t, "corpse_collision")?.unwrap_or(false),
+        recoil: opt_f32(t, "recoil")?.unwrap_or(0.0),
+    })
+}
+
+fn parse_body_fit_spec(t: Option<&Table>) -> Result<BodyFitSpec> {
+    let Some(t) = t else {
+        return Ok(BodyFitSpec {
+            fit_to_body: 0.0,
+            size: 0.0,
+            forward: 0.0,
+            down: 0.0,
+            inward: 0.0,
+        });
+    };
+    Ok(BodyFitSpec {
+        fit_to_body: opt_f32(t, "fit_to_body")?.unwrap_or(0.0),
+        size: opt_f32(t, "size")?.unwrap_or(0.0),
+        forward: opt_f32(t, "forward")?.unwrap_or(0.0),
+        down: opt_f32(t, "down")?.unwrap_or(0.0),
+        inward: opt_f32(t, "inward")?.unwrap_or(0.0),
+    })
+}
+
+fn parse_budget_spec(t: Option<&Table>) -> Result<BudgetSpec> {
+    let Some(t) = t else {
+        return Ok(BudgetSpec {
+            max_distance: 0.0,
+            max_female_primary: 0,
+            max_female_secondary: 0,
+            max_male_primary: 0,
+            max_male_secondary: 0,
+            max_fallen_female_primary: 0,
+            max_fallen_female_secondary: 0,
+            max_fallen_male_primary: 0,
+            max_fallen_male_secondary: 0,
+        });
+    };
+    Ok(BudgetSpec {
+        max_distance: opt_f32(t, "max_distance")?.unwrap_or(0.0),
+        max_female_primary: opt_u32(t, "max_female_primary")?.unwrap_or(0),
+        max_female_secondary: opt_u32(t, "max_female_secondary")?.unwrap_or(0),
+        max_male_primary: opt_u32(t, "max_male_primary")?.unwrap_or(0),
+        max_male_secondary: opt_u32(t, "max_male_secondary")?.unwrap_or(0),
+        max_fallen_female_primary: opt_u32(t, "max_fallen_female_primary")?.unwrap_or(0),
+        max_fallen_female_secondary: opt_u32(t, "max_fallen_female_secondary")?.unwrap_or(0),
+        max_fallen_male_primary: opt_u32(t, "max_fallen_male_primary")?.unwrap_or(0),
+        max_fallen_male_secondary: opt_u32(t, "max_fallen_male_secondary")?.unwrap_or(0),
+    })
+}
+
+fn channel_bones(spec: &Table, field: &str) -> Result<Option<ChannelBoneSpec>> {
+    let Some(t) = opt_subtable(spec, field)? else {
+        return Ok(None);
+    };
+    let names = |key: &str| -> Result<Vec<String>> {
+        let list: Table = t.get(key)?;
+        let mut out = Vec::new();
+        for value in list.sequence_values::<Value>() {
+            let Value::String(s) = value? else {
+                return Err(Error::runtime("expected a bone string"));
+            };
+            if out.len() >= 16 || s.as_bytes().len() > 64 {
+                return Err(Error::runtime("bone list or name too long"));
+            }
+            out.push(s.to_str()?.to_owned());
+        }
+        Ok(out)
+    };
+    Ok(Some(ChannelBoneSpec {
+        left_bones: names("left_bones")?,
+        right_bones: names("right_bones")?,
+        parent_bone: opt_str(&t, "parent_bone")?
+            .ok_or_else(|| Error::runtime("missing parent_bone"))?,
+        fallback_substrings: names("fallback_substrings")?,
+    }))
+}
+
+/// Global `soft_body` table (API 0.4+, `visual.soft-body`): configure actor
+/// soft-body physics profiles, debug modes, and telemetry stats.
+fn install_soft_body(lua: &Lua) -> Result<()> {
+    let m = lua.create_table()?;
+    m.set(
+        "configure",
+        lua.create_function(|lua, spec: Table| {
+            let profile = SoftBodyProfile {
+                primary_bones: channel_bones(&spec, "primary_bones")?,
+                secondary_bones: channel_bones(&spec, "secondary_bones")?,
+                enabled: opt_bool(&spec, "enabled")?.unwrap_or(true),
+                player: opt_bool(&spec, "player")?.unwrap_or(true),
+                npcs: opt_bool(&spec, "npcs")?.unwrap_or(true),
+                corpse_motion: opt_bool(&spec, "corpse_motion")?.unwrap_or(false),
+                allow_partial_skin: opt_bool(&spec, "allow_partial_skin")?.unwrap_or(false),
+                skip_rigid_armor_auto_chest: opt_bool(&spec, "skip_rigid_armor_auto_chest")?
+                    .unwrap_or(true),
+                female_primary: parse_primary_channel(
+                    opt_subtable(&spec, "female_primary")?.as_ref(),
+                )?,
+                female_secondary: parse_secondary_channel(
+                    opt_subtable(&spec, "female_secondary")?.as_ref(),
+                )?,
+                male_primary: parse_secondary_channel(
+                    opt_subtable(&spec, "male_primary")?.as_ref(),
+                )?,
+                male_secondary: parse_secondary_channel(
+                    opt_subtable(&spec, "male_secondary")?.as_ref(),
+                )?,
+                male_uses_primary_solver: opt_bool(&spec, "male_uses_primary_solver")?
+                    .unwrap_or(false),
+                contacts: parse_contact_spec(opt_subtable(&spec, "contacts")?.as_ref())?,
+                fit: parse_body_fit_spec(opt_subtable(&spec, "fit")?.as_ref())?,
+                budget: parse_budget_spec(opt_subtable(&spec, "budget")?.as_ref())?,
+                show_shapes: opt_bool(&spec, "show_shapes")?.unwrap_or(false),
+                show_weights: opt_bool(&spec, "show_weights")?.unwrap_or(false),
+            };
+            match soft_body::configure(&profile) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    m.set(
+        "clear",
+        lua.create_function(|lua, ()| match soft_body::clear() {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    m.set(
+        "set_enabled",
+        lua.create_function(|lua, enabled: bool| match soft_body::set_enabled(enabled) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    m.set(
+        "set_debug_mode",
+        lua.create_function(|lua, mode: LuaString| {
+            let mode_str = api::text(&mode)?;
+            let mode = match &*mode_str {
+                "off" => SoftBodyDebugMode::Off,
+                "shapes-and-weights" | "shapes_and_weights" => SoftBodyDebugMode::ShapesAndWeights,
+                "shapes-only" | "shapes_only" => SoftBodyDebugMode::ShapesOnly,
+                other => {
+                    return Err(Error::runtime(format!(
+                        "unknown soft_body debug mode {other:?}"
+                    )))
+                }
+            };
+            match soft_body::set_debug_mode(mode) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    m.set(
+        "stats",
+        lua.create_function(|lua, ()| match soft_body::stats() {
+            Ok(s) => {
+                let t = lua.create_table()?;
+                t.set("active_rigs", s.active_rigs)?;
+                t.set("simulated_actors", s.simulated_actors)?;
+                t.set("missing_skeleton_actors", s.missing_skeleton_actors)?;
+                Ok(MultiValue::from_iter([Value::Table(t)]))
+            }
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    lua.globals().set("soft_body", m)?;
     Ok(())
 }
 

@@ -147,7 +147,8 @@
               "vfx.procedural",
               "net.localhost",
               "net.http",
-              "dialogue.scene"
+              "dialogue.scene",
+              "visual.soft-body"
             ]
           }
         },
@@ -223,7 +224,8 @@
               "vfx.procedural",
               "net.localhost",
               "net.http",
-              "dialogue.scene"
+              "dialogue.scene",
+              "visual.soft-body"
             ]
           },
           "uniqueItems": true

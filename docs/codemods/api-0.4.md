@@ -111,6 +111,7 @@ checks.
 | `input.bind` *(0.2+)* | `second-action-v04` | A second action on an object, beside its own |
 | `game.read` / `game.write` *(0.1+)* | `vfs-config` | Scoped `Data/config/` reads and `NVSE/Plugins/` checks/INI reads & confined writes |
 | `script.functions` *(0.1+)* | `script-shims` | Register script-extender DLL stem shims owned by the mod |
+| `visual.soft-body` | `soft-body` | Configure actor soft-body physics profiles, debug modes, and stats |
 | `game.read` *(0.1+)* | `world-read-v04` | References near a reference; what a script names |
 | none | `lang-v04` | The mod's own words in the player's language |
 | `content.define` *(0.2+)* | `split-premades-v04` | Premade characters for split screen's player 2 |
@@ -223,6 +224,7 @@ permissions = ["events", "audio.radio"]
 | `second-action-v04` | `nvf.second_action_v04` | `v04::second_action_v04` |
 | `vfs-config` | `vfs_config` | `v04::vfs_config` |
 | `script-shims` | `script_shims` | `v04::script_shims` |
+| `soft-body` | `soft_body` | `v04::soft_body` |
 | `world-read-v04` | `nvf.world_read_v04` | `v04::world_read_v04` |
 | `lang-v04` | `nvf.lang_v04` | `v04::lang_v04` |
 | `split-premades-v04` | `nvf.split_premades_v04` | `v04::split_premades_v04` |
@@ -754,3 +756,30 @@ for rejected requests. Malformed Luau arguments can raise a script error.
 - `forms-v04.armor-class(id)` (`game.read`): returns the effective armor weight class code
   (`0` = light/clothing, `1` = medium, `2` = heavy, `3` = power armor).
 - Luau: `script_shims.register_dll_shim(name)` and `nvf.forms_v04.armor_class(id)`.
+
+### 23. Generic actor soft-body physics (`soft-body`, `visual.soft-body`)
+- `configure(profile)`, `clear()`, `set-enabled(enabled)`, `set-debug-mode(mode)`, and
+  `stats()`: configure owner-scoped actor soft-body channels (including expert primary
+  parameters `swirl-damping`, `turn`, and `bounce-frequency`), independent contacts
+  (`body-contact`, `world-contact`, `inter-part-contact`, plus `arm-lift`), body-fit
+  offsets, eight independent channel caps (`max-female-primary`, `max-female-secondary`,
+  `max-male-primary`, `max-male-secondary`, `max-fallen-female-primary`,
+  `max-fallen-female-secondary`, `max-fallen-male-primary`, `max-fallen-male-secondary`
+  plus `max-distance`), `corpse-motion` (Luau `corpse_motion`, default `false`,
+  enables soft-body simulation on fallen/ragdoll actors), and debug visualization
+  (`off`, `shapes-and-weights`, `shapes-only`).
+  Non-finite floats are rejected with `invalid-arg`, and owner state is automatically
+  retired when the mod unloads, reloads, traps, or shuts down.
+- Optional `SoftBodyProfile` fields `primary-bones` and `secondary-bones` each replace
+  one channel's defaults. A `channel-bone-spec` supplies ordered `left-bones` and
+  `right-bones` aliases (1–16 each), a `parent-bone`, and `fallback-substrings`
+  (0–16). All strings must be trimmed, nonempty, at most 64 UTF-8 bytes and free
+  of control characters. Exact aliases use ASCII case-insensitive matching.
+  With `allow-partial-skin`, missing joints can also match a substring for
+  attachment to the configured parent. Substrings do not select simulation targets.
+  Defaults are `soft_primary.L` / `soft_primary.R` under `Bip01 Spine2` and
+  `soft_secondary.L` / `soft_secondary.R` under `Bip01 Pelvis`, with no substrings.
+  Luau uses `primary_bones` and `secondary_bones`, for example
+  `primary_bones = {left_bones={"Panel.L"}, right_bones={"Panel.R"}, parent_bone="Frame", fallback_substrings={}}`.
+- Luau global: `soft_body.configure`, `soft_body.clear`, `soft_body.set_enabled`,
+  `soft_body.set_debug_mode`, `soft_body.stats`.

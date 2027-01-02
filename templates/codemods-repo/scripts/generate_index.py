@@ -50,7 +50,7 @@ PERMISSIONS = {
     "interop.call", "anim.rig", "ui.menus", "world.sim", "render.shader", "assets.preload",
     "audio.control", "anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets",
     "audio.radio", "combat.vats", "camera.cinematic", "world.destruct",
-    "vfx.procedural", "net.localhost", "net.http", "dialogue.scene",
+    "vfx.procedural", "net.localhost", "net.http", "dialogue.scene", "visual.soft-body",
 }
 # Canonical tags and accepted case-insensitive aliases; kept identical to
 # crates/nvf-launcher/src/codemods.rs::TAG_ALIASES (verified by test_source_template.py).

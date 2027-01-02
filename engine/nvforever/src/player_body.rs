@@ -2713,7 +2713,61 @@ pub(crate) struct MaterialRig<'a> {
     pub weapon_materials: Option<(&'a Clip, f32)>,
 }
 
+/// Lightweight borrowed snapshot of a live player rig (3rd-person or 1st-person) for
+/// secondary soft-body physics (`soft_body.rs`) [design].
+pub(crate) struct PlayerSoftBodyRigView<'a> {
+    pub root: Entity,
+    pub is_first_person: bool,
+    pub female: bool,
+    pub race_override: Option<FormId>,
+    pub is_young_override: bool,
+    pub skeleton: &'a str,
+    pub skel: &'a Arc<PreparedSkeleton>,
+    pub nodes: &'a [Entity],
+    pub drawn_entities: Vec<Entity>,
+    pub worn: &'a [FormId],
+    pub weapon_model: Option<Entity>,
+}
+
 impl PlayerBody {
+    pub(crate) fn soft_body_rigs(&self) -> Vec<PlayerSoftBodyRigView<'_>> {
+        let Some(b) = self.body.as_ref() else {
+            return Vec::new();
+        };
+        let race_override = b.change.race.or_else(|| b.look.as_ref().map(|l| l.race));
+        let is_young_override = b.change.young;
+        let mut out = Vec::with_capacity(2);
+        out.push(PlayerSoftBodyRigView {
+            root: b.third.root,
+            is_first_person: false,
+            female: b.female,
+            race_override,
+            is_young_override,
+            skeleton: &b.third.skeleton,
+            skel: &b.third.animator.skel,
+            nodes: &b.third.animator.nodes,
+            drawn_entities: b.third.drawn.iter().map(|d| d.entity).collect(),
+            worn: &b.worn,
+            weapon_model: b.third.weapon_model,
+        });
+        if let Some(first) = &b.first {
+            out.push(PlayerSoftBodyRigView {
+                root: first.root,
+                is_first_person: true,
+                female: b.female,
+                race_override,
+                is_young_override,
+                skeleton: &first.skeleton,
+                skel: &first.animator.skel,
+                nodes: &first.animator.nodes,
+                drawn_entities: first.drawn.iter().map(|d| d.entity).collect(),
+                worn: &b.worn,
+                weapon_model: first.weapon_model,
+            });
+        }
+        out
+    }
+
     pub(crate) fn first_person_mount(&self, name: &str) -> Option<Entity> {
         let rig = self.body.as_ref()?.first.as_ref()?;
         if crate::iron_sights::SIGHTING_NODES.iter().any(|n| n.eq_ignore_ascii_case(name)) {
@@ -9367,6 +9421,7 @@ mod tests {
             hidden_shapes: hidden.iter().map(|n| n.to_string()).collect(),
             hidden_indices: Vec::new(),
             allow_partial_skin: false,
+            partial_skin_rules: None,
             by_ancestor: false,
             no_shadow: false,
         };
@@ -9825,6 +9880,7 @@ mod tests {
             hidden_shapes: Vec::new(),
             hidden_indices: Vec::new(),
             allow_partial_skin: false,
+            partial_skin_rules: None,
             by_ancestor: false,
             no_shadow: false,
         };
@@ -9889,6 +9945,7 @@ mod tests {
             hidden_shapes: Vec::new(),
             hidden_indices: Vec::new(),
             allow_partial_skin: false,
+            partial_skin_rules: None,
             by_ancestor: false,
             no_shadow: false,
         };
@@ -9937,6 +9994,7 @@ mod tests {
             hidden_shapes: vec![],
             hidden_indices: Vec::new(),
             allow_partial_skin: false,
+            partial_skin_rules: None,
             by_ancestor: false,
             no_shadow: false,
         }
@@ -11617,6 +11675,7 @@ mod tests {
             hidden_shapes: Vec::new(),
             hidden_indices: Vec::new(),
             allow_partial_skin: false,
+            partial_skin_rules: None,
             by_ancestor: false,
             no_shadow: false,
         };
@@ -11638,6 +11697,7 @@ mod tests {
             hidden_shapes: Vec::new(),
             hidden_indices: Vec::new(),
             allow_partial_skin: false,
+            partial_skin_rules: None,
             by_ancestor: false,
             no_shadow: false,
         }];
@@ -11660,6 +11720,7 @@ mod tests {
             hidden_shapes: Vec::new(),
             hidden_indices: Vec::new(),
             allow_partial_skin: false,
+            partial_skin_rules: None,
             by_ancestor: false,
             no_shadow: false,
         }];
@@ -11712,6 +11773,7 @@ mod tests {
             hidden_shapes: Vec::new(),
             hidden_indices: Vec::new(),
             allow_partial_skin: false,
+            partial_skin_rules: None,
             by_ancestor: false,
             no_shadow: false,
         };
@@ -11753,6 +11815,7 @@ mod tests {
             hidden_shapes: Vec::new(),
             hidden_indices: Vec::new(),
             allow_partial_skin: false,
+            partial_skin_rules: None,
             by_ancestor: false,
             no_shadow: false,
         };
@@ -12547,6 +12610,7 @@ mod tests {
             hidden_shapes: Vec::new(),
             hidden_indices: Vec::new(),
             allow_partial_skin: false,
+            partial_skin_rules: None,
             by_ancestor: false,
             no_shadow: false,
         };

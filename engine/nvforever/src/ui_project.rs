@@ -342,7 +342,7 @@ mod tests {
         flat.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[f32::NAN, 0.2]; 4]);
         assert!(display_uv(&flat).is_none());
         app.world_mut().entity_mut(display).insert(LimbShape {
-            cap: false, partitions: default(), cpu: mesh.into(), shaped: None, bones: vec![], binds: None,
+            cap: false, partitions: default(), cpu: mesh.into(), shaped: None, bones: vec![], binds: None, is_skin: false,
         });
         app.update();
         let owned = handle(&app, display);
@@ -367,7 +367,7 @@ mod tests {
         let mut deg = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, default());
         deg.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.1f32, 0.2]; 4]);
         app.world_mut().entity_mut(display).insert(LimbShape {
-            cap: false, partitions: default(), cpu: deg.into(), shaped: None, bones: vec![], binds: None,
+            cap: false, partitions: default(), cpu: deg.into(), shaped: None, bones: vec![], binds: None, is_skin: false,
         });
         let replaced_deg = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
         app.world_mut().resource_mut::<ProjectedUiTargets>().insert_synthetic_image_for_test(target.clone(), replaced_deg, 80, 60);
@@ -380,7 +380,7 @@ mod tests {
             [0.1f32, 0.2], [0.7, 0.2], [0.7, 0.6], [0.1, 0.6],
         ]);
         app.world_mut().entity_mut(display).insert(LimbShape {
-            cap: false, partitions: default(), cpu: valid_again.into(), shaped: None, bones: vec![], binds: None,
+            cap: false, partitions: default(), cpu: valid_again.into(), shaped: None, bones: vec![], binds: None, is_skin: false,
         });
         let replaced_ok = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
         app.world_mut().resource_mut::<ProjectedUiTargets>().insert_synthetic_image_for_test(target.clone(), replaced_ok, 80, 60);

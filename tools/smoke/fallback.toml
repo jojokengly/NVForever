@@ -119,6 +119,13 @@ why = "Co-op modules no scenario names; the co-op scenarios are the ones that ru
 paths = ["engine/nvforever/src/coop/", "engine/nvforever/src/coop.rs", "engine/nvf-play/src/coop_*/", "engine/nvf-play/src/coop_*.rs", "engine/nvf-minigames/src/coop_tables/", "engine/nvf-minigames/src/coop_tables.rs"]
 areas = ["coop"]
 
+[[rule]]
+name = "soft-body"
+always = true
+why = "Opt-in API 0.4 soft-body subsystem stays dormant unless a code mod configures a profile; unit tests cover rigging, simulation, contact, and debug overlays, while smoke selects codemod-hello and actor-creator."
+paths = ["engine/nvforever/src/soft_body/"]
+scenarios = ["codemod-hello", "actor-creator"]
+
 # ------------------------------------------------------------------ crates
 
 [[crate]]

@@ -647,6 +647,9 @@ pub fn part_uses(a: &Appearance, world: &ActorWorld, ctx: &mut ActorCtx, stats: 
         }
     }
     let pipboy = a.parts.iter().any(|p| world.actors.armors.get(&p.form).is_some_and(|ar| ar.slots & fnv_actor::resolve::slot::PIPBOY != 0));
+    // Compute once per appearance outside the part loop using the cached runtime installation
+    // state so vanilla / absent-mod actor dressing incurs zero per-part filesystem lookups.
+    let partial_skin_rules = crate::soft_body::partial_skin_rules();
     for (pi, p) in a.parts.iter().enumerate() {
         // A worn item's or head part's alternate textures (texture-swaps.md §4) are in
         // the part's own shapes and materials from here on.
@@ -787,7 +790,7 @@ pub fn part_uses(a: &Appearance, world: &ActorWorld, ctx: &mut ActorCtx, stats: 
         // flashlight.rs), and outfits hold a left sleeve for wearing a Pip-Boy and one for
         // not (actors.md §1.2).
         hidden_shapes.extend(part.shapes.iter().filter_map(|s| s.name.clone().filter(|n| fnv_actor::mesh::hidden_for_pipboy(n, pipboy))));
-        uses.push((pi, PartUse { shaped, meshes, part, materials, layers, hidden_shapes, hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: false, no_shadow: is_internal_head_part(&p.role) }));
+        uses.push((pi, PartUse { shaped, meshes, part, materials, layers, hidden_shapes, hidden_indices: Vec::new(), allow_partial_skin: partial_skin_rules.is_some(), partial_skin_rules: partial_skin_rules.clone(), by_ancestor: false, no_shadow: is_internal_head_part(&p.role) }));
     }
     uses
 }
@@ -1010,7 +1013,7 @@ pub fn spawn_creature_body(
         let mut materials: Vec<_> = part.shapes.iter().map(|s| s.material.clone()).collect();
         let layers = worn_cores(ctx, &part, &mut materials);
         let meshes = vec![None; part.shapes.len()];
-        uses.push(PartUse { shaped: Vec::new(), meshes, part, materials, layers, hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: true, no_shadow: false });
+        uses.push(PartUse { shaped: Vec::new(), meshes, part, materials, layers, hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, partial_skin_rules: None, by_ancestor: true, no_shadow: false });
     }
     // A creature with no body-part models (an empty NIFZ) whose skeleton file holds its
     // skinned body is drawn from that file (#9511: Vault 87's FEVSubject, CREA
@@ -1028,7 +1031,7 @@ pub fn spawn_creature_body(
             let mut materials: Vec<_> = part.shapes.iter().map(|s| s.material.clone()).collect();
             let layers = worn_cores(ctx, &part, &mut materials);
             let meshes = vec![None; part.shapes.len()];
-            uses.push(PartUse { shaped: Vec::new(), meshes, part, materials, layers, hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: true, no_shadow: false });
+            uses.push(PartUse { shaped: Vec::new(), meshes, part, materials, layers, hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, partial_skin_rules: None, by_ancestor: true, no_shadow: false });
         }
     }
     // The creature's base scale (BNAM) on top of the reference's [hypothesis, §10.1].

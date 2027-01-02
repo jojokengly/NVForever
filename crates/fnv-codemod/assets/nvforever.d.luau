@@ -2068,3 +2068,123 @@ declare vfs_config: {
 declare script_shims: {
     register_dll_shim: (name: string) -> (boolean?, HostError?),
 }
+
+export type SoftBodyDebugMode = "off" | "shapes-and-weights" | "shapes-only" | "shapes_and_weights" | "shapes_only"
+
+export type PrimaryChannelSpec = {
+    enabled: boolean?,
+    frequency: number?,
+    damping: number?,
+    side_damping: number?,
+    motion: number?,
+    gravity: number?,
+    max_angle: number?,
+    swirl: number?,
+    swirl_damping: number?,
+    turn: number?,
+    bounce: number?,
+    bounce_frequency: number?,
+    bounce_damping: number?,
+    bounce_limit: number?,
+    bounce_floor: number?,
+    sag: number?,
+    front: number?,
+    front_lag: number?,
+    squish: number?,
+    spread: number?,
+    volume: number?,
+    accel_clamp: number?,
+    lock_scale: boolean?,
+}
+
+export type SecondaryChannelSpec = {
+    enabled: boolean?,
+    frequency: number?,
+    damping: number?,
+    motion: number?,
+    swirl: number?,
+    max_shift: number?,
+    gravity: number?,
+    twist: number?,
+    weight: number?,
+}
+
+export type SoftBodyContactSpec = {
+    body_contact: boolean?,
+    world_contact: boolean?,
+    inter_part_contact: boolean?,
+    arm_size: number?,
+    weapon_size: number?,
+    arm_give: number?,
+    arm_lift: number?,
+    arm_force: number?,
+    max_push: number?,
+    max_squash: number?,
+    max_dent_alive: number?,
+    max_dent_fallen: number?,
+    corpse_collision: boolean?,
+    recoil: number?,
+}
+
+export type SoftBodyFitSpec = {
+    fit_to_body: number?,
+    size: number?,
+    forward: number?,
+    down: number?,
+    inward: number?,
+}
+
+export type SoftBodyBudgetSpec = {
+    max_distance: number?,
+    max_female_primary: number?,
+    max_female_secondary: number?,
+    max_male_primary: number?,
+    max_male_secondary: number?,
+    max_fallen_female_primary: number?,
+    max_fallen_female_secondary: number?,
+    max_fallen_male_primary: number?,
+    max_fallen_male_secondary: number?,
+}
+
+export type ChannelBoneSpec = {
+    left_bones: { string },
+    right_bones: { string },
+    parent_bone: string,
+    fallback_substrings: { string },
+}
+
+export type SoftBodyProfile = {
+    primary_bones: ChannelBoneSpec?,
+    secondary_bones: ChannelBoneSpec?,
+    enabled: boolean?,
+    player: boolean?,
+    npcs: boolean?,
+    corpse_motion: boolean?,
+    allow_partial_skin: boolean?,
+    skip_rigid_armor_auto_chest: boolean?,
+    female_primary: PrimaryChannelSpec?,
+    female_secondary: SecondaryChannelSpec?,
+    male_primary: SecondaryChannelSpec?,
+    male_secondary: SecondaryChannelSpec?,
+    male_uses_primary_solver: boolean?,
+    contacts: SoftBodyContactSpec?,
+    fit: SoftBodyFitSpec?,
+    budget: SoftBodyBudgetSpec?,
+    show_shapes: boolean?,
+    show_weights: boolean?,
+}
+
+export type SoftBodyStats = {
+    active_rigs: number,
+    simulated_actors: number,
+    missing_skeleton_actors: number,
+}
+
+-- API 0.4+ (`soft-body`, `visual.soft-body`): configure actor soft-body physics.
+declare soft_body: {
+    configure: (profile: SoftBodyProfile) -> (boolean?, HostError?),
+    clear: () -> (boolean?, HostError?),
+    set_enabled: (enabled: boolean) -> (boolean?, HostError?),
+    set_debug_mode: (mode: SoftBodyDebugMode) -> (boolean?, HostError?),
+    stats: () -> (SoftBodyStats?, HostError?),
+}

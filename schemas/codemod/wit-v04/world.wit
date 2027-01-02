@@ -1423,6 +1423,132 @@ interface script-shims {
     register-dll-shim: func(name: string) -> result<_, error>;
 }
 
+// Gated by `visual.soft-body` (api = "0.4"). Gameplay tier (Wasm & Luau).
+interface soft-body {
+    use nvforever:api/types@0.1.0.{error};
+
+    enum debug-mode {
+        off,
+        shapes-and-weights,
+        shapes-only,
+    }
+
+    record primary-channel-spec {
+        enabled: bool,
+        frequency: f32,
+        damping: f32,
+        side-damping: f32,
+        motion: f32,
+        gravity: f32,
+        max-angle: f32,
+        swirl: f32,
+        swirl-damping: f32,
+        turn: f32,
+        bounce: f32,
+        bounce-frequency: f32,
+        bounce-damping: f32,
+        bounce-limit: f32,
+        bounce-floor: f32,
+        sag: f32,
+        front: f32,
+        front-lag: f32,
+        squish: f32,
+        spread: f32,
+        volume: f32,
+        accel-clamp: f32,
+        lock-scale: bool,
+    }
+
+    record secondary-channel-spec {
+        enabled: bool,
+        frequency: f32,
+        damping: f32,
+        motion: f32,
+        swirl: f32,
+        max-shift: f32,
+        gravity: f32,
+        twist: f32,
+        weight: f32,
+    }
+
+    record contact-spec {
+        body-contact: bool,
+        world-contact: bool,
+        inter-part-contact: bool,
+        arm-size: f32,
+        weapon-size: f32,
+        arm-give: f32,
+        arm-lift: f32,
+        arm-force: f32,
+        max-push: f32,
+        max-squash: f32,
+        max-dent-alive: f32,
+        max-dent-fallen: f32,
+        corpse-collision: bool,
+        recoil: f32,
+    }
+
+    record body-fit-spec {
+        fit-to-body: f32,
+        size: f32,
+        forward: f32,
+        down: f32,
+        inward: f32,
+    }
+
+    record budget-spec {
+        max-distance: f32,
+        max-female-primary: u32,
+        max-female-secondary: u32,
+        max-male-primary: u32,
+        max-male-secondary: u32,
+        max-fallen-female-primary: u32,
+        max-fallen-female-secondary: u32,
+        max-fallen-male-primary: u32,
+        max-fallen-male-secondary: u32,
+    }
+
+    record channel-bone-spec {
+        left-bones: list<string>,
+        right-bones: list<string>,
+        parent-bone: string,
+        fallback-substrings: list<string>,
+    }
+
+    record soft-body-profile {
+        primary-bones: option<channel-bone-spec>,
+        secondary-bones: option<channel-bone-spec>,
+        enabled: bool,
+        player: bool,
+        npcs: bool,
+        corpse-motion: bool,
+        allow-partial-skin: bool,
+        skip-rigid-armor-auto-chest: bool,
+        female-primary: primary-channel-spec,
+        female-secondary: secondary-channel-spec,
+        male-primary: secondary-channel-spec,
+        male-secondary: secondary-channel-spec,
+        male-uses-primary-solver: bool,
+        contacts: contact-spec,
+        fit: body-fit-spec,
+        budget: budget-spec,
+        show-shapes: bool,
+        show-weights: bool,
+    }
+
+    record soft-body-stats {
+        active-rigs: u32,
+        simulated-actors: u32,
+        missing-skeleton-actors: u32,
+    }
+
+    configure: func(profile: soft-body-profile) -> result<_, error>;
+    clear: func() -> result<_, error>;
+    set-enabled: func(enabled: bool) -> result<_, error>;
+    set-debug-mode: func(mode: debug-mode) -> result<_, error>;
+    stats: func() -> result<soft-body-stats, error>;
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
@@ -1440,6 +1566,7 @@ world code-mod-host-v04 {
     import vehicle-shot-boxes;
     import vfs-config;
     import script-shims;
+    import soft-body;
     import combat-vats;
     import camera-cinematic;
     import world-destruct;
@@ -1480,6 +1607,7 @@ world code-mod-v04 {
     import vehicle-shot-boxes;
     import vfs-config;
     import script-shims;
+    import soft-body;
     import combat-vats;
     import camera-cinematic;
     import world-destruct;

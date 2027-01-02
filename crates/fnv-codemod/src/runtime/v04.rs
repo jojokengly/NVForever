@@ -25,7 +25,7 @@ use fnv_sim::{forms::ItemKind, FormId};
 use fnv_codemod_wit::v04 as wit_v04;
 pub(super) use wit_v04::nvforever::api0_4_0::{
     actor_control_v04, coop_players, coop_revive_v04, lang_v04, screen_v04, script_shims,
-    second_action_v04, split_premades_v04, water, world_read_v04,
+    second_action_v04, soft_body, split_premades_v04, water, world_read_v04,
 };
 pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, container_rules,
@@ -3107,6 +3107,181 @@ impl script_shims::Host for Data {
     }
 }
 
+fn from_wit_primary(p: soft_body::PrimaryChannelSpec) -> crate::soft_body::PrimaryChannelSpec {
+    crate::soft_body::PrimaryChannelSpec {
+        enabled: p.enabled,
+        frequency: p.frequency,
+        damping: p.damping,
+        side_damping: p.side_damping,
+        motion: p.motion,
+        gravity: p.gravity,
+        max_angle: p.max_angle,
+        swirl: p.swirl,
+        swirl_damping: p.swirl_damping,
+        turn: p.turn,
+        bounce: p.bounce,
+        bounce_frequency: p.bounce_frequency,
+        bounce_damping: p.bounce_damping,
+        bounce_limit: p.bounce_limit,
+        bounce_floor: p.bounce_floor,
+        sag: p.sag,
+        front: p.front,
+        front_lag: p.front_lag,
+        squish: p.squish,
+        spread: p.spread,
+        volume: p.volume,
+        accel_clamp: p.accel_clamp,
+        lock_scale: p.lock_scale,
+    }
+}
+
+fn from_wit_secondary(s: soft_body::SecondaryChannelSpec) -> crate::soft_body::SecondaryChannelSpec {
+    crate::soft_body::SecondaryChannelSpec {
+        enabled: s.enabled,
+        frequency: s.frequency,
+        damping: s.damping,
+        motion: s.motion,
+        swirl: s.swirl,
+        max_shift: s.max_shift,
+        gravity: s.gravity,
+        twist: s.twist,
+        weight: s.weight,
+    }
+}
+
+fn from_wit_bones(spec: soft_body::ChannelBoneSpec) -> crate::soft_body::ChannelBoneSpec {
+    crate::soft_body::ChannelBoneSpec {
+        left_bones: spec.left_bones,
+        right_bones: spec.right_bones,
+        parent_bone: spec.parent_bone,
+        fallback_substrings: spec.fallback_substrings,
+    }
+}
+
+fn from_wit_soft_body_profile(p: soft_body::SoftBodyProfile) -> crate::soft_body::SoftBodyProfile {
+    crate::soft_body::SoftBodyProfile {
+        enabled: p.enabled,
+        player: p.player,
+        npcs: p.npcs,
+        corpse_motion: p.corpse_motion,
+        primary_bones: p.primary_bones.map(from_wit_bones),
+        secondary_bones: p.secondary_bones.map(from_wit_bones),
+        allow_partial_skin: p.allow_partial_skin,
+        skip_rigid_armor_auto_chest: p.skip_rigid_armor_auto_chest,
+        female_primary: from_wit_primary(p.female_primary),
+        female_secondary: from_wit_secondary(p.female_secondary),
+        male_primary: from_wit_secondary(p.male_primary),
+        male_secondary: from_wit_secondary(p.male_secondary),
+        male_uses_primary_solver: p.male_uses_primary_solver,
+        contacts: crate::soft_body::ContactSpec {
+            body_contact: p.contacts.body_contact,
+            world_contact: p.contacts.world_contact,
+            inter_part_contact: p.contacts.inter_part_contact,
+            arm_size: p.contacts.arm_size,
+            weapon_size: p.contacts.weapon_size,
+            arm_give: p.contacts.arm_give,
+            arm_lift: p.contacts.arm_lift,
+            arm_force: p.contacts.arm_force,
+            max_push: p.contacts.max_push,
+            max_squash: p.contacts.max_squash,
+            max_dent_alive: p.contacts.max_dent_alive,
+            max_dent_fallen: p.contacts.max_dent_fallen,
+            corpse_collision: p.contacts.corpse_collision,
+            recoil: p.contacts.recoil,
+        },
+        fit: crate::soft_body::BodyFitSpec {
+            fit_to_body: p.fit.fit_to_body,
+            size: p.fit.size,
+            forward: p.fit.forward,
+            down: p.fit.down,
+            inward: p.fit.inward,
+        },
+        budget: crate::soft_body::BudgetSpec {
+            max_distance: p.budget.max_distance,
+            max_female_primary: p.budget.max_female_primary,
+            max_female_secondary: p.budget.max_female_secondary,
+            max_male_primary: p.budget.max_male_primary,
+            max_male_secondary: p.budget.max_male_secondary,
+            max_fallen_female_primary: p.budget.max_fallen_female_primary,
+            max_fallen_female_secondary: p.budget.max_fallen_female_secondary,
+            max_fallen_male_primary: p.budget.max_fallen_male_primary,
+            max_fallen_male_secondary: p.budget.max_fallen_male_secondary,
+        },
+        show_shapes: p.show_shapes,
+        show_weights: p.show_weights,
+    }
+}
+
+impl Data {
+    fn v04_gameplay_stage(&self, interface: &str, permission: &str) -> Result<(), types::Error> {
+        self.v04_api(interface)?;
+        if self.motion || self.visual_state.is_some() {
+            return Err(wrong_stage(format!(
+                "{interface} is only available on the gameplay tier"
+            )));
+        }
+        self.permit(permission)
+    }
+
+    fn soft_body_host(
+        &self,
+    ) -> Result<std::sync::Arc<dyn crate::soft_body::SoftBodyHost>, types::Error> {
+        self.scope
+            .state()
+            .soft_body()
+            .ok_or_else(|| gameplay::error(ErrorCode::NotLoaded, "soft-body host is not attached"))
+    }
+}
+
+impl soft_body::Host for Data {
+    fn configure(&mut self, profile: soft_body::SoftBodyProfile) -> Result<(), types::Error> {
+        self.v04_claim_stage("soft-body", "visual.soft-body")?;
+        let profile = from_wit_soft_body_profile(profile);
+        crate::soft_body::validate_soft_body_profile(&profile).map_err(invalid_arg)?;
+        self.soft_body_host()?
+            .configure(&self.scope.owner, profile)
+            .map_err(failed)
+    }
+
+    fn clear(&mut self) -> Result<(), types::Error> {
+        self.v04_claim_stage("soft-body", "visual.soft-body")?;
+        self.soft_body_host()?
+            .clear(&self.scope.owner)
+            .map_err(failed)
+    }
+
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), types::Error> {
+        self.v04_claim_stage("soft-body", "visual.soft-body")?;
+        self.soft_body_host()?
+            .set_enabled(&self.scope.owner, enabled)
+            .map_err(failed)
+    }
+
+    fn set_debug_mode(&mut self, mode: soft_body::DebugMode) -> Result<(), types::Error> {
+        self.v04_claim_stage("soft-body", "visual.soft-body")?;
+        let mode = match mode {
+            soft_body::DebugMode::Off => crate::soft_body::SoftBodyDebugMode::Off,
+            soft_body::DebugMode::ShapesAndWeights => {
+                crate::soft_body::SoftBodyDebugMode::ShapesAndWeights
+            }
+            soft_body::DebugMode::ShapesOnly => crate::soft_body::SoftBodyDebugMode::ShapesOnly,
+        };
+        self.soft_body_host()?
+            .set_debug_mode(&self.scope.owner, mode)
+            .map_err(failed)
+    }
+
+    fn stats(&mut self) -> Result<soft_body::SoftBodyStats, types::Error> {
+        self.v04_gameplay_stage("soft-body", "visual.soft-body")?;
+        let s = self.soft_body_host()?.stats();
+        Ok(soft_body::SoftBodyStats {
+            active_rigs: s.active_rigs,
+            simulated_actors: s.simulated_actors,
+            missing_skeleton_actors: s.missing_skeleton_actors,
+        })
+    }
+}
+
 impl coop_revive_v04::Host for Data {
     /// A claim on what this player's co-op revives use (#9740). The engine checks the
     /// item where it picks one; here only the stage, the permission and the form id.
@@ -3629,5 +3804,224 @@ function-prefix = "ShimTest_"
             .unwrap()
             .iter()
             .any(|o| o.mod_id.as_ref() == "shim-test"));
+    }
+
+    fn default_wit_soft_body_profile(freq: f32) -> soft_body::SoftBodyProfile {
+        soft_body::SoftBodyProfile {
+            enabled: true,
+            player: true,
+            npcs: true,
+            corpse_motion: false,
+            primary_bones: None,
+            secondary_bones: None,
+            allow_partial_skin: false,
+            skip_rigid_armor_auto_chest: true,
+            female_primary: soft_body::PrimaryChannelSpec {
+                enabled: true,
+                frequency: freq,
+                damping: 0.2,
+                side_damping: 0.1,
+                motion: 1.0,
+                gravity: 0.5,
+                max_angle: 1.0,
+                swirl: 0.0,
+                swirl_damping: 0.85,
+                turn: 1.0,
+                bounce: 0.5,
+                bounce_frequency: freq * 1.4,
+                bounce_damping: 0.2,
+                bounce_limit: 1.0,
+                bounce_floor: 0.0,
+                sag: 0.0,
+                front: 0.0,
+                front_lag: 0.0,
+                squish: 0.0,
+                spread: 0.0,
+                volume: 0.0,
+                accel_clamp: 10.0,
+                lock_scale: false,
+            },
+            female_secondary: soft_body::SecondaryChannelSpec {
+                enabled: false,
+                frequency: 0.0,
+                damping: 0.0,
+                motion: 0.0,
+                swirl: 0.0,
+                max_shift: 0.0,
+                gravity: 0.0,
+                twist: 0.0,
+                weight: 0.0,
+            },
+            male_primary: soft_body::SecondaryChannelSpec {
+                enabled: false,
+                frequency: 0.0,
+                damping: 0.0,
+                motion: 0.0,
+                swirl: 0.0,
+                max_shift: 0.0,
+                gravity: 0.0,
+                twist: 0.0,
+                weight: 0.0,
+            },
+            male_secondary: soft_body::SecondaryChannelSpec {
+                enabled: false,
+                frequency: 0.0,
+                damping: 0.0,
+                motion: 0.0,
+                swirl: 0.0,
+                max_shift: 0.0,
+                gravity: 0.0,
+                twist: 0.0,
+                weight: 0.0,
+            },
+            male_uses_primary_solver: false,
+            contacts: soft_body::ContactSpec {
+                body_contact: true,
+                world_contact: false,
+                inter_part_contact: true,
+                arm_size: 0.0,
+                weapon_size: 0.0,
+                arm_give: 0.0,
+                arm_lift: 1.25,
+                arm_force: 0.0,
+                max_push: 0.0,
+                max_squash: 0.0,
+                max_dent_alive: 0.0,
+                max_dent_fallen: 0.0,
+                corpse_collision: false,
+                recoil: 0.0,
+            },
+            fit: soft_body::BodyFitSpec {
+                fit_to_body: 0.0,
+                size: 0.0,
+                forward: 0.0,
+                down: 0.0,
+                inward: 0.0,
+            },
+            budget: soft_body::BudgetSpec {
+                max_distance: 2000.0,
+                max_female_primary: 12,
+                max_female_secondary: 9,
+                max_male_primary: 6,
+                max_male_secondary: 4,
+                max_fallen_female_primary: 5,
+                max_fallen_female_secondary: 3,
+                max_fallen_male_primary: 2,
+                max_fallen_male_secondary: 1,
+            },
+            show_shapes: false,
+            show_weights: false,
+        }
+    }
+
+    #[test]
+    fn soft_body_gates_happy_path_and_retire() {
+        let bridge = crate::soft_body::SharedSoftBodyBridge::new();
+        let manifest = crate::Manifest::parse(
+            r#"
+id = "soft-body-test"
+name = "Soft Body Test"
+version = "1.0.0"
+api = "0.4"
+component = "mod.wasm"
+authors = ["Test"]
+license = "MIT"
+description = "Synthetic test"
+permissions = ["visual.soft-body"]
+function-prefix = "SoftBodyTest_"
+"#,
+        )
+        .unwrap();
+        let component = super::super::tests::fixture("", "", "", "", "");
+
+        {
+            let mut h = super::super::tests::host();
+            h.set_soft_body_host(std::sync::Arc::new(bridge.clone()))
+                .unwrap();
+            h.load(&manifest, &component).unwrap();
+            let mut tier = h.mods[0].gameplay.take().unwrap();
+            let data = tier.store.data_mut();
+
+            data.api = crate::ApiVersion::V031;
+            assert_eq!(
+                soft_body::Host::configure(data, default_wit_soft_body_profile(2.0))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Denied
+            );
+            data.api = crate::ApiVersion::V04;
+
+            data.motion = true;
+            assert_eq!(
+                soft_body::Host::set_enabled(data, true).unwrap_err().code,
+                ErrorCode::WrongStage
+            );
+            assert_eq!(
+                soft_body::Host::stats(data).unwrap_err().code,
+                ErrorCode::WrongStage
+            );
+            data.motion = false;
+
+            assert_eq!(
+                soft_body::Host::configure(data, default_wit_soft_body_profile(f32::NAN))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArg
+            );
+            let mut profile = default_wit_soft_body_profile(3.5);
+            profile.primary_bones = Some(soft_body::ChannelBoneSpec {
+                left_bones: vec!["Panel.L".into()],
+                right_bones: vec!["Panel.R".into()],
+                parent_bone: "Frame".into(),
+                fallback_substrings: vec!["panel".into()],
+            });
+            soft_body::Host::configure(data, profile).unwrap();
+            let configured = bridge.snapshot().active_profile.unwrap();
+            assert_eq!(configured.primary_bones.unwrap().parent_bone, "Frame");
+            assert!(configured.secondary_bones.is_none());
+            let snap = bridge.snapshot().active_profile.unwrap();
+            assert_eq!(snap.female_primary.frequency, 3.5);
+            assert_eq!(snap.female_primary.turn, 1.0);
+            assert_eq!(snap.female_primary.swirl_damping, 0.85);
+            assert!((snap.female_primary.bounce_frequency - 3.5 * 1.4).abs() < 1e-5);
+            assert!(snap.contacts.body_contact);
+            assert!(!snap.contacts.world_contact);
+            assert!(snap.contacts.inter_part_contact);
+            assert_eq!(snap.contacts.arm_lift, 1.25);
+            assert_eq!(snap.budget.max_female_primary, 12);
+            assert_eq!(snap.budget.max_female_secondary, 9);
+            assert_eq!(snap.budget.max_male_primary, 6);
+            assert_eq!(snap.budget.max_male_secondary, 4);
+            assert_eq!(snap.budget.max_fallen_female_primary, 5);
+            assert_eq!(snap.budget.max_fallen_female_secondary, 3);
+            assert_eq!(snap.budget.max_fallen_male_primary, 2);
+            assert_eq!(snap.budget.max_fallen_male_secondary, 1);
+            soft_body::Host::set_enabled(data, false).unwrap();
+            assert!(!bridge.snapshot().enabled);
+            soft_body::Host::set_debug_mode(data, soft_body::DebugMode::ShapesOnly).unwrap();
+            assert_eq!(
+                bridge.snapshot().debug_mode,
+                crate::soft_body::SoftBodyDebugMode::ShapesOnly
+            );
+            bridge.publish_stats(crate::soft_body::SoftBodyStats {
+                active_rigs: 2,
+                simulated_actors: 1,
+                missing_skeleton_actors: 0,
+            });
+            let st = soft_body::Host::stats(data).unwrap();
+            assert_eq!(st.active_rigs, 2);
+            assert_eq!(st.simulated_actors, 1);
+            soft_body::Host::clear(data).unwrap();
+            assert!(bridge.snapshot().active_profile.is_none());
+            soft_body::Host::configure(data, default_wit_soft_body_profile(2.0)).unwrap();
+            assert!(bridge.snapshot().active_profile.is_some());
+
+            data.permissions.clear();
+            assert_eq!(
+                soft_body::Host::stats(data).unwrap_err().code,
+                ErrorCode::Denied
+            );
+        }
+        assert!(bridge.snapshot().active_profile.is_none());
     }
 }

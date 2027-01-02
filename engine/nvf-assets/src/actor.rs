@@ -52,7 +52,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod skin_attachment;
-pub use skin_attachment::{LiveBone, LiveSkeleton, PreparedSkinNode, attach_held_nodes};
+pub use skin_attachment::{
+    attach_held_nodes, ChannelBoneRules, LiveBone, LiveSkeleton, PartialSkinFallbackRules,
+    PreparedSkinNode,
+};
 use skin_attachment::SkinAttachment;
 
 #[cfg(test)]
@@ -734,6 +737,8 @@ pub struct PartUse {
     /// pauldrons or twist drivers) to the root node instead of falling back to rigid bind
     /// pose; callers should zero missing-bone weights via [`drop_missing_skin_bones`].
     pub allow_partial_skin: bool,
+    /// Optional parent mapping for missing joints during partial binding.
+    pub partial_skin_rules: Option<Arc<PartialSkinFallbackRules>>,
     /// Attach unskinned shapes by their ancestors' names (creatures) instead of the
     /// part's `Prn` (NPCs).
     pub by_ancestor: bool,
@@ -2039,6 +2044,8 @@ pub struct LimbShape {
     /// these and its anchored copies (`sever_mesh`'s `anchors`). `None` for a skinned shape
     /// whose bones the skeleton lacks, drawn in place ([`skin_in_place`]).
     pub binds: Option<Handle<SkinnedMeshInverseBindposes>>,
+    /// Whether this shape uses the NIF skin shader (used to distinguish skin vs outer cloth).
+    pub is_skin: bool,
 }
 
 impl LimbShape {
@@ -2076,7 +2083,15 @@ pub fn spawn_parts(commands: &mut Commands, skel: &PreparedSkeleton, parts: &[Pa
             {
                 continue;
             }
-            let binding = skin_attachment.bind(commands, skel, &nodes, &u.part, s, u.allow_partial_skin);
+            let binding = skin_attachment.bind(
+                commands,
+                skel,
+                &nodes,
+                &u.part,
+                s,
+                u.allow_partial_skin,
+                u.partial_skin_rules.as_deref(),
+            );
             // Caps are spawned with no triangles (`PartShape::cap`); a cap that cannot
             // bind all its joints is left out.
             if s.cap && binding.is_none() {
@@ -2090,7 +2105,15 @@ pub fn spawn_parts(commands: &mut Commands, skel: &PreparedSkeleton, parts: &[Pa
                 None => vec![u.part.attach_bone().to_string()],
             };
             let shaped = u.shaped.get(i).cloned().flatten();
-            let limb = LimbShape { cap: s.cap, partitions: s.partitions.clone(), cpu: s.cpu.clone(), shaped, bones, binds: s.skin.as_ref().filter(|_| joints.is_some()).map(|(b, _)| b.clone()) };
+            let limb = LimbShape {
+                cap: s.cap,
+                partitions: s.partitions.clone(),
+                cpu: s.cpu.clone(),
+                shaped,
+                bones,
+                binds: s.skin.as_ref().filter(|_| joints.is_some()).map(|(b, _)| b.clone()),
+                is_skin: s.is_skin(),
+            };
             let mesh = u.meshes.get(i).cloned().flatten().unwrap_or_else(|| s.mesh.clone());
             let material = u.materials.get(i).cloned().unwrap_or_else(|| s.material.clone());
             if matches!((&s.skin, &joints), (Some(_), None)) {
@@ -2359,7 +2382,7 @@ mod tests {
             shaped: Vec::new(),
             part: Arc::new(PreparedPart { shapes: vec![rigid, skinned], ..Default::default() }),
             materials: Vec::new(), meshes: Vec::new(), layers: Vec::new(), hidden_shapes: Vec::new(),
-            hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: false, no_shadow: false,
+            hidden_indices: Vec::new(), allow_partial_skin: false, partial_skin_rules: None, by_ancestor: false, no_shadow: false,
         };
         let mut app = App::new();
         app.add_plugins(bevy::transform::TransformPlugin);
@@ -2421,7 +2444,7 @@ mod tests {
                 shaped: Vec::new(),
                 part: Arc::new(PreparedPart { shapes, root, ..Default::default() }),
                 materials: Vec::new(), meshes: Vec::new(), layers: Vec::new(), hidden_shapes: Vec::new(),
-                hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: false, no_shadow: false,
+                hidden_indices: Vec::new(), allow_partial_skin: false, partial_skin_rules: None, by_ancestor: false, no_shadow: false,
             };
             let parts = [part_use(vec![cap.clone(), badge.clone()]), part_use(vec![joined.clone()])];
             let mut app = App::new();
@@ -3056,6 +3079,7 @@ mod tests {
             hidden_shapes: Vec::new(),
             hidden_indices: vec![0],
             allow_partial_skin: true,
+            partial_skin_rules: None,
             by_ancestor: false,
             no_shadow: false,
         };
@@ -3088,7 +3112,7 @@ mod tests {
         let part_use = |by_ancestor, shaped| PartUse {
             shaped,
             part: Arc::new(PreparedPart { shapes: vec![claw.clone()], ..Default::default() }),
-            materials: Vec::new(), meshes: Vec::new(), layers: Vec::new(), hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor, no_shadow: false,
+            materials: Vec::new(), meshes: Vec::new(), layers: Vec::new(), hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, partial_skin_rules: None, by_ancestor, no_shadow: false,
         };
         let mut app = App::new();
         let parent = app.world_mut().spawn(Transform::IDENTITY).id();
@@ -3108,7 +3132,7 @@ mod tests {
         let part_use = |no_shadow| PartUse {
             shaped: Vec::new(),
             part: Arc::new(PreparedPart { shapes: vec![shape.clone()], ..Default::default() }),
-            materials: Vec::new(), meshes: Vec::new(), layers: Vec::new(), hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: false, no_shadow,
+            materials: Vec::new(), meshes: Vec::new(), layers: Vec::new(), hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, partial_skin_rules: None, by_ancestor: false, no_shadow,
         };
         let mut app = App::new();
         let parent = app.world_mut().spawn(Transform::IDENTITY).id();
@@ -3134,7 +3158,7 @@ mod tests {
             layers: vec![Some(Handle::default())],
             shaped: Vec::new(), materials: Vec::new(), meshes: Vec::new(),
             hidden_shapes: Vec::new(), hidden_indices: Vec::new(),
-            allow_partial_skin: false, by_ancestor: false, no_shadow: false,
+            allow_partial_skin: false, partial_skin_rules: None, by_ancestor: false, no_shadow: false,
         };
         let mut world = World::new();
         let root = world.spawn(Transform::IDENTITY).id();
@@ -3201,7 +3225,7 @@ mod tests {
             layers: Vec::new(),
             hidden_shapes: Vec::new(),
             hidden_indices: Vec::new(),
-            allow_partial_skin: false,
+            allow_partial_skin: false, partial_skin_rules: None,
             by_ancestor: false,
             no_shadow: false,
         };
@@ -3272,7 +3296,7 @@ mod tests {
             layers: Vec::new(),
             hidden_shapes: Vec::new(),
             hidden_indices: Vec::new(),
-            allow_partial_skin: false,
+            allow_partial_skin: false, partial_skin_rules: None,
             by_ancestor: false,
             no_shadow: false,
         };

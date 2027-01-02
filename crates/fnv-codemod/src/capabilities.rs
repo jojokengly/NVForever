@@ -312,6 +312,11 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         "Open authored modal dialogue scenes with choices and voice lip-sync",
         &["dialogue-v04"],
     ),
+    v04(
+        "visual.soft-body",
+        "Configure actor soft-body physics",
+        &["soft-body"],
+    ),
 ];
 
 /// Whether a permission token belongs to the compiled-Wasm-only 0.4 motion tier.
@@ -467,6 +472,7 @@ const V04_GATED: &[&str] = &[
     "world-read-v04",
     "vfs-config",
     "script-shims",
+    "soft-body",
     "split-premades-v04",
     "actor-control-v04",
     "container-rules",
@@ -688,6 +694,7 @@ pub(crate) fn import_any_permissions(
             _ => &["game.read"],
         },
         "script-shims" => &["script.functions"],
+        "soft-body" => &["visual.soft-body"],
         "coop-revive-v04" => match function {
             Some("set-revive-item") => &["game.write"],
             Some("subscribe" | "unsubscribe") => &["events"],
@@ -804,6 +811,7 @@ mod tests {
                 "net.localhost",
                 "net.http",
                 "dialogue.scene",
+                "visual.soft-body",
             ]
         );
         let mut unique: Vec<_> = CAPABILITIES.iter().map(|c| c.token).collect();

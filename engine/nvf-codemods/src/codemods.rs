@@ -190,6 +190,7 @@ pub struct Launch {
     phase4c_procedural: Option<crate::codemod_p4c_procedural::Phase4cProceduralBridge>,
     phase4c_bridge: Option<crate::codemod_p4c_bridge::Phase4cBridge>,
     phase4c_world: Option<crate::codemod_p4c_world::Phase4cWorldBridge>,
+    soft_body: Option<Arc<fnv_codemod::soft_body::SharedSoftBodyBridge>>,
     plugin_ini_policy: (Option<PathBuf>, bool, Option<PathBuf>),
     /// Set by developer mode's first refresh: a mod switched on keeps running whatever
     /// permissions it asks for now, without a new approval (#8186).
@@ -376,6 +377,7 @@ impl Launch {
             phase4c_procedural: None,
             phase4c_bridge: None,
             phase4c_world: None,
+            soft_body: None,
             plugin_ini_policy: (None, false, None),
             keep_approvals: false,
             refresh_key: None,
@@ -764,6 +766,13 @@ impl Launch {
         &self,
     ) -> Option<&crate::codemod_p4c_world::Phase4cWorldBridge> {
         self.phase4c_world.as_ref()
+    }
+
+    pub fn set_soft_body_bridge(
+        &mut self,
+        bridge: crate::codemod_soft_body::SoftBodyBridgeResource,
+    ) {
+        self.soft_body = Some(bridge.0);
     }
 
     pub fn set_plugin_ini_policy(
@@ -1182,6 +1191,7 @@ pub(crate) struct Session {
     phase3g: Option<crate::codemod_p3g::Phase3gBridge>,
     phase4c_world: Option<crate::codemod_p4c_world::Phase4cWorldBridge>,
     script_shims: Option<Arc<crate::codemod_script_shims::EngineScriptShimsHost>>,
+    soft_body: Option<Arc<fnv_codemod::soft_body::SharedSoftBodyBridge>>,
     pub(crate) live_pipboy_page: Option<u16>,
     engine_frame: Option<u32>,
 }
@@ -1195,6 +1205,9 @@ impl Drop for Session {
         }
         if let Some(shims) = self.script_shims.take() {
             shims.clear_all();
+        }
+        if let Some(soft_body) = self.soft_body.take() {
+            soft_body.clear_all();
         }
     }
 }
@@ -1223,6 +1236,7 @@ impl Session {
             phase3g: launch.and_then(|l| l.phase3g.clone()),
             phase4c_world: launch.and_then(|l| l.phase4c_world.clone()),
             script_shims: None,
+            soft_body: None,
             live_pipboy_page: None,
             engine_frame: None,
         });
@@ -1264,6 +1278,18 @@ impl Session {
                             host.set_script_shims_host(script_shims_host)
                                 .expect("fresh code-mod host has no guests");
                             session.script_shims = Some(script_shims);
+                        }
+                        {
+                            let soft_body = launch.soft_body.clone().unwrap_or_else(|| {
+                                Arc::new(fnv_codemod::soft_body::SharedSoftBodyBridge::new())
+                            });
+                            let soft_body_host: Arc<dyn fnv_codemod::soft_body::SoftBodyHost> =
+                                Arc::<fnv_codemod::soft_body::SharedSoftBodyBridge>::clone(
+                                    &soft_body,
+                                );
+                            host.set_soft_body_host(soft_body_host)
+                                .expect("fresh code-mod host has no guests");
+                            session.soft_body = Some(soft_body);
                         }
                         if let Some(adapter) = &launch.visual {
                             host.set_visual_host(Arc::clone(adapter))
