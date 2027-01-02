@@ -1,0 +1,17 @@
+[[scenario]]
+name = "bystander-stray-hit-companion"
+source = "issue #10679 (player report, TTW): the player's companion and the Brotherhood squad on Liberty Prime's march ended up fighting each other. A stray hit on the player's teammate by an actor that is not after the player is judged by how that actor stands to the player, as a teammate's stray hit is (#6310); crates/fnv-game/src/provocation.rs module notes"
+note = "companion-stray-hit-bystander the other way round: Boone, hired beside the player, is hit for 1 point by a Goodsprings settler at 8, 9 and 10 s. Before #10679 the first hit gave Boone a grudge against the settler. Boone may ignore friendly hits or count them: either is no fight"
+areas = ["followers", "combat"]
+paths = ["crates/fnv-game/src/provocation.rs", "crates/fnv-game/src/combat_group.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT = "2:moveto:CraigBooneREF:player:0:100:0,3:info:0x0015F30D:CraigBooneREF,4:moveto:GoodspringsSettler01Ref:player:300:0:0", NVF_PLAY_TEST_HIT = "8:CraigBooneREF:1:by=GoodspringsSettler01Ref,9:CraigBooneREF:1:by=GoodspringsSettler01Ref,10:CraigBooneREF:1:by=GoodspringsSettler01Ref" }
+args = ["--cell", "Goodsprings", "--pos=-71400,3600,8352", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 20
+expect = [
+  { re = 'CraigBooneREF: package FollowersBooneFollowPlayer', label = "Boone hired: his Follow package" },
+  { re = 'provocation: CraigBooneREF \S+ (.*lets a hit by GoodspringsSettler01Ref \S+ pass|ignores a hit by GoodspringsSettler01Ref)', label = "a stray hit on Boone is let pass" },
+]
+forbid = [
+  { re = 'provocation: CraigBooneREF \S+ .*is attacked by GoodspringsSettler01Ref', label = "Boone turns on the settler over a stray hit" },
+  { re = 'npc combat: GoodspringsSettler01Ref \S+ fights', label = "the settler fights" },
+]

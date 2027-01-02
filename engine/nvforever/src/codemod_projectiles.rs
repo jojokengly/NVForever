@@ -17,7 +17,7 @@
 //! (#7551: before, every form was drawn as that orb).
 
 use bevy::prelude::*;
-use nvf_play::codemod_p2a::fnv_codemod;
+use nvf_codemods::codemod_p2a::fnv_codemod;
 use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase2a::Rgb;
@@ -26,9 +26,10 @@ use fnv_codemod::phase2b1::{
     MAX_PROJECTILES_PER_MOD,
 };
 use fnv_codemod::ScopeEvent;
-use nvf_play::codemod_p2a::Phase2aBridge;
-use nvf_play::codemod_p2b::actors_in_radius;
-use nvf_play::codemod_p2b1::{CodemodProjectileImpact, Phase2b1Bridge};
+use nvf_codemods::codemod_p2a::Phase2aBridge;
+use nvf_codemods::codemod_p2b::{actors_in_radius, Phase2bEvent, Phase2bEventQueue, VehicleContact};
+use nvf_codemods::codemod_p2b1::{CodemodProjectileImpact, Phase2b1Bridge};
+use nvf_codemods::codemod_p4b::Phase4bBridge;
 use nvf_assets::model::ModelCtx;
 use nvf_play::combat::Combat;
 use fnv_sim::FormId;
@@ -55,6 +56,97 @@ struct LiveProjectile {
     vel: Vec3, // Fallout Z-up velocity
     age: f32,
     bounces_left: u8,
+    hit_vehicle: bool,
+}
+
+impl LiveProjectile {
+    fn sweep_world(
+        &self,
+        world: &mut fnv_phys::PhysWorld,
+        dir: Vec3,
+        distance: f32,
+    ) -> Option<fnv_phys::RayHit> {
+        // The separate torso sweep sees passengers that a shot-box ray would miss.
+        let filter = fnv_phys::Filter {
+            exclude_layers: fnv_phys::layers::object_ignores()
+                .union(fnv_phys::layers::actor_volumes()),
+            ..Default::default()
+        };
+        world.queries().ray(self.pos.to_array(), dir.to_array(), distance, &filter)
+    }
+
+    fn finish_step<I>(
+        &mut self,
+        step: Vec3,
+        hit: Option<fnv_phys::RayHit>,
+        vehicles: Option<&Phase4bBridge>,
+        hooks: Option<&mut Phase2bEventQueue>,
+        nearby: impl FnOnce(Vec3, f32) -> I,
+    ) -> (bool, Option<u32>)
+    where
+        I: IntoIterator<Item = (u32, [f32; 3])>,
+    {
+        let normal = hit.map_or(Vec3::ZERO, |h| Vec3::from_array(h.normal).normalize_or_zero());
+        let bounce = self.bounces_left > 0 && normal.length_squared() > 0.5;
+        let contact = hit.map_or(self.pos + step, |h| Vec3::from_array(h.point));
+        // [design] A solid detonation ends the step. A bounce consumes its charge
+        // before the torso sweep, whose endpoint is offset from the surface.
+        let end = if bounce {
+            self.bounces_left -= 1;
+            let reflected = self.vel - 2.0 * self.vel.dot(normal) * normal;
+            self.vel = reflected * 0.85;
+            contact + normal * 4.0
+        } else {
+            contact
+        };
+        if hit.is_none() || bounce {
+            let radius = step.length() * 0.5 + PROJECTILE_ACTOR_HIT_RADIUS + ACTOR_TORSO_Z_OFFSET;
+            let mut best: Option<(f32, u32)> = None;
+            for (id, feet) in nearby((self.pos + end) * 0.5, radius) {
+                if self.spec.shooter == Some(id) && self.age < SHOOTER_SELF_GRACE_SECS {
+                    continue;
+                }
+                let Some(t) = segment_hits_actor_torso(self.pos, end, feet, PROJECTILE_ACTOR_HIT_RADIUS) else {
+                    continue;
+                };
+                if best.is_none_or(|(prev, _)| t < prev) {
+                    best = Some((t, id));
+                }
+            }
+            if let Some((t, id)) = best {
+                self.pos = self.pos.lerp(end, t);
+                return (true, Some(id));
+            }
+        }
+
+        self.pos = end;
+        let vehicle = match (hit.map(|h| h.owner), vehicles) {
+            (Some(fnv_phys::Owner::Ref { form_id, .. }), Some(bridge)) => bridge.vehicle_token_for_hit(form_id),
+            _ => None,
+        };
+        if let (false, Some(token), Some(hit)) = (self.hit_vehicle, vehicle, hit) {
+            // Count this contact even if no owner is listening yet.
+            self.hit_vehicle = true;
+            if let Some(queue) = hooks {
+                queue.push(Phase2bEvent::VehicleHit(
+                    token.get(),
+                    VehicleContact {
+                        point: hit.point,
+                        normal: hit.normal,
+                        damage: self.spec.damage,
+                        weapon: 0,
+                        projectile: match &self.spec.visual {
+                            ProjectileVisual::Form(id) => *id,
+                            ProjectileVisual::Asset(_) => 0,
+                        },
+                        shooter: self.spec.shooter.unwrap_or_default(),
+                        hitscan: false,
+                    },
+                ));
+            }
+        }
+        (hit.is_some() && !bounce, None)
+    }
 }
 
 struct ImpactFlash {
@@ -143,11 +235,13 @@ fn proj_model(combat: Option<&Combat>, form: u32) -> Option<Option<String>> {
     combat?.forms.projectiles.get(&FormId(form)).map(|p| p.model.clone())
 }
 
-/// A projectile root waiting for its `PROJ` model ([`attach_form_models`]).
+/// A projectile root waiting for its game model ([`attach_form_models`]).
 #[derive(Component, Debug)]
 pub(crate) struct PendingFormModel {
     form: u32,
-    model: String,
+    /// The whole path under `Data` to load: `fnv_actor::resolve::mesh_path` of a `PROJ`'s
+    /// `MODL`, or what a `game:/` path names, with no folder put before it (#8192).
+    path: String,
     color: Rgba,
 }
 
@@ -155,7 +249,7 @@ pub(crate) struct PendingFormModel {
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FormModelDrawn {
     pub form: u32,
-    /// The mesh path loaded (`fnv_actor::resolve::mesh_path` of the `MODL`).
+    /// The path loaded ([`PendingFormModel::path`]).
     pub path: String,
 }
 
@@ -172,14 +266,13 @@ pub(crate) fn attach_form_models(
 ) {
     for (root, p) in &pending {
         commands.entity(root).remove::<PendingFormModel>();
-        let path = fnv_actor::resolve::mesh_path(&p.model);
-        match models.model(&path) {
+        match models.model(&p.path) {
             Some(pm) => {
-                crate::shot_fx::spawn_model(&mut commands, root, &pm, crate::world::game_to_bevy());
-                commands.entity(root).insert(FormModelDrawn { form: p.form, path });
+                crate::shot_fx::spawn_model(&mut commands, root, &pm, crate::world::game_to_bevy(), None);
+                commands.entity(root).insert(FormModelDrawn { form: p.form, path: p.path.clone() });
             }
             None => {
-                warn!("codemod: projectile form {:08X}: model {path} not loaded; drawn as the default orb", p.form);
+                warn!("codemod: projectile form {:08X}: model {} not loaded; drawn as the default orb", p.form, p.path);
                 let orb = spawn_default_orb(&mut commands, &mut models.meshes, &mut materials, Transform::IDENTITY, p.color);
                 commands.entity(orb).insert(ChildOf(root));
             }
@@ -214,7 +307,8 @@ fn spawn_projectile_visual(
             .spawn((
                 tf,
                 Visibility::Inherited,
-                PendingFormModel { form, model, color },
+                PendingFormModel { form, path: fnv_actor::resolve::mesh_path(&model), color },
+                crate::place_layers::InCurrentPlace,
             ))
             .id(),
         (ProjectileVisual::Asset(asset), VisualSelection::Procedural | VisualSelection::Gltf) => {
@@ -231,6 +325,7 @@ fn spawn_projectile_visual(
                         MeshMaterial3d(mat),
                         tf,
                         Visibility::Inherited,
+                        crate::place_layers::InCurrentPlace,
                     ))
                     .id()
             } else if let Some(p2a_bridge) = p2a.filter(|_| {
@@ -260,6 +355,21 @@ fn spawn_projectile_visual(
                 }
             } else {
                 spawn_default_orb(commands, meshes, materials, tf, color)
+            }
+        }
+        (ProjectileVisual::Asset(asset), _) => {
+            // #8192: a game:/ .nif visual draws the game model through the
+            // form-model path (api 0.4.1 mods only, enforced on the bridge).
+            let capable = p2a.is_some_and(|b| b.is_game_capable(mod_id));
+            match game_nif_model(asset, capable) {
+                Some(rest) => commands
+                    .spawn((
+                        tf,
+                        Visibility::Inherited,
+                        PendingFormModel { form: 0, path: fnv_vfs::normalize(rest), color },
+                    ))
+                    .id(),
+                None => spawn_default_orb(commands, meshes, materials, tf, color),
             }
         }
         _ => spawn_default_orb(commands, meshes, materials, tf, color),
@@ -300,6 +410,7 @@ fn spawn_default_orb(
             MeshMaterial3d(mat),
             tf,
             Visibility::Inherited,
+            crate::place_layers::InCurrentPlace,
         ))
         .id()
 }
@@ -330,6 +441,7 @@ fn spawn_impact_flash(
             MeshMaterial3d(mat),
             Transform::from_translation(nvf_play::space::to_bevy(game_pos)),
             Visibility::Inherited,
+            crate::place_layers::InCurrentPlace,
         ))
         .id();
     state.flashes.push(ImpactFlash {
@@ -401,6 +513,8 @@ pub fn drive_codemod_projectiles(
     (mut pbr_materials, mut asset_cache, mut inverse_bindposes): crate::codemod_gltf_pbr::CodemodGltfCacheParams,
     mut transforms: Query<&mut Transform>,
     combat: Option<Res<Combat>>,
+    vehicles: Option<Res<Phase4bBridge>>,
+    mut hooks: Option<ResMut<Phase2bEventQueue>>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.05);
 
@@ -461,6 +575,7 @@ pub fn drive_codemod_projectiles(
                         vel,
                         age: 0.0,
                         bounces_left,
+                        hit_vehicle: false,
                     },
                 );
                 state.projectiles_spawned += 1;
@@ -497,12 +612,6 @@ pub fn drive_codemod_projectiles(
     if dt <= 0.0 || state.projectiles.is_empty() {
         return;
     }
-
-    let ray_filter = fnv_phys::world::Filter {
-        exclude_layers: fnv_phys::layers::object_ignores()
-            .union(fnv_phys::layers::actor_volumes()),
-        ..Default::default()
-    };
 
     struct FinishedProjectile {
         key: (OwnerScope, HandleToken),
@@ -556,76 +665,26 @@ pub fn drive_codemod_projectiles(
         proj.vel.z -= proj.spec.gravity_scale * PROJECTILE_GRAVITY_UNITS * dt;
         let step = proj.vel * dt;
         let step_len = step.length();
-        let mut next_pos = proj.pos + step;
-        let mut detonated = false;
-        let mut direct_target: Option<u32> = None;
-
-        // Check world geometry ray sweep via PhysWorld.
-        if step_len > 1e-3 {
-            if let Some(phys_mut) = phys.as_deref_mut() {
-                let dir = step / step_len;
-                if let Some(hit) = phys_mut.world.queries().ray(
-                    proj.pos.to_array(),
-                    dir.to_array(),
-                    step_len,
-                    &ray_filter,
-                ) {
-                    let hit_pt = Vec3::from_array(hit.point);
-                    let normal = Vec3::from_array(hit.normal).normalize_or_zero();
-                    if proj.bounces_left > 0 && normal.length_squared() > 0.5 {
-                        proj.bounces_left -= 1;
-                        let reflected = proj.vel - 2.0 * proj.vel.dot(normal) * normal;
-                        proj.vel = reflected * 0.85;
-                        next_pos = hit_pt + normal * 4.0;
-                    } else {
-                        next_pos = hit_pt;
-                        detonated = true;
-                    }
-                }
-            }
-        }
-
-        // Check swept segment against loaded actor torsos (prevents high-speed tunneling
-        // and matches homing target aim at `z + ACTOR_TORSO_Z_OFFSET`).
-        if !detonated {
-            if let (Some(sim_ref), Some(phys_ref)) = (sim.as_deref(), phys.as_deref()) {
-                let mid = (proj.pos + next_pos) * 0.5;
-                let query_radius =
-                    step_len * 0.5 + PROJECTILE_ACTOR_HIT_RADIUS + ACTOR_TORSO_Z_OFFSET;
-                let near = actors_in_radius(
-                    sim_ref,
-                    phys_ref,
-                    player.as_deref(),
-                    mid.to_array(),
-                    query_radius,
-                    16,
-                );
-                let mut best: Option<(f32, u32)> = None;
-                for hit in near {
-                    let actor_id = hit.form_id.0;
-                    if proj.spec.shooter == Some(actor_id) && proj.age < SHOOTER_SELF_GRACE_SECS {
-                        continue;
-                    }
-                    if let Some(t) = segment_hits_actor_torso(
-                        proj.pos,
-                        next_pos,
-                        hit.pos,
-                        PROJECTILE_ACTOR_HIT_RADIUS,
-                    ) {
-                        if best.is_none_or(|(best_t, _)| t < best_t) {
-                            best = Some((t, actor_id));
-                        }
-                    }
-                }
-                if let Some((best_t, actor_id)) = best {
-                    next_pos = proj.pos.lerp(next_pos, best_t);
-                    direct_target = Some(actor_id);
-                    detonated = true;
-                }
-            }
-        }
-
-        proj.pos = next_pos;
+        let hit = if step_len > 1e-3 {
+            phys.as_deref_mut().and_then(|p| proj.sweep_world(&mut p.world, step / step_len, step_len))
+        } else {
+            None
+        };
+        let (detonated, direct_target) = proj.finish_step(
+            step,
+            hit,
+            vehicles.as_deref(),
+            hooks.as_deref_mut(),
+            |mid, radius| {
+                let near = match (sim.as_deref(), phys.as_deref()) {
+                    (Some(sim), Some(phys)) => actors_in_radius(
+                        sim, phys, player.as_deref(), mid.to_array(), radius, 16,
+                    ),
+                    _ => Vec::new(),
+                };
+                near.into_iter().map(|actor| (actor.form_id.0, actor.pos))
+            },
+        );
         if let Ok(mut tf) = transforms.get_mut(proj.entity) {
             tf.translation = nvf_play::space::to_bevy(proj.pos.to_array());
             tf.rotation = orient_bevy_along_game_vel(proj.vel);
@@ -670,9 +729,219 @@ pub fn drive_codemod_projectiles(
     }
 }
 
+/// The game-data model of a `game:/...nif` projectile visual, only for a
+/// `0.4.1` mod (`capable`); anything else, or a file the game lacks, is drawn
+/// as the default orb (#8192).
+fn game_nif_model(asset: &str, capable: bool) -> Option<&str> {
+    nvf_codemods::codemod_p2a::fnv_codemod::phase2a::game_asset_path(asset)
+        .filter(|_| asset.to_ascii_lowercase().ends_with(".nif"))
+        .filter(|_| capable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fnv_phys::vehicles::{DriveKind, ShotBox, VehicleSpawnSpec, VEHICLE_PHYS_ID_BASE};
+    use nvf_codemods::codemod_p2b::Phase2bHook;
+
+    fn vehicle(world: &mut fnv_phys::PhysWorld, id: u32, x: f32) {
+        world.add_vehicle(id, VehicleSpawnSpec {
+            drive_kind: DriveKind::Wheeled,
+            mass: 900.0,
+            half_extents: [30.0, 50.0, 20.0],
+            com_offset: [0.0; 3],
+            wheels: vec![],
+            tuning: Default::default(),
+            position: [x, 0.0, 60.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        }).unwrap();
+    }
+
+    fn projectile(z: f32) -> LiveProjectile {
+        LiveProjectile {
+            entity: Entity::PLACEHOLDER,
+            spec: spec(ProjectileVisual::Form(FORM_A)),
+            pos: Vec3::new(0.0, 0.0, z),
+            vel: Vec3::X * 1200.0,
+            age: 0.0,
+            bounces_left: 0,
+            hit_vehicle: false,
+        }
+    }
+
+    #[test]
+    fn late_subscription_cannot_report_a_second_vehicle() {
+        let mut world = fnv_phys::PhysWorld::new(Default::default());
+        let bridge = Phase4bBridge::new();
+        let a = VEHICLE_PHYS_ID_BASE + 1;
+        let b = a + 1;
+        vehicle(&mut world, a, 150.0);
+        vehicle(&mut world, b, -150.0);
+        bridge.bind_vehicle_ref(HandleToken::new(1).unwrap(), a);
+        bridge.bind_vehicle_ref(HandleToken::new(2).unwrap(), b);
+        for listening in [false, true] {
+            let mut hooks = Phase2bEventQueue::default();
+            if listening {
+                hooks.subscribe("observer", Phase2bHook::VehicleHit);
+            }
+            let mut p = projectile(60.0);
+            p.bounces_left = 1;
+            let step = Vec3::X * 300.0;
+            let hit = p.sweep_world(&mut world, Vec3::X, 300.0);
+            assert_eq!(p.finish_step(step, hit, Some(&bridge), Some(&mut hooks), |_, _| []), (false, None));
+            assert_eq!(hooks.drain().len(), usize::from(listening));
+            hooks.subscribe("owner", Phase2bHook::VehicleHit);
+            assert_eq!(p.bounces_left, 0);
+            let hit = p.sweep_world(&mut world, -Vec3::X, 300.0);
+            assert_eq!(p.finish_step(-step, hit, Some(&bridge), Some(&mut hooks), |_, _| []), (true, None));
+            assert!(hooks.is_empty());
+        }
+    }
+
+    #[test]
+    fn vehicle_binding_preserves_solid_detonation_and_bounce_torso_sweep() {
+        let mut world = fnv_phys::PhysWorld::new(Default::default());
+        let bridge = Phase4bBridge::new();
+        let id = VEHICLE_PHYS_ID_BASE + 1;
+        vehicle(&mut world, id, 150.0);
+        bridge.bind_vehicle_ref(HandleToken::new(1).unwrap(), 31);
+        bridge.bind_vehicle_body(id, 31);
+        let step = Vec3::X * 300.0;
+        let hit = projectile(60.0).sweep_world(&mut world, Vec3::X, 300.0).unwrap();
+        let contact = Vec3::from_array(hit.point);
+        for listening in [false, true] {
+            let mut hooks = Phase2bEventQueue::default();
+            if listening {
+                hooks.subscribe("owner", Phase2bHook::VehicleHit);
+            }
+            let mut p = projectile(60.0);
+            let result = p.finish_step(step, Some(hit), Some(&bridge), Some(&mut hooks), |_, _| {
+                [(17, [60.0, 30.0, 12.0])]
+            });
+            assert_eq!(result, (true, None));
+            assert_eq!(p.pos, contact);
+            assert!(p.hit_vehicle);
+            assert_eq!(hooks.drain().len(), usize::from(listening));
+
+            // The sweep includes a torso within radius of its offset endpoint,
+            // even when its centre projects past the face.
+            for x in [60.0, hit.point[0] + 10.0] {
+                let mut p = projectile(60.0);
+                p.bounces_left = 1;
+                let result = p.finish_step(step, Some(hit), Some(&bridge), Some(&mut hooks), |_, _| {
+                    [(17, [x, 30.0, 12.0])]
+                });
+                assert_eq!(result, (true, Some(17)));
+                assert!((p.pos.x - x.min(contact.x - 4.0)).abs() < 0.001);
+                assert_eq!(p.bounces_left, 0);
+                assert!(p.vel.x < 0.0);
+                assert!(!p.hit_vehicle);
+                assert!(hooks.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn scripted_sweep_leaves_the_seated_torso_reachable() {
+        let mut world = fnv_phys::PhysWorld::new(Default::default());
+        let id = VEHICLE_PHYS_ID_BASE + 1;
+        vehicle(&mut world, id, 150.0);
+        assert!(world.set_vehicle_occupants(id, [17]));
+        assert!(world.set_vehicle_shot_boxes(id, &[ShotBox {
+            center: [0.0, 0.0, 88.0],
+            half_extents: [60.0, 30.0, 15.0],
+        }]));
+        let mut p = projectile(148.0);
+        let step = Vec3::X * 300.0;
+        assert!(world.queries().shot_ray(
+            p.pos.to_array(), Vec3::X.to_array(), 300.0, &Default::default(), None,
+        ).is_some());
+        let hit = p.sweep_world(&mut world, Vec3::X, 300.0);
+        assert!(hit.is_none());
+        let result = p.finish_step(step, hit, None, None, |_, _| [(17, [150.0, 0.0, 100.0])]);
+        assert_eq!(result, (true, Some(17)));
+    }
+
+    #[test]
+    fn game_nif_visual_needs_the_capability_and_a_nif() {
+        assert_eq!(game_nif_model("game:/meshes/weapons/bolt.NIF", true), Some("meshes/weapons/bolt.NIF"));
+        // Not a 0.4.1 mod (revoked or never granted): the orb.
+        assert_eq!(game_nif_model("game:/meshes/weapons/bolt.nif", false), None);
+        // Other game files and package assets are not form models.
+        assert_eq!(game_nif_model("game:/meshes/weapons/bolt.glb", true), None);
+        assert_eq!(game_nif_model("assets/meshes/bolt.nif", true), None);
+    }
+
+    /// #8192, through the real systems: a `game:/...nif` visual from a game-capable
+    /// mod waits for the game model and `attach_form_models` draws it from the game
+    /// VFS, by its whole path under `Data` (no `meshes\` put before it); an incapable
+    /// mod, or a file the game data lacks, gets the default orb.
+    #[test]
+    fn game_nif_projectiles_draw_the_game_model_or_fall_back_to_the_orb() {
+        #[derive(Resource, Default)]
+        struct Spawned(Vec<(&'static str, Entity)>);
+        let (mut app, _files) = crate::outfits::tests::asset_fixture_with(|data| {
+            std::fs::create_dir_all(data.join("other")).unwrap();
+            std::fs::copy(data.join("meshes/weapon.nif"), data.join("other/bolt.nif")).unwrap();
+        });
+        let bridge = Phase2aBridge::default();
+        bridge.register_game_capable("capable.mod");
+        app.init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Spawned>()
+            .insert_resource(bridge)
+            .add_systems(
+                Update,
+                (
+                    |mut commands: Commands,
+                     mut spawned: ResMut<Spawned>,
+                     bridge: Res<Phase2aBridge>,
+                     mut meshes: ResMut<Assets<Mesh>>,
+                     mut materials: ResMut<Assets<StandardMaterial>>,
+                     mut images: ResMut<Assets<Image>>| {
+                        let cases = [
+                            ("present", "capable.mod", "game:/meshes/weapon.nif"),
+                            ("incapable", "plain.mod", "game:/meshes/weapon.nif"),
+                            ("absent", "capable.mod", "game:/meshes/no-such-file.nif"),
+                            ("outside meshes", "capable.mod", "game:/other/Bolt.nif"),
+                            ("no folder added", "capable.mod", "game:/weapon.nif"),
+                        ];
+                        for (name, mod_id, asset) in cases {
+                            let e = spawn_projectile_visual(
+                                &mut commands, &mut meshes, &mut materials,
+                                None, None, None, &mut images, Some(&bridge), mod_id,
+                                &spec(ProjectileVisual::Asset(asset.into())), forms,
+                            );
+                            spawned.0.push((name, e));
+                        }
+                    },
+                    attach_form_models,
+                )
+                    .chain(),
+            );
+        app.update();
+        let world = app.world();
+        let get = |name: &str| world.resource::<Spawned>().0.iter().find(|(n, _)| *n == name).unwrap().1;
+        let drawn = |name: &str| world.get::<FormModelDrawn>(get(name)).map(|d| d.path.clone());
+        let orb_child = |name: &str| {
+            world.get::<Children>(get(name)).is_some_and(|kids| kids.iter().any(|k| world.get::<Mesh3d>(k).is_some()))
+        };
+        // The capable mod's present file is drawn from the game data (no orb).
+        assert_eq!(drawn("present"), Some("meshes\\weapon.nif".to_string()), "the game model is drawn");
+        assert!(!orb_child("present"));
+        // A mod without the capability never reaches the VFS: the orb at once.
+        assert!(world.get::<PendingFormModel>(get("incapable")).is_none());
+        assert!(world.get::<Mesh3d>(get("incapable")).is_some(), "incapable mod: default orb");
+        assert_eq!(drawn("incapable"), None);
+        // A capable mod naming a file the game data lacks: the orb, not a model.
+        assert_eq!(drawn("absent"), None);
+        assert!(orb_child("absent"), "missing game file: default orb");
+        // The path is whole: a file outside `meshes` is found, and `game:/weapon.nif` does
+        // not mean `meshes/weapon.nif`.
+        assert_eq!(drawn("outside meshes"), Some("other\\bolt.nif".to_string()));
+        assert!(!orb_child("outside meshes"));
+        assert_eq!(drawn("no folder added"), None);
+        assert!(orb_child("no folder added"), "no such file at the top of Data: default orb");
+    }
 
     #[test]
     fn segment_vs_torso_catches_high_speed_step_and_homing_aim() {
@@ -799,9 +1068,9 @@ mod tests {
         app.update();
         let world = app.world();
         let get = |name: &str| world.resource::<Spawned>().0.iter().find(|(n, _)| *n == name).unwrap().1;
-        let pending = |name: &str| world.get::<PendingFormModel>(get(name)).map(|p| (p.form, p.model.clone()));
-        assert_eq!(pending("a"), Some((FORM_A, "Projectiles\\TestBoltA.NIF".into())));
-        assert_eq!(pending("b"), Some((FORM_B, "Projectiles\\TestBoltB.NIF".into())));
+        let pending = |name: &str| world.get::<PendingFormModel>(get(name)).map(|p| (p.form, p.path.clone()));
+        assert_eq!(pending("a"), Some((FORM_A, "meshes\\projectiles\\testbolta.nif".into())));
+        assert_eq!(pending("b"), Some((FORM_B, "meshes\\projectiles\\testboltb.nif".into())));
         assert!(world.get::<Mesh3d>(get("a")).is_none() && world.get::<Mesh3d>(get("b")).is_none(), "no orb on a resolved form");
         assert_eq!(pending("missing"), None);
         assert!(world.get::<Mesh3d>(get("missing")).is_some(), "the unresolved form is the orb");

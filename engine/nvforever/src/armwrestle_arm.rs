@@ -1,5 +1,5 @@
 //! The wrestlers' right arms at the arm-wrestling table (the bout is
-//! `nvf_play::armwrestle`): no clip the game or a mod has is arm wrestling, so the right
+//! `nvf_minigames::armwrestle`): no clip the game or a mod has is arm wrestling, so the right
 //! arm of whoever sits at the table is posed here, over the seated pose its body plays
 //! [design: arm wrestling animated; the original game has no arm
 //! wrestling].
@@ -40,8 +40,8 @@ use crate::furniture::OnFurniture;
 use crate::limbs::ActorRig;
 use bevy::prelude::*;
 use fnv_sim::FormId;
-use nvf_play::armwrestle::{board_after, ArmScreen, ArmTable, Page, RESULT_HOLD};
-use nvf_play::armwrestle_coop::{ArmPhase, ArmWatch};
+use nvf_minigames::armwrestle::{board_after, ArmScreen, ArmTable, Page, RESULT_HOLD};
+use nvf_minigames::armwrestle_coop::{ArmPhase, ArmWatch};
 use nvf_play::furniture::PlayerSeat;
 use nvf_play::sim::SimState;
 use nvf_play::space::to_bevy;

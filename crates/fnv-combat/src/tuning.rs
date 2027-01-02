@@ -213,11 +213,32 @@ const SETTINGS: &[(&str, f32)] = &[
     ("fVATSDistanceFactor", 2.0),
     ("fVATSSpreadMult", 0.5),
     ("iVATSConcentratedFireBonus", 5.0),
-    // The classic VATS style (docs/design/vats-classic.md §3, §7) [documented:
-    // fallout.wiki, "Fallout 3 V.A.T.S." settings table and "Fallout: New Vegas V.A.T.S."].
+    // The classic VATS style (docs/design/vats-classic.md §3, §7): the distance
+    // [observed 2026-11-08: vats.engage, ext-showoff.md], what the damage share
+    // does [documented: GECK wiki, "VATS Settings"], its value [hypothesis: observer check
+    // 9672-vats-playback-damage].
     ("fVATSMaxEngageDistance", 5000.0),
     ("fVATSPlayerDamageMult", 0.75),
 ];
+
+/// `fGrenadeFriction` in FalloutNV.esm [observed], the one the roll's friction was fitted at.
+pub const GRENADE_FRICTION: f32 = 5.0;
+
+/// The settings combat reads beside [`Rules`]: mines (`crate::mine::MineRules`),
+/// dismemberment (`crate::dismember::Settings`), the engine's grenade bounce, grenade
+/// friction and water splash, and the least damage through armour
+/// ([`CombatTuning::floor_of`]).
+const OTHER_SETTINGS: &[&str] =
+    &["fMinesDelayMin", "fMineExteriorRadiusMult", "fExplodeLimbRemovalDelay", "fGrenadeRestitution", "fGrenadeFriction", "fExplosionSplashRadius", MIN_DAMAGE_MULT];
+
+/// The game setting behind [`CombatTuning::dt_floor`].
+const MIN_DAMAGE_MULT: &str = "fMinDamMultiplier";
+
+/// Every game setting combat reads from [`CombatForms`], with the default the rules use
+/// where the load order has none.
+pub fn settings_read() -> impl Iterator<Item = (&'static str, Option<f32>)> {
+    SETTINGS.iter().map(|&(name, d)| (name, Some(d))).chain(OTHER_SETTINGS.iter().map(|&name| (name, None)))
+}
 
 impl Rules {
     /// The documented defaults only (no load order).
@@ -228,6 +249,19 @@ impl Rules {
     /// The load order's settings, defaults where it has none.
     pub fn from_forms(c: &CombatForms) -> Rules {
         Rules::with(|name| c.setting(name))
+    }
+
+    /// These rules with the settings `c` has now; what no setting covers (the tweaks and
+    /// JIP's setters write those each frame) stays.
+    pub fn reread(&self, c: &CombatForms) -> Rules {
+        Rules {
+            condition_damage_penalty: self.condition_damage_penalty,
+            condition_damage_threshold: self.condition_damage_threshold,
+            crit_ignores_fire_rate: self.crit_ignores_fire_rate,
+            crit_damage_scale: self.crit_damage_scale,
+            damage_to_armor_max: self.damage_to_armor_max,
+            ..Rules::from_forms(c)
+        }
     }
 
     fn with(get: impl Fn(&str) -> Option<f32>) -> Rules {
@@ -331,7 +365,8 @@ impl Rules {
 /// NVForever's own combat numbers [design]. Each says what it shapes.
 #[derive(Debug, Clone, Serialize)]
 pub struct CombatTuning {
-    /// Armour never takes more than this share of a hit away (DT floor, §5.3).
+    /// The least share of a hit or a blast that armour lets through: the game setting
+    /// `fMinDamMultiplier` ([`Self::floor_of`], docs/spec-notes/damage-armour.md §2).
     pub dt_floor: f32,
     /// A headshot on a target that is unaware of the attacker is always a critical.
     pub headshot_unaware_crit: bool,
@@ -365,8 +400,6 @@ pub struct CombatTuning {
     /// Rays across a melee swing, and the swing's half-angle in degrees.
     pub melee_rays: u32,
     pub melee_arc_deg: f32,
-    /// Explosion damage at the edge of the radius as a share of the centre's.
-    pub explosion_edge: f32,
     /// NVForever's Explosion Radius Buff tweak, set by the engine and left out of the
     /// dumps (docs/design/tweaks.md): the inner share of the radius that takes full
     /// damage (0: none) and the edge's share with it on.
@@ -388,6 +421,9 @@ pub struct CombatTuning {
     pub grenade_restitution: f32,
     pub grenade_roll_keep: f32,
     pub grenade_roll_friction: f32,
+    /// The game setting `fGrenadeFriction`: the roll loses its speed as many times faster as
+    /// it is above [`GRENADE_FRICTION`], and slower below it [design: combat-rules.md §5].
+    pub grenade_friction: f32,
     /// Reload when the trigger is pulled on an empty magazine and ammo is carried.
     pub auto_reload: bool,
     /// Reload time when no reload clip length is known, seconds.
@@ -434,6 +470,13 @@ pub struct CombatTuning {
     pub jam_fallback: f32,
 }
 
+impl CombatTuning {
+    /// [`Self::dt_floor`] with the settings of `c`; a share below 0 counts as 0 [design].
+    pub fn floor_of(c: &CombatForms) -> f32 {
+        c.setting(MIN_DAMAGE_MULT).unwrap_or(CombatTuning::default().dt_floor).max(0.0)
+    }
+}
+
 impl Default for CombatTuning {
     fn default() -> Self {
         CombatTuning {
@@ -455,13 +498,13 @@ impl Default for CombatTuning {
             melee_window: 0.1,
             melee_rays: 5,
             melee_arc_deg: 35.0,
-            explosion_edge: 0.25,
             explosion_inner: 0.0,
             explosion_inner_edge: 0.2,
             default_bounce: 0.3,
             grenade_restitution: 0.01,
             grenade_roll_keep: 0.6,
             grenade_roll_friction: 140.0,
+            grenade_friction: GRENADE_FRICTION,
             auto_reload: true,
             fallback_reload: 2.0,
             power_hold: 0.4,
@@ -480,5 +523,77 @@ impl Default for CombatTuning {
             jam_curve: 1.5,
             jam_fallback: 1.5,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #9717: a script can change a setting only if a master sets it or `fnv_sim` seeds its
+    /// default, so a setting the rules read must be one or the other, and a seeded default
+    /// must be the rules' own.
+    #[test]
+    fn every_setting_of_the_rules_can_be_changed_at_run_time() {
+        // Each is a GMST record of FalloutNV.esm [observed: 2026-12-23, fnvtool esm
+        // inventory].
+        const IN_MASTERS: &[&str] = &[
+        "fDamageSkillBase",
+        "fDamageSkillMult",
+        "fAVDMeleeDamageStrengthMult",
+        "fAVDMeleeDamageStrengthOffset",
+        "fAVDUnarmedDamageBase",
+        "fAVDUnarmedDamageMult",
+        "fCombatDamageBonusSneakingMult",
+        "fAVDCritLuckBase",
+        "fVATSCriticalChanceBonus",
+        "fMaxArmorRating",
+        "fWeapStrengthReqPenalty",
+        "fWeapSkillReqPenalty",
+        "fNPCMaxGunWobbleAngle",
+        "fKnockdownCurrentHealthThreshold",
+        "fKnockbackForceMax",
+        "fGunShellEjectSpeed",
+        "fDamageToWeaponValue",
+        "fDamageToArmorPercentage",
+        "fDamagePowerAttackStandBonus",
+        "fDamagePowerAttackForwardBonus",
+        "fDamagePowerAttackBackBonus",
+        "fDamagePowerAttackSideBonus",
+        "fMove2HBigPenalty",
+        "fActionPointsAttackPistol",
+        "fActionPointsAttackRifle",
+        "fActionPointsAttackHandle",
+        "fActionPointsAttackLauncher",
+        "fActionPointsAttackOneHandMelee",
+        "fActionPointsAttackTwoHandMelee",
+        "fActionPointsAttackUnarmed",
+        "fActionPointsAttackGrenade",
+        "fActionPointsAttackMine",
+        "fActionPointsRestoreRate",
+        "fVATSDistanceFactor",
+        "fVATSSpreadMult",
+        "fVATSPlayerDamageMult",
+        ];
+        for &(name, default) in SETTINGS {
+            let seeded = fnv_sim::settings::builtin_default(name).map(|s| s.as_f32().expect("a number"));
+            match IN_MASTERS.contains(&name) {
+                true => assert_eq!(seeded, None, "{name}: a master sets it"),
+                false => assert_eq!(seeded, Some(default), "{name}: seed it in fnv_sim::settings::BUILTIN_DEFAULTS"),
+            }
+        }
+    }
+
+    #[test]
+    fn reread_takes_the_settings_and_keeps_what_no_setting_covers() {
+        let mut c = CombatForms::default();
+        let mut r = Rules::from_forms(&c);
+        (r.condition_damage_penalty, r.condition_damage_threshold, r.crit_ignores_fire_rate) = (0.25, 0.5, true);
+        (r.crit_damage_scale, r.damage_to_armor_max) = (3.0, 0.125);
+        c.settings.insert("fcombatdamagebonussneakingmult".into(), fnv_sim::settings::Setting::Float(20.0));
+        let n = r.reread(&c);
+        assert_eq!((n.sneak_mult_gun, n.sneak_mult_melee), (20.0, 5.0));
+        assert_eq!((n.condition_damage_penalty, n.condition_damage_threshold, n.crit_ignores_fire_rate), (0.25, 0.5, true));
+        assert_eq!((n.crit_damage_scale, n.damage_to_armor_max), (3.0, 0.125));
     }
 }

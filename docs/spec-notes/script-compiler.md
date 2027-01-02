@@ -322,6 +322,34 @@ not take goes through the compiler and runs as a one-line result script
 expression (`set TimeScale to 10 + 2 * 10`) and a call the reader refuses that contains
 an operator or parenthesis. Smoke `console-compiled-source`.
 
+### 7.1 Which plugin an opcode belongs to (#9938)
+
+The GECK wiki's [NVSE Opcode Base](https://geckwiki.com/index.php/NVSE_Opcode_Base) is the
+registry in which extender plugins take their opcode ranges. Its rows used here, both ends
+included [documented: NVSE Opcode Base; NVSE, JIP LN and JohnnyGuitar as cited above, the
+other rows as two web searches quoted the page's table on 2026-12-27, the page itself being
+out of reach of that session, so they were not read on the page]:
+
+| Range | Plugin | Observed opcodes in it (`schemas/script/command_opcodes.json`) |
+|---|---|---|
+| 0x1400–0x1FFF | NVSE | |
+| 0x2200–0x2FFF | JIP LN NVSE | |
+| 0x3100–0x35FF | JohnnyGuitar NVSE | |
+| 0x3800–0x38FF | TTW | 0x3800–0x3808 |
+| 0x3961–0x3A66 | SUP NVSE | every SUP opcode read |
+| 0x3C93–0x3D74 | ShowOff NVSE | 0x3C99–0x3D68, every ShowOff opcode read |
+| 0x3DDD–0x3DEE | MaggotHATE | |
+
+- **0x3D55 is ShowOff NVSE's**: it lies in that range, and between two opcodes the original
+  gave ShowOff's own functions, 0x3D51 (`IsJumping_BROKEN`) and 0x3D67
+  (`GetWorldOffsetPosArray`) [observed: command_opcodes.json, ShowOff 184]. 0x3D00–0x3DFF as
+  a whole is not one plugin's: 0x3D75–0x3DDC and 0x3DEF–0x3DFF are not in the rows quoted.
+- **Which function 0x3D55 is, no documentation read says.** The functions' pages carry no
+  opcode numbers, so it is not built; `GetCommandOpcode` on ShowOff's names in the original,
+  or a script that calls it (its source beside its bytes), would tell.
+- The reports name the plugin and the calling scripts of such an opcode
+  (`fnv_game::script_misses`, player-reports.md §3.1 `unknown_opcodes`).
+
 ## 8. The extender's grammar (tasks A7–A12)
 
 Written from the wiki export's pages (NVSE Expressions, Let, Let Macro, Eval, Inline
@@ -344,6 +372,13 @@ expression parser), `vm.rs` (`xeval`).
   Notation; Binary Notation]. `/* … */` comments may span lines [documented: xNVSE 6.1.7].
   `expr.Function args` calls a function on a result or an element [documented: NVSE
   Expressions `.`].
+- **Lines and continuations** (Nuclear Sunset A ports): an open line whose parentheses
+  are unclosed continues on lines starting with `+`, and a closing `)` line continues a
+  line after `+` (parentheses inside quotes do not count) [observed: WordleHack.esm and
+  wGames.esm, 2026-12-13; hypothesis: lines continue only so]. `Begin Function Function {…}`
+  drops the repeated `Function` word [observed: NS.esm ships three such units with compiled
+  bytes, 2026-12-13].
+
 - **User-defined functions** (A11): `Begin Function {a, b}` is a block of event code
   0x7F00, NVForever's own (`ir::FUNCTION_BLOCK`), whose parameter block lists the
   parameter variables [documented: User Defined Function: an object script holding only
@@ -370,7 +405,11 @@ expression parser), `vm.rs` (`xeval`).
 - **Precedence** is the page's table (header of `compile/gen/x.rs`). `:=` groups right to
   left [documented; observed: the GECK with xNVSE compiles `a := b := 2` with both
   assignments last, docs/spec-notes/ext-bytecode.md] and `&&` binds tighter than `||`
-  [observed: `iA || iB && iC` compiles with `&&` first, ext-bytecode.md]. The other binary
+  [observed: `iA || iB && iC` compiles with `&&` first, ext-bytecode.md]. A plain `if`,
+  `elseif` or `set` read with this grammar only because it calls an extender function keeps
+  the original's order, `||` before `&&` (§2) [observed: mods' compiled bytes of such lines,
+  2026-12-31: Brahmin Bess.esm SCPT 0x010010AF, a line with both operators]; its
+  functions' arguments are inline expressions and keep this table's. The other binary
   operators group left to right and the compound assignments right to left [hypothesis;
   probes in extender-core-tasks.md G3].
 - **Functions in an expression.** A function takes up to as many arguments as it has

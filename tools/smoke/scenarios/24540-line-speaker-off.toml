@@ -1,0 +1,17 @@
+[[scenario]]
+name = "line-speaker-off"
+source = "[observed: the original keeps Dr. Klein's name and the view on him through the others' lines] docs/spec-notes/dialogue.md §4.1: the same talk with Show Who Is Speaking at its default, off"
+note = "The other half of line-speaker-shown, stopped after the lines of Dala and Borous"
+areas = ["dialogue", "settings"]
+paths = ["crates/fnv-game/src/line_speaker.rs", "engine/nvf-play/src/dialogue.rs", "engine/nvf-play/src/dialogue_look.rs", "engine/nvf-play/src/dialogue_zoom.rs", "engine/nvf-play/src/voice.rs"]
+env = { NVF_PLAY_TEST_TILE_MENUS = "DialogMenu", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "7:NVDLC03DoctorKleinREF.StartConversation player NVDLC03DialogueKleinNVDLC03DoctorDalaLVLTopic015;7.3:close", NVF_PLAY_TEST_TALK = "6:*=leave" }
+args = ["--cell", "NVDLC03ThinkTank", "--play", "--no-messages", "--size", "1280x720"]
+run_seconds = 60
+expect = [
+  { re = 'dialogue: NVDLC03DoctorKleinREF says .*0x[0-9A-F]{2}011320 ', label = "the line that is Borous's is said" },
+  { re = 'dialogue look: the view turns to NVDLC03DoctorKleinREF ', label = "the view turns to Klein" },
+  { re = 'voice: playing .* NVDLC03DoctorKleinREF line ', label = "the recordings come from Klein" },
+]
+forbid = [
+  { re = 'dialogue look: the view turns to NVDLC03Doctor(Dala|Borous|8|O)REF ', label = "the view leaves Klein for another" },
+]

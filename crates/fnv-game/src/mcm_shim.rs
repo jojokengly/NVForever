@@ -162,7 +162,7 @@ pub fn registered_legacy_mods(g: &Game<'_>) -> Vec<LegacyMcmMod> {
         if form.0 == 0 || !seen.insert(form) {
             continue;
         }
-        let name = crate::nvse::shown_name(g, form);
+        let name = crate::live_reads::shown_name(g, form);
         let display = if name.trim().is_empty() {
             let idx = (form.0 >> 24) as usize;
             g.data
@@ -174,7 +174,7 @@ pub fn registered_legacy_mods(g: &Game<'_>) -> Vec<LegacyMcmMod> {
             name
         };
         let mod_index = form.0 >> 24;
-        let mod_index2 = match crate::nvse::record_value(g, form, "DATA", "value") {
+        let mod_index2 = match crate::live_reads::record_value(g, form, "DATA", "value") {
             Some(fnv_script::vm::XVal::Num(v)) => v as i32,
             _ => 0,
         };
@@ -186,4 +186,96 @@ pub fn registered_legacy_mods(g: &Game<'_>) -> Vec<LegacyMcmMod> {
         });
     }
     out
+}
+
+/// A loaded plugin with an MCM registration in its scripts and no line in the Mods page's
+/// list ([`missing_legacy_mods`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingLegacyMod {
+    pub plugin: String,
+    /// The script that registers it (its unit's key).
+    pub script: String,
+    /// Why it is not listed, as far as the game knows.
+    pub why: String,
+}
+
+/// Whether a script's source registers with MCM: it calls `ListAddForm` and names
+/// `MCMMods`, as the number 2790 (`BuildRef iMaster 2790`), as the text of its local FormID
+/// (`GetFormFromMod "..." "0AE6"`) or by its editor id
+/// [documented: `docs/spec-notes/mcm.md` §1, §2.2]. Comments do not count.
+///
+/// Known limits: a list form handed over in a variable another script filled is not
+/// followed, and a script without source text is not known, as the extender's functions
+/// have no opcodes here.
+fn registers_with_mcm(source: &str) -> bool {
+    use fnv_script::compile::lex::{lines, Kind};
+    const ADD: &str = "listaddform";
+    // Most scripts of a load order end here, without being split into words.
+    if !source.as_bytes().windows(ADD.len()).any(|w| w.eq_ignore_ascii_case(ADD.as_bytes())) {
+        return false;
+    }
+    let (mut adds, mut list) = (false, false);
+    for t in lines(source, &mut Vec::new()).iter().flat_map(|l| &l.toks) {
+        match t.kind {
+            Kind::Word => {
+                adds |= t.is_word(ADD);
+                list |= t.is_word("MCMMods") || t.text.parse() == Ok(MCM_MODS_LIST_LOCAL);
+            }
+            Kind::Str => {
+                let digits = t.text.trim();
+                let digits = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")).unwrap_or(digits);
+                list |= u32::from_str_radix(digits, 16) == Ok(MCM_MODS_LIST_LOCAL);
+            }
+            _ => {}
+        }
+    }
+    adds && list
+}
+
+/// Why the registering script `unit` put nothing on the list, the first that is known: its
+/// source did not compile, the last error it reported, it is switched off, or none of the
+/// quests it is on runs.
+fn why_unlisted(g: &Game<'_>, form: FormId, unit: &crate::data::Compiled) -> String {
+    let key = unit.key();
+    if let Some(e) = g.data.source_units.iter().find(|u| u.key == key).and_then(|u| u.error.as_ref()) {
+        // Not the detail: it may quote the mod's script (`SourceError::detail`).
+        return format!("its script did not compile (line {}: {})", e.line, e.kind);
+    }
+    if let Some(e) = g.mcm_script_errors.get(&key) {
+        return format!("its script's last error: {e}");
+    }
+    if !unit.is_enabled() {
+        return "its script is not enabled, so it never ran".into();
+    }
+    let quests: Vec<FormId> = g.data.quests.iter().filter(|(_, q)| q.script == Some(form)).map(|(&q, _)| q).collect();
+    if !quests.is_empty() && !quests.iter().any(|&q| g.quest_state(q).running) {
+        return "its quest is not running, so its script did not run".into();
+    }
+    "no error seen in its script".into()
+}
+
+/// The loaded plugins whose scripts register with MCM but which own no form on the list the
+/// native Mods page shows, one entry a plugin, in load order, with why where that is known
+/// (#10551) [design]. MCM's own plugin is left out.
+///
+/// A plugin counts as listed by the forms it owns, as MCM tells mods apart
+/// ([`LegacyMcmMod::mod_index`]). A script another plugin overrides is its first owner's.
+pub fn missing_legacy_mods(g: &Game<'_>) -> Vec<MissingLegacyMod> {
+    let listed: std::collections::BTreeSet<u32> = registered_legacy_mods(g).iter().map(|m| m.mod_index).collect();
+    let mcm = real_mcm_mod_index(g);
+    let mut out = std::collections::BTreeMap::new();
+    let mut scripts: Vec<_> = g.data.scripts.iter().map(|(&f, &u)| (f, u)).collect();
+    scripts.sort_unstable_by_key(|&(f, _)| f);
+    for (form, unit) in scripts {
+        let index = form.0 >> 24;
+        if listed.contains(&index) || Some(index) == mcm || out.contains_key(&index) {
+            continue;
+        }
+        let unit = g.data.unit(unit);
+        let Some(plugin) = g.data.load_order.get(index as usize) else { continue };
+        if unit.unit.source.as_deref().is_some_and(registers_with_mcm) {
+            out.insert(index, MissingLegacyMod { plugin: plugin.clone(), script: unit.key(), why: why_unlisted(g, form, unit) });
+        }
+    }
+    out.into_values().collect()
 }

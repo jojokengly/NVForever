@@ -22,7 +22,7 @@ use crate::sfx::{
 use crate::Location;
 use bevy::audio::{AudioPlayer, AudioSink, AudioSinkPlayback, AudioSource};
 use bevy::prelude::*;
-use fnv_codemod::modifiers::OwnerScope;
+use crate::codemod_hooks::OwnerScopeKey as OwnerScope;
 use fnv_combat::fx::Sound;
 use fnv_sim::FormId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1012,8 +1012,8 @@ mod tests {
     use crate::sfx::SfxSettings;
 
     fn owner(id: &str) -> OwnerScope {
-        use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
-        OwnerScope::new(SessionEpoch(1), id, InstanceGeneration(1), TierKind::Gameplay)
+        // OwnerScopeKey replaces fnv_codemod OwnerScope
+        OwnerScope::new(1, id, 1, 0, 0)
     }
 
     fn sample_sound() -> Sound {

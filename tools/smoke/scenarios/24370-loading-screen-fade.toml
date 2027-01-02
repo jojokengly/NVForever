@@ -1,0 +1,16 @@
+[[scenario]]
+name = "loading-screen-fade"
+source = "docs/design/loading-screen.md: with the Loading screen fade-in row on (off by default, as the original) a loading screen comes up out of black over 0.6 s of real time and keeps the part of its light the Loading screen brightness row leaves [design]. Out of Doc Mitchell's house into Goodsprings, a door whose load outlasts the fade, with the fade-in on and the brightness at 40% before it"
+note = "Starts from the fade-in off and switches it off again at the end. After a run that stopped before that, delete the home."
+areas = ["loading", "settings"]
+paths = ["engine/nvf-play/src/loading.rs"]
+env = { NVFOREVER_HOME = "loading-fade-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "5:8,20:22", NVF_PLAY_TEST_SETTINGS = "6:loading-screen-fade,6.5:loading-screen-brightness=0.4,21:loading-screen-fade", NVF_PLAY_TEST_FACE = "10:00103E61", NVF_PLAY_TEST_ACTIVATE = "12" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 25
+order = [[
+  { re = 'settings: loading-screen-fade on', label = "the fade-in is switched on" },
+  { re = 'settings: loading-screen-brightness ', label = "the brightness is set" },
+  "GSDocMitchellHouseIntDoorREF activated",
+  { re = 'loading screen: up out of black after (?P<n>\d+\.\d+) s, 40% of its light', range = [0.6, 5], label = "the door's screen comes up out of black, at 40% of its light" },
+  { re = 'settings: loading-screen-fade off', label = "the fade-in is switched off again" },
+]]

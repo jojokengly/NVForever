@@ -1,0 +1,19 @@
+[[scenario]]
+name = "weapon-parts-at-rest"
+source = "#10622: a plasma rifle on the ground showed lightning in its tube, which the original does not draw; its model hides that part with a controller of its own (docs/spec-notes/nif.md, \"Visibility controllers\")"
+note = "The player drops a plasma rifle, a BB gun and a frag mine in Goodsprings at noon and looks down at them. The rifle's bolts and the BB gun's carton are left out of what lies there; the mine keeps every part. In the picture: no bolts in the tube, the mine with its body. Run on 2026-12-29 on a test build: all passed but the line for dynamite, whose ground model (dynamite_go.nif) has no such part; the BB gun took its place after that run"
+areas = ["weapon-parts", "items"]
+paths = ["engine/nvf-assets/src/model.rs", "engine/nvf-play/src/dropped.rs", "engine/nvforever/src/world.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_GIVE = "00004344:1,00004323:1,0000433C:1", NVF_PLAY_TEST_DROP = "6:00004344:1,8:00004323:1,10:0000433C:1", NVF_PLAY_TEST_LOOK = "12:0:-55", NVF_PLAY_TEST_SHOTS = "14:weapon_parts_at_rest.png" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 16
+expect = [
+  { re = '(?i)model: meshes.weapons.2handrifle.plasmarifle\.nif: part\(s\) hidden while nobody holds it: .*##PLRInvis', label = "the rifle's bolts lie hidden" },
+  { re = '(?i)dropped reference 0xFF[0-9A-F]{6} drawn: meshes.weapons.2handrifle.plasmarifle\.nif, [1-9]\d* shapes', label = "the rifle is drawn" },
+  { re = '(?i)model: meshes.weapons.\S*bbgun01\.nif: part\(s\) hidden while nobody holds it: .*##BBCarton', label = "the BB gun's carton lies hidden" },
+  { re = '(?i)dropped reference 0xFF[0-9A-F]{6} drawn: meshes.weapons.\S*minefrag\.nif, [1-9]\d* shapes', label = "the mine is drawn" },
+]
+forbid = [
+  { re = '(?i)model: \S*minefrag\.nif: part\(s\) hidden', label = "the mine keeps all of its parts" },
+  { re = 'panicked', label = "nothing panics" },
+]

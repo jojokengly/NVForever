@@ -37,7 +37,7 @@ use bevy::render::render_phase::{CachedRenderPipelinePhaseItem, DrawFunctions, R
 use bevy::core_pipeline::core_3d::{Opaque3d, Transparent3d};
 use bevy::ecs::{query::ROQueryItem, system::SystemParamItem};
 use std::{collections::{HashMap, HashSet}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}};
-use bevy::render::render_resource::{AsBindGroup, Extent3d, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError, TextureDimension, TextureFormat, TextureUsages};
+use bevy::render::render_resource::{AsBindGroup, Extent3d, RenderPipelineDescriptor, SpecializedMeshPipelineError, TextureDimension, TextureFormat, TextureUsages};
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{MaterialGate, MaterialPipeline, MaterialPipelineKey};
 use bevy::shader::ShaderRef;
@@ -116,20 +116,7 @@ pub struct SurfaceCaptureMaterial {
     pub depth_bias: f32,
 }
 
-/// [design] terrain_capture.wesl `SurfaceCapture`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType, Reflect)]
-pub struct SurfaceCaptureUniform {
-    /// Linear material colour; alpha the material's opacity.
-    pub colour: Vec4,
-    /// The texture coordinate transform's x axis (xy) and y axis (zw).
-    pub uv_axes: Vec4,
-    /// xy the transform's translation; z 1 with a diffuse texture; w 1 for a layer.
-    pub uv_offset_flags: Vec4,
-    /// [design] #2551: x the world units per texture repeat of an anti-tiled source
-    /// (`NifSurface::terrain_repeat`), 0 when the source reads its texture plainly; y, z, w
-    /// unused.
-    pub anti_tiling: Vec4,
-}
+pub use nvf_shader_types::SurfaceCaptureUniform;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SurfaceCaptureKey { layer: bool, raster_bias: i32, anti_tiling: bool }
@@ -2279,6 +2266,9 @@ pub(crate) mod tests {
             ("culled", crate::rooms::CULL_LAYER),
             ("volumetric clouds", crate::volumetric_clouds::VOLUME_LAYER),
             ("flat clouds beside the volume", crate::volumetric_clouds::FLAT_CLOUD_LAYER),
+            ("photo light markers", crate::photo_lights::MARKER_LAYER),
+            ("Code Mod preview 1", crate::codemod_ui_menus::PREVIEW_3D_LAYERS[0]), ("Code Mod preview 2", crate::codemod_ui_menus::PREVIEW_3D_LAYERS[1]),
+            ("Code Mod preview 3", crate::codemod_ui_menus::PREVIEW_3D_LAYERS[2]), ("Code Mod preview 4", crate::codemod_ui_menus::PREVIEW_3D_LAYERS[3]),
             // A seamless doors place of slot B or C draws on its own place, water and decal
             // layers (#5771).
             ("slot B place", Slot::B.layers().0), ("slot B water", Slot::B.layers().1), ("slot B decal", Slot::B.layers().2),
@@ -2473,7 +2463,7 @@ pub(crate) mod tests {
                 radius: 1, loaded: [(grid, cell)].into(), fades: default(), fade_secs: 0.0, settled: true,
                 arrival: None, per_frame: 1, spawning: default(), dying: default(), ahead: default(),
                 hide: default(), interior: None, light_scale: 1.0, managed: default(), manage_actors: false,
-                stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), coop_areas: Vec::new(), travels: 0,
+                stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), base_models: Default::default(), coop_areas: Vec::new(), travels: 0,
             });
             let eye = Vec3::new(grid.0 as f32 * 4096.0 + 2048.0, grid.1 as f32 * 4096.0 + 2048.0, 600.0);
             app.world_mut().spawn((Camera3d::default(), crate::fly::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, GlobalTransform::from_translation(Vec3::new(eye.x, eye.z, -eye.y))));
@@ -3039,7 +3029,7 @@ pub(crate) mod tests {
             radius: 1, loaded: [((0, 0), cell)].into(), fades: default(), fade_secs: 0.0, settled: true,
             arrival: None, per_frame: 1, spawning: default(), dying: default(), ahead: default(),
             hide: default(), interior: None, light_scale: 1.0, managed: default(), manage_actors: false,
-            stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), coop_areas: Vec::new(), travels: 0,
+            stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), base_models: Default::default(), coop_areas: Vec::new(), travels: 0,
         });
         app.world_mut().spawn((Camera3d::default(), crate::fly::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, GlobalTransform::from_translation(Vec3::new(2048.0, 600.0, -2048.0))));
         for _ in 0..3 { app.world_mut().run_system_once(update_cache).unwrap(); }
@@ -3076,7 +3066,7 @@ pub(crate) mod tests {
             radius: 2, loaded: default(), fades: default(), fade_secs: 0.0, settled: true,
             arrival: None, per_frame: 1, spawning: default(), dying: default(), ahead: default(),
             hide: default(), interior: None, light_scale: 1.0, managed: default(), manage_actors: false,
-            stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), coop_areas: Vec::new(), travels: 0,
+            stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), base_models: Default::default(), coop_areas: Vec::new(), travels: 0,
         });
         for y in -3..=3 { for x in -3..=3 {
             let diffuse = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
@@ -3968,7 +3958,7 @@ pub(crate) mod tests {
             radius: 1, loaded: [((0, 0), fine), ((1, 0), stored)].into(), fades: default(), fade_secs: 0.0, settled: true,
             arrival: None, per_frame: 1, spawning: default(), dying: default(), ahead: default(),
             hide: default(), interior: None, light_scale: 1.0, managed: default(), manage_actors: false,
-            stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), coop_areas: Vec::new(), travels: 0,
+            stats: default(), buffer: default(), centre: None, waiting: default(), model_overrides: default(), base_models: Default::default(), coop_areas: Vec::new(), travels: 0,
         });
         app.world_mut().spawn((Camera3d::default(), crate::fly::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, GlobalTransform::from_translation(Vec3::new(2048.0, 600.0, -2048.0))));
         app.world_mut().run_system_once(update_cache).unwrap();

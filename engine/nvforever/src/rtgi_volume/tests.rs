@@ -398,6 +398,8 @@ fn which_surfaces_read() {
     for set in 0..1u32 << 13 {
         let on = |i: u32| set >> i & 1 == 1;
         let surface = NifSurfaceKey {
+            first_person_cloak: false,
+            field_layer: false,
             refract: on(0),
             first_person: on(1),
             pipboy_screen: on(2),
@@ -413,6 +415,7 @@ fn which_surfaces_read() {
             soft: on(11),
             hdr: on(12),
             shadow_both_sides: false,
+            may_discard: false,
             skin: false,
             foliage: false,
             eye: false,
@@ -612,8 +615,10 @@ const PBR_FUNCTIONS: &str = "embedded://bevy_pbr/render/pbr_functions.wesl";
 
 /// Every module the world's shaders import, `pbr_functions` as the display-value run has it
 /// (its `NVF_LIGHTS_*` defs resolved, #6219). Without `hook` the bounce light is taken out of
-/// everything it touches: the hook resolved out, no shader of its own, and not the two
-/// statements in nif_material.wesl.
+/// everything it touches: the hook resolved out, no shader of its own, and not its two lines in
+/// nif_material.wesl (its import and its face; the gates that keep #8261's siblings' position
+/// rebuild out of a shader with the ray-traced lighting, #8437, name the def too, and stay:
+/// without the def they are as if it were not there).
 pub(super) fn modules(hook: bool) -> Vec<(String, String)> {
     let (without, with) = hooked();
     let functions = if hook { with } else { without };
@@ -627,7 +632,7 @@ pub(super) fn modules(hook: bool) -> Vec<(String, String)> {
         modules.retain(|(p, _)| p != "embedded://nvforever/rtgi_volume.wesl");
         let nif = &mut modules.iter_mut().find(|(p, _)| p == NIF).expect("the NIF shader").1;
         let text = unix_lines(nif);
-        let (ours, rest): (Vec<&str>, Vec<&str>) = text.lines().partition(|l| l.contains(RTGI_VOLUME_DEF));
+        let (ours, rest): (Vec<&str>, Vec<&str>) = text.lines().partition(|l| l.contains(RTGI_VOLUME_DEF) && l.contains("nvf_rtgi"));
         assert!(ours.len() == 2 && ours.iter().all(|l| l.trim_start().starts_with("@if(")), "{ours:?}");
         *nif = rest.join("\n");
     }

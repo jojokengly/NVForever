@@ -3,7 +3,7 @@
 use super::*;
 use fnv_util::words::tr;
 use nvf_assets::nif_material::NifMaterial;
-use nvf_play::codemod_p2a::fnv_codemod::phase2c::{
+use nvf_codemods::codemod_p2a::fnv_codemod::phase2c::{
     validate_ai_order, AiOrderSpec, MoveSpeed, MAX_PATROL_WAYPOINTS,
 };
 use serde::{Deserialize, Serialize};
@@ -625,7 +625,7 @@ mod tests {
     }
     #[test]
     fn patrol_uses_loaded_owner_and_installed_luau_bindings() {
-        use nvf_play::codemod_p2a::fnv_codemod::{Host, Package};
+        use nvf_codemods::codemod_p2a::fnv_codemod::{Host, Package};
         use std::{sync::Arc, time::Duration};
         let owner = "forge-studio";
         let package = Package::open(

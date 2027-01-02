@@ -568,7 +568,7 @@ and its tests named here]
 `PoseOut::masked`. Test guest: `crates/fnv-codemod/tests/fixtures/rust-sdk-v04-m1`.
 
 **Engine.**
-- `engine/nvf-play/src/codemod_p4a.rs`: the bridge (claims, package reads anchored in the
+- `engine/nvf-codemods/src/codemod_p4a.rs`: the bridge (claims, package reads anchored in the
   mod's folder, batch rays and sweeps through the live queries lent for code-mod calls),
   `motion_prepare` before `PlaySet::Physics` (one call per mod with all its claimed
   actors: the player and the actors another system walks, within 4096 units of the
@@ -578,7 +578,7 @@ and its tests named here]
   `mod-displacement` movement claim on it.
 - `engine/nvforever/src/codemod_motion.rs`: tracks each claimed actor's skeleton (the
   player's third-person body, NPCs by `ActorRig::reference`), publishes its names,
-  parents, rest pose and skeleton path (sent with the next prepare whenever the skeleton
+  parents, rest pose and skeleton path (sent with the next prepare after each claim, a second one on the same actor too (#11304), and whenever the skeleton
   changes), runs `on-pose-finalize` once per mod in `BoneOverrideSystems::Visual` with the
   recorded vanilla pose, and writes the returned bones under the key `<mod>#motion`;
   per actor, higher claim priority takes a bone first.
@@ -761,7 +761,15 @@ bodies' poses. [design]
   attack (`npc_combat.rs`). Powering only an arm leaves the actor on its feet. Setting
   the root body kinematic again moves the character under the pelvis (the ground below
   it, checked as `npc_spot` checks a spot; for the player `place_player`); the get-up
-  clip is the mod's to play.
+  clip is the mod's to play. So does letting go of the last rig handle on a living
+  actor; the rig then stays for the 0.2 s its bones ease back. An NPC with no room there
+  (a wall, a table, somebody over the body), or on ground too steep to stand on, stands at
+  the nearest place beside its body that it could walk to: eight ways at 16, 32, 48, 64
+  and 80 units (`PhysState::npc_way_out`). The way starts as slim as a fifth of the
+  character's radius and as low as what is over the body, grows where there is room and
+  never shrinks, so it does not lead through a wall or a railing. With no such place, no
+  ground within 256 units under the body, or the collision there not loaded, it stands up
+  where it fell, and the log says which. [design, #10995]
 - Death and knock-outs: an actor that gets a corpse leaves its rig to the engine's
   ragdoll, built again from the bones' pose then (the bodies' velocity is not carried
   over). After a knock-out the rig is built again while the mod holds it. Nothing of a
@@ -783,7 +791,10 @@ velocity is not handed over to a corpse; rigs are not replicated in co-op.
   batches, rig layout and body states) and a digest of its checked result (keys and rig
   commands included). Skeletons are sent again when it starts, so the capture holds them.
   At most 20,000 calls are kept. It is written to
-  `<cache>\codemods\motion\capture-<unix time>.nvfmotion` (postcard; format version 1).
+  `<cache>\codemods\motion\capture-<unix time>.nvfmotion` (postcard). Version 2 also
+  records acceptance or refusal of each locally valid physical rig command. Replay
+  still reads version 1, which queued all such commands without asking the engine.
+  See [physical rig commands](../spec-notes/code-mod-gameplay.md).
   [design]
 - **Replay.** `fnvtool codemod motion-replay <mod folder> <capture> [--budget-ms N]` loads
   the mod without a game (its settings from the engine home's `codemods.ini`; package
@@ -931,8 +942,8 @@ what the game built. `read-game-clip`: §25. [design]
 - **Seen.** At the gecko spot a gecko's bite reached the motion tier as `melee-start`
   [observed 2026-12-09, smoke `codemod-motion-creatures`]; the mapping has a unit test
   (`npc_attacks_and_reloads_become_motion_events`). [design]
-- **Limits.** An NPC's reload time is its clip's length, not scaled by its reload speed
-  (the player's divides by its weapon's reload rate). An NPC reload was not seen in game
+- **Limits.** An NPC's reload time is its clip's length at its Agility's rate since #10123
+  (the player's divides by its weapon's reload rate, perks included). An NPC reload was not seen in game
   in this run. [hypothesis]
 
 ## 23. Weapon types in the intent (2026-12-09)

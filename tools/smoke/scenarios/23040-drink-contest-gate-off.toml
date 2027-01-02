@@ -2,7 +2,7 @@
 name = "drink-contest-gate-off"
 source = "[design] docs/spec-notes/drinking-contest.md: with the Extra co-op games off (the default) the drinking contest does not exist: no bill or bottle is made, E on the bottle's place opens nothing, no contest starts"
 areas = ["minigames"]
-paths = ["crates/fnv-game/src/drink_table.rs", "engine/nvf-play/src/drink_world.rs", "engine/nvf-play/src/drink_coop.rs", "engine/nvf-play/src/drink_contest.rs"]
+paths = ["crates/fnv-game/src/drink_table.rs", "engine/nvf-minigames/src/drink_world.rs", "engine/nvf-minigames/src/drink_coop.rs", "engine/nvf-minigames/src/drink_contest.rs"]
 env = { NVFOREVER_HOME = "drink-contest-gate-off-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_GOTO = "1:215:-600:3457", NVF_PLAY_TEST_DRINK_STAKE = "8:0", NVF_PLAY_TEST_DRINK = "10:1:2:bot" }
 args = ["--cell", "GSProspectorSaloonInterior", "--play", "--hour", "12", "--no-voice", "--no-messages"]
 run_seconds = 24
@@ -12,6 +12,7 @@ expect = [
   { re = 'drink contest: the extra co-op games are off; the start at 00000000 is not taken', label = "the other aid's contest is not taken either" },
 ]
 forbid = [
+  { re = 'drink stage: slot \d+ sip ', label = "no contest sip with the games off" },
   { re = 'drink table: goodsprings: made', label = "no bill or bottle made" },
   { text = "drink coop: the stake page opens", label = "no stake page" },
   { re = 'drink contest: starts at', label = "no contest" },

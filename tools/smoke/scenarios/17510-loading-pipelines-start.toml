@@ -1,9 +1,10 @@
 [[scenario]]
 name = "loading-pipelines-start"
 source = "#1520: the start's screen waits for the pipelines the world draws with, so the view is never flat as it comes down; the world starts loading only once the screen has been drawn"
+note = "the first picture is taken at 0.3 s: the screen's black clears over the world in 0.25 s (#11297), so an earlier one would show that black and say nothing about the pipelines"
 areas = ["renderer", "ui"]
-paths = ["engine/nvforever/src/pipeline_gate.rs", "engine/nvf-play/src/loading.rs"]
-env = { NVF_PLAY_TEST_SHOT_FLATNESS = "1", NVF_PLAY_TEST_SHOTS = "0.05:flat_a.png,0.5:flat_b.png,1:flat_c.png,2:flat_d.png" }
+paths = ["engine/nvforever/src/pipeline_gate.rs", "engine/nvf-play/src/loading.rs", "engine/nvf-base/src/loading.rs"]
+env = { NVF_PLAY_TEST_SHOT_FLATNESS = "1", NVF_PLAY_TEST_SHOTS = "0.3:flat_a.png,0.5:flat_b.png,1:flat_c.png,2:flat_d.png" }
 args = ["--play", "--cell", "Goodsprings", "--no-voice", "--no-messages", "--pos=-67900,1400,8500", "--heading", "0", "--pitch", "8", "--hour", "12"]
 run_seconds = 4
 expect = [

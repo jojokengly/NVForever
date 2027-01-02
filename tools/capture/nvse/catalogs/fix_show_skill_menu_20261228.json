@@ -1,0 +1,76 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "fix_show_skill_menu_20261228",
+  "description": "Clean-room live FNV 1.4.0.525 probe for ShowSkillMenu reopen while LevelUpMenu is already open.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "ShowOffNVSE": "1.84 (184)"
+  },
+  "batches": [
+    {
+      "id": "b5_show_skill_menu",
+      "title": "ShowSkillMenu reopen while LevelUpMenu is open",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30 + ShowOff 1.84",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "ShowOffNVSE.dll"
+      ],
+      "default_wait_ticks": 1,
+      "probes": [
+        {
+          "id": "fix_so_01_showskillmenu",
+          "bucket": "A",
+          "extender": "ShowOff 1.84",
+          "required_plugins": [
+            "ShowOffNVSE.dll",
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/ext-showoff.md",
+          "spec_line": 290,
+          "functions_tested": [
+            "ShowSkillMenu"
+          ],
+          "claim": "Verify ShowSkillMenu return values, MenuMode, and points on 0 0, 0 1, reopen 3 1 while LevelUpMenu is open, and 0 0 while open.",
+          "expected": "Record return, active menu mode, and points across all transitions.",
+          "script_lines": [
+            "int iZ0 = ShowSkillMenu 0 0",
+            "int iM0 = GetActiveMenuMode",
+            "int iOpen = ShowSkillMenu 0 1",
+            "int iM1 = GetActiveMenuMode",
+            "int iP1 = GetLevelUpMenuPoints 0",
+            "int iB3 = ShowSkillMenu 3 1",
+            "int iM2 = GetActiveMenuMode",
+            "int iP2 = GetLevelUpMenuPoints 0",
+            "int iB0 = ShowSkillMenu 0 0",
+            "int iM3 = GetActiveMenuMode",
+            "int iP3 = GetLevelUpMenuPoints 0",
+            "CloseActiveMenu",
+            "int iAft = GetActiveMenuMode",
+            "string_var sOut = sv_Construct \"z0=%.0f(m=%.0f)|open=%.0f(m=%.0f,p=%.0f)|b3=%.0f(m=%.0f,p=%.0f)|b0=%.0f(m=%.0f,p=%.0f)|aft=%.0f\" iZ0 iM0 iOpen iM1 iP1 iB3 iM2 iP2 iB0 iM3 iP3 iAft",
+            "PrintToConsole \"PROBE|fix_so_01_showskillmenu|%z\" sOut",
+            "sv_Destruct sOut"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+[[scenario]]
+name = "itr-actor-cover-state"
+source = "docs/spec-notes/ext-itr.md §8: GetActorCoverState printed for a fighter during a gunfight near cover and again after combat ends (expected -1)"
+note = "Uses the Goodsprings NCR-vs-Fiends gunfight near cover from combat-cover, prints GetActorCoverState for a fighter during the fight and again after StopCombat."
+areas = ["combat", "combat-groups", "scripts", "console"]
+paths = ["crates/fnv-game/src/itr_cover.rs", "crates/fnv-extender/src/nvse_itr2.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "3:moveto:0x000F36F5:player:-400:600:0,3:moveto:0x000F36F6:player:-200:650:0,3:moveto:0x0015CE0A:player:0:600:0,3:moveto:0x0015CE08:player:200:650:0,3:moveto:0x000FCEB1:player:400:600:0,3:moveto:0x000FD572:player:600:550:0", NVF_PLAY_TEST_CONSOLE = "15:000F36F5.GetActorCoverState;15.5:close;25:000F36F5.GetActorCoverState;25.5:close;32:000F36F5.StopCombat;34:000F36F5.GetActorCoverState;34.5:close" }
+args = ["--cell", "Goodsprings", "--pos=-43200,72000,7000", "--play", "--hour", "12", "--no-voice"]
+run_seconds = 40
+expect = [
+  { re = 'console: 000F36F5\.GetActorCoverState >> -1', count = 3, label = "GetActorCoverState reports -1 during combat (unprobed) and after StopCombat" },
+]

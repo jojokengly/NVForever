@@ -1435,6 +1435,18 @@ where
         }
     }
 
+    /// NVForever batch sets of this frame (engine/vendor/README.md, #10442): the indices into
+    /// the indirect batch set (draw count) buffer the phase's batch sets are drawn with, in
+    /// order; none for a phase drawn directly.
+    pub fn nvf_batch_set_indices(&self) -> Vec<u32> {
+        match &self.batch_sets {
+            BinnedRenderPhaseBatchSets::MultidrawIndirect(batch_sets) => {
+                batch_sets.iter().map(|batch_set| batch_set.index).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// NVForever kept shadow phases (engine/vendor/README.md): whether the entity is binned.
     pub fn nvf_is_binned(&self, main_entity: MainEntity) -> bool {
         self.cached_entity_bin_keys.contains_key(&main_entity)

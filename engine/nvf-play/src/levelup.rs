@@ -189,6 +189,7 @@ fn sync(mut st: ResMut<LevelUpMenu>, script: Option<ResMut<ScriptState>>, sim: O
     let open = chargen::open_code(&script).is_some_and(draws);
     if st.open.is_some() == open {
         if open && !st.answered {
+            with_game(&mut script, &mut sim, |g| sync_open_levelup(&mut st, g));
             script_asks(&mut st, &mut script, &mut sim, &mut sounds);
         }
         return;
@@ -199,44 +200,81 @@ fn sync(mut st: ResMut<LevelUpMenu>, script: Option<ResMut<ScriptState>>, sim: O
     st.text_most = None;
     if !open {
         st.open = None;
-        with_game(&mut script, &mut sim, |g| g.showoff.b5.levelup = Default::default());
+        with_game(&mut script, &mut sim, |g| {
+            g.showoff.b5.levelup = Default::default();
+            g.set_menu_picks(fnv_game::game::menus::LEVEL_UP, Default::default());
+        });
         info!("levelup: menu closed");
         sounds.write(UiSound { menu: UiMenu::LevelUp, event: UiEvent::Closed });
         return;
     }
-    st.open = with_game(&mut script, &mut sim, |g| {
-        let level = g.player_level() as i32;
-        let mut m = LevelUp::open(g, level);
-        // ShowPerkMenu / ShowSkillMenu: the perks page alone, or the skills page as the
-        // last, with their counts and title (`fnv_game::nvse_showoff5`).
-        if let Some(ask) = g.showoff.b5.levelup.open_as.take() {
-            m.title = ask.title;
-            if ask.perks_only {
-                let mut p = rules::PerkSheet::of_player(g, level);
-                p.count = ask.count.unwrap_or(1).max(0) as usize;
-                m.perk_due = true;
-                m.perks_only = true;
-                m.to_perks(p);
-                info!("levelup: opened on the perks page alone (ShowPerkMenu), {} to take", ask.count.unwrap_or(1));
-            } else {
-                m.perk_due = false;
-                if let Some(n) = ask.count {
-                    m.skills.points = n.max(0);
-                }
-                info!("levelup: opened on the skills page alone (ShowSkillMenu), {} points", m.skills.points);
-            }
-        }
-        g.showoff.b5.levelup.can_exit_early = false;
-        m.preview_perks = g.tweaks.preview_perks && !m.perks_only && !m.perk_due;
-        info!("levelup: menu open, level {level}, {} skill points, perk {}", m.skills.points, if m.perk_due { "due" } else { "not due" });
-        // The player's tweak: nothing to spend on skills, so straight to the perks [design: docs/design/tweaks.md].
-        if g.tweaks.skip_skill_page_without_points && !m.perks_only && m.skills.points == 0 && m.perk_due {
-            info!("levelup: no skill points to spend, the perks page first (tweak)");
-            m.to_perks(rules::PerkSheet::of_player(g, level));
-        }
-        m
-    });
+    st.open = with_game(&mut script, &mut sim, open_levelup_model);
     sounds.write(UiSound { menu: UiMenu::LevelUp, event: UiEvent::Opened });
+}
+
+fn open_levelup_model(g: &mut fnv_game::Game) -> LevelUp {
+    let level = g.player_level() as i32;
+    let mut m = LevelUp::open(g, level);
+    // ShowPerkMenu / ShowSkillMenu: the perks page alone, or the skills page as the
+    // last, with their counts and title (`fnv_extender::nvse_showoff5`).
+    if let Some(ask) = g.showoff.b5.levelup.open_as.take() {
+        m.title = ask.title;
+        if ask.perks_only {
+            let mut p = rules::PerkSheet::of_player(g, level);
+            p.count = ask.count.unwrap_or(1).max(0) as usize;
+            m.perk_due = true;
+            m.perks_only = true;
+            m.to_perks(p);
+            info!("levelup: opened on the perks page alone (ShowPerkMenu), {} to take", ask.count.unwrap_or(1));
+        } else {
+            m.perk_due = false;
+            if let Some(n) = ask.count {
+                m.skills.points = n.max(0);
+            }
+            info!("levelup: opened on the skills page alone (ShowSkillMenu), {} points", m.skills.points);
+        }
+    }
+    g.showoff.b5.levelup.can_exit_early = false;
+    m.preview_perks = g.tweaks.preview_perks && !m.perks_only && !m.perk_due;
+    info!("levelup: menu open, level {level}, {} skill points, perk {}", m.skills.points, if m.perk_due { "due" } else { "not due" });
+    // The player's tweak: nothing to spend on skills, so straight to the perks [design: docs/design/tweaks.md].
+    if g.tweaks.skip_skill_page_without_points && !m.perks_only && m.skills.points == 0 && m.perk_due {
+        info!("levelup: no skill points to spend, the perks page first (tweak)");
+        m.to_perks(rules::PerkSheet::of_player(g, level));
+    }
+    m
+}
+
+/// Reconcile an already-open LevelUpMenu when a script reopens it via ShowSkillMenu /
+/// ShowPerkMenu: consume `open_as`, rebuild page/title/points/allocations cleanly, and
+/// mark the UI dirty before `script_asks` publishes the frame state. Only applies when
+/// the open menu was script-opened (`script_opened`), leaving a real player level-up
+/// untouched [design].
+fn sync_open_levelup(st: &mut LevelUpMenu, g: &mut fnv_game::Game) {
+    if g.showoff.b5.levelup.script_opened && g.showoff.b5.levelup.open_as.is_some() {
+        st.open = Some(open_levelup_model(g));
+        st.dirty = true;
+        st.text_most = None;
+    }
+}
+
+fn publish_levelup_state(m: &LevelUp, g: &mut fnv_game::Game) -> (u8, Option<u8>) {
+    let page = match m.page {
+        Page::Skills => 0u8,
+        Page::Perks => 1,
+    };
+    let perks_max = m.perks.as_ref().map_or(if m.perk_due { rules::PERKS_PER_LEVEL as i32 } else { 0 }, |p| p.count as i32);
+    let points = [m.skills.points, m.skills.points - m.skills.remaining(), perks_max, m.perks.as_ref().map_or(0, |p| p.chosen.len() as i32)];
+    let l = &mut g.showoff.b5.levelup;
+    l.page = Some(page);
+    l.points = points;
+    let ask = l.page_request.take();
+    // GetMenuTargetRef 1027: the perk under the mouse [documented: ext-menus.md §1]. The
+    // pointer selects the row it is on; the keys' selection counts too [design].
+    let perk = m.perks.as_ref().filter(|_| page == 1).and_then(|p| p.perks.get(m.selected)).copied();
+    let target = perk.map(fnv_game::game::MenuPick::Form);
+    g.set_menu_picks(fnv_game::game::menus::LEVEL_UP, fnv_game::game::MenuPicks { target, selected: None });
+    (page, ask)
 }
 
 /// Each frame the menu is open: the page and the points go to the game (ShowOff's
@@ -245,19 +283,7 @@ fn sync(mut st: ResMut<LevelUpMenu>, script: Option<ResMut<ScriptState>>, sim: O
 /// perk is due, 0 as Back, 2 as Done, each whatever points are left (`nvse_showoff5`).
 fn script_asks(st: &mut LevelUpMenu, script: &mut ScriptState, sim: &mut SimState, sounds: &mut MessageWriter<UiSound>) {
     let Some(m) = st.open.as_ref() else { return };
-    let page = match m.page {
-        Page::Skills => 0u8,
-        Page::Perks => 1,
-    };
-    let perks_max = m.perks.as_ref().map_or(if m.perk_due { rules::PERKS_PER_LEVEL as i32 } else { 0 }, |p| p.count as i32);
-    let points = [m.skills.points, m.skills.points - m.skills.remaining(), perks_max, m.perks.as_ref().map_or(0, |p| p.chosen.len() as i32)];
-    let ask = with_game(script, sim, |g| {
-        let l = &mut g.showoff.b5.levelup;
-        l.page = Some(page);
-        l.points = points;
-        l.page_request.take()
-    })
-    .flatten();
+    let Some((page, ask)) = with_game(script, sim, |g| publish_levelup_state(m, g)) else { return };
     let event = match (ask, page) {
         (Some(1), 0) | (Some(2), _) => Some(press(st, script, sim, "a script (SetLevelUpMenuCurrentPage)", true, ask == Some(2))),
         (Some(0), 1) => apply(st, script, sim, Op::Back, "a script (SetLevelUpMenuCurrentPage)"),
@@ -475,7 +501,7 @@ fn apply(st: &mut LevelUpMenu, script: &mut ScriptState, sim: &mut SimState, op:
                 let ok = p.toggle(perk);
                 event = Some(if ok { UiEvent::Picked } else { UiEvent::Refused });
                 let taken = p.chosen.contains(&perk);
-                let name = with_game(script, sim, |g| g.data.perks.get(&perk).map(|p| p.name.clone())).flatten().unwrap_or_default();
+                let name = with_game(script, sim, |g| g.data.perk(perk).map(|p| p.name.clone())).flatten().unwrap_or_default();
                 info!("levelup: {name} {}", if !ok { "refused" } else if taken { "chosen" } else { "given back" });
             }
         }
@@ -545,7 +571,7 @@ fn press(st: &mut LevelUpMenu, script: &mut ScriptState, sim: &mut SimState, how
         return UiEvent::Switch;
     }
     let (page, skills, perks, level) = (m.page, m.skills.clone(), m.perks.clone(), m.level);
-    let perk_names = with_game(script, sim, |g| perks.iter().flat_map(|p| &p.chosen).filter_map(|p| g.data.perks.get(p)).map(|p| p.name.clone()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    let perk_names = with_game(script, sim, |g| perks.iter().flat_map(|p| &p.chosen).filter_map(|p| g.data.perk(*p)).map(|p| p.name.clone()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
     let done = chargen::finish(script, sim, menus::LEVEL_UP, how, |g| {
         // The skills were written on the way to the perks page.
         if page == Page::Skills {
@@ -737,5 +763,178 @@ mod tests {
         assert_eq!(levelup_wheel_ops(-1.0, false, false, Some(Part::Text)), vec![Op::ScrollText(1)]);
         assert_eq!(levelup_wheel_ops(2.0, true, true, Some(Part::TextDown)), vec![Op::ScrollText(-2)]);
         assert_eq!(levelup_wheel_ops(0.4, false, false, Some(Part::Text)), vec![]);
+    }
+
+    #[test]
+    fn show_skill_menu_reopen_while_already_open_updates_ui_and_survives_next_frame() {
+        use fnv_esm::{LoadOrder, Plugin, Schema};
+        use fnv_game::game::GameConfig;
+        use fnv_game::GameData;
+        use fnv_script::vm::XVal;
+        use fnv_script::FunctionTable;
+        use fnv_sim::{FormStore, RefTable, SimConfig, World};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let fn_path = root.join("script/functions.json");
+        let catalogue: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&fn_path).unwrap()).unwrap();
+        let sub = |sig: &[u8; 4], data: &[u8]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(6 + data.len());
+            b.extend(sig);
+            b.extend((data.len() as u16).to_le_bytes());
+            b.extend(data);
+            b
+        };
+        let rec = |sig: &[u8; 4], id: u32, subs: &[Vec<u8>]| -> Vec<u8> {
+            let body: Vec<u8> = subs.iter().flat_map(|s| s.iter().copied()).collect();
+            let mut b = Vec::with_capacity(24 + body.len());
+            b.extend(sig);
+            b.extend((body.len() as u32).to_le_bytes());
+            b.extend(0u32.to_le_bytes());
+            b.extend(id.to_le_bytes());
+            b.extend([0u8; 8]);
+            b.extend(body);
+            b
+        };
+        let mut hedr = 1.34f32.to_le_bytes().to_vec();
+        hedr.extend(1i32.to_le_bytes());
+        hedr.extend(0x800u32.to_le_bytes());
+        let tes4 = rec(b"TES4", 0, &[sub(b"HEDR", &hedr)]);
+        let perk = rec(b"PERK", 0x801, &[sub(b"EDID", b"TestPerk\0"), sub(b"FULL", b"Test Perk\0"), sub(b"DATA", &[0, 1, 1, 1, 0])]);
+        let mut perk_grup = Vec::with_capacity(24 + perk.len());
+        perk_grup.extend(b"GRUP");
+        perk_grup.extend(((24 + perk.len()) as u32).to_le_bytes());
+        perk_grup.extend(b"PERK");
+        perk_grup.extend([0u8; 12]);
+        perk_grup.extend(perk);
+        let plugin_bytes = [tes4, perk_grup].concat();
+        let plugins = [Plugin::parse(&plugin_bytes, "LevelUpUiTest.esm".into()).unwrap()];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let data = GameData::build(&lo, &schema, FunctionTable::load(&fn_path).unwrap(), &catalogue, &refs);
+        let mut g = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+
+        let run = |g: &mut fnv_game::Game<'_>, expr: &str| -> f64 {
+            match g.run_query(&format!("Begin Function {{ }}\nSetFunctionValue ({expr})\nEnd\n"), Default::default()).unwrap() {
+                XVal::Num(x) => x,
+                other => panic!("{expr}: {other:?}"),
+            }
+        };
+
+        // The perks page tells the scripts the perk selected (GetMenuTargetRef 1027), the
+        // skills page none.
+        {
+            use fnv_game::game::{menus, MenuPick};
+            let level = g.player_level() as i32;
+            let mut m = LevelUp::open(&mut g, level);
+            let menu = g.menu.replace(menus::LEVEL_UP);
+            let _ = publish_levelup_state(&m, &mut g);
+            assert_eq!(g.menu_picks(menus::LEVEL_UP).target, None);
+            let two = [fnv_sim::FormId(0x0F01), fnv_sim::FormId(0x0F02)];
+            m.to_perks(rules::PerkSheet { perks: two.to_vec(), available: vec![true, false], chosen: Default::default(), count: 1 });
+            for (i, perk) in two.into_iter().enumerate() {
+                m.selected = i;
+                let _ = publish_levelup_state(&m, &mut g);
+                assert_eq!(g.menu_picks(menus::LEVEL_UP).target, Some(MenuPick::Form(perk)));
+            }
+            g.set_menu_picks(menus::LEVEL_UP, Default::default());
+            g.menu = menu;
+            g.showoff.b5.levelup = Default::default();
+        }
+
+        // 1. Normal level-up open control (no ShowSkillMenu override).
+        let mut st = LevelUpMenu { open: Some(open_levelup_model(&mut g)), ..Default::default() };
+        let (page, _) = publish_levelup_state(st.open.as_ref().unwrap(), &mut g);
+        assert_eq!(page, 0);
+        assert!(!st.open.as_ref().unwrap().perks_only);
+        st.open = None;
+
+        // 2. Dispatch real ShowSkillMenu 0 1, open UI model, then dispatch ShowSkillMenu 3 1 while ALREADY open.
+        assert_eq!(run(&mut g, "ShowSkillMenu 0 1"), 1.0);
+        assert!(g.menu_open(fnv_game::game::menus::LEVEL_UP));
+        st.open = Some(open_levelup_model(&mut g));
+        assert!(g.showoff.b5.levelup.open_as.is_none());
+        let _ = publish_levelup_state(st.open.as_ref().unwrap(), &mut g);
+        assert_eq!(g.showoff.b5.levelup.points, [0, 0, 0, 0]);
+
+        // Reopen while already open through the real ShowSkillMenu dispatcher.
+        assert_eq!(run(&mut g, r#"ShowSkillMenu 3 1 "Custom Skills""#), 1.0);
+        assert!(g.menu_open(fnv_game::game::menus::LEVEL_UP));
+        assert!(g.showoff.b5.levelup.open_as.is_some());
+        st.dirty = false;
+        sync_open_levelup(&mut st, &mut g);
+        assert!(st.dirty);
+        assert!(g.showoff.b5.levelup.open_as.is_none(), "open_as consumed once by sync_open_levelup");
+        let (page, _) = publish_levelup_state(st.open.as_ref().unwrap(), &mut g);
+        assert_eq!(page, 0);
+        assert_eq!(g.showoff.b5.levelup.points, [3, 0, 0, 0]);
+        assert_eq!(st.open.as_ref().unwrap().title.as_deref(), Some("Custom Skills"));
+
+        // Subsequent UI frame: no second reopen, points and title remain stable.
+        st.dirty = false;
+        sync_open_levelup(&mut st, &mut g);
+        assert!(!st.dirty);
+        let (page2, _) = publish_levelup_state(st.open.as_ref().unwrap(), &mut g);
+        assert_eq!(page2, 0);
+        assert_eq!(g.showoff.b5.levelup.points, [3, 0, 0, 0]);
+        assert_eq!(st.open.as_ref().unwrap().title.as_deref(), Some("Custom Skills"));
+
+        // Close via ShowSkillMenu 0 0 (returns 0), then verify perks-only control via real ShowPerkMenu dispatcher.
+        assert_eq!(run(&mut g, "ShowSkillMenu 0 0"), 0.0);
+        assert!(!g.menu_open(fnv_game::game::menus::LEVEL_UP));
+        st.open = None;
+
+        // 3. Perks-only control through the real ShowPerkMenu dispatcher.
+        assert_eq!(run(&mut g, r#"ShowPerkMenu 2 "Pick Perks""#), 1.0);
+        assert!(g.menu_open(fnv_game::game::menus::LEVEL_UP));
+        st.open = Some(open_levelup_model(&mut g));
+        assert!(g.showoff.b5.levelup.open_as.is_none());
+        let (page, _) = publish_levelup_state(st.open.as_ref().unwrap(), &mut g);
+        assert_eq!(page, 1);
+        assert!(st.open.as_ref().unwrap().perks_only);
+        assert_eq!(g.showoff.b5.levelup.points[2], 2);
+        assert_eq!(st.open.as_ref().unwrap().title.as_deref(), Some("Pick Perks"));
+        g.close_menu();
+        st.open = None;
+
+        // 4. Real player level-up guard [design]: advance to level 2 (perk_due = true,
+        // unspent skill points > 0), then verify ShowSkillMenu 3 1 and ShowSkillMenu 0 0
+        // both return 0 and leave the real level-up's perk_due and unspent points untouched.
+        let level = fnv_game::levelup::advance(&mut g);
+        assert_eq!(level, 2);
+        assert!(g.menu_open(fnv_game::game::menus::LEVEL_UP));
+        assert!(!g.showoff.b5.levelup.script_opened);
+        st.open = Some(open_levelup_model(&mut g));
+        let real_points = st.open.as_ref().unwrap().skills.points;
+        assert!(real_points > 0, "real level-up must have unspent skill points");
+        assert!(st.open.as_ref().unwrap().perk_due, "level 2 must have perk_due = true");
+        let _ = publish_levelup_state(st.open.as_ref().unwrap(), &mut g);
+        let expected_points = g.showoff.b5.levelup.points;
+        assert_eq!(expected_points[0], real_points);
+        assert_eq!(expected_points[2], rules::PERKS_PER_LEVEL as i32);
+
+        st.dirty = false;
+        assert_eq!(run(&mut g, "ShowSkillMenu 3 1"), 0.0);
+        assert!(g.menu_open(fnv_game::game::menus::LEVEL_UP));
+        assert!(g.showoff.b5.levelup.open_as.is_none());
+        assert!(!g.showoff.b5.levelup.script_opened);
+        sync_open_levelup(&mut st, &mut g);
+        assert!(!st.dirty);
+        assert!(st.open.as_ref().unwrap().perk_due);
+        assert_eq!(st.open.as_ref().unwrap().skills.points, real_points);
+        assert_eq!(st.open.as_ref().unwrap().skills.remaining(), real_points);
+
+        assert_eq!(run(&mut g, "ShowSkillMenu 0 0"), 0.0);
+        assert!(g.menu_open(fnv_game::game::menus::LEVEL_UP));
+        assert!(g.showoff.b5.levelup.open_as.is_none());
+        assert!(!g.showoff.b5.levelup.script_opened);
+        sync_open_levelup(&mut st, &mut g);
+        assert!(!st.dirty);
+        assert!(st.open.as_ref().unwrap().perk_due);
+        assert_eq!(st.open.as_ref().unwrap().skills.points, real_points);
+        assert_eq!(st.open.as_ref().unwrap().skills.remaining(), real_points);
+        let _ = publish_levelup_state(st.open.as_ref().unwrap(), &mut g);
+        assert_eq!(g.showoff.b5.levelup.points, expected_points);
     }
 }

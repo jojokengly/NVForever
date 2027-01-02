@@ -1170,10 +1170,10 @@ fn cluster_on_gpu(
 
             {
                 // Use `encase` to populate a `ClusterMetadata`.
-                let buffer_view = captured_staging_buffer
-                    .slice(..)
-                    .get_mapped_range()
-                    .unwrap();
+                // NVForever (#10017): a lost device gives no range; upstream panics.
+                let Ok(buffer_view) = captured_staging_buffer.slice(..).get_mapped_range() else {
+                    return;
+                };
                 let Ok(mut buffer_reader) =
                     Reader::new::<ClusterMetadata>(buffer_view[..].to_vec(), 0)
                 else {

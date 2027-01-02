@@ -7,8 +7,6 @@
 
 use nvf_launcher::App;
 
-const ICON: &[u8] = include_bytes!("../assets/icon-64.png");
-
 /// #7986: on a laptop with an integrated GPU and an NVIDIA one (Optimus), a program that
 /// exports this as 1 runs on the NVIDIA GPU, from driver release 302 [documented: NVIDIA
 /// GameWorks, "NVIDIA Optimus",
@@ -36,10 +34,16 @@ fn main() -> eframe::Result {
     };
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("NVForever Launcher")
+        // The desktop file's name (the AppImage's io.github.lootjunkieazza.NVForever.desktop,
+        // StartupWMClass): Wayland's app id and, with eframe's x11 feature, X11's WM_CLASS
+        // class, so the window groups under the menu entry (docs/design/linux-appimage.md).
+        .with_app_id("io.github.lootjunkieazza.NVForever")
         .with_inner_size([1180.0, 760.0])
         .with_min_inner_size([900.0, 560.0]);
 
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON) {
+    // NVForever's own icon. A theme's (#7134) replaces it once the picture loader has read it
+    // (src/app/parts.rs `window_icon`), so no picture file can keep the launcher from opening.
+    if let Some(icon) = nvf_launcher::default_icon() {
         viewport = viewport.with_icon(icon);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };

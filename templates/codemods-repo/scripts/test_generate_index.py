@@ -10,7 +10,7 @@ from unittest import mock
 import zipfile
 
 import generate_index
-from generate_index import MAX_COMPONENT, generate, validate_catalog, version_requirement
+from generate_index import MAX_COMPONENT, generate, validate_catalog, validate_release, version_requirement
 
 REPO = "Community/CodeMods"
 STAMP = 1796112000
@@ -408,7 +408,13 @@ class GeneratorTests(unittest.TestCase):
         folder = self.mod()
         (folder / "config.toml").write_bytes(b"a" * (1024 * 64 + 1))
         index = self.index(self.generate("ok"))
+        # No artificial 32 MiB cap on size_bytes, but > 32 MiB requires expanded_bytes.
         index["mods"][0]["size_bytes"] = 32 * 1024 * 1024 + 1
+        with self.assertRaisesRegex(ValueError, "expanded_bytes"):
+            validate_catalog(index, REPO)
+        index["mods"][0]["expanded_bytes"] = 32 * 1024 * 1024 + 1
+        validate_catalog(index, REPO)
+        index["mods"][0]["size_bytes"] = 0
         with self.assertRaisesRegex(ValueError, "asset size"):
             validate_catalog(index, REPO)
         valid = [">=1.0, <2", "^0.2.0", "~1.2", "1.2.*", "1.*.*", "*", "1.0.0-alpha.2"]
@@ -449,17 +455,458 @@ class GeneratorTests(unittest.TestCase):
                          "assets/.cache"):
                 self.assertIn(name, printed.getvalue())
 
-    def test_over_expanded_limit_lists_largest_files(self):
+    def test_small_single_part_omits_parts_and_expanded_bytes(self):
+        self.mod()
+        out = self.generate("small")
+        entry = self.index(out)["mods"][0]
+        self.assertNotIn("parts", entry)
+        self.assertNotIn("expanded_bytes", entry)
+
+    def test_over_legacy_expanded_or_file_count_emits_expanded_bytes(self):
         folder = self.mod()
         (folder / "assets").mkdir()
         with (folder / "assets" / "big.glb").open("wb") as stream:
             stream.truncate(1024)
-        with mock.patch.object(generate_index, "MAX_EXPANDED", 512):
-            with self.assertRaises(ValueError) as caught:
-                self.generate("over")
-        self.assertIn("largest files", str(caught.exception))
-        self.assertIn("assets/big.glb", str(caught.exception))
-        self.assertFalse((self.root / "over").exists())
+        with mock.patch.object(generate_index, "LEGACY_MAX_EXPANDED", 512):
+            out = self.generate("over-expanded")
+        entry = self.index(out)["mods"][0]
+        self.assertNotIn("parts", entry)
+        self.assertGreater(entry["expanded_bytes"], 512)
+
+        with mock.patch.object(generate_index, "LEGACY_MAX_FILES", 1):
+            out2 = self.generate("over-files")
+        entry2 = self.index(out2)["mods"][0]
+        self.assertNotIn("parts", entry2)
+        self.assertEqual(entry2["expanded_bytes"], entry["expanded_bytes"])
+
+    def test_expansion_guard_stores_highly_compressible_files(self):
+        assets = self.mod() / "assets"
+        assets.mkdir()
+        (assets / "zeros.bin").write_bytes(bytes(8192))
+        (assets / "small.bin").write_bytes(bytes(4096))
+        out = self.generate("ratio")
+        with zipfile.ZipFile(next(out.glob("*.zip"))) as archive:
+            self.assertEqual(archive.getinfo("assets/zeros.bin").compress_type, zipfile.ZIP_STORED)
+            self.assertEqual(archive.getinfo("assets/small.bin").compress_type, zipfile.ZIP_DEFLATED)
+            self.assertEqual(archive.read("assets/zeros.bin"), bytes(8192))
+
+    def test_oversized_member_includes_zip_overhead_and_leaves_no_partial_release(self):
+        assets = self.mod() / "assets"
+        assets.mkdir()
+        (assets / "zeros.bin").write_bytes(bytes(8192))
+        out = self.root / "oversize"
+        with self.assertRaisesRegex(ValueError, "zeros.bin cannot fit"):
+            generate(self.root, out, REPO, "v1.0.0", STAMP, part_size=8192)
+        self.assertFalse(list(out.glob("*.zip")))
+        with self.assertRaisesRegex(ValueError, "below 2 GiB"):
+            generate(self.root, self.root / "too-large", REPO, "v1.0.0", STAMP, part_size=2**31)
+
+    def test_multipart_split_and_history_detects_part_change(self):
+        import random
+        rng = random.Random(42)
+        folder = self.mod("big-mod", version="1.0.0")
+        assets = folder / "assets"
+        assets.mkdir()
+        # Incompressible blobs so part splitting hits the small --part-size cleanly.
+        blob1 = rng.randbytes(10 * 1024)
+        blob2 = rng.randbytes(10 * 1024)
+        blob3 = rng.randbytes(10 * 1024)
+        (assets / "a.bin").write_bytes(blob1)
+        (assets / "b.bin").write_bytes(blob2)
+        (assets / "c.bin").write_bytes(blob3)
+        out = self.root / "multi"
+        generate(self.root, out, REPO, "v1.0.0", STAMP, part_size=14 * 1024)
+        index = self.index(out)
+        validate_catalog(index, REPO)
+        entry = index["mods"][0]
+        self.assertIn("parts", entry)
+        self.assertIn("expanded_bytes", entry)
+        self.assertGreaterEqual(len(entry["parts"]), 2)
+        self.assertLessEqual(entry["size_bytes"], 14 * 1024)
+        p1_asset = entry["download_url"].rsplit("/", 1)[-1]
+        checksums = (out / "SHA256SUMS.txt").read_text(encoding="ascii")
+        self.assertIn(f"{entry['sha256']}  {p1_asset}\n", checksums)
+        all_names = []
+        total_unpacked = 0
+        with zipfile.ZipFile(out / p1_asset) as archive:
+            self.assertIn("codemod.toml", archive.namelist())
+            for info in archive.infolist():
+                all_names.append(info.filename)
+                total_unpacked += info.file_size
+        for part in entry["parts"]:
+            p_path = out / part["filename"]
+            self.assertTrue(p_path.is_file())
+            self.assertEqual(p_path.stat().st_size, part["size_bytes"])
+            digest = hashlib.sha256(p_path.read_bytes()).hexdigest()
+            self.assertEqual(digest, part["sha256"])
+            self.assertIn(f"{part['sha256']}  {part['filename']}\n", checksums)
+            with zipfile.ZipFile(p_path) as archive:
+                for info in archive.infolist():
+                    all_names.append(info.filename)
+                    total_unpacked += info.file_size
+        self.assertEqual(entry["expanded_bytes"], total_unpacked)
+        self.assertEqual(
+            sorted(all_names),
+            ["assets/a.bin", "assets/b.bin", "assets/c.bin", "codemod.toml", "wasm/mod.wasm"],
+        )
+        # Optional jsonschema check if installed in this environment.
+        try:
+            import jsonschema
+        except ImportError:
+            pass
+        else:
+            schema = json.loads(
+                (Path(__file__).resolve().parents[3] / "schemas/codemod/codemods-index.schema.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            jsonschema.validate(instance=index, schema=schema)
+
+        # Changing Part 2 without bumping version must be rejected.
+        (assets / "c.bin").write_bytes(rng.randbytes(10 * 1024))
+        with self.assertRaisesRegex(ValueError, "version bump"):
+            generate(self.root, self.root / "multi-changed", REPO, "v1.0.1", STAMP,
+                     previous=out / "codemods-index.json", part_size=14 * 1024)
+        self.assertFalse((self.root / "multi-changed").exists())
+
+    @staticmethod
+    def minimal_png(width=4, height=4):
+        ihdr = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([8, 6, 0, 0, 0])
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + b"\x00\x00\x00\x0dIHDR"
+            + ihdr
+            + b"\x00\x00\x00\x00"
+            + b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+
+    @staticmethod
+    def minimal_jpeg(width=4, height=4, marker=0xC0):
+        # SOI + APP0 (length 4: 2 len + 2 pad) + SOFn (length 11) + SOS + EOI
+        sof_body = bytes([8]) + height.to_bytes(2, "big") + width.to_bytes(2, "big") + bytes([1, 1, 0x11, 0])
+        sof = bytes([0xFF, marker]) + (len(sof_body) + 2).to_bytes(2, "big") + sof_body
+        return b"\xff\xd8\xff\xe0\x00\x04\x00\x00" + sof + b"\xff\xda\x00\x02\xff\xd9"
+
+    def test_no_extras_omits_codemods_extras_json(self):
+        folder = self.mod()
+        (folder / "release.toml").write_text(
+            'changelog = "Plain"\ntags = []\n[permission_reasons]\n',
+            encoding="utf-8",
+        )
+        out = self.generate("no-extras")
+        self.assertFalse((out / "codemods-extras.json").exists())
+        self.assertEqual(self.index(out)["schema_version"], 1)
+
+    def test_publishes_extras_picture_tags_and_permission_reasons(self):
+        png_data = self.minimal_png(320, 180)
+        jpg_data = self.minimal_jpeg(640, 360)
+        first = self.mod("alpha-mod", version="1.0.0+build1", permissions='"config", "ui"')
+        (first / "preview.png").write_bytes(png_data)
+        (first / "release.toml").write_text(
+            'picture = "preview.png"\n'
+            'tags = ["visual", "HUD", "Gameplay", "Story", "Tool"]\n'
+            '[permission_reasons]\n'
+            'config = "  Stores HUD offsets.  "\n'
+            'ui = "Draws the compass widget."\n',
+            encoding="utf-8",
+        )
+        second = self.mod("beta-mod", version="2.0.0", permissions='"config"')
+        (second / "cover.JPEG").write_bytes(jpg_data)
+        (second / "release.toml").write_text(
+            'picture = "cover.JPEG"\n',
+            encoding="utf-8",
+        )
+        third = self.mod("gamma-mod")
+        out = self.generate("with-extras")
+        index = self.index(out)
+        self.assertEqual(index["schema_version"], 1)
+        self.assertEqual([m["id"] for m in index["mods"]], ["alpha-mod", "beta-mod", "gamma-mod"])
+        for m in index["mods"]:
+            self.assertNotIn("picture", m)
+            self.assertNotIn("tags", m)
+            self.assertNotIn("permission_reasons", m)
+        extras = json.loads((out / "codemods-extras.json").read_text(encoding="utf-8"))
+        self.assertEqual(extras["schema_version"], 1)
+        self.assertEqual(extras["repo"], REPO)
+        self.assertEqual(sorted(extras["mods"].keys()), ["alpha-mod", "beta-mod"])
+
+        alpha = extras["mods"]["alpha-mod"]
+        self.assertEqual(alpha["tags"], ["Visuals", "Interface", "Gameplay", "Quests", "Tools"])
+        self.assertEqual(
+            alpha["permission_reasons"],
+            {"config": "Stores HUD offsets.", "ui": "Draws the compass widget."},
+        )
+        alpha_asset = "alpha-mod-1.0.0_build1.png"
+        self.assertEqual(
+            alpha["picture"],
+            {
+                "tag": "v1.0.0",
+                "url": f"https://github.com/{REPO}/releases/download/v1.0.0/{alpha_asset}",
+                "sha256": hashlib.sha256(png_data).hexdigest(),
+                "size_bytes": len(png_data),
+            },
+        )
+        self.assertEqual((out / alpha_asset).read_bytes(), png_data)
+
+        beta = extras["mods"]["beta-mod"]
+        self.assertNotIn("tags", beta)
+        self.assertNotIn("permission_reasons", beta)
+        beta_asset = "beta-mod-2.0.0.jpg"
+        self.assertEqual(beta["picture"]["url"], f"https://github.com/{REPO}/releases/download/v1.0.0/{beta_asset}")
+        self.assertEqual((out / beta_asset).read_bytes(), jpg_data)
+
+        checksums = (out / "SHA256SUMS.txt").read_text(encoding="ascii")
+        self.assertIn(f"{hashlib.sha256(png_data).hexdigest()}  {alpha_asset}\n", checksums)
+        self.assertIn(f"{hashlib.sha256(jpg_data).hexdigest()}  {beta_asset}\n", checksums)
+        # Picture sits outside assets/ so it is not duplicated in the mod ZIP.
+        with zipfile.ZipFile(out / "alpha-mod-1.0.0_build1.zip") as archive:
+            self.assertNotIn("preview.png", archive.namelist())
+        self.assertNotIn("gamma-mod", extras["mods"])
+
+    def test_rejects_bad_pictures(self):
+        folder = self.mod()
+        # Dot-prefixed filenames
+        for bad_name in (".png", "..png", ".hidden.png"):
+            (folder / bad_name).write_bytes(self.minimal_png())
+            (folder / "release.toml").write_text(f'picture = "{bad_name}"\n', encoding="utf-8")
+            self.refused("must not start with a dot")
+            (folder / bad_name).unlink()
+
+        # Unsupported extension
+        (folder / "pic.webp").write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+        (folder / "release.toml").write_text('picture = "pic.webp"\n', encoding="utf-8")
+        self.refused("PNG or JPEG")
+        (folder / "pic.webp").unlink()
+
+        # Oversized (> 512 KiB)
+        (folder / "big.png").write_bytes(self.minimal_png() + b"\x00" * (512 * 1024))
+        (folder / "release.toml").write_text('picture = "big.png"\n', encoding="utf-8")
+        self.refused("524288")
+        (folder / "big.png").unlink()
+
+        # Empty
+        (folder / "empty.png").write_bytes(b"")
+        (folder / "release.toml").write_text('picture = "empty.png"\n', encoding="utf-8")
+        self.refused("empty")
+        (folder / "empty.png").unlink()
+
+        # Wrong magic (JPEG bytes named .png and PNG bytes named .jpg)
+        (folder / "wrong.png").write_bytes(self.minimal_jpeg())
+        (folder / "release.toml").write_text('picture = "wrong.png"\n', encoding="utf-8")
+        self.refused("valid PNG")
+        (folder / "wrong.png").unlink()
+
+        (folder / "wrong.jpg").write_bytes(self.minimal_png())
+        (folder / "release.toml").write_text('picture = "wrong.jpg"\n', encoding="utf-8")
+        self.refused("valid JPEG")
+        (folder / "wrong.jpg").unlink()
+
+        # Oversized PNG IHDR dimensions (> 4096 side and > 8 MP)
+        (folder / "wide.png").write_bytes(self.minimal_png(4097, 10))
+        (folder / "release.toml").write_text('picture = "wide.png"\n', encoding="utf-8")
+        self.refused("dimensions")
+        (folder / "wide.png").write_bytes(self.minimal_png(3000, 3000))
+        self.refused("dimensions")
+        (folder / "wide.png").unlink()
+
+        # Oversized JPEG SOF dimensions, truncated JPEG, SOF-less JPEG
+        (folder / "wide.jpg").write_bytes(self.minimal_jpeg(4097, 10))
+        (folder / "release.toml").write_text('picture = "wide.jpg"\n', encoding="utf-8")
+        self.refused("dimensions")
+        (folder / "wide.jpg").write_bytes(b"\xff\xd8\xff\xe0\x00\x10\x00")
+        self.refused("truncated JPEG")
+        (folder / "wide.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+        self.refused("frame header")
+        (folder / "wide.jpg").unlink()
+
+        # Symlinked picture
+        outside = self.root / "outside.png"
+        outside.write_bytes(self.minimal_png())
+        link = folder / "link.png"
+        try:
+            link.symlink_to(outside)
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            (folder / "release.toml").write_text('picture = "link.png"\n', encoding="utf-8")
+            self.refused("Symbolic link")
+            link.unlink()
+
+    def test_rejects_bad_tags(self):
+        folder = self.mod()
+        # Unknown tag prints canonical 11-tag list
+        (folder / "release.toml").write_text('tags = ["magic"]\n', encoding="utf-8")
+        self.refused("Visuals, Animation, Audio, Interface, Gameplay, Combat, Companions, Quests, World, Vehicles, Tools")
+
+        # More than 5 tags
+        (folder / "release.toml").write_text(
+            'tags = ["Visuals", "Audio", "Interface", "Gameplay", "Combat", "Tools"]\n',
+            encoding="utf-8",
+        )
+        self.refused("At most 5 tags")
+
+        # Duplicate after alias normalization names both and canonical tag
+        (folder / "release.toml").write_text('tags = ["Visuals", "visual"]\n', encoding="utf-8")
+        self.refused(r"Duplicate tag 'visual' and 'Visuals' both normalize to 'Visuals'")
+
+        # Empty / non-string tag
+        (folder / "release.toml").write_text('tags = ["   "]\n', encoding="utf-8")
+        self.refused("non-empty string")
+
+    def test_rejects_bad_permission_reasons(self):
+        folder = self.mod(permissions='"config"')
+        # Undeclared permission
+        (folder / "release.toml").write_text(
+            '[permission_reasons]\nui = "Not declared in codemod.toml"\n',
+            encoding="utf-8",
+        )
+        self.refused("undeclared permission")
+
+        # Unknown permission
+        (folder / "release.toml").write_text(
+            '[permission_reasons]\n"fake.perm" = "Bad"\n',
+            encoding="utf-8",
+        )
+        self.refused("Unknown permission")
+
+        # Over 200 chars
+        long_reason = "a" * 201
+        (folder / "release.toml").write_text(
+            f'[permission_reasons]\nconfig = "{long_reason}"\n',
+            encoding="utf-8",
+        )
+        self.refused("200 characters")
+
+        # Control character
+        (folder / "release.toml").write_text(
+            '[permission_reasons]\nconfig = "line1\\nline2"\n',
+            encoding="utf-8",
+        )
+        self.refused("control or bidi")
+
+        # Bidi override character
+        (folder / "release.toml").write_text(
+            '[permission_reasons]\nconfig = "safe \\u202e evil"\n',
+            encoding="utf-8",
+        )
+        self.refused("control or bidi")
+
+        # Whitespace-only
+        (folder / "release.toml").write_text(
+            '[permission_reasons]\nconfig = "   "\n',
+            encoding="utf-8",
+        )
+        self.refused("must not be empty")
+
+    def test_rejects_symlink_dir_or_oversized_release_toml(self):
+        folder = self.mod()
+        # Directory named release.toml
+        (folder / "release.toml").mkdir()
+        self.refused("regular file")
+        (folder / "release.toml").rmdir()
+
+        # Oversized release.toml (> 64 KiB)
+        (folder / "release.toml").write_bytes(b"#" * (64 * 1024 + 1))
+        self.refused("size limit")
+        (folder / "release.toml").unlink()
+
+        # Symlinked release.toml
+        outside = self.root / "outside.toml"
+        outside.write_text('changelog = "hi"\n', encoding="utf-8")
+        try:
+            (folder / "release.toml").symlink_to(outside)
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            self.refused("regular file")
+
+    def test_validate_release_enforces_parts_limits_and_duplicates(self):
+        repo = "Community/CodeMods"
+        digest = "a" * 64
+        def rel(**overrides):
+            r = {
+                "version": "1.0.0",
+                "name": "Big Mod",
+                "description": "d",
+                "authors": ["a"],
+                "license": "MIT",
+                "api": "0.1",
+                "function_prefix": "big",
+                "kind": "wasm",
+                "permissions": [],
+                "requires": [],
+                "after": [],
+                "plugins": [],
+                "tier": "visual",
+                "tag": "v1.0.0",
+                "download_url": f"https://github.com/{repo}/releases/download/v1.0.0/mod-part1.zip",
+                "sha256": digest,
+                "size_bytes": 1024,
+                "changelog": "",
+            }
+            r.update(overrides)
+            return r
+
+        with self.assertRaises(ValueError):
+            validate_release(rel(parts=[{"filename": ".zip", "sha256": digest, "size_bytes": 10}], expanded_bytes=20), repo)
+        with self.assertRaises(ValueError):
+            validate_release(rel(parts=[{"filename": "p2.zip", "sha256": digest, "size_bytes": 10}]), repo)
+        with self.assertRaises(ValueError):
+            validate_release(rel(size_bytes=33 * 1024 * 1024), repo)
+        with self.assertRaises(ValueError):
+            validate_release(
+                rel(
+                    expanded_bytes=2000,
+                    parts=[{"filename": f"p-{i}.zip", "sha256": digest, "size_bytes": 10} for i in range(129)],
+                ),
+                repo,
+            )
+        # Duplicate part filename across current & previous release in same tag
+        cat = {
+            "schema_version": 1,
+            "source_id": "community",
+            "name": "Community",
+            "repo": repo,
+            "homepage": f"https://github.com/{repo}",
+            "generated_at": "2026-12-31T00:00:00Z",
+            "mods": [
+                {
+                    "id": "big-mod",
+                    **rel(
+                        expanded_bytes=2048,
+                        parts=[{"filename": "shared.zip", "sha256": digest, "size_bytes": 10}],
+                        previous_versions=[
+                            rel(
+                                version="0.9.0",
+                                download_url=f"https://github.com/{repo}/releases/download/v1.0.0/old-p1.zip",
+                                expanded_bytes=2048,
+                                parts=[{"filename": "SHARED.zip", "sha256": digest, "size_bytes": 10}],
+                            )
+                        ],
+                    ),
+                }
+            ],
+        }
+        with self.assertRaises(ValueError):
+            validate_catalog(cat, repo)
+
+    def test_warns_when_single_file_exceeds_engine_read_package_file_limit(self):
+        folder = self.mod("huge-file-mod", version="1.0.0")
+        assets = folder / "assets"
+        assets.mkdir()
+        huge = assets / "oversized.bin"
+        with huge.open("wb") as stream:
+            stream.seek(65 * 1024 * 1024 - 1)
+            stream.write(b"\0")
+        out = self.root / "huge-out"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            generate(self.root, out, REPO, "v1.0.0", STAMP, part_size=80 * 1024 * 1024)
+        self.assertIn("assets/oversized.bin", stderr.getvalue())
+        self.assertIn("64 MiB read-package-file limit", stderr.getvalue())
+        index = self.index(out)
+        validate_catalog(index, REPO)
+        self.assertIn("parts", index["mods"][0])
 
 
 if __name__ == "__main__":

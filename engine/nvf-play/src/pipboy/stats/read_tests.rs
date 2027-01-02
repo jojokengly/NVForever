@@ -338,6 +338,13 @@ fn pipboy_stats_skips_unnamed_perks() {
     let snap = snapshot(&mut forms, &mut sim, Some(&mut script));
     let names: Vec<&str> = snap.perks.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(names, vec!["Named Perk"]);
+    assert_eq!(snap.perks[0].icon, None);
+
+    // The icon a script gave the perk (#9643).
+    let g = &mut script.rt.as_mut().unwrap().game;
+    g.run_query("Begin Function {}\nSetTexturePath \"perk.dds\" NamedPerk\nEnd\n", Default::default()).unwrap();
+    let snap = snapshot(&mut forms, &mut sim, Some(&mut script));
+    assert_eq!(snap.perks[0].icon.as_deref(), Some("perk.dds"));
 }
 
 #[test]
@@ -371,11 +378,16 @@ fn mgef_of(fid: u32, edid: &str, full: &str, flags: u32, archetype: u32, av: i32
 
 /// SPEL of SPIT `kind` (0 Actor Effect, 1 Disease, 4 Ability) with its effects.
 fn spel(fid: u32, edid: &str, full: &str, kind: u32, effects: Vec<Vec<Subrecord>>) -> Vec<u8> {
+    spel_flagged(fid, edid, full, kind, 0, effects)
+}
+
+/// [`spel`] with SPIT `flags`.
+fn spel_flagged(fid: u32, edid: &str, full: &str, kind: u32, flags: u8, effects: Vec<Vec<Subrecord>>) -> Vec<u8> {
     let mut subs = vec![sub(b"EDID", z(edid))];
     if !full.is_empty() {
         subs.push(sub(b"FULL", z(full)));
     }
-    subs.push(sub(b"SPIT", [u32s(&[kind, 0, 0]), vec![0; 4]].concat()));
+    subs.push(sub(b"SPIT", [u32s(&[kind, 0, 0]), vec![flags, 0, 0, 0]].concat()));
     subs.extend(effects.into_iter().flatten());
     record(b"SPEL", fid, &subs)
 }
@@ -467,13 +479,91 @@ fn a_spell_effect_shows_while_its_condition_holds() {
     assert_eq!(line.text, model::changes_text(&changes));
 }
 
+/// #9747: an effect that started from an entry a script had changed or added keeps its value
+/// on EFF after a load, when the scripts' changes are gone.
+#[test]
+fn a_scripted_effect_keeps_its_value_on_eff_after_a_load() {
+    let (mut forms, mut sim, mut script) = spells_game(5.0);
+    {
+        let g = &mut script.rt.as_mut().unwrap().game;
+        assert!(!g.effects_edited(FormId(RAD_POISONING)));
+        let e = g.effects.iter_mut().find(|e| e.source == FormId(RAD_POISONING) && !e.inactive && e.change.is_some()).unwrap();
+        (e.scripted, e.index) = (true, 9);
+        e.change.as_mut().unwrap().code = LUCK;
+    }
+    let snap = snapshot(&mut forms, &mut sim, Some(&mut script));
+    let line = snap.effects.iter().find(|l| l.name == "Radiation Poisoning").expect("still listed");
+    assert!(line.text.contains(&forms.short_name(LUCK)), "{}", line.text);
+}
+
 #[test]
 fn only_aid_items_and_spells_are_sources_of_their_own_lines() {
-    assert!(listed_source(Some(*b"ALCH")));
-    assert!(listed_source(Some(*b"SPEL")));
-    assert!(!listed_source(Some(*b"ENCH")));
-    assert!(!listed_source(Some(*b"INGR")));
-    assert!(!listed_source(None));
+    assert!(listed_source(Some(*b"ALCH"), None, 0));
+    // Actor effects, diseases, poisons and addictions, whatever their flags.
+    for kind in [0, 1, 5, 10] {
+        assert!(listed_source(Some(*b"SPEL"), Some(kind), 0), "type {kind}");
+    }
+    assert!(!listed_source(Some(*b"ENCH"), None, 0));
+    assert!(!listed_source(Some(*b"INGR"), None, 0));
+    assert!(!listed_source(None, None, 0));
+}
+
+/// #10476: an ability by its PC Start Effect flag alone.
+#[test]
+fn an_ability_is_a_source_only_with_the_pc_start_effect_flag() {
+    let ability = |flags| listed_source(Some(*b"SPEL"), Some(SPELL_ABILITY), flags);
+    assert!(!ability(0));
+    assert!(!ability(!PC_START_EFFECT), "every other flag");
+    assert!(ability(PC_START_EFFECT));
+    assert!(ability(0xFF));
+}
+
+const PERK_ABILITY: u32 = 0x980;
+const RESTED_ABILITY: u32 = 0x981;
+const LONG_DISEASE: u32 = 0x982;
+const CRAVING: u32 = 0x983;
+const NOTE_ABILITY: u32 = 0x984;
+
+/// #10476: a perk's ability and Well Rested's side by side, both on the player for good
+/// (AddSpell, as a perk gives its own): EFF lists the one with the flag. The other works
+/// all the same, and a disease and an addiction without the flag are listed. An ability
+/// without it is left out for an effect shown by its name too, as `EDERadioBroadcast` is in
+/// the original [observed: `p163c_eff_list_unflagged_10476`].
+#[test]
+fn a_perks_ability_is_not_listed_beside_well_rested() {
+    let mgefs = [mgef_of(XP_NOTE, "XpNoteEffect", "+10% XP", MagicEffectDef::DISPLAY_NAME_ONLY, 1, -1), mgef(MOD_PER, "IncPer", 2, 6), mgef_of(REDUCE_END, "RedEnd", "", 2 | 4, 0, ENDURANCE as i32)].concat();
+    let ability = 4;
+    let spels = [
+        spel(PERK_ABILITY, "PerkSpell", "Sharp Eyes", ability, vec![lasting(MOD_PER, 3, 0, 6, vec![])]),
+        spel_flagged(RESTED_ABILITY, "RestedSpell", "Well Rested", ability, PC_START_EFFECT, vec![lasting(XP_NOTE, 0, 0, -1, vec![])]),
+        spel(LONG_DISEASE, "SickSpell", "Marsh Fever", 1, vec![lasting(REDUCE_END, 1, 0, ENDURANCE as i32, vec![])]),
+        spel(NOTE_ABILITY, "NoteSpell", "Humming", ability, vec![lasting(XP_NOTE, 0, 0, -1, vec![])]),
+        spel(CRAVING, "CravingSpell", "Zip Withdrawal", 10, vec![lasting(REDUCE_END, 2, 0, ENDURANCE as i32, vec![])]),
+    ]
+    .concat();
+    let player = record(b"NPC_", 0x7, &[sub(b"EDID", z("Player")), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]);
+    let bytes = [tes4(), top(b"MGEF", &mgefs), top(b"SPEL", &spels), top(b"NPC_", &player)].concat();
+    let plugins: &'static [fnv_esm::Plugin] = Box::leak(Box::new([fnv_esm::Plugin::parse(&bytes, "Abilities.esm".into()).unwrap()]));
+    let lo: &'static LoadOrder<'static> = Box::leak(Box::new(LoadOrder::new(plugins).unwrap()));
+    let schema: &'static Schema = Box::leak(Box::new(Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap()));
+    let mut forms = Forms::new(lo, schema);
+    let mut sim = SimState::new(lo, schema, &fnv_world::WorldIndex::default());
+    let mut script = ScriptState::over_plugins(plugins);
+    let spells = [PERK_ABILITY, RESTED_ABILITY, LONG_DISEASE, CRAVING, NOTE_ABILITY].map(FormId);
+    {
+        let g = &mut script.rt.as_mut().unwrap().game;
+        for code in [PERCEPTION, ENDURANCE] {
+            gf::set_actor_value_current(g, P, code, 5.0).unwrap();
+        }
+        for spell in spells {
+            g.add_spell(P, spell);
+            assert!(g.effects.iter().any(|e| e.target == P && e.source == spell && !e.inactive), "{spell:?} is on the player: {:?}", g.effects);
+        }
+        assert_eq!(figure(g, PERCEPTION).0, 8.0, "the perk's ability works");
+    }
+    let mut names: Vec<String> = snapshot(&mut forms, &mut sim, Some(&mut script)).effects.into_iter().map(|l| l.name).collect();
+    names.sort();
+    assert_eq!(names, ["Marsh Fever", "Well Rested", "Zip Withdrawal"]);
 }
 
 /// #8387: the ITEMS card leaves out an apparel enchantment's effect whose conditions fail
@@ -528,4 +618,88 @@ fn the_item_card_leaves_out_an_effect_whose_condition_fails() {
     // No game to ask: the card lists the effect as the record has it.
     set_luck(&mut sim, &mut script, 5.0);
     assert_eq!(info_of(&row(GLASSES), None, &mut sim, Some(&mut forms), None).effects, shown);
+}
+
+const REDUCE_AGL: u32 = 0x960;
+const REDUCE_CHR: u32 = 0x961;
+const ADDICTION_MARK: u32 = 0x962;
+const WITHDRAWAL: u32 = 0x970;
+const CHARISMA: u16 = 8;
+const VARIABLE10: u16 = 71;
+
+/// #9518: a withdrawal shaped as Jet Withdrawal (Agility -1, Charisma -1 and the
+/// addiction marker AddictionEFFECT, a Value Modifier on Variable10 of magnitude 0) lists
+/// only its real changes, "AGL -1, CHR -1": no "Variable 10 +0".
+#[test]
+fn a_withdrawal_lists_no_hidden_variable_or_zero_change() {
+    let mgefs = [
+        mgef_of(REDUCE_AGL, "AddictRedAG", "", 2 | 4, 0, AGILITY as i32),
+        mgef_of(REDUCE_CHR, "AddictRedCH", "", 2 | 4, 0, CHARISMA as i32),
+        mgef_of(ADDICTION_MARK, "AddictionEFFECT", "Addiction", 0, 0, VARIABLE10 as i32),
+    ]
+    .concat();
+    // Cast as an actor effect lasting a while, as `spells_game`'s (how the game puts an
+    // addiction on the player is not what is tested here).
+    let effects = vec![lasting(REDUCE_AGL, 1, 600, AGILITY as i32, vec![]), lasting(REDUCE_CHR, 1, 600, CHARISMA as i32, vec![]), lasting(ADDICTION_MARK, 0, 600, VARIABLE10 as i32, vec![])];
+    let spels = spel(WITHDRAWAL, "WithdrawalJet", "Zip Withdrawal", 0, effects);
+    let player = record(b"NPC_", 0x7, &[sub(b"EDID", z("Player")), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]);
+    // The two values' AVIF records with their short names (ANAM), as FalloutNV.esm's.
+    let avif = |code: u16, edid: &str, full: &str, anam: &str| record(b"AVIF", model::avif_form(code).unwrap(), &[sub(b"EDID", z(edid)), sub(b"FULL", z(full)), sub(b"ANAM", z(anam))]);
+    let avifs = [avif(AGILITY, "Agility", "Agility", "AGL"), avif(CHARISMA, "Charisma", "Charisma", "CHR")].concat();
+    let bytes = [tes4(), top(b"MGEF", &mgefs), top(b"SPEL", &spels), top(b"AVIF", &avifs), top(b"NPC_", &player)].concat();
+    let plugins: &'static [fnv_esm::Plugin] = Box::leak(Box::new([fnv_esm::Plugin::parse(&bytes, "Withdrawal.esm".into()).unwrap()]));
+    let lo: &'static LoadOrder<'static> = Box::leak(Box::new(LoadOrder::new(plugins).unwrap()));
+    let schema: &'static Schema = Box::leak(Box::new(Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap()));
+    let mut forms = Forms::new(lo, schema);
+    let mut sim = SimState::new(lo, schema, &fnv_world::WorldIndex::default());
+    let mut script = ScriptState::over_plugins(plugins);
+    {
+        let g = &mut script.rt.as_mut().unwrap().game;
+        for code in [AGILITY, CHARISMA] {
+            gf::set_actor_value_current(g, P, code, 5.0).unwrap();
+        }
+        g.apply_magic_item(P, FormId(WITHDRAWAL), Some(P), false);
+        assert!(g.effects.iter().any(|e| e.target == P && e.source == FormId(WITHDRAWAL) && e.effect == FormId(ADDICTION_MARK)), "the marker is on the player: {:?}", g.effects);
+    }
+    let snap = snapshot(&mut forms, &mut sim, Some(&mut script));
+    let lines: Vec<(&str, &str)> = snap.effects.iter().map(|l| (l.name.as_str(), l.text.as_str())).collect();
+    let changes = [
+        Change { value: forms.short_name(AGILITY), amount: 1.0, detrimental: true },
+        Change { value: forms.short_name(CHARISMA), amount: 1.0, detrimental: true },
+    ];
+    let text = model::changes_text(&changes);
+    assert_eq!(lines, vec![("Zip Withdrawal", text.as_str())]);
+    assert_eq!(text, "AGL -1, CHR -1");
+}
+
+#[test]
+fn zero_and_hidden_variable_changes_are_not_shown() {
+    assert!(shown_change(AGILITY, -1.0));
+    assert!(!shown_change(AGILITY, 0.0));
+    for code in 62..=71 {
+        assert!(!shown_change(code, 5.0), "Variable{:02}", code - 61);
+    }
+    assert!(shown_change(61, 5.0), "EMP Resistance is shown");
+    assert!(shown_change(72, 1.0), "Ignore Crippled Limbs is shown");
+}
+
+/// #9747: the ITEMS card and the EFF list tell an enchantment's effects as scripts changed
+/// them.
+#[test]
+fn the_pages_tell_the_effects_scripts_changed() {
+    let plugins: &'static [fnv_esm::Plugin] = Box::leak(Box::new([plugin()]));
+    let lo: &'static LoadOrder<'static> = Box::leak(Box::new(LoadOrder::new(plugins).unwrap()));
+    let schema: &'static Schema = Box::leak(Box::new(Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap()));
+    let mut forms = Forms::new(lo, schema);
+    let mut script = ScriptState::over_plugins(plugins);
+    let g = &mut script.rt.as_mut().unwrap().game;
+    let hat = forms.item_ench(HAT).unwrap();
+    let was = forms.ench(hat);
+    let now = forms.live_ench(Some(g), hat);
+    assert_eq!((&now.changes, &now.effects), (&was.changes, &was.effects));
+    g.run_query(&format!("Begin Function {{}}\nref h\nref e\nlet h := StringToRef \"{HAT:08X}\"\nlet e := StringToRef \"{hat:08X}\"\nSetNthEffectTraitNumeric e 0 0 9\nSetObjectEffect h\nEnd"), Default::default()).unwrap();
+    let now = forms.live_ench(Some(g), hat);
+    assert_eq!((now.changes[0].1, now.changes.len(), &now.name), (9.0, was.changes.len(), &was.name));
+    assert_eq!(forms.live_item_ench(Some(g), HAT), None);
+    assert_eq!(forms.live_item_ench(None, HAT), Some(hat));
 }

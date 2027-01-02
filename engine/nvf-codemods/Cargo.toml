@@ -1,0 +1,51 @@
+[package]
+name = "nvf-codemods"
+description = "NVForever: Code Mods bridges sitting above nvf-play (#9334)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bevy.workspace = true
+nvf-assets.workspace = true
+nvf-base.workspace = true
+nvf-coop.workspace = true
+nvf-play.workspace = true
+fnv-codemod = { path = "../../crates/fnv-codemod" }
+fnv-nif.workspace = true
+fnv-esm.workspace = true
+fnv-world.workspace = true
+fnv-sim.workspace = true
+fnv-phys.workspace = true
+fnv-collide.workspace = true
+fnv-script.workspace = true
+fnv-game.workspace = true
+fnv-extender.workspace = true
+fnv-ui.workspace = true
+fnv-save.workspace = true
+fnv-install.workspace = true
+fnv-util.workspace = true
+fnv-combat.workspace = true
+fnv-actor.workspace = true
+fnv-voice.workspace = true
+fnv-vfs.workspace = true
+fnv-dds.workspace = true
+nvf-settings-layout.workspace = true
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = { version = "1", default-features = false, features = ["parse", "display", "serde", "std"] }
+tempfile = "3"
+
+[features]
+default = []
+test-support = ["fnv-codemod/test-support", "nvf-play/test-support"]
+dev-aids = ["nvf-play/dev-aids"]
+
+[dev-dependencies]
+nvf-play = { path = "../nvf-play", features = ["test-support"] }
+fnv-codemod = { path = "../../crates/fnv-codemod", features = ["test-support"] }
+nvf-assets = { path = "../nvf-assets", features = ["test-support"] }
+tracing-subscriber = "0.3"
+wat = "=1.263.0"

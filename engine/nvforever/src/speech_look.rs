@@ -29,7 +29,9 @@
 //! `--no-dialogue-look` switches this off too.
 //!
 //! Log, starting `speech look:`: one line per actor turning for a line (what turns and
-//! why not the body); at exit a summary line.
+//! why not the body); when the line is over, how far it ended from the other, where its
+//! head was then, and how its head did through the whole line ([`HeadThrough`], #10594);
+//! at exit a summary line.
 
 use crate::dialogue_look::{heading_deg, yaw_pitch, BodyHeld, BodyTurn, Looks};
 use crate::head_look::{HeadLook, HeadLookSettings, LookAt, LookOverride};
@@ -62,6 +64,9 @@ pub struct SpeechLooks {
     begun: HashMap<(u32, u32, u32), Entity>,
     /// The lines whose speaker was not drawn (said once).
     undrawn: HashSet<(u32, u32, u32)>,
+    /// How each turning actor's head did through its line, for the "line … over" log
+    /// line (#10594).
+    through: HashMap<(u32, u32, u32), HeadThrough>,
     /// Lines that turned their speaker; heads told to turn; bodies turned here; bodies
     /// left to the AI; bodies that stayed (and why, by reason).
     lines: usize,
@@ -71,6 +76,63 @@ pub struct SpeechLooks {
     stayed: HashMap<&'static str, usize>,
     /// Said once: head tracking is off.
     warned: bool,
+}
+
+impl SpeechLooks {
+    /// Whether a line being spoken has this actor's head on `at` (its [`LookOverride`]).
+    pub(crate) fn turns_head(&self, reference: u32, at: LookAt) -> bool {
+        self.heads.get(&reference).is_some_and(|h| h.1 == at)
+    }
+}
+
+/// How near its target (the listener's eyes) a head was through a line, measured each
+/// frame on the virtual clock from [`HeadLook::off_target`], for the log (#10594). One
+/// reading at the line's end can fall into an idle's own nod; this is the whole line.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct HeadThrough {
+    /// Seconds measured, and of those the seconds the head was within [`HEAD_REACH`].
+    seconds: f32,
+    within: f32,
+    /// Seconds times degrees off, for the mean; the most it was off, degrees.
+    weighted: f32,
+    most: f32,
+}
+
+/// How near the listener's eyes a head counts as reaching them, degrees, both ways
+/// together [design: the 12° the head-look-seated scene took for one reading].
+pub(crate) const HEAD_REACH: f32 = 12.0;
+
+impl HeadThrough {
+    /// One frame of `dt` seconds with the head `off` (yaw, pitch, radians) from its target.
+    pub(crate) fn add(&mut self, dt: f32, off: (f32, f32)) {
+        if dt <= 0.0 || !dt.is_finite() {
+            return;
+        }
+        let deg = off.0.hypot(off.1).to_degrees();
+        if !deg.is_finite() {
+            return;
+        }
+        self.seconds += dt;
+        if deg <= HEAD_REACH {
+            self.within += dt;
+        }
+        self.weighted += deg * dt;
+        self.most = self.most.max(deg);
+    }
+
+    /// The log's words, `None` before any frame was measured. Its words are none of the
+    /// line's earlier ones ("its head is", "° above", "off its front"), which scenes read.
+    pub(crate) fn text(&self) -> Option<String> {
+        (self.seconds > 0.0).then(|| {
+            format!(
+                "; through the line its head was within {HEAD_REACH:.0}° of them {:.0}% of {:.1} s, {:.0}° from them on average and {:.0}° at most",
+                100.0 * self.within / self.seconds,
+                self.seconds,
+                self.weighted / self.seconds,
+                self.most
+            )
+        })
+    }
 }
 
 pub struct SpeechLookPlugin;
@@ -221,18 +283,32 @@ pub(crate) fn face(
 
     // Each actor's turn for a line, once.
     let now: HashSet<(u32, u32, u32)> = facings.iter().map(|f| (f.who.0, f.to.0, f.info.0)).collect();
+    // How its head did through the line so far (head tracking ran last frame; a paused
+    // clock adds nothing).
+    let frame_dt = time.delta_secs();
+    for (key, entity) in &looks.begun {
+        if let Some(off) = now.contains(key).then(|| heads.get(*entity).ok().and_then(HeadLook::off_target)).flatten() {
+            looks.through.entry(*key).or_default().add(frame_dt, off);
+        }
+    }
     let ended: Vec<((u32, u32, u32), Entity)> = looks.begun.iter().filter(|(k, _)| !now.contains(k)).map(|(k, e)| (*k, *e)).collect();
     looks.undrawn.retain(|k| now.contains(k));
     for ((who, to, info), entity) in ended {
         looks.begun.remove(&(who, to, info));
+        let through = looks.through.remove(&(who, to, info)).and_then(|t| t.text()).unwrap_or_default();
         // For the log: how far it ended up from facing the other.
         // And where its head was turned: how far from the other's eyes (a head at its
         // limit falls short).
-        let head = heads.get(entity).ok().and_then(HeadLook::off_target).map_or_else(String::new, |(y, p)| {
-            format!("; its head is {:+.0}° to the right of them and {:+.0}° above", y.to_degrees(), p.to_degrees())
+        // A head tracking nothing at that moment says so (#10594): head tracking lets go of
+        // a pose it takes for lying down (a seated actor's nod can tip the bone above the
+        // neck past `LYING_TILT`) [hypothesis: the cause seen in one run of five], or of an
+        // actor out of range.
+        let head = heads.get(entity).ok().map_or_else(String::new, |h| match h.off_target() {
+            Some((y, p)) => format!("; its head is {:+.0}° to the right of them and {:+.0}° above", y.to_degrees(), p.to_degrees()),
+            None => "; at the end head tracking held no target for it".to_string(),
         });
         if let Some(off) = off_now(entity, FormId(to)) {
-            info!("speech look: line {info:08X} over: {} has {} {:+.0}° off its front{head}", name(FormId(who)), name(FormId(to)), off.to_degrees());
+            info!("speech look: line {info:08X} over: {} has {} {:+.0}° off its front{head}{through}", name(FormId(who)), name(FormId(to)), off.to_degrees());
         }
     }
     for f in &facings {
@@ -355,6 +431,34 @@ mod tests {
         assert_eq!(standing_body_stays(true, false, false, false, false, true, None), Some(BY_AI));
         assert_eq!(standing_body_stays(true, false, false, false, true, false, None), Some("its heading is its route's (--npc-travel)"));
         assert_eq!(standing_body_stays(true, false, false, true, false, false, None), Some("the walk test moves it"));
+    }
+
+    /// #10594: the head over a whole line, not one reading; a paused frame counts nothing.
+    #[test]
+    fn a_heads_line_is_measured_through_the_line() {
+        let mut t = HeadThrough::default();
+        assert_eq!(t.text(), None);
+        let deg = f32::to_radians;
+        // 3 s on the listener's eyes, then 1 s dipped 33° (an idle's nod).
+        for _ in 0..30 {
+            t.add(0.1, (deg(3.0), deg(-4.0)));
+        }
+        for _ in 0..10 {
+            t.add(0.1, (deg(0.0), deg(-33.0)));
+        }
+        t.add(0.0, (0.0, deg(-90.0)));
+        t.add(f32::NAN, (0.0, deg(-90.0)));
+        let text = t.text().unwrap();
+        assert_eq!(text, "; through the line its head was within 12° of them 75% of 4.0 s, 12° from them on average and 33° at most");
+        for old in ["its head is", "° above", "off its front"] {
+            assert!(!text.contains(old), "{old}");
+        }
+        // A head on the floor the whole line.
+        let mut floor = HeadThrough::default();
+        for _ in 0..20 {
+            floor.add(0.1, (deg(5.0), deg(-50.0)));
+        }
+        assert!(floor.text().unwrap().contains("within 12° of them 0% of 2.0 s"));
     }
 
     /// A listener of a line said through a talking activator looks at the point where the

@@ -1,0 +1,15 @@
+[[scenario]]
+name = "script-event-attacks-npc"
+source = "docs/spec-notes/jip-events.md §5 (playgroup), #10037"
+note = "As anim-state: Chet is given a .357 Magnum Revolver and set on the player; SetOnPlayGroupEventHandler hears his shots, and each reload's opening and its rounds once"
+areas = ["scripts", "actors", "combat"]
+paths = ["crates/fnv-game/src/anim_state.rs", "engine/nvforever/src/anim_state.rs", "engine/nvforever/src/attack_anims.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "8:SetOnPlayGroupEventHandler ({int iG} => PrintC \"nvf chet group %g\", iG) 1 GSChetRef;8.6:close", NVF_PLAY_TEST_SCRIPT = "9:call:GSChetRef:AddItem:WeapNV357Revolver:1,9.5:call:GSChetRef:EquipItem:WeapNV357Revolver,10:combat:GSChetRef:player" }
+args = ["--cell", "GSGeneralStore", "--play", "--hour", "12", "--no-voice"]
+run_seconds = 50
+expect = [
+  { re = 'script: print "nvf chet group 24"', min = 1, label = "drawn: Equip" },
+  { re = 'script: print "nvf chet group 50"', min = 12, max = 40, label = "his shots, one each: Attack5" },
+  { re = 'script: print "nvf chet group 174"', min = 2, max = 6, label = "a reload opens the revolver: ReloadXStart" },
+  { re = 'script: print "nvf chet group 197"', min = 2, max = 6, label = "and its rounds go in, told once a reload, not for each: ReloadX" },
+]

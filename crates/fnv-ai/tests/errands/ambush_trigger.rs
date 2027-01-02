@@ -97,7 +97,7 @@ fn hearing_a_hostile_outside_the_trigger_does_not_interrupt_an_ambush() {
     s.run(10.0);
     s.put(R_GUEST, outside);
     assert!(s.game.attacked_by(actor, guest), "make the guest hostile to the ambusher");
-    let noise = DetectionEvent { owner: guest, at: outside, level: 100.0, kind: EventType::Bullet };
+    let noise = DetectionEvent { owner: guest, at: outside, level: 100.0, kind: EventType::Bullet, scripted: false };
     let heard = Detection { band: Band::Noticed, value: -10.0, ..Detection::default() };
     assert!(!s.game.hear_event(actor, &noise, &heard));
     s.game.settle_awareness();
@@ -226,7 +226,7 @@ fn ambush_is_not_sprung_on_a_friend_or_ally() {
 /// ambush springs cleanly, while staying un-sprung 23u outside.
 #[test]
 fn ambush_springs_when_stationary_target_grazes_trigger_box_outer_shell() {
-    use fnv_game::nvse_jip14::ScriptPrimitive;
+    use fnv_extender::nvse_jip14::ScriptPrimitive;
 
     let mut f = fixture();
     // P_AMBUSH with zero radius relies solely on MARK_TRAP's primitive volume. Zero MARK_TRAP's
@@ -251,4 +251,103 @@ fn ambush_springs_when_stationary_target_grazes_trigger_box_outer_shell() {
     assert_eq!(s.game.combat_target_of(actor), Some(guest), "{:?}", s.events(R_AMBUSHER));
     assert!(s.goal_met(R_AMBUSHER));
     assert!(s.events(R_AMBUSHER).iter().any(|e| matches!(e, AiEvent::AmbushSprung { enemy, .. } if *enemy == guest)));
+}
+
+/// [`fixture`] with an ambush package that names no target, as the Jackals' (0x00168A5E): any
+/// enemy.
+fn for_any_enemy() -> Fixture {
+    let mut f = fixture();
+    f.data.package_defs.get_mut(&FormId(P_AMBUSH)).unwrap().target = None;
+    f
+}
+
+fn hostile_player<'a>(f: &'a Fixture) -> Sim<'a> {
+    let mut s = sim(f, &[R_AMBUSHER]);
+    s.game.detection.measures_player = true;
+    s.put(FormId::PLAYER_REF.0, [100.0, 100.0, 0.0]);
+    s.run(10.0);
+    assert!(s.game.attacked_by(FormId(R_AMBUSHER), FormId::PLAYER_REF));
+    assert!(matches!(s.ai.agents[&FormId(R_AMBUSHER)].errand, Some(Errand::Ambush { lying: true, sprung: false })));
+    s
+}
+
+/// #6960: a hostile player who comes near sets a waiting ambusher off, outside the trigger and
+/// undetected, sneaking or not [observed]; farther off, or no enemy, they do not.
+#[test]
+fn a_hostile_player_who_comes_near_sets_off_an_ambusher_outside_its_trigger() {
+    use fnv_game::functions::senses::Motion;
+    let (actor, player) = (FormId(R_AMBUSHER), FormId::PLAYER_REF);
+    let (near, far) = ([1000.0, 1300.0, 0.0], [600.0, 1000.0, 0.0]);
+    let f = for_any_enemy();
+    for (at, sneaking, springs) in [(near, false, true), (far, false, false), (near, true, true), (far, true, false)] {
+        let mut s = hostile_player(&f);
+        s.game.set_motion(player, Motion { sneaking, ..Motion::default() });
+        s.put(player.0, at);
+        measure_target(&mut s, player, Band::Hidden);
+        s.run(0.5);
+        assert_eq!(s.game.combat_target_of(actor) == Some(player), springs, "{at:?}, sneaking {sneaking}: {:?}", s.events(R_AMBUSHER));
+        assert_eq!(s.goal_met(R_AMBUSHER), springs);
+    }
+    // One it would not attack by itself, though its package names them.
+    let mut f = fixture();
+    f.data.package_defs.get_mut(&FormId(P_AMBUSH)).unwrap().target.as_mut().unwrap().kind = TargetKind::Reference(Some(player));
+    let mut s = sim(&f, &[R_AMBUSHER]);
+    s.game.detection.measures_player = true;
+    s.run(10.0);
+    s.put(player.0, near);
+    s.run(1.0);
+    assert!(!s.goal_met(R_AMBUSHER));
+}
+
+/// #6960: what the player does far off does not end a wait: a loud shot, the ambusher detecting
+/// them, a comrade beside it wounded and fighting, or killed [observed: the boss 0x00168A39 kept
+/// his package for 60 s in 8 of 8 runs, the shot from 2,480 units]. Then they come near, and it
+/// attacks. One that does not lie in ambush is called to the same fight.
+#[test]
+fn nothing_far_off_ends_an_ambush_and_coming_near_does() {
+    const BAND: u32 = 0xFA0;
+    let (actor, mate, player) = (FormId(R_AMBUSHER), FormId(R_GUEST), FormId::PLAYER_REF);
+    let (his, far) = ([1500.0, 1550.0, 0.0], [100.0, 100.0, 0.0]);
+    let detected = Detection { band: Band::Detected, value: 40.0, ..Detection::default() };
+    let f = for_any_enemy();
+    for (waiting, mate_dies) in [(true, false), (true, true), (false, false)] {
+        let what = format!("waiting {waiting}, the comrade dies {mate_dies}");
+        let mut s = hostile_player(&f);
+        for a in [actor, mate] {
+            let e = s.game.extra.entry(a).or_default();
+            e.factions.insert(FormId(BAND), 0);
+            e.av_permanent.insert(fnv_game::actor_values::ASSISTANCE, 2.0);
+        }
+        s.game.extra.get_mut(&actor).unwrap().package_goal_met = !waiting;
+        let near = [(actor, s.feet(R_AMBUSHER)), (mate, his), (player, far)].into_iter().collect();
+        s.put(R_GUEST, his);
+        assert!(s.game.attacked_by(mate, player));
+        s.game.awareness.changes.clear();
+        assert!(s.game.hurt_by(mate, player, far));
+        s.game.detection.record(mate, player, detected, s.game.time);
+        s.game.observe_threat(mate, player, &detected, far);
+        s.game.settle_awareness();
+        assert_eq!(s.game.awareness.state(mate), State::Combat);
+        assert_eq!(s.game.raise_alarms(&near), usize::from(!waiting), "{what}");
+        if !waiting {
+            continue;
+        }
+        if mate_dies {
+            assert!(s.game.kill(mate, Some(player)));
+        }
+        let shot = DetectionEvent { owner: player, at: far, level: 100.0, kind: EventType::Bullet, scripted: false };
+        for second in 0..60 {
+            assert!(!s.game.hear_event(actor, &shot, &detected), "{what}");
+            // Detected for the first seconds, as in the original's runs.
+            measure_target(&mut s, player, if second < 10 { Band::Detected } else { Band::Hidden });
+            s.game.call_allies();
+            s.game.raise_alarms(&near);
+            s.run(1.0);
+            assert!(!s.game.awareness.state(actor).in_combat(), "{what}, second {second}");
+            assert!(matches!(s.ai.agents[&actor].errand, Some(Errand::Ambush { lying: true, sprung: false })), "{what}, second {second}");
+        }
+        s.put(player.0, [1000.0, 1300.0, 0.0]);
+        s.run(1.0);
+        assert_eq!(s.game.combat_target_of(actor), Some(player), "{what}: {:?}", s.events(R_AMBUSHER));
+    }
 }

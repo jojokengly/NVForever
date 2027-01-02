@@ -17,4 +17,5 @@ expect = [
 ]
 forbid = [
   { text = "panicked", label = "a panic" },
+  { text = "Couldn't find clustered object", label = "a room probe takes no part in the light clusters before its own light is on (#10434)" },
 ]

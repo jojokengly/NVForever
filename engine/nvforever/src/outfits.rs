@@ -38,6 +38,7 @@
 //! its own attack, as before. Its unarmed alert look (`creature_stance.rs`) gives way
 //! to the weapon's draw cycle.
 
+use fnv_extender::traits::*;
 use bevy::prelude::*;
 use fnv_actor::{Appearance, Part};
 use fnv_sim::FormId;
@@ -51,6 +52,7 @@ use std::collections::BTreeMap;
 
 use crate::actors::{part_uses, ActorStats, ActorWorld};
 use crate::limbs::ActorRig;
+use crate::lips::LipRig;
 use crate::ragdoll::Corpse;
 use crate::weapons::{HeldWeapon, Muzzle, WeaponHold};
 
@@ -78,8 +80,14 @@ pub struct Dressed {
     pub weapon: Option<FormId>,
     /// The held weapon's mod flags (`Appearance::weapon_mods`).
     pub weapon_mods: u8,
-    /// Each drawn part's key ([`part_key`]) and its shape entities.
+    /// Each drawn part's key ([`part_key`]) and its mesh shape entities.
     pub parts: Vec<(String, Vec<Entity>)>,
+    /// Each drawn part's key ([`part_key`]) and its top-level spawned rigid `NiNode` roots
+    /// (`SpawnedActor::rigid_roots`), tracked separately from [`Self::parts`] so `parts`
+    /// holds strictly mesh shapes while removed rigid subtrees are torn down cleanly.
+    pub rigid_roots: Vec<(String, Vec<Entity>)>,
+    /// Hidden ancestors in spawn order, including wrappers outside rigid subtrees.
+    hidden_wrappers: Vec<(String, Vec<Entity>)>,
 }
 
 /// The simulation's drawable equipment, shared by spawning, prefetch and reconciliation.
@@ -187,23 +195,47 @@ pub fn appearance(world: &ActorWorld, base: u32, reference: u32, equipment: Opti
     Ok(a)
 }
 
+/// [`appearance`] variant for actual body spawns (`actors::spawn_body`), returning the
+/// actor's pick seed and any leveled-actor picks resolved so they can be pinned.
+pub(crate) fn appearance_recording(
+    world: &ActorWorld,
+    base: u32,
+    reference: u32,
+    equipment: Option<&Equipment>,
+) -> Result<(Appearance, FormId, fnv_actor::resolve::ActorPicks), String> {
+    let Some(e) = equipment else { return world.resolve_wearing_recording(base, reference, None) };
+    let wearing: Vec<_> = e.worn.iter().copied().chain(e.weapon).collect();
+    let (mut a, seed, recorded) = world.resolve_wearing_recording(base, reference, Some(&wearing))?;
+    a.weapon = e.weapon;
+    a.weapon_mods = e.weapon_mods;
+    Ok((a, seed, recorded))
+}
+
 impl Dressed {
     /// The record of an actor just spawned from `a`: `drawn` and `part_of` as
     /// `spawn_actor` gave them, `part_index` the index in `a.parts` of each part spawned.
     pub fn new(world: &ActorWorld, a: &Appearance, part_index: &[usize], spawned: &SpawnedActor) -> Dressed {
-        Dressed { worn: a.worn.clone(), weapon: a.weapon, weapon_mods: a.weapon_mods, parts: grouped(a, part_index, spawned, pipboy_of(world, a)) }
+        let pipboy = pipboy_of(world, a);
+        Dressed {
+            worn: a.worn.clone(),
+            weapon: a.weapon,
+            weapon_mods: a.weapon_mods,
+            parts: grouped(a, part_index, pipboy, spawned.part_of.iter().copied().zip(spawned.drawn.iter().copied())),
+            hidden_wrappers: grouped(a, part_index, pipboy, spawned.hidden_wrappers.iter().copied()),
+            rigid_roots: grouped(a, part_index, pipboy, spawned.rigid_roots.iter().copied()),
+        }
     }
 }
 
-/// The drawn shapes of `spawned` grouped by part (`part_index`: the index in `a.parts`
-/// of each part given to the spawn).
-fn grouped(a: &Appearance, part_index: &[usize], spawned: &SpawnedActor, pipboy: bool) -> Vec<(String, Vec<Entity>)> {
+/// Group one kind of owned entity by the same key at spawn and redress.
+/// `part_index` maps each spawned part to its index in the appearance.
+fn grouped(a: &Appearance, part_index: &[usize], pipboy: bool, entities: impl Iterator<Item = (usize, Entity)>) -> Vec<(String, Vec<Entity>)> {
     let mut out: Vec<(String, Vec<Entity>)> = Vec::new();
-    for (k, e) in spawned.drawn.iter().enumerate() {
-        let key = part_key(a, &a.parts[part_index[spawned.part_of[k]]], pipboy);
+    for (pi, e) in entities {
+        let key = part_key(a, &a.parts[part_index[pi]], pipboy);
         match out.iter_mut().find(|(n, _)| *n == key) {
-            Some((_, v)) => v.push(*e),
-            None => out.push((key, vec![*e])),
+            Some((_, v)) => v.push(e),
+            None => out.push((key, vec![e])),
         }
     }
     out
@@ -248,8 +280,8 @@ pub struct CreatureArms {
 }
 
 /// A drawn NPC whose outfit follows the rules: its root, rig, outfit, clips (none in the
-/// bind pose) and whether it is a corpse.
-type Followed<'w> = (Entity, &'w ActorRig, &'w mut Dressed, Option<&'w mut BlendPlayer>, Has<Corpse>, Option<&'w PuppetEquipment>);
+/// bind pose), whether it is a corpse, and its face rig (none under a closed helmet).
+type Followed<'w> = (Entity, &'w ActorRig, &'w mut Dressed, Option<&'w mut BlendPlayer>, Has<Corpse>, Option<&'w PuppetEquipment>, Option<&'w LipRig>);
 
 /// At most this many drawn NPCs are dressed again in one frame (#1359): a mass change
 /// of equipment (a script equipping a crowd, a battle's looting) spreads over frames,
@@ -295,13 +327,13 @@ fn follow_inventory(
     let profiling = crate::profile::interval().is_some();
     let (mut replacements, mut replacement_ms) = (0, 0.0);
     let mut deferred = 0;
-    for (entity, rig, mut dressed, mut player, dead, puppet) in &mut actors {
+    for (entity, rig, mut dressed, mut player, dead, puppet, lip_rig) in &mut actors {
         let reload_mask = batch.remove(&FormId(rig.reference)).unwrap_or(0);
         let Some(equipment) = puppet.map(|p| p.0.clone()).or_else(|| Equipment::of(&world, Some(&sim.world), rig.reference)) else { continue };
         let Equipment { ref worn, weapon, weapon_mods: mods } = equipment;
         let dressed = &mut *dressed;
-        let force_weapon = (reload_mask & fnv_game::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
-        let force_worn = (reload_mask & !fnv_game::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
+        let force_weapon = (reload_mask & fnv_extender::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
+        let force_worn = (reload_mask & !fnv_extender::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
         let same_worn = !force_worn && same_worn(&world.actors, worn, weapon, &dressed.worn, dressed.weapon);
         let same_weapon = !force_weapon && weapon == dressed.weapon && mods == dressed.weapon_mods;
         if same_worn && same_weapon {
@@ -325,7 +357,7 @@ fn follow_inventory(
             }
         };
         let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
-        let mut spawned = SpawnedActor { root: rig.nodes[0], nodes: rig.nodes.clone(), drawn: Vec::new(), part_of: Vec::new(), shape_of: Vec::new(), unbound: 0, part_nodes: Vec::new() };
+        let mut spawned = SpawnedActor { root: rig.nodes[0], nodes: rig.nodes.clone(), drawn: Vec::new(), part_of: Vec::new(), shape_of: Vec::new(), unbound: 0, part_nodes: Vec::new(), hidden_wrappers: Vec::new(), rigid_roots: Vec::new() };
         if !same_weapon {
             // The old hold goes, the weapon's or the fists' (`actors::arm`).
             for (e, _) in held.iter().filter(|(_, h)| h.reference == rig.reference) {
@@ -369,18 +401,21 @@ fn follow_inventory(
         let new_keys: Vec<String> = new.parts.iter().map(|p| part_key(&new, p, pipboy)).collect();
         // Parts no longer drawn come off (or all parts when ReloadEquippedModels forces
         // an armour/body reload so updated models/textures respawn fresh).
-        let mut kept = Vec::new();
-        for (key, shapes) in std::mem::take(&mut dressed.parts) {
-            if !force_worn && new_keys.contains(&key) {
-                kept.push((key, shapes));
-            } else {
-                for e in shapes {
-                    commands.entity(e).despawn();
+        // Remove leaves first. Hidden ancestors spawn outermost first, so visit
+        // them in reverse before removing the rigid trees they can hang from.
+        for groups in [&mut dressed.parts, &mut dressed.hidden_wrappers, &mut dressed.rigid_roots] {
+            groups.retain(|(key, entities)| {
+                if !force_worn && new_keys.contains(key) {
+                    return true;
                 }
-            }
+                for &e in entities.iter().rev() {
+                    commands.entity(e).try_despawn();
+                }
+                false
+            });
         }
         // Parts drawn now that were not: on the same skeleton.
-        let have: Vec<String> = kept.iter().map(|(k, _)| k.clone()).collect();
+        let have: Vec<String> = dressed.parts.iter().map(|(k, _)| k.clone()).collect();
         let mut put_on = new.clone();
         put_on.parts = new.parts.iter().zip(&new_keys).filter(|(_, k)| !have.contains(k)).map(|(p, _)| p.clone()).collect();
         let mut st = ActorStats::default();
@@ -393,10 +428,24 @@ fn follow_inventory(
             let part = &put_on.parts[part_index[i]];
             world.actors.armors.contains_key(&part.form).then_some(part.form)
         });
-        let added = grouped(&put_on, &part_index, &spawned, pipboy);
+        // The face rig follows the head parts taken off and put on (#9539): a head that
+        // comes out of a closed helmet can speak, and no rig keeps a despawned shape.
+        let facegen = new.shape_facegen(world.race_facegen).filter(|_| world.facegen_enabled);
+        let face = crate::lips::rig(&put_on, &part_index, &uses, &spawned, &ctx.models.data, facegen);
+        match crate::lips::redressed(lip_rig, |e| dressed.parts.iter().any(|(_, shapes)| shapes.contains(&e)), face) {
+            Some(face) => {
+                commands.entity(entity).insert(face);
+            }
+            None if lip_rig.is_some() => {
+                commands.entity(entity).remove::<LipRig>();
+            }
+            None => {}
+        }
+        let added = grouped(&put_on, &part_index, pipboy, spawned.part_of.into_iter().zip(spawned.drawn));
         stats.parts_on += added.len();
-        kept.extend(added);
-        dressed.parts = kept;
+        dressed.parts.extend(added);
+        dressed.hidden_wrappers.extend(grouped(&put_on, &part_index, pipboy, spawned.hidden_wrappers.into_iter()));
+        dressed.rigid_roots.extend(grouped(&put_on, &part_index, pipboy, spawned.rigid_roots.into_iter()));
         let off: Vec<FormId> = dressed.worn.iter().copied().filter(|a| !worn.contains(a)).collect();
         let on: Vec<FormId> = worn.iter().copied().filter(|a| !dressed.worn.contains(a)).collect();
         stats.armour_off += off.len();
@@ -454,7 +503,7 @@ fn arm_creatures(
         return;
     }
     for (entity, rig, mut player, dead, arms) in &mut actors {
-        let force_weapon = (reloads.remove(&FormId(rig.reference)).unwrap_or(0) & fnv_game::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
+        let force_weapon = (reloads.remove(&FormId(rig.reference)).unwrap_or(0) & fnv_extender::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
         if dead || rig.reference == FormId::PLAYER_REF.0 || !rig.skeleton.to_ascii_lowercase().contains("creatures") {
             continue;
         }
@@ -466,7 +515,8 @@ fn arm_creatures(
         if !force_weapon && arms.is_some_and(|a| a.weapon == weapon && a.weapon_mods == mods) {
             continue;
         }
-        commands.entity(entity).insert(CreatureArms { weapon, weapon_mods: mods });
+        // `try_`: the creature's body can go in the frame it is armed in (#10440).
+        commands.entity(entity).try_insert(CreatureArms { weapon, weapon_mods: mods });
         if !force_weapon && arms.is_none() && weapon.is_none() {
             continue;
         }
@@ -478,20 +528,20 @@ fn arm_creatures(
             for (e, _) in muzzles.iter().filter(|(_, m)| m.reference == rig.reference) {
                 commands.entity(e).despawn();
             }
-            commands.entity(entity).remove::<WeaponHold>();
+            commands.entity(entity).try_remove::<WeaponHold>();
             (p.layers[2], p.layers[3]) = (None, None);
             info!("creature weapons: {:08X}: weapon {} no longer held", rig.reference, before.map_or(String::new(), |w| w.to_string()));
         }
         let Some(w) = weapon else { continue };
         let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
-        let spawned = SpawnedActor { root: rig.nodes[0], nodes: rig.nodes.clone(), drawn: Vec::new(), part_of: Vec::new(), shape_of: Vec::new(), unbound: 0, part_nodes: Vec::new() };
+        let spawned = SpawnedActor { root: rig.nodes[0], nodes: rig.nodes.clone(), drawn: Vec::new(), part_of: Vec::new(), shape_of: Vec::new(), unbound: 0, part_nodes: Vec::new(), hidden_wrappers: Vec::new(), rigid_roots: Vec::new() };
         let mut st = ActorStats::default();
         let name = world.actors.weapons.get(&w).and_then(|x| x.edid.clone()).unwrap_or_default();
         let kind = world.actors.weapons.get(&w).and_then(|x| x.anim_type.clone()).unwrap_or_default();
         match crate::actors::arm_weapon(&mut commands, &spawned, &rig.skel, &rig.skeleton, Some(w), mods, rig.reference, &world, &mut ctx, p, &mut st) {
             Some(hold) => {
                 // Its unarmed alert look gives way to the weapon's draw cycle.
-                commands.entity(entity).remove::<crate::creature_stance::CreatureStance>().insert(hold);
+                commands.entity(entity).try_remove::<crate::creature_stance::CreatureStance>().try_insert(hold);
                 stats.creatures_armed += 1;
                 info!("creature weapons: {:08X} ({}) holds {name} {w} ({kind}): put in its holster", rig.reference, rig.skeleton);
             }
@@ -541,7 +591,7 @@ pub(crate) mod tests {
             explosion_damage: 0.0, skill: None, embedded: false, non_playable: false, not_for_npcs: false,
             first_person: None, first_person_model: None, mod_models: Default::default(),
             mod_first_person: Default::default(), mod_first_person_models: Default::default(),
-            held_world_model: None, grip: None, hide_backpack: true, addons: Vec::new(),
+            held_world_model: None, grip: None, hide_backpack: true, no_first_person_is: false, addons: Vec::new(),
         });
         actors
     }
@@ -578,6 +628,9 @@ pub(crate) mod tests {
             pose_time: None, walk_test: None, weapon_mode: crate::weapons::WeaponMode::Holstered,
             weapon_test: None, anims: Default::default(), rolls: Default::default(),
             changes: Default::default(), looks: Default::default(), levels: Default::default(), faces: Default::default(), face_bases: Default::default(), creature_models: Default::default(),
+            creature_models_stamp: Default::default(),
+            eye_meshes: Default::default(),
+            pinned_picks: Default::default(), drawn_picks: Default::default(), picks_epoch: Default::default(),
         }
     }
 
@@ -673,15 +726,28 @@ pub(crate) mod tests {
         out
     }
 
+    /// Where [`weapon_nif_with_muzzle`]'s muzzle is.
+    const MUZZLE_PLACE: [f32; 3] = [12.0, 2.0, 1.0];
+
     pub(crate) fn av_object(name: u32) -> Vec<u8> {
+        av_object_at(name, [0.0; 3], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+    }
+
+    fn av_object_at(name: u32, translation: [f32; 3], rotation: [f32; 9]) -> Vec<u8> {
         let mut out = vec![];
         words(&mut out, &[name, 0, u32::MAX, 14]); // name, extras, controller, flags
-        floats(&mut out, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
+        floats(&mut out, &translation);
+        floats(&mut out, &rotation);
+        floats(&mut out, &[1.0]); // scale
         words(&mut out, &[0, u32::MAX]); // properties, collision
         out
     }
 
     fn model_nif(shape: Option<&str>) -> Vec<u8> {
+        weapon_fixture_nif(shape, false, false)
+    }
+
+    fn weapon_fixture_nif(shape: Option<&str>, hidden_root: bool, hidden_leaf: bool) -> Vec<u8> {
         let mut node = av_object(0);
         let Some(shape) = shape else {
             words(&mut node, &[1, 1, 0]); // one child, effects
@@ -691,6 +757,8 @@ pub(crate) mod tests {
         };
         words(&mut node, &[1, 1, 0]); // one child, effects
         let mut mesh = av_object(1);
+        node[12] |= u8::from(hidden_root);
+        mesh[12] |= u8::from(hidden_leaf);
         words(&mut mesh, &[2, u32::MAX, 0, u32::MAX]); // data, skin, materials, active
         mesh.push(0); // material needs update
         let mut data = vec![];
@@ -709,6 +777,15 @@ pub(crate) mod tests {
         data.push(1); // has points
         for v in [0u16, 1, 2, 3] { data.extend(v.to_le_bytes()); }
         nif(&[("NiNode", node), ("NiTriStrips", mesh), ("NiTriStripsData", data)], &["Root", shape])
+    }
+
+    /// An explosion's model: a `BlastRadiusNode` `at` units from its origin.
+    pub(crate) fn blast_nif(at: f32) -> Vec<u8> {
+        let mut root = av_object(0);
+        words(&mut root, &[1, 1, 0]); // one child, effects
+        let mut node = av_object_at(1, [at, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        words(&mut node, &[0, 0]); // children, effects
+        nif(&[("NiNode", root), ("NiNode", node)], &["Root", "BlastRadiusNode"])
     }
 
     fn idle_kf() -> Vec<u8> {
@@ -737,7 +814,7 @@ pub(crate) mod tests {
         let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let table = fnv_script::FunctionTable::load(&path).unwrap();
         let data = Box::leak(Box::new(fnv_game::GameData::build(empty.lo, empty.schema, table, &json, world.placed)));
-        fnv_game::game::Game::new(data, world, Default::default())
+        fnv_extender::new_game(data, world, Default::default())
     }
 
     pub(crate) struct TestFiles(std::path::PathBuf);
@@ -790,21 +867,26 @@ pub(crate) mod tests {
         (app, dir)
     }
 
-    fn spawn_fixture(dead: bool) -> (App, Entity, TestFiles) {
+    pub(crate) fn spawn_fixture(dead: bool) -> (App, Entity, TestFiles) {
         spawn_fixture_as(dead, |_| {})
     }
 
     /// [`spawn_fixture`] with a change to the actor forms first. The simulation is there
     /// while the actor spawns, as in a game: the hit-volume marks are told from it.
     fn spawn_fixture_as(dead: bool, change: impl FnOnce(&mut ActorWorld)) -> (App, Entity, TestFiles) {
-        let (mut app, dir) = asset_fixture();
+        spawn_fixture_with(dead, equipped(), |_| {}, change)
+    }
+
+    /// [`spawn_fixture_as`] with what the actor carries and files of the test's own.
+    fn spawn_fixture_with(dead: bool, inventory: Inventory, add_files: impl FnOnce(&std::path::Path), change: impl FnOnce(&mut ActorWorld)) -> (App, Entity, TestFiles) {
+        let (mut app, dir) = asset_fixture_with(add_files);
         change(&mut app.world_mut().resource_mut::<ActorWorld>());
         let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(actor_forms(vec![])));
         let refs: &'static fnv_sim::RefTable = Box::leak(Box::default());
         app.insert_resource(SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) });
         let mut game = game(fnv_sim::World::new(forms, refs, Default::default()));
         let id = game.world.place(OTHER, None, [0.0; 3], [0.0; 3], 1).unwrap();
-        game.world.get(id).unwrap().inventory = Some(equipped());
+        game.world.get(id).unwrap().inventory = Some(inventory);
         // Death belongs to Game, not World. Spawn reads only World's equipment;
         // this actor is already dead before that read, rather than killed afterwards.
         game.extra.entry(id).or_default().dead = dead;
@@ -828,6 +910,25 @@ pub(crate) mod tests {
         let (held, shape) = w.query::<(&HeldWeapon, &nvf_assets::actor::ShapeName)>().single(w).unwrap();
         assert_eq!((held.reference, held.weapon, shape.0.as_str()), (id.0, WEAPON, "modded"));
         (app, actor, dir)
+    }
+
+    #[test]
+    fn hidden_weapon_shape_and_parent_survive_draw_cycle_reset() {
+        for (root, leaf) in [(false, true), (true, false), (false, false)] {
+            let (mut app, actor, _files) = spawn_fixture_with(false, equipped(), |dir| {
+                std::fs::write(dir.join("meshes/modded.nif"), weapon_fixture_nif(Some("modded"), root, leaf)).unwrap();
+            }, |_| {});
+            let w = app.world_mut();
+            let held = w.query_filtered::<Entity, With<HeldWeapon>>().single(w).unwrap();
+            let check = |app: &App| assert_eq!(app.world().get::<Visibility>(held) == Some(&Visibility::Hidden), root || leaf);
+            check(&app);
+            app.add_systems(Update, crate::weapons::reparent);
+            for stage in [fnv_actor::weapon::Stage::Drawn, fnv_actor::weapon::Stage::Holstered] {
+                app.world_mut().get_mut::<WeaponHold>(actor).unwrap().anim.stage = stage;
+                app.update();
+                check(&app);
+            }
+        }
     }
 
     #[test]
@@ -929,14 +1030,14 @@ pub(crate) mod tests {
     }
 
     /// The shapes `actor`'s record has now.
-    fn dressed_shapes(app: &App, actor: Entity) -> Vec<Entity> {
+    pub(super) fn dressed_shapes(app: &App, actor: Entity) -> Vec<Entity> {
         app.world().get::<Dressed>(actor).unwrap().parts.iter().flat_map(|(_, shapes)| shapes.iter().copied()).collect()
     }
 
     /// `actor`'s shapes not in `before`, each of which must have `reference`'s `RefVisual`
     /// and the mark: read on the entities themselves, so a shape left without a `RefVisual`
     /// fails here, where [`drawn_all_marked`]'s query would not find it. How many there are.
-    fn new_shapes_refer_to(app: &App, actor: Entity, reference: u32, before: &[Entity]) -> usize {
+    pub(super) fn new_shapes_refer_to(app: &App, actor: Entity, reference: u32, before: &[Entity]) -> usize {
         let new: Vec<Entity> = dressed_shapes(app, actor).into_iter().filter(|e| !before.contains(e)).collect();
         for &e in &new {
             assert_eq!(app.world().get::<RefVisual>(e).map(|r| r.0), Some(reference), "{e}");
@@ -958,6 +1059,7 @@ pub(crate) mod tests {
             use fnv_actor::records::{Hair, HeadPart};
             world.actors.hairs.insert(HAIR, Hair { model: Some("hair.nif".into()), texture: None, edid: None, name: None, choosable: Default::default() });
             world.actors.head_parts.insert(HEAD_PART, HeadPart { model: Some("headpart.nif".into()), extra: vec![], edid: None, name: None, playable: false });
+            world.actors.races.get_mut(&OTHER).unwrap().hairs.push(HAIR);
             let npc = world.actors.npcs.get_mut(&OTHER).unwrap();
             npc.hair = Some(HAIR);
             npc.head_parts = vec![HEAD_PART];
@@ -990,6 +1092,159 @@ pub(crate) mod tests {
         assert!(new_shapes_refer_to(&app, actor, reference, &bare) > 0);
         let w = app.world_mut();
         assert_eq!(w.query_filtered::<(), (With<HeldWeapon>, With<ActorBoundsCandidate>)>().iter(w).count(), 1);
+    }
+
+    /// A closed helmet (it covers the head) and an open hat.
+    const HELMET: FormId = FormId(20);
+    const HAT: FormId = FormId(21);
+
+    /// [`equipped`], with `headgear` on too.
+    fn equipped_with(headgear: Option<FormId>) -> Inventory {
+        let mut inv = equipped();
+        if let Some(h) = headgear {
+            inv.add(h, 1);
+            inv.set_equipped(h);
+        }
+        inv
+    }
+
+    /// A synthetic `.tri` for [`model_nif`]'s four vertices: `Aah` moves the first by 1
+    /// along z, `Happy` the second by 1 along x.
+    fn face_tri() -> Vec<u8> {
+        let mut b = b"FRTRI003".to_vec();
+        words(&mut b, &[4, 0, 0, 0, 0, 0, 0, 2, 0, 0]); // vertices ... difference morphs, statistical
+        b.extend([0; 16]);
+        floats(&mut b, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, -2.0]);
+        for (label, moved) in [("Aah", 2), ("Happy", 3)] {
+            words(&mut b, &[label.len() as u32 + 1]);
+            b.extend(label.as_bytes());
+            b.push(0);
+            floats(&mut b, &[0.5]);
+            for i in 0..12 {
+                b.extend((if i == moved { 2i16 } else { 0 }).to_le_bytes());
+            }
+        }
+        b
+    }
+
+    /// An actor with a head that has morphs, spawned with `headgear` on, its face (once it
+    /// has one) holding an open mouth and a smile.
+    fn faced_fixture(headgear: Option<FormId>) -> (App, Entity, TestFiles) {
+        let (mut app, actor, files) = spawn_fixture_with(
+            false,
+            equipped_with(headgear),
+            |dir| std::fs::write(dir.join("meshes/headpart.tri"), face_tri()).unwrap(),
+            |world| {
+                use fnv_actor::resolve::slot;
+                world.actors.races.get_mut(&OTHER).unwrap().head[0] = vec![RacePart { index: 0, model: Some("headpart.nif".into()), icon: None }];
+                for (id, slots) in [(HELMET, slot::HEAD | slot::HAIR), (HAT, slot::HAT)] {
+                    let mut a = world.actors.armors[&ARMOUR].clone();
+                    a.slots = slots;
+                    a.addons.clear();
+                    world.actors.armors.insert(id, a);
+                }
+            },
+        );
+        crate::lips::test_faces::insert(&mut app, "Aah=1,Happy=1");
+        crate::lips::test_faces::drive_once(&mut app);
+        (app, actor, files)
+    }
+
+    fn wear(app: &mut App, actor: Entity, headgear: Option<FormId>) {
+        let reference = app.world().get::<ActorRig>(actor).unwrap().reference;
+        app.world_mut().resource_mut::<SimState>().world.get(FormId(reference)).unwrap().inventory = Some(equipped_with(headgear));
+        app.world_mut().run_system_once(follow_inventory).unwrap();
+    }
+
+    /// The rig names the head shapes drawn now, and the face moves them: mouth and smile.
+    fn assert_face_moves(app: &App, actor: Entity) {
+        let head = dressed_part(app, actor, "head:head");
+        assert_eq!(head.len(), 1, "the head is drawn");
+        let rig = app.world().get::<LipRig>(actor).expect("a drawn head has a face rig");
+        assert!(rig.is_of(head));
+        assert_eq!(crate::lips::test_faces::moved(app), head);
+        let off = crate::lips::test_faces::offsets(app, &rig.shapes[0]);
+        assert_eq!(off, [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0; 3], [0.0; 3]]);
+    }
+
+    fn assert_no_face(app: &App, actor: Entity) {
+        assert!(dressed_part(app, actor, "head:head").is_empty(), "the helmet covers the head");
+        assert!(app.world().get::<LipRig>(actor).is_none());
+        assert!(crate::lips::test_faces::moved(app).is_empty());
+    }
+
+    /// #9539: Sarah Lyons, drawn with her helmet on, took it off to talk and had no face rig.
+    #[test]
+    fn a_head_out_of_a_closed_helmet_gets_a_face_that_moves() {
+        let (mut app, actor, _files) = faced_fixture(Some(HELMET));
+        assert_no_face(&app, actor);
+        wear(&mut app, actor, None);
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_face_moves(&app, actor);
+    }
+
+    /// #9539: a face rig never names head shapes that were taken off.
+    #[test]
+    fn a_face_rig_follows_the_headgear() {
+        let (mut app, actor, _files) = faced_fixture(None);
+        assert_face_moves(&app, actor);
+        let first = dressed_part(&app, actor, "head:head").to_vec();
+        // An open hat leaves the head as it is, and its face.
+        wear(&mut app, actor, Some(HAT));
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_eq!(dressed_part(&app, actor, "head:head"), first);
+        assert_face_moves(&app, actor);
+        // A closed helmet in its place: no head, no rig.
+        wear(&mut app, actor, Some(HELMET));
+        assert!(app.world().get_entity(first[0]).is_err());
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_no_face(&app, actor);
+        // The hat again: a new head.
+        wear(&mut app, actor, Some(HAT));
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_face_moves(&app, actor);
+        // On and off before the faces are looked at (they stand still in photo mode): the
+        // face made from the old head moves the new one.
+        let second = dressed_part(&app, actor, "head:head").to_vec();
+        wear(&mut app, actor, Some(HELMET));
+        wear(&mut app, actor, None);
+        assert_ne!(dressed_part(&app, actor, "head:head"), second);
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_face_moves(&app, actor);
+    }
+
+    /// The actor drawn anew elsewhere, as a trip does with the followers it brings along: its
+    /// old body goes with its cell, a new one is spawned from what it wears now.
+    fn drawn_again(app: &mut App, actor: Entity) -> Entity {
+        let reference = app.world().get::<ActorRig>(actor).unwrap().reference;
+        app.world_mut().despawn(actor);
+        let parent = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .run_system_once(move |mut commands: Commands, world: Res<ActorWorld>, sim: Res<SimState>, mut parts: ResMut<ActorParts>, mut models: ModelCtx| {
+                let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
+                crate::actors::spawn_body(&mut commands, parent, bevy::math::Affine3A::IDENTITY, Vec3::ZERO, reference, OTHER.0, &world, Some(&sim.world), &mut ctx, &mut ActorStats::default(), false)
+            })
+            .unwrap()
+            .expect("drawn at the arrival")
+    }
+
+    /// #9800: after a fast travel a follower's face stood still. Its new body has a face of
+    /// its own, also when it arrives in a closed helmet and takes it off there.
+    #[test]
+    fn a_follower_drawn_again_after_a_trip_has_a_face_that_moves() {
+        let (mut app, home, _files) = faced_fixture(None);
+        assert_face_moves(&app, home);
+        let there = drawn_again(&mut app, home);
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_face_moves(&app, there);
+        // The next trip with a helmet on: no face until it comes off.
+        wear(&mut app, there, Some(HELMET));
+        let next = drawn_again(&mut app, there);
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_no_face(&app, next);
+        wear(&mut app, next, None);
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_face_moves(&app, next);
     }
 
     #[test]
@@ -1365,13 +1620,15 @@ pub(crate) mod tests {
         assert_eq!(app.world().resource::<OutfitStats>().replacements, N, "no extra reloads on frame 3");
     }
 
+    /// A weapon model whose root is turned a quarter about Y, as Elijah's Tesla cannon's
+    /// is, and moved (made up), with its muzzle at [`MUZZLE_PLACE`] below the root.
     fn weapon_nif_with_muzzle(shape: &str) -> Vec<u8> {
-        let mut node = av_object(0);
+        let mut node = av_object_at(0, [3.0, 4.0, 5.0], [0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0]);
         words(&mut node, &[2, 1, 2, 0]); // two children (shape + ProjectileNode), 0 effects
         let mut mesh = av_object(1);
         words(&mut mesh, &[3, u32::MAX, 0, u32::MAX]); // data, skin, materials, active
         mesh.push(0); // material needs update
-        let mut muzzle = av_object(2);
+        let mut muzzle = av_object_at(2, MUZZLE_PLACE, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
         words(&mut muzzle, &[0, 0]); // children, effects
         let mut data = vec![];
         words(&mut data, &[0]); // group id
@@ -1436,6 +1693,36 @@ pub(crate) mod tests {
         app.init_resource::<PendingCreatureReloads>();
         app.add_systems(Update, (follow_inventory, arm_creatures.after(follow_inventory)));
         (app, creature, id, dir)
+    }
+
+    /// #9461: the held model's shapes and muzzle sit under the `Weapon` node at their
+    /// place below the model's root; the root's own turn and place are left out.
+    #[test]
+    fn a_held_weapon_leaves_out_its_models_root_transform() {
+        let (mut app, _, _, _files) = creature_arm_fixture();
+        app.update();
+        let w = app.world_mut();
+        let shape = *w.query_filtered::<&Transform, With<HeldWeapon>>().single(w).unwrap();
+        assert_eq!(shape, Transform::IDENTITY);
+        let muzzle = *w.query_filtered::<&Transform, With<Muzzle>>().single(w).unwrap();
+        assert_eq!(muzzle, Transform::from_translation(Vec3::from(MUZZLE_PLACE)));
+    }
+
+    /// #10440: a creature whose body goes in the frame it is armed in (despawned by a
+    /// system whose commands apply first) is no error: the insert is `try_insert`. A
+    /// plain `insert` fails there, which Bevy's default handler, the tests' one, panics on.
+    #[test]
+    fn a_creature_gone_in_the_frame_it_is_armed_is_no_error() {
+        let (mut app, creature, _, _files) = creature_arm_fixture();
+        // No sync point between the two: both systems' commands apply at the end, the
+        // despawn first, as in a frame where another system takes the body.
+        app.edit_schedule(Update, |s| {
+            s.set_build_settings(bevy::ecs::schedule::ScheduleBuildSettings { auto_insert_apply_deferred: false, ..Default::default() });
+        });
+        app.add_systems(Update, (move |mut commands: Commands| commands.entity(creature).try_despawn()).before(arm_creatures));
+        app.update();
+        assert!(app.world().get_entity(creature).is_err());
+        assert_eq!(app.world().resource::<OutfitStats>().creatures_armed, 1, "armed in that frame, as before");
     }
 
     #[test]
@@ -1567,4 +1854,237 @@ pub(crate) mod tests {
         assert_eq!(app.world().get::<CreatureArms>(creature), Some(&CreatureArms { weapon: None, weapon_mods: 0 }));
         assert_eq!(app.world().resource::<OutfitStats>().creatures_armed, 2);
     }
+
+    fn model_nif_with_nested_hidden_ancestors(shape: &str) -> Vec<u8> {
+        let mut root = av_object(0);
+        words(&mut root, &[1, 1, 0]); // child = block 1 (HiddenOuter)
+        let mut hidden_outer = av_object(1);
+        hidden_outer[12..16].copy_from_slice(&15u32.to_le_bytes()); // flags = 14 | 1 (hidden)
+        words(&mut hidden_outer, &[1, 2, 0]); // child = block 2 (HiddenInner)
+        let mut hidden_inner = av_object(2);
+        hidden_inner[12..16].copy_from_slice(&15u32.to_le_bytes()); // flags = 14 | 1 (hidden)
+        words(&mut hidden_inner, &[1, 3, 0]); // child = block 3 (NiTriStrips)
+        let mut mesh = av_object(3);
+        words(&mut mesh, &[4, u32::MAX, 0, u32::MAX]); // data = block 4, skin, materials, active
+        mesh.push(0);
+        let mut data = vec![];
+        words(&mut data, &[0]);
+        data.extend(4u16.to_le_bytes());
+        data.extend([0, 0, 1]);
+        floats(&mut data, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, -2.0]);
+        data.extend(1u16.to_le_bytes());
+        data.push(0);
+        floats(&mut data, &[0.5, 0.5, 0.0, 1.0]);
+        data.push(0);
+        floats(&mut data, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        data.extend(0u16.to_le_bytes());
+        words(&mut data, &[u32::MAX]);
+        for v in [2u16, 1, 4] { data.extend(v.to_le_bytes()); }
+        data.push(1);
+        for v in [0u16, 1, 2, 3] { data.extend(v.to_le_bytes()); }
+        nif(
+            &[
+                ("NiNode", root),
+                ("NiNode", hidden_outer),
+                ("NiNode", hidden_inner),
+                ("NiTriStrips", mesh),
+                ("NiTriStripsData", data),
+            ],
+            &["Root", "HiddenOuter", "HiddenInner", shape],
+        )
+    }
+
+    #[test]
+    fn rigid_roots_and_hidden_wrappers_despawn_on_reload_swap_and_unequip() {
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+        use nvf_assets::actor::{DEFAULT_RIGID_BONE, NifHiddenGroup};
+
+        // Two distinct outfits use the same model. Neither a cached model nor
+        // a shared skeleton makes the first outfit's entities reusable.
+        let replacement = FormId(26);
+        let (mut app, actor, _files) = spawn_fixture_with(
+            false,
+            equipped(),
+            |dir| {
+                let meshes = dir.join("meshes");
+                std::fs::write(meshes.join("skeleton.nif"), super::rigid_roots_tests::head_and_foretwist_skeleton_nif()).unwrap();
+                std::fs::write(meshes.join("armour.nif"), model_nif_with_nested_hidden_ancestors("armour")).unwrap();
+            },
+            |world| {
+                let other = world.actors.armors[&ARMOUR].clone();
+                world.actors.armors.insert(replacement, other);
+            },
+        );
+        let rig = app.world().get::<ActorRig>(actor).unwrap();
+        let id = FormId(rig.reference);
+        let bones = rig.nodes.clone();
+        let head = bones[rig.skel.by_name[DEFAULT_RIGID_BONE]];
+        let w = app.world_mut();
+        let weapon = w.query_filtered::<Entity, With<HeldWeapon>>().single(w).unwrap();
+        let check = |app: &mut App, old: &[Entity], hidden: usize| {
+            let w = app.world_mut();
+            for &e in old {
+                assert!(w.get_entity(e).is_err(), "stale outfit entity {e}");
+            }
+            assert_eq!(w.get::<ActorRig>(actor).unwrap().nodes, bones);
+            assert!(bones.iter().all(|&e| w.get_entity(e).is_ok()));
+            assert_eq!(w.query_filtered::<Entity, With<HeldWeapon>>().single(w).unwrap(), weapon);
+            assert_eq!(w.query_filtered::<Entity, With<NifHiddenGroup>>().iter(w).count(), hidden);
+            let dressed = w.get::<Dressed>(actor).unwrap();
+            let roots: Vec<_> = dressed.rigid_roots.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+            assert_eq!(roots.len(), 1);
+            assert_eq!(w.get::<Children>(head).unwrap().iter().collect::<Vec<_>>(), roots);
+            let mut owned = roots;
+            for (_, wrappers) in &dressed.hidden_wrappers {
+                assert!(wrappers.iter().all(|&e| w.get::<NifHiddenGroup>(e).is_some()));
+                owned.extend_from_slice(wrappers);
+            }
+            assert_eq!(owned.len(), 1 + hidden);
+            for (_, shapes) in &dressed.parts {
+                assert!(shapes.iter().all(|&e| w.get::<Mesh3d>(e).is_some()));
+                owned.extend_from_slice(shapes);
+            }
+            assert!(owned.len() > 1 + hidden);
+            owned
+        };
+        let initial = check(&mut app, &[], 2);
+        app.insert_resource(ScriptState::over_plugins(&[]));
+        crate::nif_mirror::install_test_mirror(&mut app);
+        let call = |app: &mut App, command: &str, args: &[XVal]| {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            fnv_extender::nvse::call(&mut script.rt.as_mut().unwrap().game, &RunCtx::default(), command, Some(id), args).unwrap().unwrap()
+        };
+        call(&mut app, "getchildblocks", &[XVal::Str(String::new())]);
+        app.update();
+        let w = app.world_mut();
+        let mesh = w.query_filtered::<(Entity, &Name), With<Mesh3d>>().iter(w).find(|(_, n)| n.as_str() == "armour").unwrap().0;
+        for (name, still_hidden) in [("HiddenOuter", true), ("HiddenInner", false)] {
+            let args = [XVal::Str(name.into()), XVal::Num(0.0), XVal::Num(0.0)];
+            assert_eq!(call(&mut app, "getnifblockflag", &args[..2]), XVal::Num(1.0));
+            call(&mut app, "setnifblockflag", &args);
+            app.update();
+            let w = app.world();
+            let mut e = mesh;
+            let mut hidden = false;
+            while let Some(parent) = w.get::<ChildOf>(e) {
+                e = parent.parent();
+                hidden |= w.get::<Visibility>(e) == Some(&Visibility::Hidden);
+            }
+            assert_eq!(hidden, still_hidden);
+            // The mirror queues the ECS edit after reading this frame's tree.
+            // The next publication reflects the applied flag.
+            app.update();
+            assert_eq!(call(&mut app, "getnifblockflag", &args[..2]), XVal::Num(0.0));
+        }
+        let mut script = ScriptState::over_plugins(&[]);
+        assert_eq!(
+            script.rt.as_mut().unwrap().game.run_query(
+                "Begin Function {}\nSetFunctionValue (ReloadEquippedModels 2)\nEnd",
+                RunCtx { self_ref: Some(id), ..Default::default() },
+            ),
+            Ok(XVal::Num(0.0))
+        );
+        app.insert_resource(script);
+        app.add_systems(Update, follow_inventory);
+        app.update();
+        let reloaded = check(&mut app, &initial, 2);
+
+        let change = |app: &mut App, armour: Option<FormId>| {
+            let mut inv = Inventory::new();
+            inv.add_extra(WEAPON, 1, Extra { mods: 5, ..Default::default() });
+            inv.set_equipped(WEAPON);
+            if let Some(item) = armour {
+                inv.add(item, 1);
+                inv.set_equipped(item);
+            }
+            app.world_mut().resource_mut::<SimState>().world.get(id).unwrap().inventory = Some(inv);
+            app.update();
+        };
+        change(&mut app, Some(replacement));
+        let swapped = check(&mut app, &reloaded, 2);
+        change(&mut app, None);
+        check(&mut app, &swapped, 0);
+    }
+
+    #[test]
+    fn hidden_wrappers_despawn_on_unequip_and_reload_without_accumulating() {
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+        use nvf_assets::actor::NifHiddenGroup;
+
+        let (mut app, actor, _files) = spawn_fixture_with(
+            false,
+            equipped(),
+            |dir| {
+                std::fs::write(
+                    dir.join("meshes").join("armour.nif"),
+                    model_nif_with_nested_hidden_ancestors("armour"),
+                )
+                .unwrap();
+            },
+            |_| {},
+        );
+        let reference = app.world().get::<ActorRig>(actor).unwrap().reference;
+        let skel_root = actor;
+        let held_weapon = {
+            let w = app.world_mut();
+            w.query_filtered::<Entity, With<HeldWeapon>>().single(w).unwrap()
+        };
+        let wrappers_of = |app: &mut App| -> Vec<Entity> {
+            let w = app.world_mut();
+            let mut v: Vec<Entity> = w.query_filtered::<Entity, With<NifHiddenGroup>>().iter(w).collect();
+            v.sort();
+            v
+        };
+
+        let initial_wrappers = wrappers_of(&mut app);
+        assert_eq!(initial_wrappers.len(), 2, "armour.nif spawns nested HiddenOuter + HiddenInner wrappers");
+
+        // Forced reload via ReloadEquippedModels 2 despawns old wrappers and spawns fresh ones without accumulation.
+        let mut script = ScriptState::over_plugins(&[]);
+        assert_eq!(
+            script.rt.as_mut().unwrap().game.run_query(
+                "Begin Function {}\nSetFunctionValue (ReloadEquippedModels 2)\nEnd",
+                RunCtx { self_ref: Some(FormId(reference)), ..Default::default() },
+            ),
+            Ok(XVal::Num(0.0))
+        );
+        app.insert_resource(script);
+        app.add_systems(Update, follow_inventory);
+        app.update();
+
+        for e in &initial_wrappers {
+            assert!(app.world().get_entity(*e).is_err(), "old hidden wrapper {e} must be despawned on reload");
+        }
+        let reloaded_wrappers = wrappers_of(&mut app);
+        assert_eq!(reloaded_wrappers.len(), 2, "reloaded armour keeps exact wrapper count");
+        assert!(reloaded_wrappers.iter().all(|e| !initial_wrappers.contains(e)), "fresh wrapper entities spawned");
+        assert!(app.world().get_entity(skel_root).is_ok(), "skeleton root survives reload");
+        assert!(app.world().get_entity(held_weapon).is_ok(), "retained weapon survives slot 2 reload");
+
+        // Unequipping ARMOUR removes its owned hidden wrappers while keeping the skeleton and weapon.
+        let mut weapon_only = Inventory::new();
+        weapon_only.add_extra(WEAPON, 1, Extra { mods: 5, ..Default::default() });
+        weapon_only.set_equipped(WEAPON);
+        app.world_mut().resource_mut::<SimState>().world.get(FormId(reference)).unwrap().inventory = Some(weapon_only);
+        app.update();
+
+        for e in &reloaded_wrappers {
+            assert!(app.world().get_entity(*e).is_err(), "unequipped hidden wrapper {e} must be despawned");
+        }
+        assert!(wrappers_of(&mut app).is_empty(), "no stale hidden wrappers remain after unequip");
+        assert!(app.world().get_entity(skel_root).is_ok(), "skeleton root survives unequip");
+        assert!(app.world().get_entity(held_weapon).is_ok(), "retained weapon survives armour unequip");
+
+        // Re-equipping ARMOUR spawns fresh wrappers with no accumulation across cycles.
+        app.world_mut().resource_mut::<SimState>().world.get(FormId(reference)).unwrap().inventory = Some(equipped());
+        app.update();
+        let reequipped_wrappers = wrappers_of(&mut app);
+        assert_eq!(reequipped_wrappers.len(), 2, "re-equipping armour restores exact wrapper count without leaking");
+    }
 }
+
+#[cfg(test)]
+#[path = "outfits_rigid_roots_tests.rs"]
+mod rigid_roots_tests;

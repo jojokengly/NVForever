@@ -1,0 +1,8 @@
+prid 00104c7d
+SetRestrained 1
+StopCombat
+MoveTo player -32 100 0
+prid 00096bce
+SetRestrained 1
+StopCombat
+MoveTo player 32 100 0

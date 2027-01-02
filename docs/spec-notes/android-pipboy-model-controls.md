@@ -8,7 +8,7 @@ identify their sections and show a stronger border/fill while pressed. Overlappi
 touch rectangles choose the closest center. A drag, model/geometry change, focus
 loss, overlay or physical-input takeover cancels the contact.
 
-[documented: pipboy_arm.rs::follow_pointer, touch/pipboy_model.rs] Projection uses
+[documented: nvf-touch/src/projection.rs::follow_pointer, touch/pipboy_model.rs] Projection uses
 the same CPU-posed shapes and player camera as the device screen pointer. No
 independent fixed-screen coordinates, global camera or mouse-button emulation
 are introduced. Release queues one page request, consumed once after fresh

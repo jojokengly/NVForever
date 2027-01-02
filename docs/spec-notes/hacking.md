@@ -247,8 +247,8 @@ words (§8) are NVForever's own and are shown in the chosen language (`lang/READ
   [hypothesis: the note skips hacking, even after a lockout] opens at its menu; one locked
   out shows the lockout screen; otherwise the hacking game, or a refusal (§4).
 - The activate prompt of a terminal that does not open at its menu reads as a lock's,
-  "Locked (Easy)" (Very Easy … Very Hard, Requires Key, by its difficulty) [the owner,
-  2026-10-22]; one that opens at its menu reads "Access" (§8). When someone else owns the
+  "[Locked - Easy]" under its name, over it "Activate" (Very Easy … Very Hard, Requires Key, by its difficulty) [the owner,
+  2026-10-22]; one that opens at its menu reads "Activate" [hypothesis: as a locked one does] (§8). When someone else owns the
   terminal (its own owner, else its cell's) the prompt is in the crime colour, and
   winning the hacking game is the crime of opening an owned lock (crime-karma.md §3.2).
 - The menu [documented: computers_menu.xml; observed: the owner's screenshot]: centred
@@ -272,6 +272,12 @@ words (§8) are NVForever's own and are shown in the chosen language (`lang/READ
   the note's text in the list's place (16 lines at most [documented]; Up / Down scroll),
   a sub menu item lists the sub menu's items. Back (Tab) goes from a note to the list,
   from a sub menu to its parent, else out [hypothesis].
+- In co-op the item a guest chooses also runs in the host's world [design,
+  `docs/design/coop-quest-sync.md` §9].
+  [design] With terminal choices revision 4, the guest sends the original TERM slot.
+  Removing other rows leaves that slot unchanged. The guest keeps the item's own XP.
+  Only the host awards positive script XP from stages and other nested runs.
+  A refused choice earns no shared XP.
 - Scripts see menu 1055 while hacking and 1057 in the menu [documented: GECK wiki
   GetMenuTargetRef]. The world stands still.
 - A successful hack gives the XP of the terminal's difficulty class
@@ -417,7 +423,8 @@ and "VERSION 1.0". The layout is unchanged.
 Also NVForever's, for lines the original has not been seen showing [hypothesis]: the
 dud removed and error lines of the log, the warning on the last attempt, the refusals
 "You need a Science skill of N to hack this terminal." and "This terminal requires a
-password.", and the prompt word "Access".
+password.", and the prompt word "Activate" [observed on a locked terminal:
+screen-strings-observed.md, "The screens still missing"; hypothesis for an open one].
 
 ## 9. Checks
 
@@ -458,7 +465,8 @@ whose file is still being read waits for it, so two asked 70 ms apart can start 
 (`nvf_play::sfx`). Leaving the dump does not start the wait again; a new
 hacking game starts without it. Keys (one move a press) and the menu's rows are not held
 here; every menu's hover sound, these included, is held to the same 70 ms by `nvf_play::ui_sounds`
-(audio.md §12.2, #8383) [design], so only keys pressed faster than that lose a sound.
+(audio.md §12.2, #8383; 92.9 ms on Linux, where a sweep's sounds, asked for every 70 ms,
+then come every 140 ms, #8618) [design], so only keys pressed faster than that lose a sound.
 Without it a sweep started a copy every frame the pointer reached another character, a
 run of pops at the frame rate. Check: `NVF_PLAY_TEST_TERMINAL=…,point:<index>,…` and the
 exit line "terminal hover: P changed points, F focus sounds, S suppressed" (smoke
@@ -499,3 +507,46 @@ original plugin.
 ## Wave 6D-9 terminal `Lock` / `GetLocked` / `GetLockLevel` parity
 
 - **`Lock` on terminals** [observed: 2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated clean-room staging (read-only PrintToConsole; zero writes to game install or Saves), committed catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`, `w6d9_25_terminal_lock_unlock_level_password_and_lockedout`: `PROBE|w6d9_25_terminal_lock_unlock_level_password_and_lockedout|tl=1|0(1,1)|50(2,5)|u(0,-1)|z(1,0)|lo(1=3:l2,2=3,0=3)|pw=1` and `w6d9p3_25_terminal_lock_levels`: `PROBE|w6d9p3_25_terminal_lock_levels|l1(1,1)|l4(1,4)|l5(2,5)|l50(2,5)|l0(1,0)`; no DLL, PDB, or third-party source consulted]: `Lock 0`..`Lock 4` set `GetLocked == 1` with `GetLockLevel == 0..4` (`Lock 0` sets Very Easy `0` rather than keeping the prior level), whereas `Lock 5` and `Lock 50` clamp to `5` (Requires Key) and report `GetLocked == 2`; `Unlock` clears `GetLocked == 0` and `GetLockLevel == -1`.
+
+## 11. Terminals used on their own screens (#10281)
+
+The settings row Use real terminal screens (experimental), off by default [design]: the
+view moves up to the glass of the terminal the player uses, which shows the live picture
+of §7, in place of the monitor model. NVForever's own; the original always draws the monitor
+(§7). Built in `engine/nvforever/src/terminal_view/world.rs`.
+
+What the models hold [observed: `fnvtool esm inventory` and `fnvtool esm decode` for
+`MODL` of every TERM record of FalloutNV.esm and its add-ons, 2026-12-28, and `fnvtool nif
+decode` of the models they name, 2026-12-27]:
+
+- Ten models with a screen are used, listed with the name of each one's glass shape in
+  `SCREENS`: three desk terminals (whole, ruined, and Dead Money's) and a second ruined
+  one under `dungeons\vaultruined\clutter`, two wall terminals, the mainframe console, the
+  vault control panel and Old World Blues' blue one, and the overseer's desk.
+- The desk terminals share one glass, corner for corner.
+- A wall terminal's glass is on a node its `Open` and `Close` sequences move, with still
+  text on cards before it. Its texture lies upside down on the glass, and the same shape
+  holds a lamp at the side of the case.
+- The overseer's desk has two screens side by side in one shape.
+
+How it is shown [design]:
+
+- The picture is drawn on a copy of the glass 0.08 units in front of the placed one. It
+  comes in over the idle screen as the view goes up to it, and goes again on the way back;
+  the still text cards go as it comes. Of a shape's separate pieces only those at least
+  half as large as the largest count as glass, and of two the one nearer to where the
+  player looks is used. Up is the room's up, whichever way the texture runs.
+- The glass is seldom as wide for its height as the canvas, so all of the canvas is
+  fitted in, with the glass at least 1.12 times as large each way, and the rest is the
+  screen's own colour.
+- The view takes 0.6 s in and 0.4 s back, and stops where the glass fills the picture's
+  height or width but for a margin (1.15 times its size). A wide split-screen half is
+  framed for the angle it is drawn with (`split::view`).
+- The mouse pointer is not shown and lights nothing until the view is at the glass: the
+  rows and characters move under it on the way, and each would sound.
+- The monitor is drawn instead for any other model, with touch controls, and from behind
+  or far round the side (the cosine of the angle from straight in front under 0.2).
+- When the glass is gone (its cell left), or the player was moved more than 512 units, the
+  view is the player's again at once, not eased back. If the terminal is still open, the
+  monitor is drawn for the rest of its use.
+- The first-person arms are hidden while the terminal is used on its own screen.

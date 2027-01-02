@@ -3,7 +3,7 @@ name = "dlss-download-offline"
 source = "#2250, docs/dlss.md \"Download DLSS…\": I accept starts the download; with no answer from the server it fails, nothing is written, and the dialog shows the result with the manual way"
 note = "NVF_DLSS_DOWNLOAD_URL is a closed port on this machine (http://127.0.0.1:9), which refuses the connection: the offline failure without the network. NVF_DLSS_DIR names target/smoke-dlss-offline (no DLSS file in it; the download writes nothing there). The aid closes the dialog a second after the result. Off Windows the row does not offer it. Its own NVFOREVER_HOME"
 areas = ["graphics", "ui"]
-paths = ["engine/nvforever/src/dlss_download/**", "crates/nvf-dlss-files/**", "engine/nvforever/src/settings.rs", "engine/nvforever/src/upscaler*", "engine/nvf-play/src/settings.rs"]
+paths = ["engine/nvf-platform/src/dlss_download/**", "crates/nvf-dlss-files/**", "engine/nvf-platform/src/settings.rs", "engine/nvforever/src/platform_rows.rs", "engine/nvforever/src/upscaler*", "engine/nvf-play/src/settings.rs"]
 env = { WGPU_BACKEND = "vulkan", NVFOREVER_HOME = "dlss-download-offline-home", NVF_DLSS_DIR = "{repo}/target/smoke-dlss-offline", NVF_DLSS_PRELOAD = "0", NVF_DLSS_DOWNLOAD_URL = "http://127.0.0.1:9/streamline-sdk-v2.14.16.zip", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "8:22", NVF_PLAY_TEST_SETTINGS = "9:upscaler=Download DLSS...", NVF_PLAY_TEST_DLSS_DOWNLOAD = "accept" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--size", "1280x720", "--upscaler", "off", "--no-voice", "--no-lodgen"]
 run_seconds = 25

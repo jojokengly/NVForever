@@ -100,10 +100,13 @@ normalize(0.25,0.35,1) are fixed. No shadows, tonemapping, dither, MSAA or
 postprocess components are used. Normal world cameras and lights are unchanged.
 
 [hypothesis: engineering policy] After 5 seconds and 10 render-schedule
-completions with the extracted field camera and target, capture actual
+completions with the extracted field camera and target, every panel's pipeline and
+the blit onto the target built (`engine/nvf-assets/src/field_clock.rs`, #10533:
+a frame drawn while they are still being built leaves the panels out), capture actual
 `ReadbackComplete` bytes. Capture again at least 10 such submitted frames after
 the first completion. This clock runs after render-graph submission, not on
-main-loop ticks. The 30-second aid deadline fails incomplete captures. Four
+main-loop ticks. The 30-second aid deadline fails incomplete captures and says which
+pipelines were not ready. Four
 24x24 regions start at panel-local (16,16), (72,8), (8,72), (88,88), away from
 texture and triangle boundaries. Every signed/reference RGB difference must
 be <= 1; reference/flat mean absolute RGB difference must be >= 8 in at least two

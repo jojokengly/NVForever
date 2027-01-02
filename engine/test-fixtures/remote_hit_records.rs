@@ -19,6 +19,12 @@ pub(super) const POISON: FormId = FormId(0xb53);
 /// An ingestible that is not a poison (its effect heals).
 pub(super) const STIMPAK: FormId = FormId(0xb54);
 const HEAL_FX: FormId = FormId(0xb55);
+/// A vest covering the upper body, 100 health.
+pub(super) const VEST: FormId = FormId(0xb60);
+pub(super) const HELMET: FormId = FormId(0xb61);
+pub(super) const KNOCK: FormId = FormId(0xb70);
+pub(super) const GUN_KNOCK: FormId = FormId(0xb72);
+const CLUBS: FormId = FormId(0xb71);
 
 /// Melee Weapons, the actor value a weapon that takes a poison is skilled in.
 const MELEE_SKILL: i32 = 38;
@@ -77,6 +83,29 @@ pub(super) fn plugin() -> fnv_esm::Plugin {
     let npc = |id, name| record(b"NPC_", id, &[sub(b"EDID", z(name)), sub(b"DATA", [1000i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]);
     let npcs = [npc(FormId::PLAYER_BASE, "Player"), npc(ACTOR, "RemoteHitActor")].concat();
     let weapons = [weapon(GUN, "RemoteHitGun", false, None), weapon(CLUB, "RemoteHitClub", true, None), weapon(FLAMER, "RemoteHitFlamer", false, Some(BURNING))].concat();
+    // A certain knockdown only with the club. Both owner conditions read
+    // the equipped weapon (schemas/script/functions.json, indices 399 and 108).
+    let clubs = record(b"FLST", CLUBS, &[sub(b"EDID", z("RemoteHitClubs")), sub(b"LNAM", CLUB.0.to_le_bytes().to_vec())]);
+    let condition = |index: u16, arg: u32, value: f32| {
+        sub(b"CTDA", [&[0u8; 4][..], &value.to_le_bytes(), &index.to_le_bytes(), &[0; 2], &arg.to_le_bytes(), &[0; 12]].concat())
+    };
+    let knock = record(b"PERK", KNOCK, &[
+        sub(b"EDID", z("RemoteHitKnock")), sub(b"DATA", vec![0, 1, 1, 1, 0]),
+        sub(b"PRKE", vec![2, 0, 0]), sub(b"DATA", vec![fnv_game::perks::KNOCKDOWN_CHANCE, fnv_game::perks::SET_VALUE, 1]),
+        sub(b"PRKC", vec![0]), condition(399, CLUBS.0, 1.0), condition(108, 0, 2.0),
+        sub(b"EPFT", vec![1]), sub(b"EPFD", 1f32.to_le_bytes().to_vec()), sub(b"PRKF", vec![]),
+    ]);
+    // GetEquipped on a mixed list and HasPerk on the owner (schemas/script/functions.json).
+    let gun_or_vest = FormId(0xb73);
+    let gear = record(b"FLST", gun_or_vest, &[
+        sub(b"EDID", z("RemoteHitGear")), sub(b"LNAM", GUN.0.to_le_bytes().to_vec()), sub(b"LNAM", VEST.0.to_le_bytes().to_vec()),
+    ]);
+    let gun_knock = record(b"PERK", GUN_KNOCK, &[
+        sub(b"EDID", z("RemoteHitGunKnock")), sub(b"DATA", vec![0, 1, 1, 1, 0]),
+        sub(b"PRKE", vec![2, 0, 0]), sub(b"DATA", vec![fnv_game::perks::KNOCKDOWN_CHANCE, fnv_game::perks::SET_VALUE, 1]),
+        sub(b"PRKC", vec![0]), condition(182, gun_or_vest.0, 1.0), condition(449, KNOCK.0, 1.0),
+        sub(b"EPFT", vec![1]), sub(b"EPFD", 1f32.to_le_bytes().to_vec()), sub(b"PRKF", vec![]),
+    ]);
     // Flags: 1 Hostile, 4 Detrimental; the heal is neither.
     let mgefs = [mgef(POISON_FX, "RemoteHitPoisonFx", 1 | 4), mgef(BURN_FX, "RemoteHitBurnFx", 1 | 4), mgef(HEAL_FX, "RemoteHitHealFx", 0)].concat();
     let mut ench = vec![sub(b"EDID", z("RemoteHitBurning")), sub(b"ENIT", [u32s(&[2, 0, 0]), vec![0; 4]].concat())];
@@ -88,6 +117,16 @@ pub(super) fn plugin() -> fnv_esm::Plugin {
         record(b"ALCH", id, &subs)
     };
     let alchs = [alch(POISON, "RemoteHitPoison", POISON_FX), alch(STIMPAK, "RemoteHitStimpak", HEAL_FX)].concat();
+    // ARMO BMDT: biped flags and general flags; DATA: value, health, weight; DNAM: DR, flags, DT.
+    let armor = |id, edid, slots: u32, dt: f32| {
+        record(b"ARMO", id, &[
+            sub(b"EDID", z(edid)),
+            sub(b"BMDT", [slots.to_le_bytes().to_vec(), vec![0; 4]].concat()),
+            sub(b"DATA", [10i32.to_le_bytes().to_vec(), 100i32.to_le_bytes().to_vec(), 3f32.to_le_bytes().to_vec()].concat()),
+            sub(b"DNAM", [0i16.to_le_bytes().to_vec(), 0u16.to_le_bytes().to_vec(), dt.to_le_bytes().to_vec(), vec![0; 4]].concat()),
+        ])
+    };
+    let armor = [armor(VEST, "RemoteHitVest", 1 << 2, 5.0), armor(HELMET, "RemoteHitHelmet", 1, 0.0)].concat();
     let cell = record(b"CELL", CELL, &[sub(b"EDID", z("RemoteHitCell")), sub(b"DATA", vec![1])]);
     let refs = [placed(SHOOTER, -100.0), placed(TARGET, 80.0)].concat();
     let children = group(CELL.0.to_le_bytes(), 6, &group(CELL.0.to_le_bytes(), 9, &refs));
@@ -100,6 +139,9 @@ pub(super) fn plugin() -> fnv_esm::Plugin {
             group(*b"ENCH", 0, &record(b"ENCH", BURNING, &ench)),
             group(*b"ALCH", 0, &alchs),
             group(*b"WEAP", 0, &weapons),
+            group(*b"FLST", 0, &[clubs, gear].concat()),
+            group(*b"PERK", 0, &[knock, gun_knock].concat()),
+            group(*b"ARMO", 0, &armor),
             group(*b"CELL", 0, &cells),
         ]
         .concat(),

@@ -38,7 +38,7 @@ fn load(dir: &Path) -> Loaded {
 
 fn game(l: &Loaded) -> Game<'_> {
     let world = World::new(&l.forms, &l.refs, SimConfig::default());
-    let mut g = Game::new(&l.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&l.data, world, GameConfig::default());
     g.new_game();
     g
 }
@@ -62,6 +62,7 @@ fn combat_lines() {
     a_companion_knocked_down_says_knocked_back(&l);
     a_companion_whose_shot_dt_stops_says_weapon_ineffective(&l);
     a_companion_poisoned_says_poisoned(&l);
+    a_companion_set_on_fire_says_nothing(&l);
 }
 
 /// The companions whose lines the VNPCFollowers quest holds.
@@ -127,6 +128,22 @@ fn a_companion_poisoned_says_poisoned(l: &Loaded) {
         g.apply_hit_effect(c, poison, None);
     });
     assert_eq!(quest_of(l, line), "VNPCFollowers");
+}
+
+/// OnFire (#10477): a fire takes hold on each companion and none cries out, though a script's
+/// Say of the topic still finds a line.
+fn a_companion_set_on_fire_says_nothing(l: &Loaded) {
+    let burns = |x: &fnv_game::data::EffectItem| l.data.magic_effects.get(&x.effect).is_some_and(|m| m.resistance == Some(fnv_game::combat_lines::FIRE_RESISTANCE));
+    let fire = l.data.effect_items.iter().filter(|(_, e)| e.iter().any(burns)).map(|(id, _)| *id).min().expect("a fire in the masters");
+    let topic = l.data.by_edid("OnFire").expect("the topic");
+    let (mut lit, mut by_script) = (0, 0);
+    for c in companions(l) {
+        let mut g = game(l);
+        lit += usize::from(!g.apply_hit_effect(c, fire, None).is_empty());
+        assert!(g.speech.iter().all(|s| s.topic != topic), "{}", l.data.name(c));
+        by_script += usize::from(g.say(c, None, topic, false).is_some());
+    }
+    assert!(lit > 0 && by_script > 0, "{lit} lit, {by_script} with a line");
 }
 
 /// The player's lines are the GenericPlayer quest's (voice type PlayerVoiceMale).

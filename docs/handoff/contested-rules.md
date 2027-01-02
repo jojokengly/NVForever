@@ -86,9 +86,9 @@ What `GenericAddForm` does with index `-2`, `len` and past the end, on an empty 
 non-empty list; with it the negative indices of GenericDeleteForm and GenericReplaceForm
 (ext-console-generic.md).
 
-- Evidence: [observed: core_13_generic_add_form_split, w4d_04_generic_form_neg_idx, w6t2p3_25_generic_form_real_flst] [hypothesis: which entry a negative GenericDeleteForm takes out]
-- Check: 7902-generic-form-index-edges
-- Code: crates/fnv-game/src/nvse_lists.rs
+- Evidence: [observed: core_13_generic_add_form_split, w4d_04_generic_form_neg_idx, w6t2p3_25_generic_form_real_flst, o45n_generic_form_7902, p89a_generic_form_leveled_spells_7902]
+- Check: none
+- Code: crates/fnv-extender/src/nvse_lists.rs
 - Pinned: crates/fnv-game/tests/synthetic.rs generic_form_lists_validate_target_type_and_past_end_index 5c7e3d51789b74cd
 
 | Date | Commit | Rule | Evidence it had |
@@ -99,11 +99,10 @@ non-empty list; with it the negative indices of GenericDeleteForm and GenericRep
 | 2026-11-24 | 56eb8a5c0 | `-2` on an empty list appends and returns 0 | the expanded w4d_04_generic_form_neg_idx (#3802, PR #3803): `emp(…a=-1/0:1/…)` [observed] |
 | 2026-11-24 | 272563445 | index `== len` on a non-empty list returns -1; `0` on an empty list inserts | [observed: w6t2p3_25_generic_form_real_flst: `add(0,-1,-1,n=1,past=-1)`] |
 | 2026-12-14 | #7902 | unchanged; registered and pinned | as above |
+| 2026-12-15 | #8270 | unchanged: confirmed | [observed: o45n_generic_form_7902, one run on fresh FormList copies of 0, 1 and 3 entries: every edge as the rule has it; a negative GenericDeleteForm (-1, -2, -3) took out the first entry] |
+| 2026-12-27 | observer batch o58 | unchanged: list code 7 takes the same edges | [observed: p89a_generic_form_leveled_spells_7902, one run on fresh copies of an actor base with 0, 1 and 3 leveled spells: every edge as the rule has it, and a negative GenericDeleteForm took out the first entry; code 5 refused the same leveled spells, which are not packages] |
 
-Open: the two flips on 11-24 came from two versions of one probe and a third probe; the
-edges were never read in one run on lists of each size. Which entry a negative GenericDeleteForm takes out
-(the head is a [hypothesis]: w4d_04 counts entries, not positions). Both in
-7902-generic-form-index-edges.
+Not tried: the other list codes (5, 6 and the rest) with forms of their own type.
 
 ## is-in-chargen: JIP LN's IsInCharGen
 
@@ -111,7 +110,7 @@ When `IsInCharGen` reads 1 (jip-is-in-chargen.md).
 
 - Evidence: [observed: w4c_a02_set_in_chargen_menus, w4c_a02_chargen_all_menus, w4c_a02b_set_in_chargen_xp, w4d_01_tagskills_chargen] [hypothesis: the new game's own character creation]
 - Check: 7902-is-in-chargen-new-game
-- Code: crates/fnv-game/src/nvse_jip2.rs
+- Code: crates/fnv-extender/src/nvse_jip2.rs
 - Pinned: crates/fnv-game/tests/nvse_stubs_batch1.rs is_in_chargen_tracks_set_in_chargen_and_chargen_menus df953f7315113489
 
 | Date | Commit | Rule | Evidence it had |
@@ -133,8 +132,8 @@ What `SetPersistent 0/1` changes, on whom, and whether the change outlives a sav
 
 - Evidence: [observed: w4d_06_player_setpersistent_0, o46e_setpersistent_7902, o46e2_setpersistent_reload_7902]
 - Check: 7902-set-persistent-across-save
-- Code: crates/fnv-game/src/nvse_gaps.rs
-- Pinned: crates/fnv-game/tests/nvse_stubs_batch2.rs player_set_persistent_zero_preserves_all_consumers 0a1de3e18c11867f
+- Code: crates/fnv-extender/src/nvse_gaps.rs
+- Pinned: crates/fnv-game/tests/nvse_stubs_batch2.rs player_set_persistent_zero_preserves_all_consumers f3f74083c254fa1d
 - Pinned: crates/fnv-game/tests/nvse_stubs_batch2/setpersistent_save.rs explicit_set_and_clear_last_the_session_only 2764c45630b1bffa
 
 | Date | Commit | Rule | Evidence it had |
@@ -147,6 +146,7 @@ What `SetPersistent 0/1` changes, on whom, and whether the change outlives a sav
 | 2026-12-03 | df73b5856 (#3705) | saved with the game again, as an explicit override | [design, #3705]; the original not captured |
 | 2026-12-14 | #7902 | unchanged; registered and pinned | as above |
 | 2026-12-20 | #9128 | session only: the save keeps no override (an older save's is read and not applied), for SetPersistent and the other writers of the bit; returns 0 | [observed: o46e_setpersistent_7902 (returns 0, the session change), o46e2_setpersistent_reload_7902 (a cold load reads a set crate 0 and a cleared Doc Mitchell 1 again)] |
+| 2026-12-23 | #9648 | unchanged; the rule's code moved to `fnv-extender`, and the test makes its game with `fnv_extender::new_game` and `restore`: no assert changed | as above |
 
 Answered 2026-12-19 [observed: o46e_setpersistent_7902, o46e2_setpersistent_reload_7902]:
 the call returns 0; the change holds for the session and a cold load of the save reads the
@@ -185,8 +185,8 @@ here as well.
 
 - Evidence: [observed: w6_t1_01_angles_between_points]
 - Check: none
-- Code: crates/fnv-game/src/nvse_jip3.rs
-- Pinned: crates/fnv-game/src/nvse_jip3.rs angles_between_points_matches_observed_jip_vectors eb49f2d4191fda4c
+- Code: crates/fnv-extender/src/nvse_jip3.rs
+- Pinned: crates/fnv-extender/src/nvse_jip3.rs angles_between_points_matches_observed_jip_vectors eb49f2d4191fda4c
 - Pinned: crates/fnv-game/tests/jip9.rs get_angles_between_points_and_get_angle_ex_match_observed_jip 39f4c811c1ca8036
 
 | Date | Commit | Rule | Evidence it had |

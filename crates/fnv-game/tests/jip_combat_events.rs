@@ -2,6 +2,7 @@
 //! `SetOnReloadWeaponEventHandler`, `SetOnCriticalHitEventHandler`;
 //! docs/spec-notes/jip-events.md §2, §5; Part of #2272) on a synthetic plugin.
 
+use fnv_extender::traits::*;
 use crate::common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::anim_state::{AnimAction, AnimState};
@@ -162,7 +163,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
+    fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
 }
 
 fn q(g: &mut Game, body: &str) -> XVal {
@@ -498,6 +499,8 @@ fn jip_hit_info_queries_cover_projectile_melee_explosion_fatigue_base_and_3d_dat
     assert_eq!(q(&mut g, "SetFunctionValue (Ar_Size (GuardRef.GetHit3DData 1))"), XVal::Num(-1.0));
     assert_eq!(q(&mut g, "SetFunctionValue (Ar_Size (GuardRef.GetHit3DData 2))"), XVal::Num(-1.0));
 
+    assert_eq!(q(&mut g, "SetFunctionValue (GuardRef.GetHitAttacker)"), XVal::Ref(0));
+
     // Register an OnHit handler that captures all JIP hit-info getters before health damage applies.
     q(
         &mut g,
@@ -561,6 +564,8 @@ fn jip_hit_info_queries_cover_projectile_melee_explosion_fatigue_base_and_3d_dat
             ..HitInfo::default()
         },
     );
+    assert_eq!(q(&mut g, "SetFunctionValue (GuardRef.GetHitWeapon)"), XVal::Ref(PISTOL));
+    assert_eq!(q(&mut g, "SetFunctionValue (GuardRef.GetHitAttacker)"), XVal::Ref(FormId::PLAYER_REF.0));
     assert_eq!(aux_ref(&mut g, "*hi_proj", 0), proj_ref);
     assert_eq!(aux_flt(&mut g, "*hi_base", 0), 222.0);
     assert_eq!(aux_flt(&mut g, "*hi_fat", 0), 125.0);
@@ -775,4 +780,105 @@ fn corpse_wear_skips_live_hit_and_cripple_events() {
         assert_eq!(result.crippled, transition);
         assert_eq!(counts(&mut g), before);
     }
+}
+
+#[test]
+fn cripple_limb_fires_event_on_transition_only() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(
+        &mut g,
+        r#"SetOnCrippledLimbEventHandler (Begin Function {int limb}
+             PlayerREF.AuxVarSetFlt "*cl_ev" limb -1
+           End) 1 GuardRef"#,
+    );
+    // Out-of-range indices do nothing and fire no handler.
+    q(&mut g, "GuardRef.CrippleLimb -1\nGuardRef.CrippleLimb 7");
+    assert_eq!(aux_size(&mut g, "*cl_ev"), 0.0);
+
+    // Transitioning limb 2 (Left Attack) from healthy to 0 fires handler once with limb 2.
+    q(&mut g, "GuardRef.CrippleLimb 2");
+    assert_eq!(aux_size(&mut g, "*cl_ev"), 1.0);
+    assert_eq!(q(&mut g, r#"SetFunctionValue (PlayerREF.AuxVarGetFlt "*cl_ev" 0)"#), XVal::Num(2.0));
+
+    // Re-crippling an already-crippled limb does not fire again.
+    q(&mut g, "GuardRef.CrippleLimb 2");
+    assert_eq!(aux_size(&mut g, "*cl_ev"), 1.0);
+
+    // Crippling another healthy limb (0 = Head) fires with limb 0.
+    q(&mut g, "GuardRef.CrippleLimb 0");
+    assert_eq!(aux_size(&mut g, "*cl_ev"), 2.0);
+    assert_eq!(q(&mut g, r#"SetFunctionValue (PlayerREF.AuxVarGetFlt "*cl_ev" 1)"#), XVal::Num(0.0));
+
+    // Unrelated-actor filter silence: crippling RaiderRef does not fire GuardRef's filtered handler.
+    q(&mut g, "RaiderRef.CrippleLimb 2");
+    assert_eq!(aux_size(&mut g, "*cl_ev"), 2.0);
+
+    // Limb 6 (Brain Condition, AV 31) fires with limb 6.
+    q(&mut g, "GuardRef.CrippleLimb 6");
+    assert_eq!(aux_size(&mut g, "*cl_ev"), 3.0);
+    assert_eq!(q(&mut g, r#"SetFunctionValue (PlayerREF.AuxVarGetFlt "*cl_ev" 2)"#), XVal::Num(6.0));
+
+    // Heal-then-recripple second transition fires again with limb 2.
+    q(&mut g, "GuardRef.RestoreActorValue LeftAttackCondition 100\nGuardRef.CrippleLimb 2");
+    assert_eq!(aux_size(&mut g, "*cl_ev"), 4.0);
+    assert_eq!(q(&mut g, r#"SetFunctionValue (PlayerREF.AuxVarGetFlt "*cl_ev" 3)"#), XVal::Num(2.0));
+
+    // Invalid / absent subject does not fail or fire any handler.
+    g.run_query(
+        "Begin Function {}\nCrippleLimb 2\nEnd\n",
+        RunCtx { self_ref: Some(FormId(0x0000_0F99)), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(aux_size(&mut g, "*cl_ev"), 4.0);
+
+    // Restored-session control: full Game + World snapshot/restore preserves crippled limb 2 (no re-fire)
+    // while crippling healthy limb 3 fires once.
+    let world_snap = g.world.snapshot();
+    let game_snap = g.snapshot();
+    let restored_world = World::restore(&f.forms, &f.refs, &world_snap).unwrap();
+    let mut restored = fnv_extender::restore(&f.data, restored_world, GameConfig { strict: true, ..GameConfig::default() }, &game_snap).unwrap();
+    q(
+        &mut restored,
+        r#"SetOnCrippledLimbEventHandler (Begin Function {int limb}
+             PlayerREF.AuxVarSetFlt "*cl_rest" limb -1
+           End) 1 GuardRef"#,
+    );
+    q(&mut restored, "GuardRef.CrippleLimb 2");
+    assert_eq!(aux_size(&mut restored, "*cl_rest"), 0.0, "already-crippled limb 2 must not re-fire after restore");
+    q(&mut restored, "GuardRef.CrippleLimb 3");
+    assert_eq!(aux_size(&mut restored, "*cl_rest"), 1.0);
+    assert_eq!(q(&mut restored, r#"SetFunctionValue (PlayerREF.AuxVarGetFlt "*cl_rest" 0)"#), XVal::Num(3.0));
+
+    // Handler removal stops further events on subsequent transitions.
+    q(
+        &mut g,
+        r#"ref rH = (Begin Function {int limb}
+             PlayerREF.AuxVarSetFlt "*cl_rm" limb -1
+           End)
+           SetOnCrippledLimbEventHandler rH 1 GuardRef
+           GuardRef.CrippleLimb 4
+           SetOnCrippledLimbEventHandler rH 0 GuardRef
+           GuardRef.CrippleLimb 5"#,
+    );
+    assert_eq!(aux_size(&mut g, "*cl_rm"), 1.0);
+    assert_eq!(q(&mut g, r#"SetFunctionValue (PlayerREF.AuxVarGetFlt "*cl_rm" 0)"#), XVal::Num(4.0));
+}
+
+/// A hit handler runs before the damage, yet reads that the hit cripples a limb.
+#[test]
+fn a_hit_handler_reads_that_the_hit_cripples_the_limb() {
+    use fnv_game::combat::LimbHit;
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "SetOnHitEventHandler (Begin Function { }\nPlayerREF.AuxVarSetFlt \"*crip\" (GetHitExtendedFlag 5) -1\nEnd) 1 GuardRef");
+    let arm = *fnv_game::actor_values::LIMB_CONDITIONS.start() + 2;
+    let mut hit = |points: f64| {
+        let limb = LimbHit { condition: arm, health_percent: 0.0, damage: points, points: true };
+        g.hit(GUARD_REF, 1.0, HitInfo { attacker: Some(FormId::PLAYER_REF), limb: Some(limb), ..HitInfo::default() }).crippled
+    };
+    // Hurt, crippled, then hit again while crippled.
+    let crippled = [hit(40.0), hit(70.0), hit(10.0)];
+    assert_eq!(crippled, [false, true, false]);
+    assert_eq!([0, 1, 2].map(|i| aux_flt(&mut g, "*crip", i)), [0.0, 1.0, 0.0], "the handler reads the same");
 }

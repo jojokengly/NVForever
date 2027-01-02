@@ -1,7 +1,7 @@
 # JohnnyGuitar NVSE, batch 10 (2026-11-09, #1007)
 
 The last 26 JohnnyGuitar functions the census lists once batch 9 (#1930) and the NIF and
-camera slice (#1928) are counted, in `crates/fnv-game/src/nvse_jg10.rs`. Sources: the
+camera slice (#1928) are counted, in `crates/fnv-extender/src/nvse_jg10.rs`. Sources: the
 GECK wiki export [documented: the page named, in our own words], the ESM records, and
 NVForever's own systems where a page leaves a value open [hypothesis, with the reason].
 Probe set `jg10` (`tools/capture/jip_probes.py`, lab scenario `L5.ext.jg10`) was run in the
@@ -39,7 +39,8 @@ DisableMuzzleFlashLights "does not persist through saves" and HighlightBodyPartA
 | RefreshIdle `[stop]` | The actor picks its own idles again after PlayIdle; 1 stops the one playing at once [documented]. NVForever's PlayIdle holds no override past its idle, so the stop (StopIdle's) is all that is left to do [hypothesis]. |
 | ShowBarberMenuEx `flag list` | The barber menu (1036). 0 blacklists hairs and beards, 1 blacklists beards and whitelists hairs, 2 the reverse, 3 whitelists both [documented]. `Game::barber_allows` answers for the menu. A flag outside 0–3 or no list opens it unfiltered [hypothesis]. The filter is cleared when menu 1036 closes and by a plain ShowBarberMenu, so a later barber menu is unfiltered (#2018) [design]. |
 | TriggerScreenSplatterEx `count duration size opacity alpha colour flare fade` | TriggerScreenSplatter's splats; the textures and the fade are kept for the engine [documented]. Returns 1 both when splats are queued and when `count == 0` (without queuing splats) [observed: `w4c_b3_10_jg10_safe_edges` (`spl0=1`)]. |
-| UpdateCrosshairPrompt, UpdateRepairMenu | Counted (`Game::ui_refreshes`) [documented: what they do]. The engine is to work the prompt or the repair list out again on each new count; it does not read the counts yet (§3, settled in #2018: no engine code reads `ui_refreshes`). |
+| UpdateCrosshairPrompt | Refresh the crosshair prompt [documented]. [design] The reticle already recomputes it every frame. See [probe and limits](update-crosshair-prompt.md). |
+| UpdateRepairMenu | Refreshes the Pip-Boy repair menu [documented: GECK wiki UpdateRepairMenu]. `PipRepair` (`engine/nvf-play/src/pipboy/repair.rs`) consumes `ui_refreshes().1` on the next input pass, rebuilding the open session's own unit (donors, Repair skill, merge settings, and repair-list tweaks) and closing with a `pipboy repair: closed: ...` log line if the unit or its donors are no longer available; open-menu invalidation rules are `[hypothesis]` pending a live open-menu probe. See [probe and limits](w2-update-repair-menu.md). |
 
 The functions that change something and document no return value return 0.
 
@@ -67,7 +68,8 @@ The game side of each is built; the engine does not read these yet:
 - RemapLand's swaps (`Game::land_remaps`) in the terrain.
 - The barber menu's filter in the creator's hair and beard lists.
 - TriggerScreenSplatterEx's textures in `screen_splatter`.
-- The prompt and repair menu refreshes.
+
+[design] UpdateCrosshairPrompt needs no engine follow-up. The per-frame prompt comparison already detects changes.
 
 ## 4. Probe answers (set jg10, run 2026-11-09)
 

@@ -44,13 +44,13 @@ fn projected_768x576_viewport_maps_interface_units_one_to_one_in_pixels() {
     <y>-15000</y>
     <width>768</width>
     <height>576</height>
-    <rect name="EdgeBar">
+    <hotrect name="EdgeBar">
       <x>547</x>
       <y>411</y>
       <width>26</width>
       <height>26</height>
-      <red>255</red><green>0</green><blue>0</blue>
-    </rect>
+      <alpha>255</alpha><red>255</red><green>0</green><blue>0</blue>
+    </hotrect>
   </rect>
 </menu>"#;
     let mut app = projection_app(xml);

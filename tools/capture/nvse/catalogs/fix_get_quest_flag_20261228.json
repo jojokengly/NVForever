@@ -1,0 +1,86 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "fix_get_quest_flag_20261228",
+  "description": "Clean-room live FNV 1.4.0.525 probe for GetQuestFlag flag-5 latching and flag-7 toggle.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)"
+  },
+  "batches": [
+    {
+      "id": "b1_get_quest_flag",
+      "title": "GetQuestFlag flag 5 latch and flag 7 toggle",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "default_wait_ticks": 1,
+      "probes": [
+        {
+          "id": "fix_qf_01_getquestflag",
+          "bucket": "A",
+          "extender": "JIP LN 57.30",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/jip-traits-4.md",
+          "spec_line": 377,
+          "functions_tested": [
+            "GetQuestFlag",
+            "SetQuestFlag"
+          ],
+          "claim": "Verify GetQuestFlag flag 5 latches on SetObjectiveDisplayed 1 and stays 1 after SetObjectiveDisplayed 0, plus flag 7 toggle.",
+          "expected": "Record flag 5 across StartQuest, display 1, display 0, complete objective, CompleteQuest, and flag 7 toggle.",
+          "script_lines": [
+            "ref rV = GetFormFromMod \"FalloutNV.esm\" \"080664\"",
+            "ref rC = GetFormFromMod \"FalloutNV.esm\" \"104C1C\"",
+            "int iV0 = GetQuestFlag rV 0",
+            "int iV5 = GetQuestFlag rV 5",
+            "int iV7 = GetQuestFlag rV 7",
+            "int iC0 = GetQuestFlag rC 0",
+            "int iC5 = GetQuestFlag rC 5",
+            "int iC7 = GetQuestFlag rC 7",
+            "StartQuest rV",
+            "int iS5 = GetQuestFlag rV 5",
+            "SetObjectiveDisplayed rV 10 1",
+            "int iD5 = GetQuestFlag rV 5",
+            "SetObjectiveDisplayed rV 10 0",
+            "int iH5 = GetQuestFlag rV 5",
+            "SetObjectiveCompleted rV 10 1",
+            "int iK5 = GetQuestFlag rV 5",
+            "CompleteQuest rV",
+            "int iP1 = GetQuestFlag rV 1",
+            "int iP5 = GetQuestFlag rV 5",
+            "int iP7 = GetQuestFlag rV 7",
+            "SetQuestFlag rV 7 1",
+            "int i7a = GetQuestFlag rV 7",
+            "SetQuestFlag rV 7 0",
+            "int i7b = GetQuestFlag rV 7",
+            "string_var sOut = sv_Construct \"init(v0=%.0f,v5=%.0f,v7=%.0f,c0=%.0f,c5=%.0f,c7=%.0f)\" iV0 iV5 iV7 iC0 iC5 iC7",
+            "let sOut := sOut + (sv_Construct \"|f5(st=%.0f,d1=%.0f,d0=%.0f,co=%.0f,cp=%.0f)|f7(cp=%.0f,on=%.0f,off=%.0f,p1=%.0f)\" iS5 iD5 iH5 iK5 iP5 iP7 i7a i7b iP1)",
+            "PrintToConsole \"PROBE|fix_qf_01_getquestflag|%z\" sOut",
+            "sv_Destruct sOut"
+          ]
+        }
+      ]
+    }
+  ]
+}

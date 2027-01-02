@@ -357,7 +357,7 @@ impl Origin {
 
 /// An external write's opaque identity within its Ui, not writable authority.
 /// Pair with the full TileId and trait name, never a value or vector index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TraitWriteSerial(NonZeroU64);
 
 /// One existing, non-expression trait write, conditional on its current external-write token.
@@ -388,6 +388,10 @@ pub struct Trait {
     /// wrote it (`&-sName;` alone, no plugin defining the name); none once anything writes it.
     /// [`Ui::built_in_label`].
     pub built_in_label: Option<String>,
+    /// What the file wrote, when a built-in label is in it (alone, in a longer text or in an
+    /// operator): worked out again in a new language ([`Ui::update_values`]); none once
+    /// anything writes the trait.
+    relabel: Option<Arc<Relabel>>,
     /// The traits (tile, index) the expression read when last worked out, together with
     /// the structural conditions relied on: while all of them still hold and none of the
     /// trait sources changed since `evaluated`, [`Ui::update`] skips it without working it
@@ -409,6 +413,7 @@ impl Trait {
             write_serial: None,
             evaluated: 0,
             built_in_label: None,
+            relabel: None,
             sources: Vec::new(),
             struct_deps: Vec::new(),
             seen_valid: false,
@@ -424,6 +429,71 @@ impl Trait {
 pub struct Template {
     pub name: String,
     pub body: Vec<Node>,
+}
+
+/// [design] A template compiled once for repeated instantiation: tile shape and parsed
+/// traits are kept here so each copy clones them instead of walking and evaluating the XML
+/// again (`list::reconcile` makes a list's row tiles in one pass).
+#[derive(Clone, Debug)]
+pub struct CompiledTemplate {
+    nodes: Vec<CompiledNode>,
+}
+
+#[derive(Clone, Debug)]
+enum CompiledNode {
+    Tile { kind: String, name: String, children: Vec<CompiledNode> },
+    Template { name: String, body: Vec<Node> },
+    Trait(CompiledTrait),
+}
+
+#[derive(Clone, Debug)]
+struct CompiledTrait {
+    name: String,
+    value: Value,
+    expr: Option<Vec<Op>>,
+    built_in_label: Option<String>,
+    relabel: Option<Arc<Relabel>>,
+}
+
+/// A trait's content as its file wrote it, kept for the traits that hold one of NVForever's
+/// own labels ([`crate::strings::BUILT_IN`]), and the game strings it read [design, #6511].
+#[derive(Debug)]
+struct Relabel {
+    element: Element,
+    /// By lower-case name: the text read, and whether the built-in table answered.
+    strings: Vec<(String, Option<String>, bool)>,
+}
+
+impl Relabel {
+    /// The value or the operators again, the built-in labels in the language shown now and
+    /// everything else (a plugin's setting, an unknown name) as it was read.
+    fn read(&self) -> (Value, Option<Vec<Op>>) {
+        let string = |n: &str, _: bool| {
+            let (name, text, built_in) = self.strings.iter().find(|(name, ..)| name.eq_ignore_ascii_case(n))?;
+            built_in.then(|| crate::strings::shown(name)).flatten().map(str::to_owned).or_else(|| text.clone())
+        };
+        trait_content(&self.element, &string, &mut |_| {})
+    }
+}
+
+/// A trait element's value, or its operators.
+fn trait_content(e: &Element, string: &dyn Fn(&str, bool) -> Option<String>, warn: &mut dyn FnMut(String)) -> (Value, Option<Vec<Op>>) {
+    let string_trait = e.is("string");
+    if expr::has_ops(e) {
+        return (Value::default(), Some(expr::ops_of_with(&e.children, string, warn, string_trait)));
+    }
+    match expr::literal_arg(&e.children, string, string_trait) {
+        Arg::Const(value) => (value, None),
+        arg => (Value::default(), Some(vec![Op { kind: OpKind::Copy, arg }])),
+    }
+}
+
+fn nodes_include(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Element(e) if e.is("include") => true,
+        Node::Element(e) => nodes_include(&e.children),
+        _ => false,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -786,6 +856,9 @@ pub struct Ui {
     /// none, it has nothing to work out [design: writes of the same value, as the
     /// engine's every frame, leave the tree clean].
     dirty: bool,
+    /// The count of language changes (`fnv_util::words::generation`) the labels of
+    /// [`crate::strings::BUILT_IN`] in this tree were last worked out for.
+    language: u32,
     /// Trait writes from outside so far, and those that changed the value
     /// ([`Ui::trait_write_counts`]). Not behind the test aid: an integer added to in
     /// `set_at`, as `gen` is beside them, with no lock, allocation or output; a gate would
@@ -794,6 +867,8 @@ pub struct Ui {
     trait_changes: u64,
     /// Ui-local external-write clock; exhausted writes are unownable, never wrapped.
     last_write_serial: u64,
+    /// Explicit menu writes protected from indirect expression changes in the next pass.
+    held_writes: IndexSet<TraitWriteSerial>,
     /// How many live mod-added tiles (an `Injected`, `Template` or loose file origin, or
     /// a loose UIO include's) each root tile holds, itself included, by root: kept where
     /// tiles are made, unloaded or change origin, so [`Ui::has_mod_added_tiles`] walks
@@ -1370,6 +1445,17 @@ impl Ui {
                 self.put_trait(src, tile, e);
             }
         }
+        crate::input::init_named_traits(self, tile);
+    }
+
+    /// What a text's `zoom` makes of its size: a percentage with UIO installed, whichever
+    /// file wrote it or a script over the file's, and nothing without UIO; 0 and less leave
+    /// the size as it is [observed: tools/capture/menu_text_probe.py, menu-xml.md "Text and
+    /// zoom"]. A zoom above 0 that the engine writes counts the same [hypothesis: none was
+    /// measured].
+    pub fn text_zoom_scale(&self, tile: TileId) -> f64 {
+        let zoom = self.tile(tile).get("zoom").map_or(0.0, Value::num);
+        if self.uio.installed && zoom > 0.0 && zoom.is_finite() { zoom / 100.0 } else { 1.0 }
     }
 
     /// A template's content with its includes spliced in, so that tiles made from it
@@ -1404,7 +1490,12 @@ impl Ui {
     /// how the original treats a trait written twice is not known; includes that set a
     /// trait the including file set too depend on it].
     fn put_trait(&mut self, src: &dyn Source, tile: TileId, e: &Element) {
-        let asked = RefCell::new(Vec::new());
+        let compiled = self.compile_trait(src, e);
+        self.write_compiled_trait(tile, &compiled);
+    }
+
+    fn compile_trait(&mut self, src: &dyn Source, e: &Element) -> CompiledTrait {
+        let asked: RefCell<Vec<(String, bool)>> = RefCell::new(Vec::new());
         let string = |n: &str, explicit: bool| {
             let text = src.game_string(n);
             if explicit || text.is_some() {
@@ -1413,27 +1504,32 @@ impl Ui {
             text
         };
         let mut warns = Vec::new();
-        let string_trait = e.is("string");
-        let (value, expr) = if expr::has_ops(e) {
-            (Value::default(), Some(expr::ops_of_with(&e.children, &string, &mut |w| warns.push(w), string_trait)))
-        } else {
-            match expr::literal_arg(&e.children, &string, string_trait) {
-                Arg::Const(value) => (value, None),
-                arg => (Value::default(), Some(vec![Op { kind: OpKind::Copy, arg }])),
-            }
-        };
+        let (value, expr) = trait_content(e, &string, &mut |w| warns.push(w));
         let asked = asked.into_inner();
         let built_in_label = match asked.as_slice() {
             [(name, true)] if expr.is_none() && src.game_string_is_built_in(name) && src.game_string(name).is_some_and(|t| t.trim() == value.text().trim()) => Some(name.clone()),
             _ => None,
         };
+        let relabel = asked.iter().any(|(name, found)| *found && src.game_string_is_built_in(name)).then(|| {
+            let strings = asked.iter().map(|(name, _)| (name.clone(), src.game_string(name), src.game_string_is_built_in(name))).collect();
+            Arc::new(Relabel { element: e.clone(), strings })
+        });
         for (name, found) in asked {
             *self.game_strings_read.entry(name).or_insert(false) |= found;
         }
         for w in warns {
             self.warnings.push(format!("<{}>: {w}", e.name));
         }
-        let existing = self.tile(tile).trait_index(&e.name);
+        CompiledTrait { name: e.name.clone(), value, expr, built_in_label, relabel }
+    }
+
+    fn write_compiled_trait(&mut self, tile: TileId, compiled: &CompiledTrait) {
+        let name = &compiled.name;
+        let value = compiled.value.clone();
+        let expr = compiled.expr.clone();
+        let built_in_label = compiled.built_in_label.clone();
+        let relabel = compiled.relabel.clone();
+        let existing = self.tile(tile).trait_index(name);
         let write_serial = self.next_write_serial();
         let slot = self.slot(tile).expect("a loaded tile");
         if let Some(k) = existing {
@@ -1447,13 +1543,14 @@ impl Ui {
                     self.gen += 1;
                     let gen = self.gen;
                     let old = &mut self.tiles[slot].traits[k];
-                    old.name = e.name.clone();
+                    old.name = name.clone();
                     old.value = Value::default();
                     old.expr = Some(ops);
                     old.changed = gen;
                     old.write_serial = write_serial;
                     old.evaluated = 0;
                     old.built_in_label = built_in_label;
+                    old.relabel = relabel;
                     old.sources.clear();
                     old.struct_deps.clear();
                     old.seen_valid = false;
@@ -1465,12 +1562,13 @@ impl Ui {
                 None => {
                     let differs = value.differs(&self.tiles[slot].traits[k].value);
                     let old = &mut self.tiles[slot].traits[k];
-                    old.name = e.name.clone();
+                    old.name = name.clone();
                     old.value = value;
                     old.expr = None;
                     old.write_serial = write_serial;
                     old.evaluated = 0;
                     old.built_in_label = built_in_label;
+                    old.relabel = relabel;
                     old.sources.clear();
                     old.struct_deps.clear();
                     old.seen_valid = false;
@@ -1488,11 +1586,12 @@ impl Ui {
             None => {
                 self.gen += 1;
                 let gen = self.gen;
-                let key = trait_key(&e.name);
+                let key = trait_key(name);
                 let has_expr = expr.is_some();
-                let mut new = Trait::new(e.name.clone(), value, expr, gen);
+                let mut new = Trait::new(name.clone(), value, expr, gen);
                 new.write_serial = write_serial;
                 new.built_in_label = built_in_label;
+                new.relabel = relabel;
                 let idx = self.tiles[slot].traits.len() as u32;
                 self.tiles[slot].traits.push(new);
                 self.tiles[slot].push_trait_hash(key);
@@ -1500,7 +1599,7 @@ impl Ui {
                     self.tiles[slot].expr_traits.push(idx);
                 }
                 self.tiles[slot].traits_shape += 1;
-                if e.name.eq_ignore_ascii_case("childcount") {
+                if name.eq_ignore_ascii_case("childcount") {
                     self.tiles[slot].explicit_childcount = true;
                 }
                 self.dirty = true;
@@ -1898,6 +1997,7 @@ impl Ui {
             let tr = &mut self.tiles[t.index as usize].traits[k];
             tr.write_serial = write_serial;
             tr.built_in_label = None;
+            tr.relabel = None;
             tr.evaluated = gen;
             tr.seen_valid = false;
             if tr.expr.is_some() {
@@ -2088,6 +2188,16 @@ impl Ui {
         self.set_at(tile, k, v);
     }
 
+    /// Like [`Ui::set_trait`], but keep this write through the next [`Ui::update_values`]
+    /// even if an intermediate expression changes then. A subsequent direct write
+    /// has its own serial and supersedes this one. Keep the XML bindings live.
+    pub fn set_trait_for_update(&mut self, tile: TileId, name: &str, value: Value) {
+        self.set_trait(tile, name, value);
+        if let Some(serial) = self.trait_write_serial(tile, name) {
+            self.held_writes.insert(serial);
+        }
+    }
+
     /// Publish the player character strings used by XML text expressions.
     pub fn set_player_text(&mut self, texts: [&str; expr::PLAYER_TEXT_CODES.len()]) {
         let Some(strings) = self.strings else { return };
@@ -2116,6 +2226,7 @@ impl Ui {
             let tr = &mut self.tiles[tile.index as usize].traits[k];
             tr.write_serial = write_serial;
             tr.built_in_label = None;
+            tr.relabel = None;
             tr.evaluated = gen;
             tr.seen_valid = false;
             if tr.expr.is_some() {
@@ -2168,6 +2279,7 @@ impl Ui {
         tr.write_serial = write_serial;
         tr.evaluated = 0;
         tr.built_in_label = None;
+        tr.relabel = None;
         tr.sources.clear();
         tr.struct_deps.clear();
         tr.seen_valid = false;
@@ -2182,6 +2294,63 @@ impl Ui {
     pub fn built_in_label(&self, tile: TileId, name: &str) -> Option<&str> {
         let t = self.tile(tile);
         t.traits[t.trait_index(name)?].built_in_label.as_deref()
+    }
+
+    /// [design, #6511] A shorter word of the engine's own in place of the built-in label `name`
+    /// holds, where the label's card is too narrow. The trait goes on counting as the label
+    /// ([`Ui::built_in_label`]), so a new language replaces the word too. Nothing for a trait
+    /// that holds no such label, or that has the word already.
+    #[track_caller]
+    pub fn shorten_label(&mut self, tile: TileId, name: &str, word: &str) {
+        if !self.is_live(tile) {
+            return;
+        }
+        let Some(k) = self.tile(tile).trait_index(name) else { return };
+        let tr = &self.tile(tile).traits[k];
+        if tr.built_in_label.is_none() || tr.value.text() == word {
+            return;
+        }
+        self.write_label(tile, k, Value::Str(word.to_string()));
+    }
+
+    /// [`Ui::set_at`] of a trait that stays a built-in label.
+    fn write_label(&mut self, tile: TileId, k: usize, v: Value) {
+        let tr = &self.tiles[tile.index as usize].traits[k];
+        let kept = (tr.built_in_label.clone(), tr.relabel.clone());
+        self.set_at(tile, k, v);
+        let tr = &mut self.tiles[tile.index as usize].traits[k];
+        (tr.built_in_label, tr.relabel) = kept;
+    }
+
+    /// [design, #6511] Reads the traits that hold NVForever's own labels again, in the language
+    /// shown now; how many values changed. The traits that copy or measure them follow as after
+    /// any write. A plugin's setting, a mod file's text and what a script wrote stay.
+    fn relabel(&mut self) -> usize {
+        let held: Vec<(TileId, usize, Arc<Relabel>)> = self
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.live)
+            .flat_map(|(slot, t)| t.traits.iter().enumerate().filter_map(move |(k, tr)| Some((slot, k, tr.relabel.clone()?))))
+            .map(|(slot, k, r)| (self.id_at(slot), k, r))
+            .collect();
+        let mut changed = 0;
+        for (tile, k, r) in held {
+            let tr = &self.tiles[tile.index as usize].traits[k];
+            match r.read() {
+                (value, None) if value.differs(&tr.value) => {
+                    self.write_label(tile, k, value);
+                    changed += 1;
+                }
+                (_, Some(ops)) if tr.expr.as_ref() != Some(&ops) => {
+                    let name = tr.name.clone();
+                    self.set_trait_expr(tile, &name, ops);
+                    self.tiles[tile.index as usize].traits[k].relabel = Some(r);
+                }
+                _ => {}
+            }
+        }
+        changed
     }
 
     /// Trait writes from outside so far ([`Ui::set_trait`] and the like) and how many of
@@ -2257,6 +2426,7 @@ impl Ui {
         }
         tr.value = v;
         tr.built_in_label = None;
+        tr.relabel = None;
         // A trait set from outside keeps its value until a source changes again. What it
         // read last may have changed before this write, so the next update works it out
         // to learn its sources again.
@@ -2495,18 +2665,100 @@ impl Ui {
         self.add_template_under(src, parent, template, name, origin)
     }
 
+    fn template_body(&self, parent: TileId, template: &str) -> Option<Vec<Node>> {
+        let mut look = Some(parent);
+        loop {
+            let t = look?;
+            if let Some(tp) = self.tile(t).templates.iter().find(|tp| tp.name.eq_ignore_ascii_case(template)) {
+                return Some(tp.body.clone());
+            }
+            look = self.tile(t).parent;
+        }
+    }
+
+    /// [design] Compile a template once for repeated instantiation: tile shape and parsed
+    /// traits are recorded so each copy only clones them. `None` for a missing template or
+    /// one whose body still has an unresolved include (the direct path reads its source).
+    #[track_caller]
+    pub fn compile_template_under(&mut self, src: &dyn Source, parent: TileId, template: &str) -> Option<CompiledTemplate> {
+        self.entered("compile_template_under");
+        if !self.is_live(parent) {
+            return None;
+        }
+        let body = self.template_body(parent, template)?;
+        if nodes_include(&body) {
+            return None;
+        }
+        let nodes = self.compile_nodes(src, &body)?;
+        Some(CompiledTemplate { nodes })
+    }
+
+    /// [design] Instantiate a template compiled by [`Ui::compile_template_under`].
+    #[track_caller]
+    pub fn add_compiled_template_under(&mut self, parent: TileId, template: &CompiledTemplate, name: Option<&str>, origin: Origin) -> Option<TileId> {
+        self.entered("add_compiled_template_under");
+        if !self.is_live(parent) {
+            return None;
+        }
+        let before = self.tile(parent).children.len();
+        self.fill_compiled(parent, &template.nodes, &origin, name);
+        let made = *self.tile(parent).children.get(before)?;
+        Some(made)
+    }
+
+    fn compile_nodes(&mut self, src: &dyn Source, nodes: &[Node]) -> Option<Vec<CompiledNode>> {
+        let mut out = Vec::new();
+        for n in nodes {
+            let Node::Element(e) = n else { continue };
+            if is_tile(e) {
+                let children = self.compile_nodes(src, &e.children)?;
+                out.push(CompiledNode::Tile {
+                    kind: e.name.clone(),
+                    name: e.attr("name").unwrap_or("").to_string(),
+                    children,
+                });
+            } else if e.is("template") {
+                let name = e.attr("name").unwrap_or("").to_string();
+                let body = self.expand_includes(src, &e.children, 0);
+                if nodes_include(&body) {
+                    return None;
+                }
+                out.push(CompiledNode::Template { name, body });
+            } else if e.is("include") {
+                return None;
+            } else {
+                out.push(CompiledNode::Trait(self.compile_trait(src, e)));
+            }
+        }
+        Some(out)
+    }
+
+    fn fill_compiled(&mut self, parent: TileId, nodes: &[CompiledNode], origin: &Origin, mut top_name: Option<&str>) {
+        for node in nodes {
+            match node {
+                CompiledNode::Tile { kind, name, children } => {
+                    let name = top_name.take().unwrap_or(name.as_str());
+                    let child = self.new_tile(kind, name, Some(parent), origin.clone());
+                    self.fill_compiled(child, children, origin, None);
+                }
+                CompiledNode::Template { name, body } => {
+                    let slot = self.slot(parent).expect("a loaded tile");
+                    if !self.tiles[slot].templates.iter().any(|tp| tp.name.eq_ignore_ascii_case(name) && nodes_same(&tp.body, body, true)) {
+                        self.tiles[slot].templates.push(Template { name: name.clone(), body: body.clone() });
+                        self.bump_shape(parent);
+                    }
+                }
+                CompiledNode::Trait(compiled) => self.write_compiled_trait(parent, compiled),
+            }
+        }
+        crate::input::init_named_traits(self, parent);
+    }
+
     fn add_template_under(&mut self, src: &dyn Source, parent: TileId, template: &str, name: Option<&str>, origin: Origin) -> Option<TileId> {
         if !self.is_live(parent) {
             return None;
         }
-        let mut look = Some(parent);
-        let mut body = loop {
-            let t = look?;
-            if let Some(tp) = self.tile(t).templates.iter().find(|tp| tp.name.eq_ignore_ascii_case(template)) {
-                break tp.body.clone();
-            }
-            look = self.tile(t).parent;
-        };
+        let mut body = self.template_body(parent, template)?;
         if let Some(n) = name {
             if let Some(Node::Element(first)) = body.iter_mut().find(|node| matches!(node, Node::Element(e) if is_tile(e))) {
                 if let Some((_, val)) = first.attrs.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("name")) {
@@ -2536,6 +2788,26 @@ impl Ui {
                 continue;
             }
             if tile.origin.mod_added() || self.uio_tiles.contains(&id) {
+                out.push(id);
+            } else {
+                stack.extend(tile.children.iter().rev().copied());
+            }
+        }
+        out
+    }
+
+    /// [design] The top-most live tiles of `menu` that were put into it: injected ones, those
+    /// made from templates, and UIO's includes. Unlike [`Ui::mod_added_tiles`] it looks inside
+    /// a loose replacement of the menu's file, whose own tiles are none of these.
+    pub fn put_in_tiles(&self, menu: TileId) -> Vec<TileId> {
+        let mut out = Vec::new();
+        let mut stack = vec![menu];
+        while let Some(id) = stack.pop() {
+            let tile = self.tile(id);
+            if !tile.live {
+                continue;
+            }
+            if matches!(tile.origin, Origin::Injected | Origin::Template) || self.uio_tiles.contains(&id) {
                 out.push(id);
             } else {
                 stack.extend(tile.children.iter().rev().copied());
@@ -2807,8 +3079,9 @@ impl Ui {
         sources.clear();
         struct_deps.clear();
         let v = {
+            let start = start_value(&self.tiles[id].kind, &self.tiles[id].traits[k].name);
             let ops = self.tiles[id].traits[k].expr.as_deref().expect("checked expr.is_some()");
-            self.eval_reading(tid, ops, &mut deps, sources, Some(struct_deps))
+            self.eval_reading_from(start, tid, ops, &mut deps, sources, Some(struct_deps))
         };
         if let Some(r) = root_slot {
             self.tiles[r].root_evaluated = true;
@@ -2837,10 +3110,16 @@ impl Ui {
         if evaluated_before != 0 && deps <= evaluated_before && !(seen_valid && sources_changed) {
             return false;
         }
-        let differs = v.differs(&self.tiles[id].traits[k].value);
+        // Refresh dependencies above even for a held value. Consume this source
+        // change so an unrelated update cannot replay it after the hold expires.
+        let tr = &mut self.tiles[id].traits[k];
+        if tr.write_serial.is_some_and(|serial| self.held_writes.contains(&serial)) {
+            tr.evaluated = self.gen;
+            return false;
+        }
+        let differs = v.differs(&tr.value);
         self.gen += 1;
         let gen = self.gen;
-        let tr = &mut self.tiles[id].traits[k];
         tr.evaluated = gen;
         if differs {
             tr.value = v;
@@ -2870,11 +3149,24 @@ impl Ui {
     /// The trait pass of [`Ui::update`] without its frame bookkeeping (the count of
     /// frames that reshaped the tree is left alone). For a script that reads a trait in the
     /// middle of a frame, right after it changed the tree.
+    ///
+    /// After a change of language, NVForever's own labels are read again first (`relabel`).
     pub fn update_values(&mut self) -> usize {
-        if !self.dirty {
-            return 0;
-        }
+        let changed = self.evaluate_values();
+        self.held_writes.clear();
+        changed
+    }
+
+    fn evaluate_values(&mut self) -> usize {
+        let language = fnv_util::words::generation();
         let mut changed = 0;
+        if self.language != language {
+            self.language = language;
+            changed = self.relabel();
+        }
+        if !self.dirty {
+            return changed;
+        }
         let mut sources = Vec::new();
         let mut struct_deps = Vec::new();
         #[cfg(test)]
@@ -3084,8 +3376,7 @@ impl Ui {
             for (dst, &b) in buf.iter_mut().zip(bytes) {
                 *dst = b.to_ascii_lowercase();
             }
-            // SAFETY: ASCII lowercase bytes are valid UTF-8.
-            let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
+            let lower = std::str::from_utf8(&buf[..bytes.len()]).expect("ASCII lowercase bytes are valid UTF-8");
             names.get(lower).copied()
         } else {
             names.get(&name.to_ascii_lowercase()).copied()
@@ -3195,9 +3486,23 @@ impl Ui {
         ops: &[Op],
         deps: &mut u64,
         sources: &mut Vec<(TileId, u32)>,
+        struct_deps: Option<&mut Vec<StructDep>>,
+    ) -> Value {
+        self.eval_reading_from(Value::default(), me, ops, deps, sources, struct_deps)
+    }
+
+    /// [`Ui::eval_reading`] with the value the first operator works on: a trait's own
+    /// list starts at [`start_value`], a list nested in an operator at 0.
+    fn eval_reading_from(
+        &self,
+        start: Value,
+        me: TileId,
+        ops: &[Op],
+        deps: &mut u64,
+        sources: &mut Vec<(TileId, u32)>,
         mut struct_deps: Option<&mut Vec<StructDep>>,
     ) -> Value {
-        let mut acc = Value::default();
+        let mut acc = start;
         for (k, op) in ops.iter().enumerate() {
             let arg = match &op.arg {
                 Arg::None => Value::default(),
@@ -3210,10 +3515,11 @@ impl Ui {
                     // menu-xml.md §2.3; an unknown constant names no suffix) [hypothesis:
                     // the meter prefab's `_SolidMeter` and vertical_fade_line.xml's
                     // `_bottom_to_top` are `&false;`/`&true;` before the copy, and their
-                    // `_filename_0`/`_Filename_1` are the two pictures; T15a].
+                    // `_filename_0`/`_Filename_1` are the two pictures; T15a]. The three
+                    // directions by theirs (`value::named_number`).
                     let name: std::borrow::Cow<'_, str> = match (&acc, name.ends_with('_')) {
                         (Value::Num(n), true) if op.kind == OpKind::Copy => std::borrow::Cow::Owned(format!("{name}{}", *n as i64)),
-                        (v, true) if op.kind == OpKind::Copy => match v.sym_name().as_deref().and_then(crate::value::sym_number) {
+                        (v, true) if op.kind == OpKind::Copy => match v.sym_name().as_deref().and_then(crate::value::named_number) {
                             Some(n) => std::borrow::Cow::Owned(format!("{name}{}", n as i64)),
                             None => std::borrow::Cow::Borrowed(name.as_str()),
                         },
@@ -3424,6 +3730,20 @@ fn integer_extra(kind: OpKind, acc: Value, arg: Value) -> Value {
         _ => None,
     };
     result.map(|value| Value::Num(f64::from(value))).unwrap_or(acc)
+}
+
+/// What a trait's operators start from when the first is no `<copy>`: the trait's default
+/// on that tile, so `<brightness><mul>0.8</mul></brightness>` on a text is 204, not 0:
+/// 255 for `alpha` and `brightness` on `<text>` and `<image>`, 0 for every other trait and
+/// on a `<rect>` [observed: tools/capture/menu_text_probe.py, menu-xml.md §4.2; other tile
+/// kinds: hypothesis].
+fn start_value(kind: &str, name: &str) -> Value {
+    let shown = kind.eq_ignore_ascii_case("text") || kind.eq_ignore_ascii_case("image");
+    if shown && (name.eq_ignore_ascii_case("alpha") || name.eq_ignore_ascii_case("brightness")) {
+        Value::Num(255.0)
+    } else {
+        Value::default()
+    }
 }
 
 fn apply(kind: OpKind, acc: Value, a: Value, me: TileId, k: usize) -> Value {

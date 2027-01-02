@@ -1,0 +1,16 @@
+[[scenario]]
+name = "fast-travel-ban-after-a-long-move"
+source = "issue #10423 (player report R-XBXDHCHR, the raft back from the Fort with the platinum chip): after EnableFastTravel 0, a script's MoveTo of the player lifted the ban all 5 times, within one worldspace and between worldspaces; waiting, a long walk, a short SetPos and coc/cow did not [observed: base game, capture p154_fast_travel_ban_10423]. The raft's script (SCPT 001672C8) moves the player between markers 00129539 and 00139B67, both in WastelandNV [observed: FalloutNV.esm, read by the observer session]. docs/spec-notes/fast-travel.md section 2 item 1"
+note = "Goodsprings outdoors; Primm 0x000CDF46 made a travel target by ShowMap and fast travel banned by EnableFastTravel 0 at 4 s. The Pip-Boy's map asks for Primm at 9 s: refused for the script's ban. At 13 s the console moves the player by MoveTo to the raft's Cottonwood Cove marker 00139B67, far within WastelandNV, as the raft's script does; asked again at 21 s, the travel is offered. The expectations are unrun (no game data where it was written)"
+areas = ["pipboy", "fast-travel"]
+paths = ["crates/fnv-game/src/game.rs", "crates/fnv-game/src/functions/player.rs", "crates/fnv-game/src/functions/refs.rs", "crates/fnv-game/src/fast_travel.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "4:call:-:ShowMap:0x000CDF46:1,4.5:call:-:EnableFastTravel:0", NVF_PLAY_TEST_CONSOLE = "13:player.moveto 00139B67;13.3:close", NVF_PLAY_TEST_PIPBOY = "6:open,7:page=data,8:tab=1,9:travel=000CDF46,10:key=use,11.5:close,17:open,18:page=data,19:tab=1,20:travel=000CDF46,21:key=use,24:close" }
+args = ["--cell", "Goodsprings", "--pos=-69290,2800,8700", "--heading", "0", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 30
+order = [[
+  { re = 'fast travel: to Primm \(0x000CDF46\) refused \(Script\)', label = "refused while the script's ban holds" },
+  { re = 'fast travel: asks "[^"]+" \(0x000CDF46\)', label = "after the script's MoveTo the travel is offered: the ban is lifted" },
+]]
+expect = [
+  { re = 'fast travel: to Primm \(0x000CDF46\) refused \(Script\)', count = 1, label = "refused once, before the move only" },
+]

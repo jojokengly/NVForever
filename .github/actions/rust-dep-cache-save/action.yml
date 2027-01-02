@@ -1,0 +1,73 @@
+name: Save Rust dependency, vendor, and workspace-lib cache
+description: Prune test/bin executables, record content-validated manifest, and save via actions/cache/save@v6.
+inputs:
+  workspaces:
+    description: Newline-separated `<workspace> -> <target>` list (default `. -> target`).
+    required: false
+    default: ". -> target"
+  vendor-roots:
+    description: Comma-separated repo-relative directories containing vendored path crates.
+    required: false
+    default: "vendor,engine/vendor"
+  cache-workspace-libs:
+    description: Set to `'true'` to retain content-validated workspace library and build-script artifacts.
+    required: false
+    default: "true"
+  key:
+    description: Primary cache key emitted by `rust-dep-cache-restore`.
+    required: true
+  cache-paths:
+    description: Cache paths emitted by `rust-dep-cache-restore`.
+    required: true
+  cache-hit:
+    description: Exact cache-hit flag emitted by `rust-dep-cache-restore`.
+    required: true
+  save-if:
+    description: Set to `'true'` to save when `cache-hit` is not `'true'` (e.g. `github.ref == 'refs/heads/main'`).
+    required: false
+    default: "true"
+  save-recommended:
+    description: Override restore's save recommendation (`auto`, `true`, or `false`). `auto` honors the same-job restore step's `NVF_DEP_CACHE_SAVE_RECOMMENDED` env var for matching `key`.
+    required: false
+    default: "auto"
+runs:
+  using: composite
+  steps:
+    # Note: GitHub Actions cache entries are immutable per key, so an exact hit
+    # skips re-saving. On warm runs where deps+vendor are unchanged and the
+    # restored cache is newer than `min-save-interval-hours` (default 12h),
+    # restore also sets save-recommended=false to keep saves to at most ~2/day
+    # and avoid churning the 10 GB repository cache limit.
+    # If a corrupt archive is ever rejected by restore validation, bump
+    # `CACHE_FORMAT_VERSION` in `.github/scripts/rust_dep_cache.py` to rotate
+    # into a clean cache namespace.
+    - name: Skip save when warm cache is within save interval
+      if: inputs.save-if == 'true' && inputs.cache-hit != 'true' && (inputs.save-recommended == 'false' || (inputs.save-recommended != 'true' && env.NVF_DEP_CACHE_SAVE_RECOMMENDED_KEY == inputs.key && env.NVF_DEP_CACHE_SAVE_RECOMMENDED == 'false'))
+      shell: bash
+      run: echo "[rust-dep-cache] skipping cache save (warm cache within save interval; preserving 10 GB repo cache budget)"
+
+    - name: Prune non-retained artifacts and write manifest
+      id: prune
+      if: inputs.save-if == 'true' && inputs.cache-hit != 'true' && inputs.save-recommended != 'false' && (inputs.save-recommended == 'true' || env.NVF_DEP_CACHE_SAVE_RECOMMENDED_KEY != inputs.key || env.NVF_DEP_CACHE_SAVE_RECOMMENDED != 'false')
+      shell: bash
+      env:
+        NVF_WORKSPACES: ${{ inputs.workspaces }}
+        NVF_VENDOR_ROOTS: ${{ inputs.vendor-roots }}
+        NVF_CACHE_WS_LIBS: ${{ inputs.cache-workspace-libs }}
+        NVF_SAVE_KEY: ${{ inputs.key }}
+      run: |
+        if python3 -c 'import tomllib' >/dev/null 2>&1; then PY=python3; elif python -c 'import tomllib' >/dev/null 2>&1; then PY=python; else echo "Python 3.11+ (with tomllib) required" >&2; exit 1; fi
+        extra_flags=()
+        if [ "$NVF_CACHE_WS_LIBS" = "true" ]; then extra_flags+=(--cache-workspace-libs); fi
+        if [ "${NVF_DEP_CACHE_KEY:-}" = "$NVF_SAVE_KEY" ]; then
+          if [ -n "${NVF_DEP_CACHE_DEP_HASH:-}" ]; then extra_flags+=(--dep-hash "$NVF_DEP_CACHE_DEP_HASH"); fi
+          if [ -n "${NVF_DEP_CACHE_VENDOR_HASH:-}" ]; then extra_flags+=(--vendor-hash "$NVF_DEP_CACHE_VENDOR_HASH"); fi
+        fi
+        "$PY" .github/scripts/rust_dep_cache.py prune --workspaces "$NVF_WORKSPACES" --vendor-roots "$NVF_VENDOR_ROOTS" --clean-cargo-home "${extra_flags[@]}"
+
+    - name: Save Actions cache
+      if: inputs.save-if == 'true' && inputs.cache-hit != 'true' && steps.prune.outputs.cacheable == 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ inputs.cache-paths }}
+        key: ${{ inputs.key }}

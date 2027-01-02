@@ -65,9 +65,9 @@ Code: `crates/fnv-game/src/crime.rs` (the rules, the script functions), the reco
 | Stealing | GMST `fKarmaModStealing` | −5 [observed] |
 | Trespass warnings | GMST `iGuardWarnings` | 2 [observed] |
 | Seconds between warnings | GMST `fAITrespassWarningTimer` | not in the plugin; 5 by the wiki [documented: Guard Package] |
-| Karma limits | GMST `iKarmaMin`, `iKarmaMax` [documented: RewardKarma] | not in the plugin: no limit applied [observed] |
+| Karma limits | GMST `iKarmaMin`, `iKarmaMax` [documented: RewardKarma] | not in the plugin [observed]; the original still has them built in, −1000 and 1000, and applies them [observed: §4, Limits] |
 | Days a crime lasts | GMST `iCoolDownTimerSetting` [documented: Category:Crime] | not in the plugin [observed: `fnvtool esm decode --edid` finds no record]; 3 by the wiki [documented: Category:Crime; Complete List of GameSettings] |
-| Messages | GMST `sKarmaMajorGained`, `sKarmaMinorGained` ("You've gained Karma!"), `sKarmaMajorLost`, `sKarmaMinorLost` ("You've lost Karma!") and their `…Image` icons (`glow_karma_saintly`, `_good`, `_evil`, `_bad`) | [observed] |
+| Messages | GMST `sKarmaMajorGained`, `sKarmaMinorGained`, `sKarmaMajorLost`, `sKarmaMinorLost` (one sentence each for a gain and a loss) and their `…Image` icons (`glow_karma_saintly`, `_good`, `_evil`, `_bad`) | [observed] |
 | Sounds | SOUN `UIKarmaUp` 0x0005B53F (`fx\ui\ui_karma_up.wav`), `UIKarmaDown` 0x0005B540 | [observed] |
 | Crime dialogue | global `GenericCrimeKarmaDialogueChance` | 25 [observed]; not used |
 
@@ -199,6 +199,27 @@ a terminal that opens at its menu (unlocked, hacked before, password held) is no
   is "without provocation"]. Self-defence: it was hostile by its records, StartCombat or
   SetPCEnemyOfFaction; a fight the player started (an assault grudge) or a crime of the
   player's is no defence [design].
+- **An actor that attacks the player on sight is never murdered** (#9702) [design]: one
+  whose own Aggression against its factions' relation to the player's makes it attack on
+  sight (`Game::attacks_player_on_sight`, the last rule of `would_attack`: Aggressive
+  against an Enemy, Very Aggressive against anyone but an Ally or Friend, Frenzied) is
+  the aggressor whatever else holds: shot before it saw the player, lying knocked down
+  (when it can attack nobody and `would_attack` is false), holding a grudge from a hit
+  taken while down, or marked a crime enemy as the witness of an earlier crime. Before,
+  the grudge and the crime-enemy mark each made such a kill a murder (−25 for a Neutral,
+  §4), and the victim's allies that saw it became crime enemies in turn, so every later
+  kill of them was a murder too: a player's report from Big MT, "Killing the lobotomites
+  is removing my Karma" [observed: report R-LRAAZ583; `NVDLC03Lobotomite01Avg` holds
+  karma 0, is Very Aggressive, and its factions `NVDLC03LobotomiteFaction` and
+  `NVDLC03BigEmptyEnemyFaction` are each Enemy to PlayerFaction and Ally to themselves,
+  `fnvtool esm decode`, OldWorldBlues.esm; which of the paths the player took is not
+  known, the report's log holding no kill]. A hit on such an actor while it is down is
+  no assault either, and leaves no grudge (`Game::attacked_by`). The rule is narrow: a
+  Neutral NPC that would leave the player alone and fights only because the player hit
+  it is still murdered (#3401, owner-review.md).
+- **The log names the verdict** (#9702): every NPC the player kills leaves
+  `crime: the player killed <name> (<alignment>), karma <change>: <murder | no murder>:
+  <reason>` (`crime::Note::KillJudged`), after the kill's karma line when it has one.
 - IsPCAMurderer becomes 1. Witnesses (they see the player) who care about the victim —
   an ally or friend of it, a member of one of its factions or of its base
   (`Game::reaction_to`) — turn on the player and say **Murder** [documented: HelpCrime,
@@ -250,7 +271,7 @@ the player and does not ignore crime; the first of them (placed ones by FormID, 
 made ones) is the crime's victim and says Assault (#7055) [observed for Techatticup;
 that a fixed reach from the player decides it everywhere: hypothesis]. Before #7055 it
 turned only the faction's first member in FormID order, wherever it stood, and left the
-rest to the combat-group alarm (combat-groups.md §1), which reaches 9,216 units, not the
+rest to the combat-group alarm (combat-groups.md §1), which reached 9,216 units then, not the
 check's 1,900, and only from a fighter that starts fighting; a first member in an
 unloaded cell or ignoring crime turned nobody. With a faction given and no such member,
 nobody turns and no crime is counted: the calling actor is no member of the faction, so
@@ -268,8 +289,12 @@ pick works: in a headless run of the untie path, 17 members of the faction are p
 alive and the victim is TecLegionaryRaider5REF (ACHR 0x0011F654, base 0x00123192)
 [observed: our headless walkthrough techatticup-hostages-2926, its `assault alarm:` log
 line; the reference from fnvtool esm decode]. That run predates #7055; since then the
-victim is the first of the members within reach of the player, which is raider 5 only if
-it stands within 1,900 units of the player at the hostage (not yet rerun). The reporter's hostage turned because the
+alarm turns the 5 members near the player at the hostage, the first being
+TecLegionaryRaider4ShotREF (0x0011F65E, about 900 units off); raider 5 is about 4,600
+units away and stays calm [observed: the same walkthrough, rerun 2026-12-24]. With the
+player where check 241's distances fit (marker 0x0012319F; that `coc` put it there:
+hypothesis), it turns 9 of the 17, as many as in the original, raider 5 among them
+[observed: our headless walkthrough techatticup-alarm-reach-7055]. The reporter's hostage turned because the
 mine had been cleared first, the usual order: no member was alive and the old fallback
 picked the caller [hypothesis, fits the reporter's log]. The walkthrough
 techatticup-hostages-dead-2926 kills the faction's actors first and expects nobody to
@@ -413,12 +438,25 @@ hold that starts with a paid sip and goes on into unpaid ones counts its first u
 
 The prompt (`activate::owned_by_other`): a water source to drink from (`Action::Drink`)
 shows in the crime colour when its own owner is someone other than the player. That is
-the case seen in the original (the valve) and the one the engine judges as a crime. Not
-marked: any other activator (Activate, talk, doors that travel or open, furniture,
-terminals, bodies) and anything a cell's owner owns, since the engine treats using them
+the case seen in the original (the valve) and the one the engine judges as a crime. A bed
+(`Action::Sleep`, "Sleep" over its name) shows in it when it would refuse the player for its
+owner (`fnv_game::rest::bed_owned_by_another`): GoodspringsFaction's red, nobody's and
+PlayerFaction's amber, as in the original (below); not while the player's Sleep in Owned Beds tweak lets them sleep in it
+[design]. Not marked: any other activator (Activate, talk, doors that travel or open, other
+furniture, terminals, bodies) and anything a cell's owner owns, since the engine treats using them
 as no crime and a red prompt would claim a theft that does not happen [hypothesis that
 the original marks them or not; to be checked in the original, observer check
 5911-owned-water-valve, "Still open"].
+
+**Beds are marked in the original** [observed: captures `o50g_bed_prompt_9607` and
+`o50m_bed_prompt_9607`, save nvftest, 2026-12-23, #9607]. Over a Goodsprings bed owned by
+GoodspringsFaction (0x00109777, 0x0010B20D, 0x0010B6EE) the prompt "E) Sleep / Bed" and the
+crosshair are drawn red. The same bed shows it both ways: 0x001073E7, which nobody owns, is
+amber; after `SetOwnership GoodspringsFaction` red; after `SetOwnership PlayerFaction` amber
+again (`o50m`, shots `queen_1`, `queen_nowowned_1`, `queen_mine_1`). Activating an owned bed
+refuses at once: the corner message "You cannot sleep in an owned bed." with the sad Vault
+Boy, the player standing, `GetSleeping` and `GetSitting` 0 and no menu over the next 36
+samples (4 frames apart). The player does not lie down first.
 
 ## 4. Karma
 
@@ -428,7 +466,8 @@ the original marks them or not; to be checked in the original, observer check
   [documented: "A corner message is shown in game indicating the change"].
 - Killing [documented for evil: the setting's name]: an Evil NPC gives
   +`fKarmaModKillingEvilActor` (+100), a Very Evil NPC gives
-  +`fKarmaModKillingVeryEvilActor` (+2 in `FalloutNV.esm`), a Very Good NPC takes −100,
+  +`fKarmaModKillingVeryEvilActor` (+2, the running game's value; no master has the record
+  [observed: 2026-12-23, `fnvtool esm decode --edid` and `esm inventory`]), a Very Good NPC takes −100,
   a Good NPC takes −50 (half of `fKarmaModKillingEvilActor`, hostile or not), Evil
   creatures give 0, and a templated NPC with 0 own ACBS karma (`PrimmRubyNash`) gives 0
   [observed: §4.1 capture o6_02 and 2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730) + JohnnyGuitarNVSE 528, 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated clean-room staging (read-only PrintToConsole; zero writes to game install or Saves), committed catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`, `w6d8p2_31_kill_karma_all_alignments`
@@ -438,7 +477,8 @@ the original marks them or not; to be checked in the original, observer check
   and `w6d8p5_31d_karma_kill_gmsts_all` (`PROBE|w6d8p5_31d_karma_kill_gmsts_all|e=100 ve=2 g=-1 vg=-1 n=-1 mg=-1`);
   no DLL, PDB, or third-party source consulted]; a Neutral NPC murdered (§3.4) keeps −25,
   a quarter [design: the owner asked that killing innocents cost karma; original gave 0
-  for `Kill Player` on GSChet]; a Neutral actor in a fight it started 0. The alignment the karma reads is the **placed base's own ACBS
+  for `Kill Player` on GSChet]; a Neutral actor in a fight it started 0, and one that
+  attacks the player on sight by its records 0 however the fight began (§3.4, #9702). The alignment the karma reads is the **placed base's own ACBS
   karma** (a levelled base as drawn for the reference), not a template's whose traits it
   takes (`Game::kill_alignment`) [hypothesis, §4.1: the NCRCF convict]; whether it was
   a murder is judged by the alignment scripts read (GetIsAlignment, the template's)
@@ -474,8 +514,41 @@ highway patrol station; "should be good"). AI observer campaigns `functions_roun
   karma reads the placed base's own value, as the extender's base getters ignore
   levelled templates, actors.md §2.2]. The Neutral trooper's 0 is a KillActor kill
   without a crime, so the "murder −25" rule is still unobserved.
-- Limits: iKarmaMin/iKarmaMax when a plugin defines them [documented]; FalloutNV.esm does
-  not.
+- **Limits** (#9148): the player's karma stays within `iKarmaMin` and `iKarmaMax`
+  [documented: RewardKarma]. FalloutNV.esm holds neither record [observed], which this note
+  once read as "no limit". The running original has both: GetNumericGameSetting gives −1000
+  and 1000 [observed 2026-11-25: probe `w6d8p3_31b`, above; it read the settings and changed
+  no karma], and karma stops there [observed 2026-11-25: probe `w6d8_29`, last section:
+  `RewardKarma` to −1000, then `RewardKarma -500` read −1000 again; from 750,
+  `RewardKarmaAlt 500` read 1000]. So the two are built-in defaults
+  ([builtin-gmst-defaults](builtin-gmst-defaults.md) §2), and a load order's record or a
+  script's change of them wins.
+  - **What stops there**: RewardKarma at both limits (−5000 gives −1000, 5000 gives 1000),
+    and a kill: an Evil actor killed gives 100 from −1000 and from 100, 50 from 950 and
+    nothing at 1000 [observed: `p61f_karma_addiction`, 2026-12-26, #9148]. Thefts, picked
+    pockets, opened locks and a co-op guest's kill credits go through the same change here
+    (`Game::change_karma`) and stop there too [hypothesis].
+  - **SetActorValue, ForceActorValue, ModActorValue, DamageActorValue and
+    RestoreActorValue do nothing to the player's karma in the original**, from the console
+    or from a script: it stayed 0 after `SetAV Karma 3000` and 900 after `ModAV Karma 500`,
+    in GetAV and GetPermanentActorValue alike [observed: the same job and
+    `p61d_reads_resist_karma_addiction`]. Ours ignores them too
+    since #10123 (`functions::actor::keeps_karma`), the "Alt" forms and Code Mods' with
+    them [design]; other actors' karma they still change.
+  - **A change cut short** is noted as what it did: at the limit it is 0. The
+    corner message shows all the same: a kill at 1000 did [observed:
+    `p61f_karma_addiction`, pictures], and ours does since #10123, for every change, major
+    or minor by what it would have been (`Note::Karma::asked`) [hypothesis for RewardKarma
+    and thefts, and for major or minor]. Whether a sound plays was not checked; ours plays
+    it.
+    Still open, in observer check 9148-karma-limits: a theft in the game's own
+    cells, and the Speech challenge at 1000.
+  - **A save from before this** may hold more (a player's report: 3852.5). It comes to the
+    limit once, at the first crime tick after the load (within a quarter second of game
+    time, after the scripts ran, so a mod that widens the limits by script keeps it), with
+    a log line and no corner message [design]: `load: the save's karma 3852.5 is beyond the
+    limits (iKarmaMin, iKarmaMax): it is 1000 now (#9148)`. A save made since is marked
+    (`PlayerState::karma_limited`) and never cut at a load.
 
 ## 5. Bounties and reputation
 
@@ -486,9 +559,10 @@ highway patrol station; "should be good"). AI observer campaigns `functions_roun
   Vilified) [documented: GECK wiki Reputation]; it "has no actual impact on the combat
   reactions of actors". The reputation functions are built (`functions/reputation.rs`).
   Scripts change reputation, and a seen theft or kill adds infamy with the victim's
-  reputations: 2 and 30 points [documented: Fallout wiki "Reputation (Fallout: New
-  Vegas)"; hypothesis: that "caught" and "openly" mean seen, and that the points are
-  infamy]. A faction owner, an NPC owner's base and a killed reference each find their
+  reputations: 2 for a theft [hypothesis], 30 for a kill for each of the victim's factions
+  that names the reputation, if somebody other than the victim sees it [observed:
+  reputation.md §2]; that a theft must be seen is [hypothesis: observer check
+  9672-infamy-for-thefts-and-kills]. A faction owner, an NPC owner's base and a killed reference each find their
   reputations differently (reputation.md §3).
 
 ## 6. In play (`nvf-play` `crime.rs`)

@@ -1,0 +1,150 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "fix_timer_update_handler_20261228",
+  "description": "Clean-room live FNV 1.4.0.525 probe for SetOnTimerUpdateHandler and SetOnAuxTimerUpdateHandler return values and firing.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "ShowOffNVSE": "1.84 (184)"
+  },
+  "batches": [
+    {
+      "id": "b6_timer_update_handler",
+      "title": "SetOnTimerUpdateHandler return values and firing",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30 + ShowOff 1.84",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "ShowOffNVSE.dll"
+      ],
+      "default_wait_ticks": 1,
+      "probes": [
+        {
+          "id": "fix_so_02_timer_update",
+          "bucket": "A",
+          "extender": "ShowOff 1.84",
+          "required_plugins": [
+            "ShowOffNVSE.dll",
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/ext-showoff.md",
+          "spec_line": 292,
+          "functions_tested": [
+            "SetOnTimerUpdateHandler",
+            "SetOnAuxTimerUpdateHandler"
+          ],
+          "claim": "Verify SetOnTimerUpdateHandler and SetOnAuxTimerUpdateHandler return 0 on reg/unreg/null and fire across calling conventions with AuxTimerStart flags 263.",
+          "expected": "Record reg/unreg returns and callback hit counts for variants A..E plus null handler.",
+          "helper_scripts": {
+            "nvseprobe_s_fix_so_02_cb.gek": [
+              "begin Function { string_var sName, ref rOwn, float fDt }",
+              "string_var sKey = \"*fix_so_c_\" + sName",
+              "int iN = Player.AuxVarGetFlt (sKey)",
+              "Player.AuxVarSetFlt (sKey) (iN + 1)",
+              "sv_Destruct sKey"
+            ]
+          },
+          "script_lines": [
+            "ref rP = GetFormFromMod \"FalloutNV.esm\" \"14\"",
+            "ref rCb = CompileScript \"nvseprobe_s_fix_so_02_cb.gek\"",
+            "ref rNull = 0",
+            "Player.AuxVarSetRef \"*fix_so_cb\" rCb",
+            "int iRA = rP.SetOnTimerUpdateHandler 1 rCb \"*fix_so_a\"",
+            "int iRB = SetOnTimerUpdateHandler 1 rCb \"*fix_so_b\" rP",
+            "int iRC = SetOnTimerUpdateHandler 1 rCb \"*fix_so_c\"",
+            "int iRD = SetOnAuxTimerUpdateHandler 1 rCb \"*fix_so_d\" rP",
+            "int iRE = rP.SetOnAuxTimerUpdateHandler 1 rCb \"*fix_so_e\"",
+            "int iRBad = SetOnTimerUpdateHandler 1 rNull \"*fix_so_bad\"",
+            "Player.AuxVarSetFlt \"*fix_so_ra\" iRA",
+            "Player.AuxVarSetFlt \"*fix_so_rb\" iRB",
+            "Player.AuxVarSetFlt \"*fix_so_rc\" iRC",
+            "Player.AuxVarSetFlt \"*fix_so_rd\" iRD",
+            "Player.AuxVarSetFlt \"*fix_so_re\" iRE",
+            "Player.AuxVarSetFlt \"*fix_so_rbad\" iRBad"
+          ],
+          "wait_ticks_after": 2,
+          "extra_steps": [
+            {
+              "suffix": "s1_start",
+              "wait_ticks": 3,
+              "script_lines": [
+                "ref rP = GetFormFromMod \"FalloutNV.esm\" \"14\"",
+                "rP.AuxTimerStart \"*fix_so_a\" 5.0 263",
+                "rP.AuxTimerStart \"*fix_so_b\" 5.0 263",
+                "rP.AuxTimerStart \"*fix_so_c\" 5.0 263",
+                "rP.AuxTimerStart \"*fix_so_d\" 5.0 263",
+                "rP.AuxTimerStart \"*fix_so_e\" 5.0 263"
+              ]
+            },
+            {
+              "suffix": "s2_unreg",
+              "wait_ticks": 2,
+              "script_lines": [
+                "ref rP = GetFormFromMod \"FalloutNV.esm\" \"14\"",
+                "ref rCb = Player.AuxVarGetRef \"*fix_so_cb\"",
+                "int iUA = rP.SetOnTimerUpdateHandler 0 rCb \"*fix_so_a\"",
+                "int iUB = SetOnTimerUpdateHandler 0 rCb \"*fix_so_b\" rP",
+                "int iUC = SetOnTimerUpdateHandler 0 rCb \"*fix_so_c\"",
+                "int iUD = SetOnAuxTimerUpdateHandler 0 rCb \"*fix_so_d\" rP",
+                "int iUE = rP.SetOnAuxTimerUpdateHandler 0 rCb \"*fix_so_e\"",
+                "Player.AuxVarSetFlt \"*fix_so_ua\" iUA",
+                "Player.AuxVarSetFlt \"*fix_so_ub\" iUB",
+                "Player.AuxVarSetFlt \"*fix_so_uc\" iUC",
+                "Player.AuxVarSetFlt \"*fix_so_ud\" iUD",
+                "Player.AuxVarSetFlt \"*fix_so_ue\" iUE",
+                "rP.AuxTimerStop \"*fix_so_a\"",
+                "rP.AuxTimerStop \"*fix_so_b\"",
+                "rP.AuxTimerStop \"*fix_so_c\"",
+                "rP.AuxTimerStop \"*fix_so_d\"",
+                "rP.AuxTimerStop \"*fix_so_e\""
+              ]
+            },
+            {
+              "suffix": "s3_done",
+              "wait_ticks": 1,
+              "script_lines": [
+                "int iRA = Player.AuxVarGetFlt \"*fix_so_ra\"",
+                "int iRB = Player.AuxVarGetFlt \"*fix_so_rb\"",
+                "int iRC = Player.AuxVarGetFlt \"*fix_so_rc\"",
+                "int iRD = Player.AuxVarGetFlt \"*fix_so_rd\"",
+                "int iRE = Player.AuxVarGetFlt \"*fix_so_re\"",
+                "int iRBad = Player.AuxVarGetFlt \"*fix_so_rbad\"",
+                "int iUA = Player.AuxVarGetFlt \"*fix_so_ua\"",
+                "int iUB = Player.AuxVarGetFlt \"*fix_so_ub\"",
+                "int iUC = Player.AuxVarGetFlt \"*fix_so_uc\"",
+                "int iUD = Player.AuxVarGetFlt \"*fix_so_ud\"",
+                "int iUE = Player.AuxVarGetFlt \"*fix_so_ue\"",
+                "int iCA = Player.AuxVarGetFlt \"*fix_so_c_*fix_so_a\"",
+                "int iCB = Player.AuxVarGetFlt \"*fix_so_c_*fix_so_b\"",
+                "int iCC = Player.AuxVarGetFlt \"*fix_so_c_*fix_so_c\"",
+                "int iCD = Player.AuxVarGetFlt \"*fix_so_c_*fix_so_d\"",
+                "int iCE = Player.AuxVarGetFlt \"*fix_so_c_*fix_so_e\"",
+                "string_var sOut = sv_Construct \"reg(a=%.0f,b=%.0f,c=%.0f,d=%.0f,e=%.0f,bad=%.0f)|unreg(a=%.0f,b=%.0f,c=%.0f,d=%.0f,e=%.0f)\" iRA iRB iRC iRD iRE iRBad iUA iUB iUC iUD iUE",
+                "let sOut := sOut + (sv_Construct \"|cnt(a=%.0f,b=%.0f,c=%.0f,d=%.0f,e=%.0f)\" iCA iCB iCC iCD iCE)",
+                "PrintToConsole \"PROBE|fix_so_02_timer_update|%z\" sOut",
+                "sv_Destruct sOut"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

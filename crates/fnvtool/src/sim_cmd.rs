@@ -54,7 +54,7 @@ pub fn run(cmd: SimCmd) -> anyhow::Result<Value> {
             if no_physics {
                 return actions::run(&mut world, &script).map_err(anyhow::Error::msg);
             }
-            let meshes = Meshes::open(&lo_args.data_dir, &schema_dir, nif_schema.as_deref())?;
+            let meshes = Meshes::open_for(&lo_args.data_dir, &schema_dir, nif_schema.as_deref(), &lo_args.resolved()?)?;
             let mut settle = PhysSettle { lo: &lo, schema: &schema, ix: None, meshes };
             actions::run_with(&mut world, &script, Some(&mut settle)).map_err(anyhow::Error::msg)
         }

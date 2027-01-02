@@ -98,11 +98,29 @@ mod rows and in the folders it passes as `--mod-layer` [design: `not_a_mod_folde
   and files beside the game program: `crates/fnv-game/src/mod_files.rs`);
 - an MO2 separator's folder, `<name>_separator`: a line of the list, not a mod.
 
-A line in `mod-order.txt` naming one of them is left out of the list, and the launcher's log
-(`logs/mods.log`) says so. The plugin scan's own list (`skip_plugin_dir`) and the file
-system's are not changed by this, nor is `mod_folder_layers`, the engine's own list when
-it starts without `--mod-layer` (a change to what the engine reads, left for later). A mod
-cannot be renamed to one of these names.
+A line in `mod-order.txt` naming one of them is left out of the list, and, when a folder of
+that name is in the mods folder (matched ignoring case), the launcher's log
+(`logs/mods.log`) says so once. The plugin scan's own list (`skip_plugin_dir`) and the file
+system's are not changed by this. Without `--mod-layer`, the engine's `mod_folder_layers`
+also omits `not_a_mod_folder` directories [design: maintainer decision on #7235,
+2026-12-29]. A mod cannot be renamed to one of these names.
+
+## Hidden files (`.mohidden`)
+
+[design] Files and directories whose name ends in `.mohidden` (case-insensitive) are skipped
+by loose-file VFS indexing and nested archive scans (`fnv-vfs`), plugin scans
+(`fnv-install::plugins::skip_plugin_dir`), and `fnv-game::mod_files` disk queries and folder
+listings (including `<home>/overwrite`; maintainer decision on #7235, 2026-12-29).
+
+## Overwrite folder (`<home>/overwrite`)
+
+[design] When not under `--mo2`, `stock_benchmark`, or an MO2 `usvfs` start without
+`--mod-layer`, the engine layers `<home>/overwrite` directly above all enabled mod layers
+(without `mod_content_root` unwrapping, below temporary test-aid overlays) and routes runtime
+mod writes there instead of into `<home>/mods/`, while keeping `<home>/mods/` readable below
+it for legacy files (maintainer decision on #7235, 2026-12-29). `plugins::sync` also scans
+`<home>/overwrite` and prefers its copies over `<home>/mods/`. `.mohidden` files and
+directories inside `<home>/overwrite` are skipped just as in mod folders.
 
 ## Archives in mods
 
@@ -117,6 +135,12 @@ archives its `SArchiveList` names. NVForever mounts them the same way (#1526 pha
   shipped default list. A list that leaves out a base archive gets a warning, since its
   files will be missing. Under `--mo2`, `NVForever.ini`'s `[Archive] SArchiveList` is not
   read at all: the VFS takes one list per run, and the profile's is the game's.
+- [design] Without `--mo2`, passing `--profile <name>` reads `<home>/profiles/<name>/archives.txt`
+  (validated as a single folder segment under `<home>/profiles`, preserving line order with
+  case-insensitive deduplication; maintainer decision on #7235, 2026-12-29). Precedence:
+  `NVF_ARCHIVE_ORDER` > non-empty profile `archives.txt` > `NVForever.ini` `SArchiveList` >
+  shipped default. Launcher-side order preservation in `write_profile_side` and passing
+  `--profile` on launch follow after `#10610`.
 - A name is opened from the highest layer that has it: the overwrite folder, then the mods
   from the highest priority down, then `Data`. A mod's copy of `Fallout - Meshes.bsa` thus
   replaces the game's, as usvfs' merged folder shows one file. A mod archive the list does
@@ -156,7 +180,7 @@ into the profile; a save is only ever written to NVForever's own folder.
   Files are matched without case and read as lossy UTF-8 (the game's INIs are in the system
   code page). No file, or a profile with neither, means no INI text.
 - **What the text is used for.** The extender's INI functions read it: `GetNumericINISetting`,
-  `GetStringIniSetting` and the setters (`fnv_game::nvse_settings`) see the profile's values
+  `GetStringIniSetting` and the setters (`fnv_extender::nvse_settings`) see the profile's values
   under `--mo2`, where before they had none. The engine's own settings are *not* taken from
   it: its controls, LOD and graphics defaults stay its own (`bindings.rs`, `lod.rs`), and
   `NVForever.ini` keeps its place — merging MO2's INIs into NVForever's own settings is a
