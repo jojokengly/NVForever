@@ -3858,6 +3858,65 @@ fn part_text(v: f32) -> String {
     }
 }
 
+/// Resolve a completed Frame Rate Limit text edit (Enter, blur, or Escape) without
+/// mutating committed settings while the player is still typing. Returns the text to show
+/// in the box and an optional new committed value.
+fn finish_frame_cap_edit(draft: &str, canonical: &str, raw_value: &str, cancelled: bool) -> (String, Option<String>) {
+    if cancelled {
+        return (canonical.to_string(), None);
+    }
+    match menu::parse_frame_cap(draft) {
+        Some(cap) => {
+            let formatted = menu::format_frame_cap(cap);
+            let picked = (formatted != canonical || raw_value.trim() != formatted).then_some(formatted.clone());
+            (formatted, picked)
+        }
+        None => (canonical.to_string(), None),
+    }
+}
+
+/// Frame rate limit: direct numeric input (15-1000, or 0 / Off) beside the preset dropdown
+/// (`Off`, `30`, `60`, `90`, `120`, `144`), accepting custom caps and legacy float INI parts.
+/// Draft text stays separate from committed settings until Enter or a valid blur.
+fn frame_cap_control(ui: &mut egui::Ui, v: &str, control_w: f32) -> Option<String> {
+    let canonical = menu::parse_stored_frame_cap(v).map(menu::format_frame_cap).unwrap_or_else(|| v.trim().to_string());
+    let id = egui::Id::unique("frame-cap-draft");
+    let (mut last_canonical, mut draft) = ui
+        .data(|d| d.get_temp::<(String, String)>(id))
+        .filter(|(last, _)| last == &canonical)
+        .unwrap_or_else(|| (canonical.clone(), canonical.clone()));
+    let mut picked: Option<String> = None;
+    let input_w = 110.0;
+    let combo_w = (control_w - input_w - 16.0).max(80.0);
+    let presets: Vec<String> = menu::FRAME_CAP_PRESETS.iter().map(|&c| menu::format_frame_cap(c)).collect();
+    let preset_label = if presets.contains(&canonical) { canonical.as_str() } else { "Custom" };
+    ui.allocate_ui_with_layout(Vec2::new(control_w, 0.0), Layout::left_to_right(Align::Center), |ui| {
+        let edit = ui
+            .add(theme::text_line(&mut draft).desired_width(input_w).hint_text("Off / 15-1000").char_limit(8))
+            .on_hover_text("Type any FPS limit (15-1000, or 0 / Off for unlimited) and press Enter.");
+        if edit.lost_focus() {
+            let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let (next_draft, next_picked) = finish_frame_cap_edit(&draft, &canonical, v, cancelled);
+            draft = next_draft;
+            last_canonical = draft.clone();
+            picked = next_picked;
+        }
+        egui::ComboBox::from_id_salt("frame-cap-preset").width(combo_w).selected_text(preset_label).show_ui(ui, |ui| {
+            for name in &presets {
+                if ui.add(theme::selectable(theme::Kind::Regular, canonical == *name, name.as_str())).clicked()
+                    && (canonical != *name || v.trim() != *name)
+                {
+                    draft = name.clone();
+                    last_canonical = name.clone();
+                    picked = Some(name.clone());
+                }
+            }
+        });
+    });
+    ui.data_mut(|d| d.insert_temp(id, (last_canonical, draft)));
+    picked
+}
+
 // ---- The pages ----
 
 fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -4277,6 +4336,8 @@ impl App {
                     } else if key == nvf_settings_layout::gpu::KEY {
                         // This PC's cards, not the game's menu file's (those of its last start).
                         self.gpu_control(ui, &v, control_w)
+                    } else if key == "frame-cap" {
+                        frame_cap_control(ui, &v, control_w)
                     } else if let Some(kind) = kind.filter(|k| menu_fits(k, &v)) {
                         // The game's own row (its menu file) whenever the INI's value is one it
                         // takes: before the launcher's lists below, which are copies that can
@@ -11868,6 +11929,146 @@ mod tests {
         let grid: Vec<String> = ["Off", "5 x 5", "7 x 7", "9 x 9"].map(String::from).to_vec();
         assert_eq!((word_part(&grid, "6"), word_part(&grid, "20"), word_part(&grid, "off")), (Some(f64::from(1.0f32 / 3.0)), Some(1.0), Some(0.0)));
         assert_eq!((menu::typed_percent("75"), menu::typed_percent(" 75 % "), menu::typed_percent("lots")), (Some(0.75), Some(0.75), None));
+        assert_eq!(finish_frame_cap_edit("Off", "60", "60", false), ("Off".into(), Some("Off".into())));
+        assert_eq!(finish_frame_cap_edit("0", "60", "60", false), ("Off".into(), Some("Off".into())));
+        assert_eq!(finish_frame_cap_edit("165", "60", "60", false), ("165".into(), Some("165".into())));
+        assert_eq!(finish_frame_cap_edit("1", "60", "60", false), ("15".into(), Some("15".into())), "typed 1 clamps to 15");
+        assert_eq!(finish_frame_cap_edit("60", "60", "60", false), ("60".into(), None), "unchanged value does not rewrite");
+        // Cancel (Escape) and invalid blur restore the original committed value without mutating settings.
+        assert_eq!(finish_frame_cap_edit("165", "60", "60", true), ("60".into(), None), "Escape cancels draft");
+        assert_eq!(finish_frame_cap_edit("165x", "60", "60", false), ("60".into(), None), "invalid blur restores committed FPS");
+        assert_eq!(finish_frame_cap_edit("abc", "60", "60", false), ("60".into(), None));
+        assert_eq!(finish_frame_cap_edit("", "60", "60", false), ("60".into(), None));
+        // Legacy stored "1" decodes as 144 and restores cleanly on cancel.
+        let legacy = menu::parse_stored_frame_cap("1").map(menu::format_frame_cap).unwrap();
+        assert_eq!(legacy, "144");
+        assert_eq!(finish_frame_cap_edit("165", &legacy, "1", true), ("144".into(), None));
+        assert_eq!(finish_frame_cap_edit("144", &legacy, "1", false), ("144".into(), Some("144".into())));
+    }
+
+    #[test]
+    fn frame_cap_control_defers_commits_until_enter_or_valid_blur() {
+        struct CapDriver {
+            ctx: egui::Context,
+            time: f64,
+        }
+
+        impl CapDriver {
+            fn new() -> Self {
+                Self { ctx: egui::Context::default(), time: 0.0 }
+            }
+
+            fn frame(&mut self, events: Vec<egui::Event>, v: &str) -> (Option<String>, Words) {
+                self.time += 0.5;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                    time: Some(self.time),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                let mut got = None;
+                let out = self.ctx.run_ui(input, |ui| got = frame_cap_control(ui, v, 260.0));
+                let mut words = Vec::new();
+                for c in &out.shapes {
+                    collect_words(&c.shape, &mut words);
+                }
+                out.drop_without_applying_deltas();
+                (got, words)
+            }
+
+            fn draft(&self) -> String {
+                self.ctx
+                    .data(|d| d.get_temp::<(String, String)>(egui::Id::unique("frame-cap-draft")))
+                    .map(|(_, s)| s)
+                    .unwrap_or_default()
+            }
+
+            fn click(&mut self, pos: egui::Pos2, v: &str) -> Vec<String> {
+                let press = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                [
+                    vec![egui::Event::PointerMoved(pos)],
+                    vec![press(true)],
+                    vec![press(false)],
+                    vec![],
+                ]
+                .into_iter()
+                .filter_map(|e| self.frame(e, v).0)
+                .collect()
+            }
+        }
+
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let replace_with = |text: &str| {
+            vec![
+                key(egui::Key::End),
+                key(egui::Key::Backspace),
+                key(egui::Key::Backspace),
+                egui::Event::Text(text.into()),
+            ]
+        };
+
+        let mut d = CapDriver::new();
+        let (got, words) = d.frame(Vec::new(), "60");
+        assert_eq!(got, None);
+        assert_eq!(d.draft(), "60");
+        // Leftmost "60" belongs to the TextEdit; ComboBox sits to its right.
+        let edit_pos = words
+            .iter()
+            .filter(|(t, _)| t == "60")
+            .map(|(_, p)| *p)
+            .min_by(|a, b| a.x.total_cmp(&b.x))
+            .expect("frame-cap text input drawn");
+        let outside = egui::pos2(800.0, 500.0);
+
+        // 1. Focus and type "165" across frames: no intermediate commits while typing.
+        assert!(d.click(edit_pos, "60").is_empty());
+        let (got, _) = d.frame(replace_with("1"), "60");
+        assert_eq!(got, None);
+        assert_eq!(d.draft(), "1");
+        let (got, _) = d.frame(vec![egui::Event::Text("6".into())], "60");
+        assert_eq!(got, None);
+        assert_eq!(d.draft(), "16");
+        let (got, _) = d.frame(vec![egui::Event::Text("5".into())], "60");
+        assert_eq!(got, None, "valid intermediate FPS must not commit while typing");
+        assert_eq!(d.draft(), "165");
+
+        // 2. Press Escape: no commit and draft restores "60".
+        let (got, _) = d.frame(vec![key(egui::Key::Escape)], "60");
+        assert_eq!(got, None, "Escape cancels draft without committing");
+        assert_eq!(d.draft(), "60");
+        assert_eq!(d.frame(Vec::new(), "60").0, None);
+        assert_eq!(d.draft(), "60");
+
+        // 3. Type invalid "165x" and blur: no commit and draft restores "60".
+        assert!(d.click(edit_pos, "60").is_empty());
+        let (got, _) = d.frame(replace_with("165x"), "60");
+        assert_eq!(got, None);
+        assert_eq!(d.draft(), "165x");
+        assert!(d.click(outside, "60").is_empty(), "invalid blur must not commit");
+        assert_eq!(d.draft(), "60");
+
+        // 4. Type "165" and press Enter: commits Some("165").
+        assert!(d.click(edit_pos, "60").is_empty());
+        let (got, _) = d.frame(replace_with("165"), "60");
+        assert_eq!(got, None);
+        assert_eq!(d.draft(), "165");
+        let (got, _) = d.frame(vec![key(egui::Key::Enter)], "60");
+        assert_eq!(got, Some("165".into()), "Enter commits valid draft");
+        assert_eq!(d.draft(), "165");
+        assert_eq!(d.frame(Vec::new(), "165").0, None);
+        assert_eq!(d.draft(), "165");
     }
 
     #[test]
