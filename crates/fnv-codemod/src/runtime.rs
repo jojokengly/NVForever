@@ -1010,7 +1010,7 @@ impl Host {
         Ok(())
     }
 
-    /// Install the API 0.4 scoped read-only `Data/config/` VFS reader (`vfs-config@0.4.0`).
+    /// Install the API 0.4 scoped `Data/config/` and `NVSE/Plugins/` host (`vfs-config@0.4.0`).
     pub fn set_vfs_config_host(
         &mut self,
         adapter: Arc<dyn crate::vfs_config::VfsConfigHost>,
@@ -1020,6 +1020,19 @@ impl Host {
             "VFS config host must be configured before loading mods"
         );
         ownership::lock(&self.scope).set_vfs_config(adapter);
+        Ok(())
+    }
+
+    /// Attach the `script-shims@0.4.0` host adapter.
+    pub fn set_script_shims_host(
+        &mut self,
+        adapter: Arc<dyn crate::script_shims::ScriptShimsHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "script-shims host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_script_shims(adapter);
         Ok(())
     }
 

@@ -1965,6 +1965,8 @@ declare nvf: {
     forms_v04: {
         --- Requires `game.read`. The figures as the game uses them now.
         apparel: (id: FormId) -> (ApparelStats?, HostError?),
+        --- Requires `game.read`. Effective armor class (`0` = light/clothing, `1` = medium, `2` = heavy, `3` = power armor).
+        armor_class: (id: FormId) -> (number?, HostError?),
     },
 
     -- A co-op revive (the revive itself is the engine's). Its events come to the
@@ -2047,11 +2049,22 @@ declare nvf: {
     },
 }
 
--- API 0.4+ read-only access to `Data/config/` through the layered VFS (`game.read`).
+-- API 0.4+ scoped access to `Data/config/` and `NVSE/Plugins/` (`game.read` / `game.write`).
 declare vfs_config: {
     -- Read a UTF-8 file relative to `Data/config/` (max 1 MiB).
     read_text: (rel_path: string) -> (string?, HostError?),
     -- List sorted, deduplicated forward-slash file paths relative to `Data/config/` (max 1024).
     -- Defaults: `rel_dir = ""`, `recursive = false`.
     list_files: (rel_dir: string?, recursive: boolean?) -> ({ string }?, HostError?),
+    -- Check whether a single filename exists under `NVSE/Plugins/`.
+    plugin_file_exists: (filename: string) -> (boolean?, HostError?),
+    -- Read a single `.ini` file under `NVSE/Plugins/` (user overlay first, then VFS).
+    read_plugin_ini: (filename: string) -> (string?, HostError?),
+    -- Atomically write a single `.ini` file under user `NVSE/Plugins/` (`game.write`).
+    write_plugin_ini: (filename: string, contents: string) -> (boolean?, HostError?),
+}
+
+-- API 0.4+ (`script-shims`, `script.functions`): register extender DLL stem shims.
+declare script_shims: {
+    register_dll_shim: (name: string) -> (boolean?, HostError?),
 }

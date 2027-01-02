@@ -584,7 +584,7 @@ pub(crate) mod tests {
         let mut actors = fnv_actor::ActorForms::default();
         actors.armors.insert(ARMOUR, Armor {
             edid: None, slots: fnv_actor::resolve::slot::UPPER_BODY, worn: [None, None],
-            dt: 0.0, dr_raw: 0, power_armor: false, ragdoll_template: None, addons: vec![],
+            dt: 0.0, dr_raw: 0, power_armor: false, armor_class: 0, ragdoll_template: None, addons: vec![],
         });
         actors.weapons.insert(WEAPON, Weapon {
             edid: None, model: None, anim_type: None, damage: 10, projectile: None,

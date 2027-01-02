@@ -250,6 +250,7 @@ pub fn install(lua: &Lua) -> Result<()> {
     crate::api_v031::install_spatial_v04(lua)?;
     install_forms_and_ui(lua)?;
     install_vfs_config(lua)?;
+    install_script_shims(lua)?;
     install_forms_v04(lua, &nvf)?;
     let hud: Table = nvf.get("hud_overlay")?;
     hud.set(
@@ -1259,8 +1260,8 @@ fn install_dialogue_v04(lua: &Lua, nvf: &Table) -> Result<()> {
     Ok(())
 }
 
-/// Global `vfs_config` table (API 0.4+, `game.read`): read-only access to
-/// `Data/config/` through NVForever's layered VFS.
+/// Global `vfs_config` table (API 0.4+, `game.read` / `game.write`): scoped
+/// access to `Data/config/` and `NVSE/Plugins/` through NVForever's layered VFS.
 fn install_vfs_config(lua: &Lua) -> Result<()> {
     use nvforever_codemod::v04::vfs_config;
     let m = lua.create_table()?;
@@ -1296,7 +1297,51 @@ fn install_vfs_config(lua: &Lua) -> Result<()> {
             },
         )?,
     )?;
+    m.set(
+        "plugin_file_exists",
+        lua.create_function(|lua, filename: LuaString| {
+            map_bool(lua, vfs_config::plugin_file_exists(&api::text(&filename)?))
+        })?,
+    )?;
+    m.set(
+        "read_plugin_ini",
+        lua.create_function(|lua, filename: LuaString| {
+            match vfs_config::read_plugin_ini(&api::text(&filename)?) {
+                Ok(text) => Ok(MultiValue::from_iter([Value::String(
+                    lua.create_string(&text)?,
+                )])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    m.set(
+        "write_plugin_ini",
+        lua.create_function(|lua, (filename, contents): (LuaString, LuaString)| {
+            match vfs_config::write_plugin_ini(&api::text(&filename)?, &api::text(&contents)?) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
     lua.globals().set("vfs_config", m)?;
+    Ok(())
+}
+
+/// Global `script_shims` table (API 0.4+, `script.functions`): register extender
+/// DLL stem shims owned by the calling mod.
+fn install_script_shims(lua: &Lua) -> Result<()> {
+    use nvforever_codemod::v04::script_shims;
+    let m = lua.create_table()?;
+    m.set(
+        "register_dll_shim",
+        lua.create_function(|lua, name: LuaString| {
+            match script_shims::register_dll_shim(&api::text(&name)?) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lua.globals().set("script_shims", m)?;
     Ok(())
 }
 
@@ -1399,6 +1444,13 @@ fn install_forms_v04(lua: &Lua, nvf: &Table) -> Result<()> {
             }
             t.set("bonuses", bonuses)?;
             Ok(MultiValue::from_iter([Value::Table(t)]))
+        })?,
+    )?;
+    m.set(
+        "armor_class",
+        lua.create_function(|lua, id: u32| match forms_v04::armor_class(id) {
+            Ok(class) => Ok(MultiValue::from_iter([Value::Number(f64::from(class))])),
+            Err(e) => multi_err(lua, e),
         })?,
     )?;
     nvf.set("forms_v04", m)?;

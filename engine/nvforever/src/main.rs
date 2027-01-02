@@ -3343,6 +3343,22 @@ fn install_code_mods(
         let bridge4c_world = nvf_codemods::codemod_p4c_world::Phase4cWorldBridge::new();
         launch.set_phase4c_world_bridge(bridge4c_world.clone());
         app.insert_resource(bridge4c_world);
+        let unattended =
+            std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(nvf_play::drives_run));
+        let mcm_cfg = app
+            .world()
+            .get_resource::<nvf_play::pause::mods_native::NativeMcmConfig>()
+            .cloned()
+            .unwrap_or_else(|| nvf_play::pause::mods_native::NativeMcmConfig::for_run(unattended));
+        let plugin_ini_config_dir = mcm_cfg.config_dir();
+        let plugin_ini_game_root = mcm_cfg
+            .resolved_data_dir()
+            .and_then(|d| d.parent().map(std::path::Path::to_path_buf));
+        launch.set_plugin_ini_policy(
+            plugin_ini_config_dir,
+            mcm_cfg.allow_home_writes,
+            plugin_ini_game_root,
+        );
         codemod_visual::install(app, &mut launch);
         nvf_codemods::install_launch(app, launch);
     }

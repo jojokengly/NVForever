@@ -1689,6 +1689,50 @@ fn publish_ini_bytes(
     })
 }
 
+/// Resolve a sanctioned MCM INI path relative to `config_dir` (including single-file
+/// `../NVSE/Plugins/<name>.ini`), enforce full root/symlink confinement + `guard_write`,
+/// and atomically publish `bytes` via the existing MCM safe-replacement writer [design].
+pub fn write_confined_ini_bytes(
+    config_dir: &Path,
+    save_file: &str,
+    bytes: &[u8],
+    game_root: Option<&Path>,
+) -> std::io::Result<PathBuf> {
+    let candidate = resolve_ini_rel(config_dir, save_file).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("INI path {save_file:?} is not permitted under {}", config_dir.display()),
+        )
+    })?;
+    let path = confined_under_mcm_roots(config_dir, &candidate).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "INI path {} escapes sanctioned config roots for {}",
+                candidate.display(),
+                config_dir.display()
+            ),
+        )
+    })?;
+    guard_ini_path(&path, Some(config_dir), game_root)?;
+    let existing = match std::fs::read(&path) {
+        Ok(data) => Some(data),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if existing.is_none() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let expected = match existing.as_deref() {
+        Some(orig) => ExpectedDiskState::Exact(orig),
+        None => ExpectedDiskState::Absent,
+    };
+    publish_ini_bytes(&path, bytes, expected, Some(config_dir), game_root)?;
+    Ok(path)
+}
+
 #[derive(Clone, Copy, Default)]
 struct IniFallbackSeed<'a> {
     disk_path: Option<&'a Path>,
@@ -4070,6 +4114,56 @@ mod tests {
             );
             assert!(ini_vfs_config_rel(Some(bad), &empty_var).is_none(), "VFS must reject {bad}");
         }
+
+        // Shared confined writer creates and updates sanctioned sibling INI, rejects escapes/game Data.
+        let created = write_confined_ini_bytes(
+            &config_dir,
+            "../NVSE/Plugins/Example.ini",
+            b"[Main]\niExample=2\n",
+            None,
+        )
+        .expect("new sibling INI write must succeed");
+        assert_eq!(created, tmp.join("NVSE").join("Plugins").join("Example.ini"));
+        assert_eq!(std::fs::read(&created).unwrap(), b"[Main]\niExample=2\n");
+
+        let updated = write_confined_ini_bytes(
+            &config_dir,
+            "../NVSE/Plugins/Example.ini",
+            b"[Main]\niExample=4\n",
+            None,
+        )
+        .expect("updating existing sibling INI must succeed");
+        assert_eq!(updated, created);
+        assert_eq!(std::fs::read(&updated).unwrap(), b"[Main]\niExample=4\n");
+
+        for bad in [
+            "../escaped.ini",
+            "../NVSE/Plugins/sub/a.ini",
+            "../NVSE/Plugins/bad.dll",
+        ] {
+            let err = write_confined_ini_bytes(&config_dir, bad, b"[Main]\nX=1\n", None)
+                .expect_err("must reject unsafe sibling path");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "bad={bad}");
+        }
+
+        let game_root = tmp.join("Game");
+        let game_data_cfg = game_root.join("Data").join("Config");
+        std::fs::create_dir_all(&game_data_cfg).unwrap();
+        let err = write_confined_ini_bytes(
+            &game_data_cfg,
+            "../NVSE/Plugins/Example.ini",
+            b"[Main]\nX=1\n",
+            Some(&game_root),
+        )
+        .expect_err("must refuse writing inside game_root/Data");
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::Other | std::io::ErrorKind::PermissionDenied
+            ),
+            "unexpected error kind: {err:?}"
+        );
+        assert!(!game_root.join("Data").join("NVSE").join("Plugins").join("Example.ini").exists());
 
         let json = r#"{
             "modName": "SoftBodyDemo",

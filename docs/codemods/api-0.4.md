@@ -105,11 +105,12 @@ checks.
 | `vfx.draw` / `render.material` / `assets.preload` *(0.2+/0.3+/0.3.1+)* | `vfx-render-v04` | Static prop batches, local reflection probes, GPU texture capability queries |
 | `anim.rig` / `combat.vats` *(0.3+/0.4)* | `anim-ik-v04` | `NavGraph` rig locomotion and joint-bound physics/VATS hit proxies |
 | `dialogue.scene` | `dialogue-v04` | Authored modal dialogue scenes (list/wheel choices, optional voice lip-sync) |
-| `game.read` *(0.1+)* | `forms-v04` | Apparel stats of an ARMO form in one call |
+| `game.read` *(0.1+)* | `forms-v04` | Apparel stats and effective armor class of an ARMO form |
 | `content.define` *(0.2+)* | `content-v04` | A registered perk's picture, requirements and "only in co-op" |
 | `game.write` / `game.read` *(0.1+)* | `coop-revive-v04` | The item a co-op revive uses; who is down |
 | `input.bind` *(0.2+)* | `second-action-v04` | A second action on an object, beside its own |
-| `game.read` *(0.1+)* | `vfs-config` | Read-only UTF-8 text reads and file listings under `Data/config/` |
+| `game.read` / `game.write` *(0.1+)* | `vfs-config` | Scoped `Data/config/` reads and `NVSE/Plugins/` checks/INI reads & confined writes |
+| `script.functions` *(0.1+)* | `script-shims` | Register script-extender DLL stem shims owned by the mod |
 | `game.read` *(0.1+)* | `world-read-v04` | References near a reference; what a script names |
 | none | `lang-v04` | The mod's own words in the player's language |
 | `content.define` *(0.2+)* | `split-premades-v04` | Premade characters for split screen's player 2 |
@@ -221,6 +222,7 @@ permissions = ["events", "audio.radio"]
 | `coop-revive-v04` | `nvf.coop_revive_v04` | `v04::coop_revive_v04` |
 | `second-action-v04` | `nvf.second_action_v04` | `v04::second_action_v04` |
 | `vfs-config` | `vfs_config` | `v04::vfs_config` |
+| `script-shims` | `script_shims` | `v04::script_shims` |
 | `world-read-v04` | `nvf.world_read_v04` | `v04::world_read_v04` |
 | `lang-v04` | `nvf.lang_v04` | `v04::lang_v04` |
 | `split-premades-v04` | `nvf.split_premades_v04` | `v04::split_premades_v04` |
@@ -717,19 +719,38 @@ when it ends. Omit it to follow the game programme. Sources are local,
 expire on travel or unload and are never saved. The host returns `nil, err`
 for rejected requests. Malformed Luau arguments can raise a script error.
 
-### 21. Scoped `Data/config/` reader (`vfs-config`, `game.read`)
-- Read-only access to UTF-8 configuration files under `Data/config/` through NVForever's
-  layered VFS (respecting active mod layers, loose-over-archive precedence, and base
-  `Data/config/`).
-- `read-text(rel-path)`: read a UTF-8 file relative to `Data/config/` (optional leading
-  UTF-8 BOM is stripped). Rejects empty paths, absolute paths, drive prefixes/colons,
+### 21. Scoped `Data/config/` & plugin INI access (`vfs-config`, `game.read` / `game.write`)
+- Scoped access to UTF-8 configuration files under `Data/config/` and single-file
+  plugin entries under `NVSE/Plugins/` through NVForever's layered VFS (respecting active
+  mod layers, loose-over-archive precedence, and base `Data/`).
+- `read-text(rel-path)` (`game.read`): read a UTF-8 file relative to `Data/config/` (optional
+  leading UTF-8 BOM is stripped). Rejects empty paths, absolute paths, drive prefixes/colons,
   `.` / `..` segments, null bytes, control characters, symlink escapes outside each
   layer's `config/` root, invalid UTF-8, and files larger than 1 MiB.
-- `list-files(rel-dir, recursive)`: list sorted, case-insensitively deduplicated
+- `list-files(rel-dir, recursive)` (`game.read`): list sorted, case-insensitively deduplicated
   forward-slash paths relative to `Data/config/` under `rel-dir` (`""` lists
   `Data/config/`), preserving loose-file casing where available and capped at 1024 entries.
   Call `list_files` once at startup and cache the result; avoid per-frame VFS walks on the game thread.
+- `plugin-file-exists(filename)` and `read-plugin-ini(filename)` (`game.read`): check or
+  read a single filename under `NVSE/Plugins/` (for INIs, checks the user-home overlay first,
+  then VFS; rejects separators, colons, non-`.ini` extensions, traversal, and symlink escapes).
+- `write-plugin-ini(filename, contents)` (`game.write`): atomically writes a single `.ini`
+  file under user `NVSE/Plugins/` via the confined MCM writer when home writes are enabled
+  (refusing writes inside `game_root/Data` and payloads larger than 1 MiB).
 - Luau (global table, API `0.4+`):
   - `local text, err = vfs_config.read_text("ExampleMod/settings.ini")`
   - `local files, err = vfs_config.list_files("ExampleMod", true)` (`rel_dir` defaults
     to `""`, `recursive` defaults to `false`).
+  - `local ok, err = vfs_config.plugin_file_exists("Example.dll")`
+  - `local ini, err = vfs_config.read_plugin_ini("Example.ini")`
+  - `local wrote, err = vfs_config.write_plugin_ini("Example.ini", "[Main]\nKey=1\n")`
+
+### 22. Script-extender DLL stem shims & armor class (`script-shims`, `forms-v04`)
+- `script-shims.register-dll-shim(name)` (`script.functions`): registers a normalized
+  lowercase ASCII extender stem (`1..=64` chars in `[a-z0-9_-]`, optional `.dll` suffix
+  stripped) owned by the calling mod. Shims are reference-counted across active owners and
+  retired automatically when the mod unloads, reloads, traps, or shuts down. Vanilla
+  `IsDLLLoaded` semantics are preserved (queries ending in `.dll` still return `0`).
+- `forms-v04.armor-class(id)` (`game.read`): returns the effective armor weight class code
+  (`0` = light/clothing, `1` = medium, `2` = heavy, `3` = power armor).
+- Luau: `script_shims.register_dll_shim(name)` and `nvf.forms_v04.armor_class(id)`.

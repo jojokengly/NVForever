@@ -190,6 +190,7 @@ pub struct Launch {
     phase4c_procedural: Option<crate::codemod_p4c_procedural::Phase4cProceduralBridge>,
     phase4c_bridge: Option<crate::codemod_p4c_bridge::Phase4cBridge>,
     phase4c_world: Option<crate::codemod_p4c_world::Phase4cWorldBridge>,
+    plugin_ini_policy: (Option<PathBuf>, bool, Option<PathBuf>),
     /// Set by developer mode's first refresh: a mod switched on keeps running whatever
     /// permissions it asks for now, without a new approval (#8186).
     keep_approvals: bool,
@@ -375,6 +376,7 @@ impl Launch {
             phase4c_procedural: None,
             phase4c_bridge: None,
             phase4c_world: None,
+            plugin_ini_policy: (None, false, None),
             keep_approvals: false,
             refresh_key: None,
             bad_refresh_key: None,
@@ -762,6 +764,15 @@ impl Launch {
         &self,
     ) -> Option<&crate::codemod_p4c_world::Phase4cWorldBridge> {
         self.phase4c_world.as_ref()
+    }
+
+    pub fn set_plugin_ini_policy(
+        &mut self,
+        config_dir: Option<PathBuf>,
+        allow_home_writes: bool,
+        game_root: Option<PathBuf>,
+    ) {
+        self.plugin_ini_policy = (config_dir, allow_home_writes, game_root);
     }
 
     /// Synchronize every discovered mod's persisted opt-in network approval into `Phase4cBridge`.
@@ -1170,6 +1181,7 @@ pub(crate) struct Session {
     dependents: BTreeMap<String, Vec<String>>,
     phase3g: Option<crate::codemod_p3g::Phase3gBridge>,
     phase4c_world: Option<crate::codemod_p4c_world::Phase4cWorldBridge>,
+    script_shims: Option<Arc<crate::codemod_script_shims::EngineScriptShimsHost>>,
     pub(crate) live_pipboy_page: Option<u16>,
     engine_frame: Option<u32>,
 }
@@ -1180,6 +1192,9 @@ impl Drop for Session {
             if let Ok(mut guard) = host.lock() {
                 guard.shutdown();
             }
+        }
+        if let Some(shims) = self.script_shims.take() {
+            shims.clear_all();
         }
     }
 }
@@ -1207,6 +1222,7 @@ impl Session {
             dependents: BTreeMap::new(),
             phase3g: launch.and_then(|l| l.phase3g.clone()),
             phase4c_world: launch.and_then(|l| l.phase4c_world.clone()),
+            script_shims: None,
             live_pipboy_page: None,
             engine_frame: None,
         });
@@ -1222,12 +1238,33 @@ impl Session {
                 let cache = launch.compile_cache_trust();
                 match Host::new(cache, game.world.config().seed, Duration::ZERO) {
                     Ok(mut host) => {
-                        host.set_vfs_config_host(Arc::new(
-                            fnv_codemod::vfs_config::LayeredVfsConfigHost::new(Arc::clone(
-                                &launch.vfs,
-                            )),
-                        ))
-                        .expect("fresh code-mod host has no guests");
+                        {
+                            let (ref config_dir, allow_home_writes, ref game_root) =
+                                launch.plugin_ini_policy;
+                            let vfs_config =
+                                fnv_codemod::vfs_config::LayeredVfsConfigHost::new(Arc::clone(
+                                    &launch.vfs,
+                                ))
+                                .with_plugin_ini_policy(
+                                    config_dir.clone(),
+                                    allow_home_writes,
+                                    game_root.clone(),
+                                );
+                            host.set_vfs_config_host(Arc::new(vfs_config))
+                                .expect("fresh code-mod host has no guests");
+                        }
+                        {
+                            let script_shims =
+                                Arc::new(crate::codemod_script_shims::EngineScriptShimsHost::new());
+                            let script_shims_host: Arc<
+                                dyn fnv_codemod::script_shims::ScriptShimsHost,
+                            > = Arc::<crate::codemod_script_shims::EngineScriptShimsHost>::clone(
+                                &script_shims,
+                            );
+                            host.set_script_shims_host(script_shims_host)
+                                .expect("fresh code-mod host has no guests");
+                            session.script_shims = Some(script_shims);
+                        }
                         if let Some(adapter) = &launch.visual {
                             host.set_visual_host(Arc::clone(adapter))
                                 .expect("fresh code-mod host has no guests");

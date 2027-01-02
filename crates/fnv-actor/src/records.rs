@@ -12,7 +12,7 @@ use fnv_sim::extract::{self, all, first, global, has_flag, int, local_fid, num, 
 use fnv_sim::race_merge::{RaceHairEyeData, RaceHairEyeMerge};
 use fnv_sim::FormId;
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// NPC_ template flags (ACBS) [documented: xEdit wbTemplateFlags, FO3/FNV branch].
@@ -155,7 +155,7 @@ pub struct HeadPart {
     pub playable: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Armor {
     pub edid: Option<String>,
     /// BMDT biped flags.
@@ -166,6 +166,10 @@ pub struct Armor {
     /// DNAM DR as stored (xEdit shows it divided by 100).
     pub dr_raw: i32,
     pub power_armor: bool,
+    /// Armor weight class decoded from `BMDT` `general_flags`: `0` = light/clothing,
+    /// `1` = medium, `2` = heavy, `3` = power armor.
+    #[serde(default)]
+    pub armor_class: u8,
     /// BMCT "Ragdoll Constraint Template": a `.rdt` path relative to `meshes\`
     /// [documented: xEdit ARMO BMCT; the path base: GECK wiki SetArmorRCT]
     /// (docs/spec-notes/ragdoll.md §6). Not part of any report.
@@ -180,6 +184,18 @@ pub struct Armor {
     /// report.
     #[serde(skip)]
     pub addons: Vec<FormId>,
+}
+
+impl Armor {
+    /// Returns `true` when this armor suppresses torso soft-body deformation.
+    ///
+    /// Uses `power_armor || armor_class >= 1 || dt >= 4.0` [design]: the `dt >= 4.0`
+    /// heuristic distinguishes stiff light armor from cloth garments for soft-body
+    /// physics and is computed purely from serialized fields for serde round-trip
+    /// consistency.
+    pub fn is_rigid_armor(&self) -> bool {
+        self.power_armor || self.armor_class >= 1 || self.dt >= 4.0
+    }
 }
 
 /// A WEAP record as far as drawing and animating it goes (workstream 5 part H,
@@ -869,15 +885,27 @@ fn race(lo: &LoadOrder, pi: usize, id: FormId, d: &[Decoded], issues: &mut Issue
 fn armor(d: &[Decoded]) -> Armor {
     let bmdt = first(d, b"BMDT");
     let slots = bmdt.and_then(|b| b.get("biped_flags")).and_then(|f| num(f, "value")).unwrap_or(0.0) as u32;
-    let power_armor = bmdt.and_then(|b| b.get("general_flags")).is_some_and(|f| has_flag(f, "Power Armor"));
+    let general_flags = bmdt.and_then(|b| b.get("general_flags"));
+    let power_armor = general_flags.is_some_and(|f| has_flag(f, "Power Armor"));
+    let armor_class = if power_armor {
+        3
+    } else if general_flags.is_some_and(|f| has_flag(f, "Heavy")) {
+        2
+    } else if general_flags.is_some_and(|f| has_flag(f, "Medium")) {
+        1
+    } else {
+        0
+    };
     let dnam = first(d, b"DNAM");
+    let dt = dnam.and_then(|v| num(v, "dt")).unwrap_or(0.0) as f32;
     Armor {
         edid: first(d, b"EDID").and_then(text),
         slots,
         worn: [path(first(d, b"MODL")), path(first(d, b"MOD3"))],
-        dt: dnam.and_then(|v| num(v, "dt")).unwrap_or(0.0) as f32,
+        dt,
         dr_raw: dnam.and_then(|v| int(v, "dr")).unwrap_or(0) as i32,
         power_armor,
+        armor_class,
         ragdoll_template: path(first(d, b"BMCT")),
         addons: Vec::new(),
     }
@@ -1025,5 +1053,42 @@ mod tests {
         assert_eq!(held(Some(r"NVDLC03\Weapons\Hand2Hand\NVDLC03SaturniteFistsRigid.NIF"), Some(r"NVDLC03\Weapons\Hand2Hand\NVDLC03SaturniteFistsGO.NIF")), None);
         // An underscore with no GO before it is no ground object.
         assert_eq!(held(Some("a.nif"), Some(r"weapons\x\gun_heat.nif")).as_deref(), Some(r"weapons\x\gun_heat.nif"));
+    }
+
+    #[test]
+    fn armor_is_rigid_boundaries_and_serde_roundtrip() {
+        let mk = |dt, power_armor, armor_class| Armor {
+            edid: None,
+            slots: 0,
+            worn: [None, None],
+            dt,
+            dr_raw: 0,
+            power_armor,
+            armor_class,
+            ragdoll_template: None,
+            addons: Vec::new(),
+        };
+
+        assert!(!mk(0.0, false, 0).is_rigid_armor());
+        assert!(!mk(3.9, false, 0).is_rigid_armor());
+        assert!(mk(4.0, false, 0).is_rigid_armor());
+        assert!(mk(0.0, false, 1).is_rigid_armor());
+        assert!(mk(0.0, false, 2).is_rigid_armor());
+        assert!(mk(0.0, true, 3).is_rigid_armor());
+
+        // Serde round-trip preserves `armor_class` and `is_rigid_armor()`.
+        let medium = mk(2.0, false, 1);
+        let json = serde_json::to_string(&medium).unwrap();
+        let back: Armor = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.armor_class, 1);
+        assert!(back.is_rigid_armor());
+
+        // Legacy JSON missing `armor_class` defaults to 0 cleanly.
+        let legacy: Armor = serde_json::from_str(
+            r#"{"edid":null,"slots":0,"worn":[null,null],"dt":2.0,"dr_raw":0,"power_armor":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.armor_class, 0);
+        assert!(!legacy.is_rigid_armor());
     }
 }

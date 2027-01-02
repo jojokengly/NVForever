@@ -1,27 +1,38 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Scoped read-only reader for files under `Data/config/` through NVForever's
-//! layered VFS (`vfs-config@0.4.0`, gated on `game.read`).
+//! Scoped reader for files under `Data/config/` and plugin files/INIs under
+//! `NVSE/Plugins/` through NVForever's layered VFS (`vfs-config@0.4.0`).
 
 use fnv_vfs::{normalize, Vfs};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-/// Maximum UTF-8 file size returned by `vfs-config.read-text` (1 MiB).
+/// Maximum UTF-8 file size returned by `vfs-config.read-text` / `read-plugin-ini`
+/// and accepted by `vfs-config.write-plugin-ini` (1 MiB).
 pub const MAX_CONFIG_FILE_BYTES: usize = 1024 * 1024;
 
 /// Maximum number of entries returned by `vfs-config.list-files`.
 pub const MAX_CONFIG_LIST_ENTRIES: usize = 1024;
 
 const CONFIG_ROOT: &str = "config";
+const PLUGINS_ROOT: &str = "nvse/plugins";
 
-/// Read-only host capability backing `nvforever:api/vfs-config@0.4.0`.
+/// Host capability backing `nvforever:api/vfs-config@0.4.0`.
 pub trait VfsConfigHost: Send + Sync {
     /// Read a UTF-8 text file relative to `Data/config/`.
     fn read_config_text(&self, rel_path: &str) -> Result<String, String>;
 
     /// List forward-slash file paths relative to `Data/config/` under `rel_dir`.
     fn list_config_files(&self, rel_dir: &str, recursive: bool) -> Result<Vec<String>, String>;
+
+    /// Check whether a single filename exists under `NVSE/Plugins/` (user overlay or VFS).
+    fn plugin_file_exists(&self, filename: &str) -> Result<bool, String>;
+
+    /// Read a single `.ini` filename under `NVSE/Plugins/` (user overlay first, then VFS).
+    fn read_plugin_ini(&self, filename: &str) -> Result<String, String>;
+
+    /// Write a single `.ini` filename under user `NVSE/Plugins/` via confined MCM policy.
+    fn write_plugin_ini(&self, filename: &str, contents: &str) -> Result<(), String>;
 }
 
 /// Validate and normalize a path relative to `Data/config/`.
@@ -77,9 +88,41 @@ pub fn normalize_config_rel_path(raw: &str, allow_empty: bool) -> Result<String,
     Ok(trimmed.to_owned())
 }
 
-fn decode_utf8_text(bytes: Vec<u8>, rel_path: &str) -> Result<String, String> {
+fn validate_plugin_filename(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("plugin filename must not be empty".into());
+    }
+    for c in raw.chars() {
+        if c == '\0' || (c as u32) < 0x20 || c == '\x7f' {
+            return Err("plugin filename must not contain control characters".into());
+        }
+        if matches!(c, '/' | '\\' | ':') {
+            return Err(
+                "plugin filename must be a single filename without separators or colons".into(),
+            );
+        }
+    }
+    if raw == "." || raw == ".." || raw.contains("..") {
+        return Err("plugin filename must not contain '.' or '..' traversal".into());
+    }
+    Ok(raw.to_owned())
+}
+
+fn validate_plugin_ini_filename(raw: &str) -> Result<String, String> {
+    let name = validate_plugin_filename(raw)?;
+    let lower = name.to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".ini") else {
+        return Err("plugin INI filename must end with .ini".into());
+    };
+    if stem.is_empty() {
+        return Err("plugin INI filename must have a non-empty stem".into());
+    }
+    Ok(name)
+}
+
+fn decode_utf8_text(bytes: Vec<u8>, display_path: &str) -> Result<String, String> {
     let text = String::from_utf8(bytes)
-        .map_err(|e| format!("config file {rel_path:?} is not valid UTF-8: {e}"))?;
+        .map_err(|e| format!("config file {display_path:?} is not valid UTF-8: {e}"))?;
     if let Some(stripped) = text.strip_prefix('\u{feff}') {
         Ok(stripped.to_owned())
     } else {
@@ -102,63 +145,190 @@ fn format_rel_forward(rel: &Path) -> Option<String> {
     }
 }
 
-/// Find the owning loose layer's `config` directory for `physical`, searching
+/// Find the owning loose layer's subdirectory root for `physical`, searching
 /// from highest precedence to lowest.
-fn find_layer_config_root(vfs: &Vfs, physical: &Path) -> Option<PathBuf> {
+fn find_layer_subdir_root(vfs: &Vfs, physical: &Path, root_parts: &[&str]) -> Option<PathBuf> {
     for layer_root in vfs.loose_roots().iter().rev() {
         let Ok(rel) = physical.strip_prefix(layer_root) else {
             continue;
         };
-        let Some(Component::Normal(first)) = rel.components().next() else {
-            continue;
-        };
-        if first.to_string_lossy().eq_ignore_ascii_case(CONFIG_ROOT) {
-            return Some(layer_root.join(first));
+        let mut cursor = layer_root.to_path_buf();
+        let mut comps = rel.components();
+        let mut matched = true;
+        for expected in root_parts {
+            let Some(Component::Normal(actual)) = comps.next() else {
+                matched = false;
+                break;
+            };
+            if !actual.to_string_lossy().eq_ignore_ascii_case(expected) {
+                matched = false;
+                break;
+            }
+            cursor.push(actual);
+        }
+        if matched {
+            return Some(cursor);
         }
     }
     None
 }
 
 /// Verify that a loose file under a VFS layer resolves inside that layer's
-/// `config/` directory (blocking symlink escapes outside `config/`).
-/// Returns the relative path from that `config/` root preserving winning casing.
-fn verify_loose_confined(
+/// expected root subdirectory (blocking symlink escapes).
+fn verify_loose_confined_under(
     vfs: &Vfs,
     physical: &Path,
     display_path: &str,
+    root_parts: &[&str],
 ) -> Result<PathBuf, String> {
-    let config_root = find_layer_config_root(vfs, physical).ok_or_else(|| {
-        format!("denied: config file {display_path:?} is outside layer config root")
-    })?;
-    let rel_from_config = physical
-        .strip_prefix(&config_root)
-        .map_err(|_| format!("denied: config file {display_path:?} is outside layer config root"))?
+    let root = find_layer_subdir_root(vfs, physical, root_parts)
+        .ok_or_else(|| format!("denied: config file {display_path:?} is outside layer root"))?;
+    let rel_from_root = physical
+        .strip_prefix(&root)
+        .map_err(|_| format!("denied: config file {display_path:?} is outside layer root"))?
         .to_path_buf();
-    let canon_config = std::fs::canonicalize(&config_root)
-        .map_err(|e| format!("denied: could not resolve config root for {display_path:?}: {e}"))?;
+    let canon_root = std::fs::canonicalize(&root)
+        .map_err(|e| format!("denied: could not resolve root for {display_path:?}: {e}"))?;
     let canon_file = std::fs::canonicalize(physical)
         .map_err(|e| format!("denied: could not resolve config file {display_path:?}: {e}"))?;
-    if !canon_file.starts_with(&canon_config) {
+    if !canon_file.starts_with(&canon_root) {
         return Err(format!(
-            "denied: config file {display_path:?} escapes layer config directory"
+            "denied: config file {display_path:?} escapes layer directory"
         ));
     }
-    Ok(rel_from_config)
+    Ok(rel_from_root)
 }
 
-/// Read-only [`VfsConfigHost`] backed by NVForever's mounted layered [`Vfs`].
+fn verify_loose_confined(vfs: &Vfs, physical: &Path, display_path: &str) -> Result<PathBuf, String> {
+    verify_loose_confined_under(vfs, physical, display_path, &[CONFIG_ROOT])
+}
+
+fn find_home_plugin_entry(
+    plugins_dir: &Path,
+    filename: &str,
+) -> Result<Option<(PathBuf, String)>, String> {
+    if !plugins_dir.exists() {
+        return Ok(None);
+    }
+    let canon_dir = std::fs::canonicalize(plugins_dir)
+        .map_err(|e| format!("denied: could not resolve plugin dir: {e}"))?;
+    let exact = plugins_dir.join(filename);
+    if exact.symlink_metadata().is_ok() {
+        let canon_file = std::fs::canonicalize(&exact)
+            .map_err(|e| format!("denied: could not resolve plugin file {filename:?}: {e}"))?;
+        if !canon_file.starts_with(&canon_dir) {
+            return Err(format!(
+                "denied: plugin file {filename:?} escapes NVSE/Plugins directory"
+            ));
+        }
+        if std::fs::metadata(&canon_file).is_ok_and(|m| m.is_file()) {
+            let disk_name = std::fs::read_dir(plugins_dir)
+                .ok()
+                .and_then(|entries| {
+                    let mut ci_match = None;
+                    for entry in entries.flatten() {
+                        if !std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file()) {
+                            continue;
+                        }
+                        let name = entry.file_name();
+                        let Some(s) = name.to_str() else {
+                            continue;
+                        };
+                        if s == filename {
+                            return Some(s.to_owned());
+                        }
+                        if ci_match.is_none() && s.eq_ignore_ascii_case(filename) {
+                            ci_match = Some(s.to_owned());
+                        }
+                    }
+                    ci_match
+                })
+                .unwrap_or_else(|| filename.to_owned());
+            return Ok(Some((canon_file, disk_name)));
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(plugins_dir) else {
+        return Ok(None);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().eq_ignore_ascii_case(filename) {
+            let path = entry.path();
+            let canon_file = std::fs::canonicalize(&path)
+                .map_err(|e| format!("denied: could not resolve plugin file {filename:?}: {e}"))?;
+            if !canon_file.starts_with(&canon_dir) {
+                return Err(format!(
+                    "denied: plugin file {filename:?} escapes NVSE/Plugins directory"
+                ));
+            }
+            if !std::fs::metadata(&canon_file).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let Some(disk_name) = name.to_str() else {
+                continue;
+            };
+            return Ok(Some((canon_file, disk_name.to_owned())));
+        }
+    }
+    Ok(None)
+}
+
+fn read_bounded_disk_file(path: &Path, display_path: &str) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("could not read config file {display_path:?}: {e}"))?;
+    let mut buf = Vec::new();
+    let limit = (MAX_CONFIG_FILE_BYTES as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("could not read config file {display_path:?}: {e}"))?;
+    if buf.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(format!(
+            "config file {display_path:?} exceeds {MAX_CONFIG_FILE_BYTES} bytes"
+        ));
+    }
+    Ok(buf)
+}
+
+/// [`VfsConfigHost`] backed by NVForever's mounted layered [`Vfs`] and optional
+/// user-home `NVSE/Plugins/` INI policy.
 ///
 /// Honors active mod layers, loose-over-archive precedence, and base
-/// `Data/config/`. Rejects symlink escapes outside each layer's `config/` root,
+/// `Data/config/`. Rejects symlink escapes outside each layer's root directory,
 /// files larger than [`MAX_CONFIG_FILE_BYTES`], and invalid UTF-8.
 #[derive(Clone)]
 pub struct LayeredVfsConfigHost {
     vfs: Arc<Vfs>,
+    config_dir: Option<PathBuf>,
+    allow_home_writes: bool,
+    game_root: Option<PathBuf>,
 }
 
 impl LayeredVfsConfigHost {
     pub fn new(vfs: Arc<Vfs>) -> Self {
-        Self { vfs }
+        Self {
+            vfs,
+            config_dir: None,
+            allow_home_writes: false,
+            game_root: None,
+        }
+    }
+
+    pub fn with_plugin_ini_policy(
+        mut self,
+        config_dir: Option<PathBuf>,
+        allow_home_writes: bool,
+        game_root: Option<PathBuf>,
+    ) -> Self {
+        self.config_dir = config_dir;
+        self.allow_home_writes = allow_home_writes;
+        self.game_root = game_root;
+        self
+    }
+
+    fn home_plugins_dir(&self) -> Option<PathBuf> {
+        let config_dir = self.config_dir.as_deref()?;
+        let parent = config_dir.parent()?;
+        Some(parent.join("NVSE").join("Plugins"))
     }
 }
 
@@ -227,6 +397,94 @@ impl VfsConfigHost for LayeredVfsConfigHost {
                     }
                 });
         Ok(files)
+    }
+
+    fn plugin_file_exists(&self, filename: &str) -> Result<bool, String> {
+        let name = validate_plugin_filename(filename)?;
+        if let Some(dir) = self.home_plugins_dir() {
+            if find_home_plugin_entry(&dir, &name)?.is_some() {
+                return Ok(true);
+            }
+        }
+        let vfs_path = format!("{PLUGINS_ROOT}/{name}");
+        Ok(self.vfs.source_of(&vfs_path).is_some())
+    }
+
+    fn read_plugin_ini(&self, filename: &str) -> Result<String, String> {
+        let name = validate_plugin_ini_filename(filename)?;
+        let display = format!("NVSE/Plugins/{name}");
+        if let Some(dir) = self.home_plugins_dir() {
+            if let Some((path, _)) = find_home_plugin_entry(&dir, &name)? {
+                let bytes = read_bounded_disk_file(&path, &display)?;
+                return decode_utf8_text(bytes, &display);
+            }
+        }
+        let vfs_path = format!("{PLUGINS_ROOT}/{name}");
+        let source = self
+            .vfs
+            .source_of(&vfs_path)
+            .ok_or_else(|| format!("not found: {display}"))?;
+        if source == "loose" {
+            let physical = self
+                .vfs
+                .loose_path(&vfs_path)
+                .ok_or_else(|| format!("not found: {display}"))?;
+            verify_loose_confined_under(&self.vfs, &physical, &display, &["nvse", "plugins"])?;
+        }
+        let bytes = self
+            .vfs
+            .read_at_most(&vfs_path, MAX_CONFIG_FILE_BYTES, MAX_CONFIG_FILE_BYTES)
+            .ok_or_else(|| format!("not found: {display}"))?
+            .map_err(|e| {
+                if e.kind() == ErrorKind::FileTooLarge {
+                    format!("config file {display:?} exceeds {MAX_CONFIG_FILE_BYTES} bytes: {e}")
+                } else if e.kind() == ErrorKind::NotFound {
+                    format!("not found: {display}")
+                } else {
+                    format!("could not read config file {display:?}: {e}")
+                }
+            })?;
+        decode_utf8_text(bytes, &display)
+    }
+
+    fn write_plugin_ini(&self, filename: &str, contents: &str) -> Result<(), String> {
+        let name = validate_plugin_ini_filename(filename)?;
+        if contents.len() > MAX_CONFIG_FILE_BYTES {
+            return Err(format!(
+                "plugin INI {name:?} exceeds {MAX_CONFIG_FILE_BYTES} bytes"
+            ));
+        }
+        if !self.allow_home_writes {
+            return Err("denied: plugin INI writes are disabled".into());
+        }
+        let config_dir = self
+            .config_dir
+            .as_deref()
+            .ok_or_else(|| "denied: plugin INI config directory is not configured".to_owned())?;
+        let target_name = if let Some(dir) = self.home_plugins_dir() {
+            if let Some((_, existing_name)) = find_home_plugin_entry(&dir, &name)? {
+                validate_plugin_ini_filename(&existing_name)?
+            } else {
+                name.clone()
+            }
+        } else {
+            name.clone()
+        };
+        let rel = format!("../NVSE/Plugins/{target_name}");
+        fnv_game::mcm_json::write_confined_ini_bytes(
+            config_dir,
+            &rel,
+            contents.as_bytes(),
+            self.game_root.as_deref(),
+        )
+        .map(|_| ())
+        .map_err(|e| {
+            if e.kind() == ErrorKind::PermissionDenied {
+                format!("denied: {e}")
+            } else {
+                format!("could not write plugin INI {name:?}: {e}")
+            }
+        })
     }
 }
 
@@ -300,6 +558,35 @@ mod tests {
     }
 
     #[test]
+    fn plugin_filename_validation_rejects_traversal_and_bad_ini_names() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "sub/a.ini",
+            "sub\\a.ini",
+            "a..b.ini",
+            "C:a.ini",
+            "a.ini:stream",
+            "bad\0.ini",
+            "bad\n.ini",
+        ] {
+            assert!(
+                validate_plugin_filename(bad).is_err(),
+                "expected plugin filename {bad:?} to be rejected"
+            );
+        }
+        for bad_ini in ["plugin.dll", "plugin.txt", ".ini", "noext", "a/b.ini"] {
+            assert!(
+                validate_plugin_ini_filename(bad_ini).is_err(),
+                "expected plugin INI filename {bad_ini:?} to be rejected"
+            );
+        }
+        assert_eq!(validate_plugin_ini_filename("Example.INI").unwrap(), "Example.INI");
+        assert_eq!(validate_plugin_filename("Example.dll").unwrap(), "Example.dll");
+    }
+
+    #[test]
     fn layered_host_respects_override_priority_and_casing() {
         let base = tempfile::tempdir().unwrap();
         let low = tempfile::tempdir().unwrap();
@@ -362,6 +649,119 @@ mod tests {
                 "Pack/Shared.INI",
                 "Pack/sub/deep.ini",
             ]
+        );
+    }
+
+    #[test]
+    fn plugin_ini_home_overrides_vfs_and_respects_write_policy() {
+        let base = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let vfs_plugins = base.path().join("NVSE/Plugins");
+        fs::create_dir_all(&vfs_plugins).unwrap();
+        fs::write(vfs_plugins.join("Sample.ini"), "source=vfs\n").unwrap();
+        fs::write(vfs_plugins.join("Present.dll"), b"").unwrap();
+
+        let config_dir = home.path().join("mods/Config");
+        let home_plugins = home.path().join("mods/NVSE/Plugins");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&home_plugins).unwrap();
+
+        let vfs = Arc::new(Vfs::open(base.path(), &[]).unwrap());
+        let ro_host = LayeredVfsConfigHost::new(Arc::clone(&vfs)).with_plugin_ini_policy(
+            Some(config_dir.clone()),
+            false,
+            None,
+        );
+        assert!(ro_host.plugin_file_exists("Present.dll").unwrap());
+        assert!(!ro_host.plugin_file_exists("Absent.dll").unwrap());
+        assert_eq!(ro_host.read_plugin_ini("sample.ini").unwrap(), "source=vfs\n");
+        assert!(ro_host
+            .write_plugin_ini("Sample.ini", "source=home\n")
+            .unwrap_err()
+            .contains("denied"));
+
+        let rw_host = LayeredVfsConfigHost::new(Arc::clone(&vfs)).with_plugin_ini_policy(
+            Some(config_dir),
+            true,
+            None,
+        );
+        rw_host
+            .write_plugin_ini("Sample.ini", "\u{feff}source=home\n")
+            .unwrap();
+        assert_eq!(rw_host.read_plugin_ini("Sample.ini").unwrap(), "source=home\n");
+        assert!(!rw_host.plugin_file_exists("HomeOnly.ini").unwrap());
+        rw_host.write_plugin_ini("HomeOnly.ini", "k=1\n").unwrap();
+        assert!(rw_host.plugin_file_exists("HomeOnly.ini").unwrap());
+
+        // Writing inside game_root/Data is refused by confined writer.
+        let game_root = tempfile::tempdir().unwrap();
+        let game_cfg = game_root.path().join("Data/Config");
+        fs::create_dir_all(&game_cfg).unwrap();
+        let bad_host = LayeredVfsConfigHost::new(vfs).with_plugin_ini_policy(
+            Some(game_cfg),
+            true,
+            Some(game_root.path().to_path_buf()),
+        );
+        assert!(bad_host
+            .write_plugin_ini("Blocked.ini", "k=1\n")
+            .is_err());
+    }
+
+    #[test]
+    fn plugin_file_exists_ignores_directories_in_home_plugins() {
+        let base = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let config_dir = home.path().join("mods/Config");
+        let home_plugins = home.path().join("mods/NVSE/Plugins");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(home_plugins.join("Sample.ini")).unwrap();
+
+        let vfs = Arc::new(Vfs::open(base.path(), &[]).unwrap());
+        let host = LayeredVfsConfigHost::new(vfs).with_plugin_ini_policy(
+            Some(config_dir),
+            false,
+            None,
+        );
+        assert!(!host.plugin_file_exists("Sample.ini").unwrap());
+        assert!(!host.plugin_file_exists("sample.ini").unwrap());
+        assert!(host
+            .read_plugin_ini("Sample.ini")
+            .unwrap_err()
+            .starts_with("not found"));
+    }
+
+    #[test]
+    fn write_plugin_ini_updates_existing_mixed_case_file_in_place() {
+        let base = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let config_dir = home.path().join("mods/Config");
+        let home_plugins = home.path().join("mods/NVSE/Plugins");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&home_plugins).unwrap();
+        fs::write(home_plugins.join("Sample.ini"), "source=initial\n").unwrap();
+
+        let vfs = Arc::new(Vfs::open(base.path(), &[]).unwrap());
+        let rw_host = LayeredVfsConfigHost::new(vfs).with_plugin_ini_policy(
+            Some(config_dir),
+            true,
+            None,
+        );
+        rw_host
+            .write_plugin_ini("sample.ini", "source=updated\n")
+            .unwrap();
+
+        let entries: Vec<String> = fs::read_dir(&home_plugins)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["Sample.ini".to_owned()]);
+        assert_eq!(
+            rw_host.read_plugin_ini("Sample.ini").unwrap(),
+            "source=updated\n"
+        );
+        assert_eq!(
+            rw_host.read_plugin_ini("sample.ini").unwrap(),
+            "source=updated\n"
         );
     }
 
@@ -449,6 +849,7 @@ mod tests {
     #[test]
     fn layered_host_rejects_symlink_escape() {
         let base = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let secret = outside.path().join("secret.ini");
         fs::write(&secret, "secret=1").unwrap();
@@ -457,19 +858,30 @@ mod tests {
         fs::create_dir_all(&cfg).unwrap();
         let link = cfg.join("escape.ini");
 
+        let home_cfg = home.path().join("mods/Config");
+        let home_plugins = home.path().join("mods/NVSE/Plugins");
+        fs::create_dir_all(&home_cfg).unwrap();
+        fs::create_dir_all(&home_plugins).unwrap();
+        let plugin_link = home_plugins.join("escape.ini");
+
         #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(&secret, &link).is_ok();
+        let linked = std::os::unix::fs::symlink(&secret, &link).is_ok()
+            && std::os::unix::fs::symlink(&secret, &plugin_link).is_ok();
         #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_file(&secret, &link).is_ok();
+        let linked = std::os::windows::fs::symlink_file(&secret, &link).is_ok()
+            && std::os::windows::fs::symlink_file(&secret, &plugin_link).is_ok();
 
         if !linked {
             // Unprivileged Windows hosts may disallow symlink creation.
             return;
         }
 
-        let reader = LayeredVfsConfigHost::new(Arc::new(Vfs::open(base.path(), &[]).unwrap()));
+        let reader = LayeredVfsConfigHost::new(Arc::new(Vfs::open(base.path(), &[]).unwrap()))
+            .with_plugin_ini_policy(Some(home_cfg), false, None);
         let err = reader.read_config_text("escape.ini").unwrap_err();
         assert!(err.contains("escapes") || err.contains("denied"), "{err}");
         assert!(reader.list_config_files("", true).unwrap().is_empty());
+        let p_err = reader.read_plugin_ini("escape.ini").unwrap_err();
+        assert!(p_err.contains("escapes") || p_err.contains("denied"), "{p_err}");
     }
 }

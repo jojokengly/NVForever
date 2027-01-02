@@ -1115,6 +1115,9 @@ interface forms-v04 {
 
     // not-found for an unknown form, wrong-type for one that is no armour (ARMO).
     apparel: func(f: form-id) -> result<apparel-stats, error>;
+
+    // Effective armor class (`0` = light/clothing, `1` = medium, `2` = heavy, `3` = power armor).
+    armor-class: func(id: form-id) -> result<u8, error>;
 }
 
 // Gated by `content.define` (api = "0.4"). Gameplay tier (Wasm & Luau).
@@ -1401,6 +1404,23 @@ interface vfs-config {
     /// `Data/config/`). Returns sorted, deduplicated forward-slash paths relative to `Data/config/`,
     /// capped at 1024 entries.
     list-files: func(rel-dir: string, recursive: bool) -> result<list<string>, error>;
+
+    /// Check whether a single filename exists under `NVSE/Plugins/` (user overlay or VFS).
+    plugin-file-exists: func(filename: string) -> result<bool, error>;
+
+    /// Read a single `.ini` filename under `NVSE/Plugins/` (user overlay first, then VFS).
+    read-plugin-ini: func(filename: string) -> result<string, error>;
+
+    /// Write a single `.ini` filename under user `NVSE/Plugins/` via confined policy (`game.write`).
+    write-plugin-ini: func(filename: string, contents: string) -> result<_, error>;
+}
+
+// Gated by `script.functions` (api = "0.4"). Gameplay tier (Wasm & Luau).
+interface script-shims {
+    use nvforever:api/types@0.1.0.{error};
+
+    /// Register a script-extender DLL stem shim owned by this mod.
+    register-dll-shim: func(name: string) -> result<_, error>;
 }
 
 // Host link surface. Optional exports are resolved separately.
@@ -1419,6 +1439,7 @@ world code-mod-host-v04 {
     import vehicle-motion;
     import vehicle-shot-boxes;
     import vfs-config;
+    import script-shims;
     import combat-vats;
     import camera-cinematic;
     import world-destruct;
@@ -1458,6 +1479,7 @@ world code-mod-v04 {
     import vehicle-motion;
     import vehicle-shot-boxes;
     import vfs-config;
+    import script-shims;
     import combat-vats;
     import camera-cinematic;
     import world-destruct;

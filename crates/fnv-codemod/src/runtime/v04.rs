@@ -24,8 +24,8 @@ use fnv_sim::{forms::ItemKind, FormId};
 
 use fnv_codemod_wit::v04 as wit_v04;
 pub(super) use wit_v04::nvforever::api0_4_0::{
-    actor_control_v04, coop_players, coop_revive_v04, lang_v04, screen_v04, second_action_v04,
-    split_premades_v04, water, world_read_v04,
+    actor_control_v04, coop_players, coop_revive_v04, lang_v04, screen_v04, script_shims,
+    second_action_v04, split_premades_v04, water, world_read_v04,
 };
 pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, container_rules,
@@ -2662,6 +2662,44 @@ impl forms_v04::Host for Data {
         }
         Ok(self.inspect(move |g| apparel_stats(g, FormId(f))).await)
     }
+
+    async fn armor_class(&mut self, id: u32) -> wasmtime::Result<Result<u8, types::Error>> {
+        if let Err(e) = self.v04_api("forms-v04") {
+            return Ok(Err(e));
+        }
+        Ok(self.inspect(move |g| armor_class_of(g, FormId(id))).await)
+    }
+}
+
+/// Map effective power-armor flag and armor class to the API 0.4 integer code.
+fn armor_class_code(power_armor: bool, class: Option<fnv_sim::forms::ArmorClass>) -> u8 {
+    if power_armor {
+        return 3;
+    }
+    match class {
+        Some(fnv_sim::forms::ArmorClass::Heavy) => 2,
+        Some(fnv_sim::forms::ArmorClass::Medium) => 1,
+        Some(fnv_sim::forms::ArmorClass::Light) | None => 0,
+    }
+}
+
+/// Effective armor class (`0` = light/clothing, `1` = medium, `2` = heavy, `3` = power armor).
+fn armor_class_of(g: &super::Game<'_>, item: FormId) -> Result<u8, types::Error> {
+    let Some(armor) = g.world.resolve_item(item) else {
+        let known = g.data.sig(item).is_some() || g.world.forms.get(item).is_some();
+        return Err(if known {
+            gameplay::error(ErrorCode::WrongType, "form is not apparel")
+        } else {
+            gameplay::error(ErrorCode::NotFound, "unknown form")
+        });
+    };
+    if armor.kind != ItemKind::Armor {
+        return Err(gameplay::error(ErrorCode::WrongType, "form is not apparel"));
+    }
+    Ok(armor_class_code(
+        g.world.effective_power_armor(item),
+        g.world.effective_armor_class(item),
+    ))
 }
 
 /// What [`forms_v04`]'s `apparel` answers: the figures the game itself uses now, so a
@@ -2997,6 +3035,8 @@ fn vfs_config_error(message: String) -> types::Error {
     } else if message.starts_with("denied:") {
         denied(message)
     } else if message.starts_with("config path ")
+        || message.starts_with("plugin filename ")
+        || message.starts_with("plugin INI ")
         || message.contains("exceeds ")
         || message.contains("not valid UTF-8")
     {
@@ -3026,6 +3066,44 @@ impl vfs_config::Host for Data {
         })?;
         host.list_config_files(&normalized, recursive)
             .map_err(vfs_config_error)
+    }
+
+    fn plugin_file_exists(&mut self, filename: String) -> Result<bool, types::Error> {
+        self.v04_read_stage("vfs-config", "game.read")?;
+        let host = self.scope.state().vfs_config().ok_or_else(|| {
+            gameplay::error(ErrorCode::NotLoaded, "VFS config reader is not attached")
+        })?;
+        host.plugin_file_exists(&filename).map_err(vfs_config_error)
+    }
+
+    fn read_plugin_ini(&mut self, filename: String) -> Result<String, types::Error> {
+        self.v04_read_stage("vfs-config", "game.read")?;
+        let host = self.scope.state().vfs_config().ok_or_else(|| {
+            gameplay::error(ErrorCode::NotLoaded, "VFS config reader is not attached")
+        })?;
+        host.read_plugin_ini(&filename).map_err(vfs_config_error)
+    }
+
+    fn write_plugin_ini(&mut self, filename: String, contents: String) -> Result<(), types::Error> {
+        self.v04_claim_stage("vfs-config", "game.write")?;
+        let host = self.scope.state().vfs_config().ok_or_else(|| {
+            gameplay::error(ErrorCode::NotLoaded, "VFS config reader is not attached")
+        })?;
+        host.write_plugin_ini(&filename, &contents)
+            .map_err(vfs_config_error)
+    }
+}
+
+impl script_shims::Host for Data {
+    fn register_dll_shim(&mut self, name: String) -> Result<(), types::Error> {
+        self.v04_claim_stage("script-shims", "script.functions")?;
+        let normalized =
+            crate::script_shims::normalize_dll_shim_name(&name).map_err(invalid_arg)?;
+        let host = self.scope.state().script_shims().ok_or_else(|| {
+            gameplay::error(ErrorCode::NotLoaded, "script-shims host is not attached")
+        })?;
+        host.register_dll_shim(&self.scope.owner, &normalized)
+            .map_err(failed)
     }
 }
 
@@ -3359,5 +3437,197 @@ function-prefix = "VfsCfg_"
                 .code,
             ErrorCode::Denied
         );
+    }
+
+    #[test]
+    fn armor_class_codes_match_contract() {
+        use fnv_sim::forms::ArmorClass;
+        assert_eq!(armor_class_code(false, Some(ArmorClass::Light)), 0);
+        assert_eq!(armor_class_code(false, None), 0);
+        assert_eq!(armor_class_code(false, Some(ArmorClass::Medium)), 1);
+        assert_eq!(armor_class_code(false, Some(ArmorClass::Heavy)), 2);
+        assert_eq!(armor_class_code(true, Some(ArmorClass::Light)), 3);
+        assert_eq!(armor_class_code(true, Some(ArmorClass::Heavy)), 3);
+    }
+
+    #[test]
+    fn vfs_config_plugin_ini_gates_and_happy_paths() {
+        let base = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join("NVSE/Plugins")).unwrap();
+        std::fs::write(base.path().join("NVSE/Plugins/present.dll"), b"").unwrap();
+        std::fs::write(base.path().join("NVSE/Plugins/sample.ini"), "k=1\n").unwrap();
+        let config_dir = home.path().join("mods/Config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let vfs = fnv_vfs::Vfs::open(base.path(), &[]).unwrap();
+
+        let manifest = crate::Manifest::parse(
+            r#"
+id = "vfs-plugin-ini-test"
+name = "VFS Plugin INI Test"
+version = "1.0.0"
+api = "0.4"
+component = "mod.wasm"
+authors = ["Test"]
+license = "MIT"
+description = "Synthetic test"
+permissions = ["game.read", "game.write"]
+function-prefix = "VfsPluginIni_"
+"#,
+        )
+        .unwrap();
+        let component = super::super::tests::fixture("", "", "", "", "");
+
+        let mut h = super::super::tests::host();
+        h.set_vfs_config_host(std::sync::Arc::new(
+            crate::vfs_config::LayeredVfsConfigHost::new(std::sync::Arc::new(vfs))
+                .with_plugin_ini_policy(Some(config_dir), true, None),
+        ))
+        .unwrap();
+        h.load(&manifest, &component).unwrap();
+        let mut tier = h.mods[0].gameplay.take().unwrap();
+        let data = tier.store.data_mut();
+
+        assert!(vfs_config::Host::plugin_file_exists(data, "present.dll".into()).unwrap());
+        assert!(!vfs_config::Host::plugin_file_exists(data, "absent.dll".into()).unwrap());
+        assert_eq!(
+            vfs_config::Host::read_plugin_ini(data, "sample.ini".into()).unwrap(),
+            "k=1\n"
+        );
+        vfs_config::Host::write_plugin_ini(data, "sample.ini".into(), "k=2\n".into()).unwrap();
+        assert_eq!(
+            vfs_config::Host::read_plugin_ini(data, "sample.ini".into()).unwrap(),
+            "k=2\n"
+        );
+
+        // Motion tier denied for writes.
+        data.motion = true;
+        assert_eq!(
+            vfs_config::Host::write_plugin_ini(data, "sample.ini".into(), "k=3\n".into())
+                .unwrap_err()
+                .code,
+            ErrorCode::WrongStage
+        );
+        data.motion = false;
+
+        // Missing `game.write` denied for writes while `game.read` still works.
+        data.permissions.remove("game.write");
+        assert_eq!(
+            vfs_config::Host::write_plugin_ini(data, "sample.ini".into(), "k=3\n".into())
+                .unwrap_err()
+                .code,
+            ErrorCode::Denied
+        );
+        assert!(vfs_config::Host::plugin_file_exists(data, "present.dll".into()).unwrap());
+    }
+
+    struct StubScriptShims {
+        registered: std::sync::Mutex<Vec<String>>,
+        retired: std::sync::Mutex<Vec<crate::modifiers::OwnerScope>>,
+    }
+
+    impl crate::script_shims::ScriptShimsHost for StubScriptShims {
+        fn register_dll_shim(
+            &self,
+            _owner: &crate::modifiers::OwnerScope,
+            name: &str,
+        ) -> Result<(), String> {
+            self.registered.lock().unwrap().push(name.to_owned());
+            Ok(())
+        }
+
+        fn retire_owner(&self, owner: &crate::modifiers::OwnerScope) {
+            self.retired.lock().unwrap().push(owner.clone());
+        }
+    }
+
+    #[test]
+    fn script_shims_gates_happy_path_and_retire() {
+        let stub = std::sync::Arc::new(StubScriptShims {
+            registered: std::sync::Mutex::new(Vec::new()),
+            retired: std::sync::Mutex::new(Vec::new()),
+        });
+        let manifest = crate::Manifest::parse(
+            r#"
+id = "shim-test"
+name = "Shim Test"
+version = "1.0.0"
+api = "0.4"
+component = "mod.wasm"
+authors = ["Test"]
+license = "MIT"
+description = "Synthetic test"
+permissions = ["script.functions"]
+function-prefix = "ShimTest_"
+"#,
+        )
+        .unwrap();
+        let component = super::super::tests::fixture("", "", "", "", "");
+
+        // Without an attached host -> NotLoaded.
+        {
+            let mut h = super::super::tests::host();
+            h.load(&manifest, &component).unwrap();
+            let mut tier = h.mods[0].gameplay.take().unwrap();
+            let data = tier.store.data_mut();
+            assert_eq!(
+                script_shims::Host::register_dll_shim(data, "foo".into())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::NotLoaded
+            );
+        }
+
+        // With an attached host.
+        {
+            let mut h = super::super::tests::host();
+            h.set_script_shims_host(std::sync::Arc::clone(&stub)
+                as std::sync::Arc<dyn crate::script_shims::ScriptShimsHost>)
+                .unwrap();
+            h.load(&manifest, &component).unwrap();
+            let mut tier = h.mods[0].gameplay.take().unwrap();
+            let data = tier.store.data_mut();
+
+            data.api = crate::ApiVersion::V031;
+            assert_eq!(
+                script_shims::Host::register_dll_shim(data, "foo".into())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Denied
+            );
+            data.api = crate::ApiVersion::V04;
+
+            data.motion = true;
+            assert_eq!(
+                script_shims::Host::register_dll_shim(data, "foo".into())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::WrongStage
+            );
+            data.motion = false;
+
+            assert_eq!(
+                script_shims::Host::register_dll_shim(data, "bad/name".into())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArg
+            );
+            script_shims::Host::register_dll_shim(data, "My_Shim.DLL".into()).unwrap();
+            assert_eq!(*stub.registered.lock().unwrap(), vec!["my_shim".to_owned()]);
+
+            data.permissions.clear();
+            assert_eq!(
+                script_shims::Host::register_dll_shim(data, "foo".into())
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Denied
+            );
+        }
+        assert!(stub
+            .retired
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|o| o.mod_id.as_ref() == "shim-test"));
     }
 }

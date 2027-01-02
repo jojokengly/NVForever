@@ -7,6 +7,66 @@ use crate::traits::*;
 use fnv_game::game::{Game, RunCtx};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
+use std::collections::HashSet;
+use std::sync::{OnceLock, RwLock};
+
+fn dll_shim_registry() -> &'static RwLock<HashSet<String>> {
+    static REGISTRY: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn normalize_shim_stem(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".dll").unwrap_or(&lower);
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.to_owned())
+    }
+}
+
+/// Register a script-extender DLL shim name in the process-wide registry.
+///
+/// The name is normalized to a lowercase ASCII stem without a trailing `.dll`.
+pub fn register_dll_shim(name: &str) {
+    let Some(stem) = normalize_shim_stem(name) else {
+        return;
+    };
+    if let Ok(mut guard) = dll_shim_registry().write() {
+        guard.insert(stem);
+    }
+}
+
+/// Remove a previously registered DLL shim name from the process-wide registry.
+pub fn unregister_dll_shim(name: &str) {
+    let Some(stem) = normalize_shim_stem(name) else {
+        return;
+    };
+    if let Ok(mut guard) = dll_shim_registry().write() {
+        guard.remove(&stem);
+    }
+}
+
+/// Check whether a bare lowercase extender DLL stem is currently registered.
+///
+/// Names ending in `.dll` return `false` to preserve vanilla `IsDLLLoaded` semantics.
+pub fn is_dll_shim_registered(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.ends_with(".dll") {
+        return false;
+    }
+    dll_shim_registry()
+        .read()
+        .is_ok_and(|guard| guard.contains(&lower))
+}
+
+/// Remove all registered DLL shims from the process-wide registry.
+pub fn clear_dll_shims() {
+    if let Ok(mut guard) = dll_shim_registry().write() {
+        guard.clear();
+    }
+}
 
 fn form(args: &[XVal], k: usize) -> Option<FormId> {
     match args.get(k)? {
@@ -284,6 +344,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             // `"pn_nvse"` [observed: extender_plugin_versions_observed.json]; `"yui"`
             // [hypothesis: shipped `yUI.dll` stem, IsDLLLoaded not yet captured].
             let loaded = DLLS.contains(&n.as_str())
+                || is_dll_shim_registered(&n)
                 || (n == "yui" && g.yui_installed())
                 || (n == "pn_nvse" && g.pn_nvse_installed());
             yes(loaded)
@@ -838,6 +899,23 @@ mod tests {
         assert_eq!([f("back", 0), f("back", 1), f("back", 2)], [-642.0, 8174.0, -997.0]);
         assert_eq!([f("elastic", 0), f("elastic", 1), f("elastic", 2)], [-56.0, 9116.0, 119.0]);
         assert_eq!([f("bounce", 0), f("bounce", 1), f("bounce", 2)], [273.0, 4726.0, 1171.0]);
+    }
+
+    #[test]
+    fn dll_shim_registry_normalizes_and_rejects_dll_suffix_on_lookup() {
+        clear_dll_shims();
+        assert!(!is_dll_shim_registered("custom_extender"));
+        register_dll_shim("  Custom_Extender.DLL ");
+        assert!(is_dll_shim_registered("custom_extender"));
+        assert!(is_dll_shim_registered("CUSTOM_EXTENDER"));
+        assert!(!is_dll_shim_registered("custom_extender.dll"));
+        unregister_dll_shim("CUSTOM_EXTENDER.dll");
+        assert!(!is_dll_shim_registered("custom_extender"));
+        register_dll_shim("alpha");
+        register_dll_shim("beta");
+        clear_dll_shims();
+        assert!(!is_dll_shim_registered("alpha"));
+        assert!(!is_dll_shim_registered("beta"));
     }
 }
 

@@ -130,6 +130,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
             "actor-control-v04",
             "player-weapons",
             "container-rules",
+            "vfs-config",
         ],
     ),
     v01(
@@ -137,7 +138,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         "Receive game events",
         &["events", "events-v02", "events-v03", "events-v031", "events-v04"],
     ),
-    v01("script.functions", "Add script functions", &["script"]),
+    v01("script.functions", "Add script functions", &["script", "script-shims"]),
     v01("hooks", "Adjust game calculations", &["hooks"]),
     v01("save", "Store data in saves", &["storage"]),
     v01("config", "Read its settings", &["config"]),
@@ -465,6 +466,7 @@ const V04_GATED: &[&str] = &[
     "second-action-v04",
     "world-read-v04",
     "vfs-config",
+    "script-shims",
     "split-premades-v04",
     "actor-control-v04",
     "container-rules",
@@ -681,7 +683,11 @@ pub(crate) fn import_any_permissions(
         "water" => &["game.read"],
         "coop-players" => &["net.sync"],
         "world-read-v04" => &["game.read"],
-        "vfs-config" => &["game.read"],
+        "vfs-config" => match function {
+            Some("write-plugin-ini") => &["game.write"],
+            _ => &["game.read"],
+        },
+        "script-shims" => &["script.functions"],
         "coop-revive-v04" => match function {
             Some("set-revive-item") => &["game.write"],
             Some("subscribe" | "unsubscribe") => &["events"],
