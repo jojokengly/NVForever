@@ -3,7 +3,7 @@ name = "perf-overlay-split-write"
 source = "issue #1868: the first half of the frame split's GPU round trip (perf-overlay-split-gpu starts in the same home): the settings page's Defaults, then the frame split row turned on, which is stored in the home's NVForever.ini"
 note = "The same paths as perf-overlay-split-gpu, so a change that selects that one selects this one, which writes the INI it reads. Defaults first: the home's INI may hold the row on from an earlier run, and the settings aid flips a switch"
 areas = ["renderer", "settings"]
-paths = ["engine/nvforever/src/perf_overlay/*", "engine/nvforever/src/settings.rs", "engine/nvforever/src/graphics.rs", "engine/nvf-play/src/settings.rs", "engine/vendor/bevy_render/src/diagnostic/*"]
+paths = ["engine/nvforever/src/perf_overlay/*", "engine/nvf-platform/src/settings.rs", "engine/nvforever/src/platform_rows.rs", "engine/nvforever/src/graphics.rs", "engine/nvf-play/src/settings.rs", "engine/vendor/bevy_render/src/diagnostic/*"]
 env = { NVFOREVER_HOME = "perf-overlay-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:15", NVF_PLAY_TEST_SETTINGS = "11:page,13:fps-counter-split", NVF_PLAY_TEST_PAUSE_MENU = "12:defaults" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--fps"]
 run_seconds = 17

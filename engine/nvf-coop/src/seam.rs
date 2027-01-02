@@ -62,6 +62,10 @@ pub trait Admission: Send {
     fn answered(&self, token: u64, id: Option<u8>, proof: u64) -> bool {
         self.answer(token, id) == proof
     }
+    /// Guest: the transport itself authenticates even answers without a proof.
+    fn authenticated_host(&self) -> bool {
+        false
+    }
     /// Host: whether the Hello from `from` carrying `proof` and `token` may be let in. An
     /// admission that knows who is at an address (an authenticating transport) decides by
     /// that; the default is [`Admission::admits`].
@@ -73,11 +77,27 @@ pub trait Admission: Send {
             Admit::No
         }
     }
+    /// The key proved on the current route. Save it when assigning a guest slot.
+    fn key_at(&self, _at: SocketAddr) -> Option<[u8; 32]> {
+        None
+    }
+    /// Apply a hold or ban to the admitted key even if the route has changed.
+    /// Returns true only for a lasting ban.
+    fn kick_key(&mut self, _key: [u8; 32], _ban: bool) -> bool {
+        false
+    }
     /// Host: the player at `at` is banned while the lobby lasts (Kick with Ban); false when
     /// this admission cannot tell players apart (a shared secret).
     fn ban(&mut self, at: SocketAddr) -> bool {
-        let _ = at;
-        false
+        self.key_at(at).is_some_and(|key| self.kick_key(key, true))
+    }
+    /// Host: the player at `at` was kicked without a ban: refused ([`Admit::Kicked`]) for a
+    /// short while, so a game of theirs that was starting again when the kick went out, and
+    /// never heard it, does not walk back in.
+    fn kicked(&mut self, at: SocketAddr) {
+        if let Some(key) = self.key_at(at) {
+            self.kick_key(key, false);
+        }
     }
     /// Take the admission of a network transport beside this one ([`TogetherAdmission`]).
     fn attach_network(&mut self, net: Box<dyn Admission>) -> Result<(), Box<dyn Admission>> {
@@ -202,11 +222,28 @@ impl Admission for TogetherAdmission {
                 return Admit::No;
             }
         }
-        self.local.admits_from(proof, token, from)
+        match self.local.admits_from(proof, token, from) {
+            Admit::Yes if from.ip().is_loopback() => Admit::SplitScreen,
+            other => other,
+        }
+    }
+
+    fn key_at(&self, at: SocketAddr) -> Option<[u8; 32]> {
+        self.net.as_ref()?.key_at(at)
+    }
+
+    fn kick_key(&mut self, key: [u8; 32], ban: bool) -> bool {
+        self.net.as_mut().is_some_and(|net| net.kick_key(key, ban))
     }
 
     fn ban(&mut self, at: SocketAddr) -> bool {
         self.net.as_mut().is_some_and(|n| n.ban(at)) || self.local.ban(at)
+    }
+
+    fn kicked(&mut self, at: SocketAddr) {
+        if let Some(net) = self.net.as_mut() {
+            net.kicked(at);
+        }
     }
 
     fn attach_network(&mut self, net: Box<dyn Admission>) -> Result<(), Box<dyn Admission>> {
@@ -225,11 +262,15 @@ impl Admission for TogetherAdmission {
 /// What the host does with a Hello ([`Admission::admits_from`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admit {
+    /// The local player authenticated by TogetherAdmission's private secret.
+    SplitScreen,
     Yes,
     /// Dropped without a word (a stranger, a forged token).
     No,
     /// Told it is banned ([`crate::net::Msg::Kicked`]), so its game stops asking.
     Banned,
+    /// Told it was kicked (the same message, no ban): kicked a moment ago.
+    Kicked,
 }
 
 /// The lobby's secret, shared by its host and guests, never 0 (module notes and
@@ -273,6 +314,25 @@ fn mix(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+/// A lobby password's key, folded from its bytes with the same mixer as
+/// [`SharedSecret`]'s answers: derived once by a host that has a password and kept
+/// (never the password itself) to check a guest's proof against.
+pub(crate) fn password_key(password: &str) -> u64 {
+    password.bytes().fold(0x9E37_79B9_7F4A_7C15, |k, b| mix(k ^ u64::from(b)))
+}
+
+/// PasswordReply carries this nonzero check value for the guest token (#7452).
+/// The mixer is reversible. Treat the result as sensitive and rely on the
+/// encrypted transport for confidentiality.
+pub(crate) fn password_proof(password: &str, token: u64) -> u64 {
+    proof_from_key(password_key(password), token)
+}
+
+/// The expected proof for `token` under a password's [`password_key`].
+pub(crate) fn proof_from_key(key: u64, token: u64) -> u64 {
+    mix(key ^ mix(token)).max(1)
 }
 
 impl Admission for SharedSecret {
@@ -447,6 +507,23 @@ mod tests {
         assert_ne!(r.value(), 0);
         assert_ne!(r, SharedSecret::random().unwrap());
         assert_eq!(format!("{s:?}"), "SharedSecret(..)");
+    }
+
+    #[test]
+    fn a_password_proof_is_keyed_by_the_password_and_the_token() {
+        assert_eq!(password_proof("s3cret", 7), password_proof("s3cret", 7));
+        assert_ne!(password_proof("s3cret", 7), password_proof("wrong", 7));
+        assert_ne!(password_proof("s3cret", 7), password_proof("s3cret", 8));
+        assert_ne!(password_proof("", 7), password_proof("s3cret", 7));
+        for pw in ["", "a", "s3cret"] {
+            for token in [0, 1, u64::MAX] {
+                assert_ne!(password_proof(pw, token), 0);
+            }
+        }
+        // The host side verifies from the key alone, per token.
+        let key = password_key("s3cret");
+        assert_eq!(proof_from_key(key, 7), password_proof("s3cret", 7));
+        assert_ne!(proof_from_key(key, 7), password_proof("wrong", 7));
     }
 
     /// A transport that counts how often it was told to part quietly.

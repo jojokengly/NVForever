@@ -1,0 +1,105 @@
+blackjack_rule.py luck_bjfinal1.log luck_bjfinal2.log luck_bjfinal3.log   (the test, 2026-12-29)
+Luck  1, double: 594 hands, chi-squared 5.8 with 5, p 0.33
+    natural 5.1% (rule 3.9%), won 9.1% (rule 10.5%), push 7.6% (rule 6.6%), lost 48.8% (rule 47.7%), lost, unlucky 18.4% (rule 18.3%), dealer's natural 11.1% (rule 13.0%)
+Luck  1, hit1: 594 hands, chi-squared 5.8 with 4, p 0.22
+    natural 5.2% (rule 3.9%), won 10.3% (rule 10.5%), push 8.1% (rule 6.6%), lost 57.7% (rule 60.7%), lost, unlucky 18.7% (rule 18.4%)
+Luck  1, stay: 594 hands, chi-squared 3.4 with 4, p 0.49
+    natural 3.4% (rule 3.8%), won 6.9% (rule 6.7%), push 6.9% (rule 6.0%), lost 63.6% (rule 61.6%), lost, unlucky 19.2% (rule 21.9%)
+Luck  2, double: 594 hands, chi-squared 1.6 with 5, p 0.9
+    natural 4.2% (rule 4.1%), won 12.1% (rule 12.6%), push 5.6% (rule 6.5%), lost 51.7% (rule 52.0%), lost, unlucky 15.3% (rule 14.2%), dealer's natural 11.1% (rule 10.7%)
+Luck  2, hit1: 594 hands, chi-squared 6.1 with 4, p 0.19
+    natural 2.4% (rule 4.1%), won 11.6% (rule 12.6%), push 7.6% (rule 6.5%), lost 64.0% (rule 62.8%), lost, unlucky 14.5% (rule 14.1%)
+Luck  2, stay: 594 hands, chi-squared 0.4 with 4, p 0.98
+    natural 4.2% (rule 4.0%), won 8.8% (rule 9.3%), push 5.9% (rule 6.1%), lost 63.6% (rule 63.7%), lost, unlucky 17.5% (rule 16.9%)
+Luck  3, double: 594 hands, chi-squared 3.1 with 5, p 0.68
+    natural 3.9% (rule 4.3%), won 19.0% (rule 16.5%), push 6.4% (rule 6.1%), lost 55.2% (rule 56.7%), lost, unlucky 8.1% (rule 8.3%), dealer's natural 7.4% (rule 8.0%)
+Luck  3, hit1: 594 hands, chi-squared 3.1 with 4, p 0.55
+    natural 4.2% (rule 4.3%), won 19.0% (rule 16.5%), push 5.4% (rule 6.1%), lost 63.6% (rule 64.7%), lost, unlucky 7.7% (rule 8.4%)
+Luck  3, stay: 594 hands, chi-squared 1.4 with 4, p 0.85
+    natural 4.9% (rule 4.3%), won 14.6% (rule 15.5%), push 5.4% (rule 5.9%), lost 65.5% (rule 64.3%), lost, unlucky 9.6% (rule 10.1%)
+Luck  4, double: 594 hands, chi-squared 3.5 with 4, p 0.48
+    natural 4.4% (rule 4.6%), won 28.1% (rule 26.5%), push 6.1% (rule 4.8%), lost 56.7% (rule 59.5%), dealer's natural 4.7% (rule 4.6%)
+Luck  4, hit1: 594 hands, chi-squared 3.4 with 3, p 0.34
+    natural 5.1% (rule 4.5%), won 29.0% (rule 26.6%), push 3.7% (rule 4.8%), lost 62.3% (rule 64.2%)
+Luck  4, stay: 594 hands, chi-squared 0.9 with 3, p 0.84
+    natural 4.4% (rule 4.6%), won 33.2% (rule 33.9%), push 5.6% (rule 4.8%), lost 56.9% (rule 56.7%)
+Luck  5, double: 594 hands, chi-squared 3.4 with 4, p 0.49
+    natural 4.0% (rule 4.5%), won 27.4% (rule 26.6%), push 4.2% (rule 4.8%), lost 58.4% (rule 59.6%), dealer's natural 5.9% (rule 4.5%)
+Luck  5, hit1: 594 hands, chi-squared 9.2 with 3, p 0.027
+    natural 4.2% (rule 4.5%), won 30.0% (rule 26.6%), push 6.6% (rule 4.7%), lost 59.3% (rule 64.2%)
+Luck  5, stay: 594 hands, chi-squared 2.9 with 3, p 0.41
+    natural 5.6% (rule 4.5%), won 31.3% (rule 33.9%), push 5.2% (rule 4.8%), lost 57.9% (rule 56.8%)
+Luck  6, double: 594 hands, chi-squared 1.0 with 4, p 0.91
+    natural 4.7% (rule 4.6%), won 26.4% (rule 26.5%), push 5.6% (rule 4.8%), lost 59.1% (rule 59.6%), dealer's natural 4.2% (rule 4.5%)
+Luck  6, hit1: 594 hands, chi-squared 3.3 with 3, p 0.35
+    natural 3.7% (rule 4.5%), won 28.3% (rule 26.5%), push 5.7% (rule 4.7%), lost 62.3% (rule 64.2%)
+Luck  6, stay: 594 hands, chi-squared 1.5 with 3, p 0.68
+    natural 4.0% (rule 4.6%), won 34.3% (rule 34.0%), push 3.9% (rule 4.8%), lost 57.7% (rule 56.7%)
+Luck  7, double: 594 hands, chi-squared 0.5 with 5, p 0.99
+    natural 8.2% (rule 8.0%), won 29.1% (rule 28.8%), won, lucky 6.2% (rule 6.1%), push 5.9% (rule 6.5%), lost 46.5% (rule 46.4%), dealer's natural 4.0% (rule 4.2%)
+Luck  7, hit1: 594 hands, chi-squared 1.7 with 4, p 0.79
+    natural 8.2% (rule 8.0%), won 26.8% (rule 28.8%), won, lucky 6.9% (rule 6.0%), push 6.6% (rule 6.5%), lost 51.5% (rule 50.7%)
+Luck  7, stay: 594 hands, chi-squared 1.4 with 4, p 0.84
+    natural 9.1% (rule 8.0%), won 31.6% (rule 32.3%), won, lucky 3.7% (rule 3.9%), push 5.9% (rule 6.5%), lost 49.7% (rule 49.3%)
+Luck  8, double: 594 hands, chi-squared 1.0 with 5, p 0.97
+    natural 10.4% (rule 10.6%), won 29.3% (rule 28.8%), won, lucky 12.3% (rule 11.3%), push 6.9% (rule 7.2%), lost 36.9% (rule 38.0%), dealer's natural 4.2% (rule 4.0%)
+Luck  8, hit1: 594 hands, chi-squared 2.2 with 4, p 0.7
+    natural 11.3% (rule 10.7%), won 30.3% (rule 28.9%), won, lucky 12.1% (rule 11.3%), push 7.2% (rule 7.2%), lost 39.1% (rule 42.0%)
+Luck  8, stay: 594 hands, chi-squared 0.8 with 4, p 0.93
+    natural 10.6% (rule 10.8%), won 28.8% (rule 30.4%), won, lucky 6.6% (rule 6.6%), push 7.2% (rule 7.1%), lost 46.8% (rule 45.2%)
+Luck  9, double: 594 hands, chi-squared 4.5 with 5, p 0.48
+    natural 14.8% (rule 12.8%), won 25.6% (rule 28.2%), won, lucky 16.2% (rule 15.6%), push 6.6% (rule 7.5%), lost 33.3% (rule 32.1%), dealer's natural 3.5% (rule 3.8%)
+Luck  9, hit1: 594 hands, chi-squared 5.2 with 4, p 0.27
+    natural 12.1% (rule 12.8%), won 31.0% (rule 28.2%), won, lucky 16.8% (rule 15.6%), push 8.1% (rule 7.5%), lost 32.0% (rule 35.9%)
+Luck  9, stay: 594 hands, chi-squared 1.1 with 4, p 0.9
+    natural 12.5% (rule 13.0%), won 27.6% (rule 28.4%), won, lucky 8.1% (rule 8.5%), push 6.9% (rule 7.2%), lost 44.9% (rule 42.8%)
+Luck 10, double: 594 hands, chi-squared 4.9 with 5, p 0.43
+    natural 12.6% (rule 14.6%), won 29.3% (rule 27.4%), won, lucky 19.0% (rule 19.1%), push 9.1% (rule 7.6%), lost 26.9% (rule 27.6%), dealer's natural 3.0% (rule 3.7%)
+Luck 10, hit1: 594 hands, chi-squared 2.7 with 4, p 0.6
+    natural 14.0% (rule 14.6%), won 29.0% (rule 27.4%), won, lucky 20.4% (rule 19.1%), push 6.2% (rule 7.6%), lost 30.5% (rule 31.3%)
+Luck 10, stay: 594 hands, chi-squared 0.4 with 4, p 0.98
+    natural 15.0% (rule 14.9%), won 26.6% (rule 26.6%), won, lucky 9.9% (rule 9.9%), push 6.6% (rule 7.2%), lost 41.9% (rule 41.4%)
+all: chi-squared 85.9 with 121 degrees of freedom, p 0.99
+
+blackjack_rule.py luck_bj1.log ... luck_bj5.log   (counted before the rule was found)
+Luck  1, double: 990 hands, chi-squared 1.3 with 5, p 0.93
+    natural 3.4% (rule 3.9%), won 10.2% (rule 10.5%), push 7.0% (rule 6.6%), lost 48.7% (rule 47.7%), lost, unlucky 17.7% (rule 18.3%), dealer's natural 13.0% (rule 13.0%)
+Luck  1, stay: 1980 hands, chi-squared 1.3 with 4, p 0.87
+    natural 3.8% (rule 3.8%), won 7.0% (rule 6.7%), push 5.6% (rule 6.0%), lost 61.4% (rule 61.6%), lost, unlucky 22.2% (rule 21.9%)
+Luck  2, double: 990 hands, chi-squared 0.4 with 5, p 0.99
+    natural 3.9% (rule 4.1%), won 12.7% (rule 12.6%), push 6.3% (rule 6.5%), lost 51.4% (rule 52.0%), lost, unlucky 14.5% (rule 14.2%), dealer's natural 11.1% (rule 10.7%)
+Luck  2, stay: 1980 hands, chi-squared 6.9 with 4, p 0.14
+    natural 4.3% (rule 4.0%), won 8.1% (rule 9.3%), push 5.2% (rule 6.1%), lost 65.2% (rule 63.7%), lost, unlucky 17.2% (rule 16.9%)
+Luck  3, double: 990 hands, chi-squared 2.6 with 5, p 0.76
+    natural 4.5% (rule 4.3%), won 16.2% (rule 16.5%), push 5.4% (rule 6.1%), lost 56.7% (rule 56.7%), lost, unlucky 8.2% (rule 8.3%), dealer's natural 9.1% (rule 8.0%)
+Luck  3, stay: 1980 hands, chi-squared 6.9 with 4, p 0.14
+    natural 3.6% (rule 4.3%), won 17.2% (rule 15.5%), push 5.7% (rule 5.9%), lost 64.0% (rule 64.3%), lost, unlucky 9.4% (rule 10.1%)
+Luck  4, double: 990 hands, chi-squared 5.1 with 4, p 0.27
+    natural 4.0% (rule 4.6%), won 26.4% (rule 26.5%), push 5.4% (rule 4.8%), lost 58.4% (rule 59.5%), dealer's natural 5.9% (rule 4.6%)
+Luck  4, stay: 1980 hands, chi-squared 8.2 with 3, p 0.042
+    natural 5.0% (rule 4.6%), won 34.1% (rule 33.9%), push 3.5% (rule 4.8%), lost 57.4% (rule 56.7%)
+Luck  5, double: 990 hands, chi-squared 2.4 with 4, p 0.67
+    natural 4.1% (rule 4.5%), won 28.4% (rule 26.6%), push 5.2% (rule 4.8%), lost 58.0% (rule 59.6%), dealer's natural 4.3% (rule 4.5%)
+Luck  5, stay: 1980 hands, chi-squared 1.9 with 3, p 0.59
+    natural 4.9% (rule 4.5%), won 34.1% (rule 33.9%), push 4.3% (rule 4.8%), lost 56.7% (rule 56.8%)
+Luck  6, double: 990 hands, chi-squared 4.2 with 4, p 0.38
+    natural 4.6% (rule 4.6%), won 26.1% (rule 26.5%), push 3.7% (rule 4.8%), lost 60.1% (rule 59.6%), dealer's natural 5.5% (rule 4.5%)
+Luck  6, stay: 1980 hands, chi-squared 1.9 with 3, p 0.6
+    natural 4.7% (rule 4.6%), won 34.1% (rule 34.0%), push 4.1% (rule 4.8%), lost 57.0% (rule 56.7%)
+Luck  7, double: 990 hands, chi-squared 7.0 with 5, p 0.22
+    natural 7.5% (rule 8.0%), won 28.3% (rule 28.8%), won, lucky 4.4% (rule 6.1%), push 7.4% (rule 6.5%), lost 47.6% (rule 46.4%), dealer's natural 4.8% (rule 4.2%)
+Luck  7, stay: 1980 hands, chi-squared 2.1 with 4, p 0.71
+    natural 7.8% (rule 8.0%), won 32.4% (rule 32.3%), won, lucky 4.3% (rule 3.9%), push 5.9% (rule 6.5%), lost 49.5% (rule 49.3%)
+Luck  8, double: 990 hands, chi-squared 2.5 with 5, p 0.77
+    natural 10.9% (rule 10.6%), won 27.8% (rule 28.8%), won, lucky 12.5% (rule 11.3%), push 6.6% (rule 7.2%), lost 38.0% (rule 38.0%), dealer's natural 4.2% (rule 4.0%)
+Luck  8, stay: 1980 hands, chi-squared 9.1 with 4, p 0.059
+    natural 10.5% (rule 10.8%), won 28.1% (rule 30.4%), won, lucky 7.8% (rule 6.6%), push 6.8% (rule 7.1%), lost 46.8% (rule 45.2%)
+Luck  9, double: 990 hands, chi-squared 5.4 with 5, p 0.37
+    natural 14.6% (rule 12.8%), won 29.3% (rule 28.2%), won, lucky 15.6% (rule 15.6%), push 6.5% (rule 7.5%), lost 30.5% (rule 32.1%), dealer's natural 3.5% (rule 3.8%)
+Luck  9, stay: 1980 hands, chi-squared 6.0 with 4, p 0.2
+    natural 13.2% (rule 13.0%), won 28.2% (rule 28.4%), won, lucky 7.8% (rule 8.5%), push 6.2% (rule 7.2%), lost 44.7% (rule 42.8%)
+Luck 10, double: 990 hands, chi-squared 6.1 with 5, p 0.3
+    natural 12.3% (rule 14.6%), won 27.8% (rule 27.4%), won, lucky 21.3% (rule 19.1%), push 7.6% (rule 7.6%), lost 27.5% (rule 27.6%), dealer's natural 3.5% (rule 3.7%)
+Luck 10, stay: 1980 hands, chi-squared 4.4 with 4, p 0.36
+    natural 13.4% (rule 14.9%), won 26.6% (rule 26.6%), won, lucky 10.8% (rule 9.9%), push 7.3% (rule 7.2%), lost 41.9% (rule 41.4%)
+all: chi-squared 85.7 with 84 degrees of freedom, p 0.43

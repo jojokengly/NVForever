@@ -65,7 +65,7 @@ Code: `engine/nvf-play/src/grass_fire.rs` (the model, the ignition, the actors),
 
 - Twice a second, every actor whose middle is within 64 units (horizontally) of a burning
   patch's middle and within 160 units of its ground height catches the fire's object effect, as from a hit by the one who started the
-  fire (`hit_effects::apply`): the same burn, damage over time, OnFire line, kill credit
+  fire (`hit_effects::apply`): the same burn, damage over time, kill credit
   and resistances as a flamer hit. Standing in the fire refreshes the burn's time.
 - The player catches it too (not in god mode, as with any hit effect).
 

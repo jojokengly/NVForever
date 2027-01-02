@@ -28,9 +28,11 @@
 //!   draws new text with an old scroll or the other way round. A page a script adds in the
 //!   frame's own `run_scripts` reaches the tree the next frame (tutorial-menu.md §5).
 
+use super::key_hints::KeyHint;
 use super::layout::Rect;
 use super::menus::{SizesWritten, Tiled};
 use crate::tutorial_menu::{Command, Page, TutorialView};
+use bevy::prelude::KeyCode;
 use fnv_ui::{TileId, Ui, Value};
 
 /// The menu's name [documented: tutorial_menu.xml].
@@ -91,6 +93,16 @@ pub struct Shown {
     pub page: Page,
     pub at: usize,
     pub of: usize,
+    /// Next's, Previous's and Close's keys ([`hints`]).
+    pub(super) hints: [KeyHint; 3],
+}
+
+/// The keys beside Next, Previous and Close: the file's strings, and with a controller the
+/// buttons that press them (#11277).
+pub(super) fn hints(game: &fnv_game::Game<'_>) -> [KeyHint; 3] {
+    let at = crate::pad::at_menu(fnv_game::game::menus::TUTORIAL);
+    let hint = |setting, keys: &[KeyCode]| KeyHint::of_game(game, setting, keys, at);
+    [hint("sPCMenuHintA", &[KeyCode::KeyA]), hint("sPCMenuHintS", &[KeyCode::KeyS]), hint("sPCMenuHintE", &[KeyCode::KeyE, KeyCode::Escape])]
 }
 
 fn set(ui: &mut Ui, path: &str, name: &str, v: Value) {
@@ -145,6 +157,9 @@ pub fn write(ui: &mut Ui, shown: &Shown) {
     set(ui, PREVIOUS, "visible", on(many));
     set(ui, NEXT, "target", on(at + 1 < *of));
     set(ui, PREVIOUS, "target", on(*at > 0));
+    for (path, hint) in [NEXT, PREVIOUS, CLOSE].into_iter().zip(&shown.hints) {
+        hint.write(ui, path);
+    }
     set(ui, BACKGROUND, "alpha", Value::Num(BACKING_ALPHA));
     set(ui, DEPTH, super::layout::OWN_ALPHA, Value::Num(1.0));
 }
@@ -207,8 +222,9 @@ pub fn scroll_bound(ui: &Ui) -> f64 {
 /// Write the scroll's value and poke `_SetInCode`, so the file places its marker by the
 /// value and not by a drag [documented: scrollbar_vert.xml's comment on `_SetInCode`].
 pub fn write_scroll(ui: &mut Ui, value: f64) {
-    set(ui, BAR, "_current_value", Value::Num(value));
-    set(ui, BAR, "_SetInCode", Value::Num(1.0));
+    if let Some(bar) = ui.find_tile(BAR) {
+        super::list::write_bar_value(ui, bar, value);
+    }
 }
 
 /// The scroll in the tree: after the tree is worked out, the value drawn.
@@ -325,8 +341,8 @@ pub fn marker_grab(ui: &Ui, pointer_y: f64) -> Option<Drag> {
 
 /// The scroll for the pointer at `pointer_y` with the marker held ([`marker_grab`]):
 /// the marker's place over the file's `_step_height`, whole values [documented:
-/// scrollbar_vert.xml's `_drag_value`; design: the marker's own drag traits are not built,
-/// as the wait menu's slider].
+/// scrollbar_vert.xml's `_drag_value`]. The tutorial keeps its own grab for the
+/// scroll command while the pointer supplies the marker's XML drag traits [design].
 pub fn scroll_under(ui: &Ui, Drag { top, grab, .. }: Drag, pointer_y: f64) -> Option<f64> {
     let step = ui.get_float(&format!("{MARKER}/_step_height")).filter(|s| *s > 0.0)?;
     // A hair over, so a marker held where it stands gives its own value back.
@@ -436,7 +452,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn shown(ui: &Ui, title: &str, text: &str, at: usize, of: usize) -> Shown {
-        Shown { menu: ui.menu(TUTORIAL_MENU).unwrap(), page: Page { message: FormId(0x72358), title: title.into(), text: text.into() }, at, of }
+        Shown { menu: ui.menu(TUTORIAL_MENU).unwrap(), page: Page { message: FormId(0x72358), title: title.into(), text: text.into() }, at, of, hints: hints(&crate::script::ScriptState::over_no_plugins().rt.as_ref().unwrap().game) }
     }
 
     /// Font 1's height of `lines` lines [observed: 36 + (n - 1) x 31, menus-findings F].

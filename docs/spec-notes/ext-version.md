@@ -105,7 +105,7 @@ them.
 | LStewieAl's Tweaks | `"lStewieAl's Tweaks"` |  |
 | Manual Reload | `"Manual Reload"` |  |
 | MCM | `"MCM Extensions"` |  |
-| FNV Mod Limit Fix | `"MLF"` |  |
+| FNV Mod Limit Fix | `"MLF"` | [design] reported as installed to scripts (maintainer approval 2026-12-22, #9402; ported from Forever-Sunset 20e8b04ef), as NVForever has no limit on files open at once |
 | MoonlightNVSE | `"MoonlightNVSE"` |  |
 | NVAC - New Vegas Anti Crash | `"NVAC - New Vegas Anti Crash"` |  |
 | New Vegas - Enhanced Camera | `"EnhancedCamera"` |  |
@@ -185,7 +185,7 @@ low.
   the dll is present, just in engine"]: Tale of Two Wastelands' start-up checks
   (`TTWGenericHandlerScript`, TTW 3.4) show a "missing" message for Stewie's Tweaks
   below 941 and for `IsPluginInstalled ttw_nvse` 0, while NVForever runs the functions
-  TTW calls from both (`TTW_*`, StewieGetValue, `fnv_game::nvse_small`). Neither plugin
+  TTW calls from both (`TTW_*`, StewieGetValue, `fnv_extender::nvse_small`). Neither plugin
   is on the owner's install, so neither version was read: 941 was the lowest TTW accepts,
   and TTW never asks ttw_nvse's. Most of Stewie's tweaks were not built initially
   (ext-small.md); Stewie's was promoted to `945` on 2026-11-23 (#3179), to `960` on
@@ -203,21 +203,54 @@ low.
     GetPluginVersion, "usually the version times 100"]. For the plugins read on the owner's
     install that figure is at or under the number the game gave (JIP 57.30, JohnnyGuitar
     5.28 → 528, ShowOff 1.83 → 184 read, kNVSE 30 → 37 read), so it is a floor.
-  - `"SUP NVSE Plugin"`, `"JIP PP LN"`, `"AnhNVSE"`, `"Extensions for NVSE"` (NX) and
-    `"UI Organizer Plugin"` at 9999 [design: no page names a version and none was read;
-    §4, too high is safer than too low; `fnv_script::vm::jip::UNOBSERVED_VERSION`], to be
-    replaced by the numbers read in the original (observer check 118). UIO has no script
-    functions; the engine reads its `uio\public` lists itself (menu-xml.md), which is
-    what a mod asking for it needs.
-  - [documented: [GECK wiki GetPluginVersion](https://geckwiki.com/index.php/GetPluginVersion),
-    §2a] The table pairs “Climate Control NVSE” with “ClimateControl” and
-    gives no version for that row. The [public Nexus release](https://www.nexusmods.com/newvegas/mods/77205)
-    is 1.0. The number returned by `GetPluginVersion` still needs a capture.
-    No DLL or implementation source was consulted. [design, #5483] NVForever
-    reports `"ClimateControl"` as installed because it implements
-    `GetOutgoingWeather`, the catalogued command. It uses `UNOBSERVED_VERSION`
-    pending an observed registration value or documented script version floor.
-    See observer check `5483-climate-control-weather`.
+  - `"SUP NVSE Plugin"` at `855`, `"AnhNVSE"` at `131`, `"ClimateControl"` at `0`,
+    `"MLF"` at `7`, `"ttw_nvse"` at `333`, `"Book Menu Restored"` at `1`, `"JIP PP LN"` at
+    `57.55` (the standalone fork DLL was observed at `57.54`, while reporting `57.55`
+    [design] satisfies `>= 57.54` dependents out of the box and avoids tripping
+    `> 57.30 && <= 57.54` incompatibility gates such as MCM Extender 1.6.3 (Nexus 91628,
+    `Data\NVSE\Plugins\Scripts\gr_MCMExtender.txt` line 34) without any mod-specific
+    branch; overridable via `[PluginVersions]` in `NVForever.ini`),
+    `"Extensions for NVSE"` (NX v20) at `20`, `"Plugins+"`
+    (`VanillaPluginsPlus.dll` v1.76) at `17600`, and `"CacheUI"` (`CacheUI.dll` v1.25;
+    legacy wiki alias `"CUI"` kept at `120`) at `125` [observed: 2026-12-28, Fallout: New
+    Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9, 10 official base masters, isolated staging
+    copy, probes `ext_ver_01_builtin_plugins_and_stems` and
+    `ext_ver_02_tail_extenders_and_jippp` in
+    `tools/capture/nvse/catalogs/extender_plugin_versions_observed.json`, `nvse.log` plugin
+    registrations and runtime `IsPluginInstalled` / `GetPluginVersion` / `IsDLLLoaded`
+    probes (with JohnnyGuitarNVSE 528 for `IsDLLLoaded`, bare stems returning `1` and
+    `.dll` suffixes returning `0`); zero DLL, PDB, or source consulted].
+  - `"pn_nvse"` (Project Nevada) at `2` ONLY when `NVSE\Plugins\pn_nvse.dll` is present in
+    Data (`Game::pn_nvse_installed`), keeping unmodded vanilla and non-PN sessions at `0` /
+    `-1` [observed: 2026-12-13 `wave_pn_nvse_probes.json` and 2026-12-28 probe
+    `ext_ver_01_builtin_plugins_and_stems` in
+    `tools/capture/nvse/catalogs/extender_plugin_versions_observed.json`,
+    `GetPluginVersion "pn_nvse" == 2`, `IsDLLLoaded "pn_nvse" == 1`; design:
+    Data-file gate matching `yUI` so mods gating on Project Nevada do not false-positive
+    when PN is not installed].
+  - Zero `PresentUnversioned` (`9999`) placeholders remain in
+    `fnv_script::vm::jip::PLUGINS` (every built-in entry reports an observed version except
+    `"hNVSE"` at `120` [documented: GECK wiki, "added in 1.2" × 100] and the explicit
+    `[design]` choices noted above: `"JIP PP LN"` at `57.55` and legacy wiki alias `"CUI"`
+    at `120`).
+  - `"UI Organizer Plugin"` at `230` [documented: §2a registered name `"UI Organizer
+    Plugin"`; observed: 2026-12-27, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE
+    6.4.9 + UIO - User Interface Organizer v2.30
+    (https://www.nexusmods.com/newvegas/mods/57174), 10 official base masters,
+    `GSDocMitchellHouse` (`0x00103DF9`), isolated staging copy, probe
+    `w4c_b4_10_optional_dll_versions` in `tools/capture/nvse/catalogs/wave4c_extenders.json`
+    (`GetPluginVersion "UI Organizer Plugin"` returned `230`); zero DLL
+    or source consulted]. UIO has no script functions; the engine reads `uio\supported.txt`
+    and `uio\public\*.txt` directly (`menu-xml.md`), which is what mods asking for UIO
+    230 need.
+  - `"ClimateControl"` (Climate Control NVSE v1.0, Nexus 77205) reports `0` (distinct from
+    absent `-1`) [observed: 2026-12-28, Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE
+    6.4.9 + `ClimateControl.dll` v1.0, 10 official base masters, isolated staging copy,
+    probe `ext_ver_01_builtin_plugins_and_stems` in
+    `tools/capture/nvse/catalogs/extender_plugin_versions_observed.json`, `nvse.log`
+    (`ClimateControl; version 0; infoVersion 1`), `IsPluginInstalled "ClimateControl" == 1`,
+    `GetPluginVersion "ClimateControl" == 0`, `IsDLLLoaded "climatecontrol" == 1`; zero DLL
+    or source consulted]. NVForever implements `GetOutgoingWeather`, the catalogued command.
   - `"Improved Console"` at `3` [documented: §2a registered name `"Improved Console"`;
     observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + Improved Console v3 (10
     official masters), `nvse.log` registered name `"Improved Console"` version `3`,
@@ -232,9 +265,13 @@ low.
     speed-ups, a sharper local map) is the engine's own here, as UIO's lists are. Nuclear
     Sunset's start-up Script Runner check shows "Outdated xNVSE plugins detected!" without
     them.
-  - `"Plugins+"` (listed in §2a; correspondence with `ppNVSE` is [hypothesis]), at
-    `UNOBSERVED_VERSION` (`9999`) [design, #6411: exact original registered version
-    remains to be observed in §6].
+  - `"Plugins+"` (Plugins Plus / pplus v1.76, Nexus 93634, `VanillaPluginsPlus.dll`)
+    reports `17600` (`"VanillaPluginsPlus"` and `"ppNVSE"` return `0` / `-1`,
+    `IsDLLLoaded "vanillapluginsplus" == 1`) [observed: 2026-12-28, FNV 1.4.0.525 + xNVSE
+    6.4.9, 10 official base masters, isolated staging copy, probe
+    `ext_ver_02_tail_extenders_and_jippp` in
+    `tools/capture/nvse/catalogs/extender_plugin_versions_observed.json`; zero DLL or
+    source consulted].
   - `"yUI"` at `140` ONLY when yUI/ySI Data files (`NVSE\Plugins\yUI.ini`,
     `menus\ySI\ySI.ini`, or `menus\ySI\ySI.xml`) are installed (`Game::yui_installed`),
     keeping unmodded vanilla sessions at `0` / `-1.0` [observed: probe
@@ -336,7 +373,45 @@ testing beyond the synthetic clean-room E2E suite.
 
 ## 6. Open (to observe)
 
-The version/revision/beta split of 6.4.9; GetPluginVersion's name matching (case,
-spaces); plugins newer than the wiki's list; the versions of SUP, JIP PP LN, AnhNVSE, NX,
-UIO, CacheUI, hNVSE and Plugins+, the registered names and versions of One111,
-ppNVSE and vheyes-nvse (ITR's raw capture rows: observer check 9040-itr-plugin-version), and IsDLLLoaded's file names for all of them (observer check 118).
+Observer check 119 is resolved for the plugins captured in
+`tools/capture/nvse/catalogs/extender_plugin_versions_observed.json`, while `GetPluginVersion`
+for `"hNVSE"` (`120` remains `[documented]` from wiki `"added in 1.2"`) and `IsDLLLoaded`
+for `ui_organizer`, `improved_console`, `hnvse`, `engineoptimizations`, `highreslocalmaps`,
+`nvse_stewie_tweaks`, and `yui` remain open (`[hypothesis]` in `nvse_plugins.rs`).
+Additionally observed on
+2026-12-28 (FNV 1.4.0.525 + xNVSE 6.4.9, 10 official base masters, isolated staging copy,
+probe `ext_ver_02_tail_extenders_and_jippp` in
+`tools/capture/nvse/catalogs/extender_plugin_versions_observed.json`, zero DLL/PDB/source
+consulted) and held absent (`0` / `-1`) in `PLUGINS` pending remaining engine consumers:
+
+- 1111 NVSE Plugin (`OneOneOneOne.dll` v1.2.0, Nexus 97078): registered name
+  `"One One One One"` (with spaces; `"OneOneOneOne"`, `"One111"`, `"1111"` return `-1`),
+  version `120`, `IsDLLLoaded "oneoneoneone" == 1`.
+- VHeyes NVSE (`vheyes-nvse.dll` v2.2, Nexus 98204): registered name `"vheyes-nvse"`,
+  version `22`, `IsDLLLoaded "vheyes-nvse" == 1`.
+
+Intentional non-installed shims (`NewVegasReloaded`, `Overcharge`, `hot_reload`, FO3-only
+`Command Extender` / `ButcherPete`) stay absent (`0` / `-1`). ITR's raw capture rows remain
+tracked in observer check `9040-itr-plugin-version`.
+
+## 7. Generic `[PluginVersions]` config overrides (`NVForever.ini`)
+
+[design] Players and modlist profiles can override any `IsPluginInstalled` /
+`GetPluginVersion` / MCM JSON DLL requirement entry via `[PluginVersions]` in
+`NVForever.ini` (parsed into `Game::plugin_version_overrides` via
+`Game::set_plugin_version_overrides` and checked before built-in/dynamic tables, ASCII
+case-insensitively):
+
+- Non-negative value (`JIP PP LN = 57.54` or `57.55`): reports installed at that version.
+- Negative value (`ClimateControl = -1`): reports absent (`IsPluginInstalled == 0`,
+  `GetPluginVersion == -1`).
+- Note: `[PluginVersions]` overrides affect `IsPluginInstalled`, `GetPluginVersion`, and
+  MCM JSON dependency checks only; they do **not** change `IsDLLLoaded`, so a plugin
+  overridden to `-1` still reads as loaded via `IsDLLLoaded`.
+
+By default `"JIP PP LN"` reports `57.55` [design] (observed standalone fork DLL: `57.54`),
+which satisfies `>= 57.54` dependents out of the box while naturally avoiding
+`> 57.30 && <= 57.54` incompatibility checks (MCM Extender 1.6.3, Nexus 91628,
+`Data\NVSE\Plugins\Scripts\gr_MCMExtender.txt` line 34) with zero
+mod-specific code; users who prefer `57.3`, `57.54`, or `-1` (absent) can set
+`JIP PP LN = ...` under `[PluginVersions]` in `NVForever.ini`.

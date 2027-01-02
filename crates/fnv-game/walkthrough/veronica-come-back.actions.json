@@ -1,0 +1,27 @@
+{
+  "format": "fnv.script.actions/1",
+  "title": "Headless: Veronica turned down at the 188 (VDialogueVeronicaVeronicaTopic008), then asked again (#10550)",
+  "actions": [
+    {"op": "note", "text": "Veronica's first talk at the 188 as in companion-veronica.actions.json up to her question, answered with Topic008 instead of Topic006, and heard to its end. Its line adds Topic009 (0x0014679D), which has a name but no line of its own and shares 0x001467B2, the line of Topic006. The original offers Topic009 beside Goodbye in that talk and in later ones [observed: p168na-p168nd]. Here a later talk offers it, says the shared line [observed: p212_veronica_asked_later_10550, 2026-12-29] and the hire goes on as from Topic006."},
+    {"op": "move_player", "to": "VeronicaREF"},
+    {"op": "talk", "actor": "VeronicaREF", "label": "veronica greeting"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic000", "label": "goodsprings"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic004"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic005"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic008", "label": "topic 008"},
+    {"op": "wait_talk"},
+    {"op": "end_talk"},
+    {"op": "advance_seconds", "seconds": 60},
+    {"op": "talk", "actor": "VeronicaREF", "label": "veronica again"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic009", "label": "topic 009 in a later talk"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic021"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic013"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic023"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic029"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic031", "label": "travel together"},
+    {"op": "choose", "topic": "VDialogueVeronicaVeronicaTopic037", "label": "veronica joins"},
+    {"op": "wait_talk"},
+    {"op": "advance_seconds", "seconds": 1},
+    {"op": "get_quest", "quest": "VNPCFollowers", "fields": ["var.bVeronicaHired"], "label": "veronica hired after asking again"}
+  ]
+}

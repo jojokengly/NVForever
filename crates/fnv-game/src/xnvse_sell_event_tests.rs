@@ -82,6 +82,22 @@ fn on_sell_passes_item_and_seller_and_get_sold_item_inv_ref_is_set_only_inside()
 }
 
 #[test]
+fn on_sell_restores_outer_inventory_reference_and_distinguishes_buyers() {
+    let (data, forms, placed) = make_data();
+    let mut g = Game::new(&data, World::new(&forms, &placed, SimConfig::default()), GameConfig::default());
+    let outer = g.temp_ref(STOCK, OTHER);
+    g.other.sold_item = Some(outer);
+    run(&mut g, "SetEventHandler \"OnSell\" (Begin Function {ref rItem, ref rSeller}\nSetModLocalData \"inv\" (GetSoldItemInvRef)\nEnd)");
+    for (buyer, seller) in [(STOCK, FormId::PLAYER_REF), (FormId::PLAYER_REF, VENDOR)] {
+        g.sold(&[Sale { item: ITEM, seller, buyer, count: 1 }]);
+        let expected = g.temp_ref(buyer, ITEM);
+        assert_ne!(expected, outer);
+        assert_eq!(get(&mut g, "inv"), XVal::Ref(expected.0));
+        assert_eq!(sold_ref(&mut g), XVal::Ref(outer.0));
+    }
+}
+
+#[test]
 fn a_sale_without_handlers_costs_nothing() {
     let (data, forms, placed) = make_data();
     let mut g = Game::new(&data, World::new(&forms, &placed, SimConfig::default()), GameConfig::default());

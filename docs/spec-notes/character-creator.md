@@ -143,7 +143,10 @@ reader; full tables kept in the session notes, not in the repository).
 - **Pre-baked faces**: `textures\characters\facemods\` holds 3,034 per-NPC face textures
   (and `bodymods\`); the player has none [hypothesis: the game draws NPCs from them and
   computes the player's face]. NVForever computes every face from the `.egt` (actors.md
-  §4), so nothing changes for the creator.
+  §4), with the first 30 of its 50 modes as the maps have them (actors.md §4.5). Every
+  texture control still changes the face: between 0.33 ("Eyelids Pale / Red") and 1.0
+  ("Skin Shade Dark / Light") of each direction's length lies in those 30 [observed,
+  `si.ctl`].
 - **Glasses and hats**: 14 eyeglasses (ARMO, Eye Glasses slot), 155 playable headwear
   items — gear, not appearance.
 - **Voices**: the player record names PlayerVoiceMale; PlayerVoiceFemale exists; the

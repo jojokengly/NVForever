@@ -21,7 +21,7 @@ use crate::trace::EventKind;
 use fnv_sim::FormId;
 use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The usage monitor ("UMON") effect: the EFID 0x0000014F that chems carry with no MGEF
 /// record behind it in any master [observed: FalloutNV.esm; documented: GECK wiki
@@ -352,7 +352,8 @@ pub struct Applied {
     /// The same item's effect was active: this use lengthened it.
     pub extended: bool,
     /// Its conditions failed: it is listed inactive and changes nothing until they pass
-    /// (`Game::apply_magic_item_with`).
+    /// (`Game::apply_magic_item_with`). An extended effect that still waits for them is
+    /// inactive too.
     pub inactive: bool,
 }
 
@@ -372,6 +373,77 @@ pub struct Ingested {
     pub usage: Option<f64>,
     /// The addiction roll: its chance and whether it addicted.
     pub addiction: Option<(f64, bool)>,
+}
+
+/// Validate the saved ID/slot relationships before load cleanup can remove evidence.
+/// The result indexes the original slice; authored definitions are checked at restore.
+pub(crate) fn aid_ingestion_slots(
+    effects: &[ActiveEffect],
+    next_effect: u32,
+    memberships: &[(u32, u32)],
+) -> Vec<(usize, u32)> {
+    if memberships.is_empty() {
+        return Vec::new();
+    }
+    let mut live = BTreeMap::new();
+    let mut slots = BTreeSet::new();
+    let mut duplicate_slots = BTreeSet::new();
+    let slot = |e: &ActiveEffect| (e.target, e.source, e.index);
+    for (i, e) in effects.iter().enumerate() {
+        if e.id == 0 || e.id >= next_effect || live.insert(e.id, i).is_some() {
+            return Vec::new();
+        }
+        if !slots.insert(slot(e)) {
+            duplicate_slots.insert(slot(e));
+        }
+    }
+    let mut claims = BTreeMap::new();
+    let mut rejected = BTreeSet::new();
+    for &(id, group) in memberships {
+        if let Some(other) = claims.insert(id, group) {
+            rejected.extend([group, other]);
+        }
+    }
+    let mut groups = BTreeMap::new();
+    for (&id, &group) in &claims {
+        let Some(&i) = live.get(&id) else {
+            rejected.insert(group);
+            continue;
+        };
+        let e = &effects[i];
+        // A group's IDs were allocated in authored slot order. Its first ID is
+        // historical: the effect can be gone or have lost its own proof by now.
+        if let Some(&other) = claims.get(&group).filter(|&&other| other != group) {
+            rejected.extend([group, other]);
+            continue;
+        }
+        let bad_anchor = live.get(&group).is_some_and(|&a| {
+            let a = &effects[a];
+            a.target != e.target
+                || a.source != e.source
+                || a.caster != Some(a.target)
+                || (a.id != id && a.index >= e.index)
+        });
+        if group == 0
+            || group > id
+            || (group < id && e.index == 0)
+            || e.caster != Some(e.target)
+            || bad_anchor
+            || duplicate_slots.contains(&slot(e))
+            || groups
+                .insert(group, slot(e))
+                .is_some_and(|(target, source, index)| {
+                    target != e.target || source != e.source || index >= e.index
+                })
+        {
+            rejected.insert(group);
+        }
+    }
+    claims
+        .into_iter()
+        .filter(|(_, group)| !rejected.contains(group))
+        .map(|(id, group)| (live[&id], group))
+        .collect()
 }
 
 impl Game<'_> {
@@ -396,7 +468,10 @@ impl Game<'_> {
     pub fn aid_preview(&mut self, actor: FormId, item: FormId) -> Vec<(u16, f64)> {
         let data = self.data;
         let base = self.unclone(item);
-        let Some(items) = data.effect_items.get(&base) else { return Vec::new() };
+        let items = self.applied_effects(item);
+        if items.is_empty() {
+            return Vec::new();
+        }
         let def = self.ingestible_def(item).unwrap_or_default();
         let medicine = fa::actor_value_capped(self, actor, 37);
         let survival = fa::actor_value_capped(self, actor, 44);
@@ -411,8 +486,12 @@ impl Game<'_> {
         let mods = Mods { potency, duration, rads, health, ..Mods::default() };
         let mut out: Vec<(u16, f64)> = Vec::new();
         for (index, e) in items.iter().enumerate() {
+            if self.effect_removed(item, index) {
+                continue;
+            }
             let label = format!("{} effect {index} (preview)", data.name(base));
-            if !self.conditions_pass(&e.conditions, Some(actor), Some(actor), &label) {
+            let conds = self.condition_list(crate::ext_state::nvse_one111::ListKey::Two(item, index as i32), &e.conditions);
+            if !self.conditions_pass(&conds, Some(actor), Some(actor), &label) {
                 continue;
             }
             let m = self.magic_effect_def(e.effect);
@@ -442,34 +521,26 @@ impl Game<'_> {
     pub fn aid_preview_names(&mut self, actor: FormId, item: FormId) -> Vec<FormId> {
         let data = self.data;
         let base = self.unclone(item);
-        let Some(items) = data.effect_items.get(&base) else { return Vec::new() };
+        let items = self.applied_effects(item);
         let mut out: Vec<FormId> = Vec::new();
         for (index, e) in items.iter().enumerate() {
-            if out.contains(&e.effect) || !self.magic_effect_def(e.effect).is_some_and(|m| m.shows_name()) {
+            if out.contains(&e.effect) || self.effect_removed(item, index) || !self.magic_effect_def(e.effect).is_some_and(|m| m.shows_name()) {
                 continue;
             }
             let label = format!("{} effect {index} (preview)", data.name(base));
-            if self.conditions_pass(&e.conditions, Some(actor), Some(actor), &label) {
+            let conds = self.condition_list(crate::ext_state::nvse_one111::ListKey::Two(item, index as i32), &e.conditions);
+            if self.conditions_pass(&conds, Some(actor), Some(actor), &label) {
                 out.push(e.effect);
             }
         }
         out
     }
 
-    /// An actor uses an ingestible (the caller has taken it from the inventory): its
-    /// effects apply with the item's potency, its usage monitor counts the use, and the
-    /// addiction roll is made. docs/spec-notes/aid-items.md §4–§5.
-    pub fn ingest(&mut self, actor: FormId, item: FormId) -> Ingested {
-        self.ingest_on(actor, item, None)
-    }
-
-    /// [`Game::ingest`] on one limb (its condition code, 25-30), as the Pip-Boy's CND
-    /// page uses a Stimpak on the limb chosen: a Value And Parts restore gives that limb
-    /// its whole amount and the other limbs nothing ([`PARTS_LIMB_SHARE`]).
-    pub fn ingest_on(&mut self, actor: FormId, item: FormId, limb: Option<u16>) -> Ingested {
-        // [documented: SetOnUseAidItemEventHandler] this = the actor, the item.
-        self.jip_event("useaiditem", Some(actor), vec![fnv_script::vm::XVal::Ref(item.0)]);
-        let def = self.ingestible_def(item).unwrap_or_default();
+    /// What `actor`'s skills and perks make of an ingestible: the item's potency from
+    /// Medicine or Survival, and the perks' duration, rads and health factors; with the
+    /// perks that took part, by entry point. For a use ([`Game::ingest_on`]) and for a
+    /// script's cast of the item ([`Game::cast_on_self`]).
+    pub(crate) fn ingest_mods(&mut self, actor: FormId, def: &IngestibleDef) -> (Mods, Vec<(FormId, u8)>) {
         let medicine = fa::actor_value_capped(self, actor, 37);
         let survival = fa::actor_value_capped(self, actor, 44);
         let potency = potency(def.flags, medicine, survival, |n| self.aid_setting(n));
@@ -494,7 +565,26 @@ impl Game<'_> {
         };
         let rads = perk(self, crate::perks::MODIFY_RADIATION_CONSUMED, 1.0);
         let health = perk(self, crate::perks::MODIFY_RECOVERED_HEALTH, 1.0);
-        let mods = Mods { potency, duration, rads, health, limb, ..Mods::default() };
+        (Mods { potency, duration, rads, health, ..Mods::default() }, perks)
+    }
+
+    /// An actor uses an ingestible (the caller has taken it from the inventory): its
+    /// effects apply with the item's potency, its usage monitor counts the use, and the
+    /// addiction roll is made. docs/spec-notes/aid-items.md §4–§5.
+    pub fn ingest(&mut self, actor: FormId, item: FormId) -> Ingested {
+        self.ingest_on(actor, item, None)
+    }
+
+    /// [`Game::ingest`] on one limb (its condition code, 25-30), as the Pip-Boy's CND
+    /// page uses a Stimpak on the limb chosen: a Value And Parts restore gives that limb
+    /// its whole amount and the other limbs nothing ([`PARTS_LIMB_SHARE`]).
+    pub fn ingest_on(&mut self, actor: FormId, item: FormId, limb: Option<u16>) -> Ingested {
+        // [documented: SetOnUseAidItemEventHandler] this = the actor, the item.
+        self.jip_event("useaiditem", Some(actor), vec![fnv_script::vm::XVal::Ref(item.0)]);
+        let def = self.ingestible_def(item).unwrap_or_default();
+        let (mods, mut perks) = self.ingest_mods(actor, &def);
+        let mods = Mods { limb, ..mods };
+        let potency = mods.potency;
         self.emit(EventKind::Ingested { actor, item, potency });
         // Effects whose conditions fail (a Stimpak's Hardcore effects outside Hardcore) are
         // listed inactive and changed nothing: not part of what the use did.
@@ -518,7 +608,7 @@ impl Game<'_> {
             }
         }
         let effects = applied.iter().filter(|a| !a.extended).map(|a| a.id).collect();
-        let has_monitor = self.data.effect_items.get(&self.unclone(item)).is_some_and(|l| l.iter().any(|e| e.effect == USAGE_MONITOR));
+        let has_monitor = self.effect_list(item).iter().any(|e| e.effect == USAGE_MONITOR);
         let usage = has_monitor.then(|| self.spell_usage(actor, item));
         let threshold = self.aid_setting("fAddictionUsageMonitorThreshold");
         let mut chance = addiction_chance(&def, usage, threshold);
@@ -529,7 +619,9 @@ impl Game<'_> {
         // "Addiction Chance accounts for the Modify Addiction Chance Perk Entry Point"
         // [documented: GECK wiki Addiction Formula].
         if chance > 0.0 {
-            chance = perk(self, crate::perks::MODIFY_ADDICTION_CHANCE, chance).clamp(0.0, 1.0);
+            let (v, by) = self.entry_point(actor, crate::perks::MODIFY_ADDICTION_CHANCE, chance);
+            perks.extend(by.iter().map(|a| (a.perk, crate::perks::MODIFY_ADDICTION_CHANCE)));
+            chance = v.clamp(0.0, 1.0);
         }
         let mut addiction = None;
         if let Some(spell) = def.withdrawal.filter(|_| def.addiction_chance != 0.0) {
@@ -652,7 +744,7 @@ impl Game<'_> {
 
     /// Put a modifier in its pool; a negative one on S.P.E.C.I.A.L. or a skill is cut so
     /// the value stays at 0 or more [documented: GECK wiki ActorValue].
-    pub(crate) fn hold_modifier(&mut self, target: FormId, c: &mut ValueChange, id: Option<u32>) {
+    pub fn hold_modifier(&mut self, target: FormId, c: &mut ValueChange, id: Option<u32>) {
         let mut amount = c.amount;
         if amount < 0.0 && floored(c.code) {
             let now = fa::actor_value(self, target, c.code).unwrap_or(0.0).max(0.0);
@@ -730,6 +822,104 @@ impl Game<'_> {
         self.end_change_with_selection(id, false);
     }
 
+    pub(crate) fn restore_aid_ingestions(&mut self, memberships: &[(u32, u32)]) {
+        let slots = aid_ingestion_slots(&self.effects, self.next_effect, memberships);
+        let rejected: BTreeSet<_> = slots
+            .iter()
+            .filter(|(index, _)| !self.is_aid_checkpoint_member(&self.effects[*index]))
+            .map(|(_, group)| *group)
+            .collect();
+        for (index, group) in slots {
+            if !rejected.contains(&group) {
+                self.effects[index].aid_state = AidEffectState::Ingested(group);
+            }
+        }
+    }
+
+    /// The entry of its item a running effect started from: the record's, or for an entry a
+    /// script had changed or added ([`ActiveEffect::scripted`]) what the effect itself kept
+    /// of it. The scripts' list as it is now may say something else, and a save does not
+    /// hold it (#9747).
+    fn started_entry(&self, e: &ActiveEffect) -> Option<std::borrow::Cow<'_, EffectItem>> {
+        use std::borrow::Cow;
+        let record = self.data.effect_items.get(&self.unclone(e.source)).and_then(|items| items.get(e.index));
+        if !e.scripted {
+            return record.map(Cow::Borrowed);
+        }
+        Some(Cow::Owned(EffectItem {
+            effect: e.effect,
+            magnitude: e.magnitude,
+            area: 0,
+            duration: (e.duration.ceil() as u32).max(1),
+            // Another base effect brings its own actor value (`Game::applied_effects`).
+            actor_value: record.filter(|r| r.effect == e.effect).and_then(|r| r.actor_value),
+            // AddNewEffect's entries have none.
+            conditions: record.map(|r| r.conditions.clone()).unwrap_or_default(),
+        }))
+    }
+
+    fn is_aid_checkpoint_member(&self, e: &ActiveEffect) -> bool {
+        use crate::actor_values::{ENDURANCE, HEALTH};
+        if self.as_player(e.target) == FormId::PLAYER_REF
+            || e.caster != Some(e.target)
+            || self.world.is_transient_reference(e.target)
+            || !self.world.peek(e.target).map_or_else(
+                || self.world.placed.get(e.target).is_some(),
+                |r| !r.deleted(),
+            )
+            || !self.stats_def(e.target).is_some_and(|d| d.sig == *b"NPC_")
+            || e.permanent
+            || e.inactive
+            || e.worn.is_some()
+            || !e.duration.is_finite()
+            || e.duration <= 0.0
+            || !e.elapsed.is_finite()
+            || self.data.sig(e.source) != Some(*b"ALCH")
+        {
+            return false;
+        }
+        let Some(item) = self.started_entry(e) else {
+            return false;
+        };
+        if item.effect != e.effect
+            || item.magnitude != e.magnitude
+            || !item.conditions.is_empty()
+            || item.duration == 0
+        {
+            return false;
+        }
+        let Some(authored) = self.data.magic_effects.get(&e.effect) else {
+            return false;
+        };
+        let script = authored
+            .script
+            .filter(|id| self.data.scripts.contains_key(id));
+        if e.script != script {
+            return false;
+        }
+        match authored.archetype {
+            ARCHETYPE_VALUE_MODIFIER => {
+                value_change(authored, &item, 1.0, false).is_some_and(|base| {
+                    base.kind == ChangeKind::Modifier
+                        && matches!(base.code, HEALTH | ENDURANCE)
+                        && e.change.is_some_and(|c| {
+                            c.kind == base.kind
+                                && c.code == base.code
+                                && !c.parts
+                                && !c.permanent_pool
+                                && !c.suspended
+                                && c.amount.is_finite()
+                                && c.applied.is_finite()
+                                && (c.amount == 0.0 || c.amount.signum() == base.amount.signum())
+                                && (c.amount <= 0.0 || c.applied == c.amount)
+                        })
+                })
+            }
+            crate::data::ARCHETYPE_SCRIPT => script.is_some() && e.change.is_none(),
+            _ => false,
+        }
+    }
+
     fn is_timed_aid_modifier(&self, e: &ActiveEffect, c: ValueChange) -> bool {
         c.applied > 0.0 && c.applied.fract() == 0.0 && !c.parts && !c.permanent_pool && !c.suspended
             && !e.inactive && !e.permanent && e.worn.is_none() && e.duration.is_finite() && e.duration > 0.0
@@ -737,9 +927,9 @@ impl Game<'_> {
             && self.data.sig(e.source) == Some(*b"ALCH")
             // A live modifier (including an indexed selection) is not evidence that the
             // authored effect modifies this value: a script can change its Recover flag.
-            && self.data.effect_items.get(&e.source).and_then(|items| items.get(e.index))
+            && self.started_entry(e)
                 .filter(|item| item.effect == e.effect && item.duration > 0 && item.conditions.is_empty())
-                .and_then(|item| value_change(self.data.magic_effects.get(&item.effect)?, item, 1.0, false))
+                .and_then(|item| value_change(self.data.magic_effects.get(&item.effect)?, &item, 1.0, false))
                 .is_some_and(|authored| authored.kind == ChangeKind::Modifier
                     && authored.code == c.code && !authored.parts && authored.amount > 0.0)
     }

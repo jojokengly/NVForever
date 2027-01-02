@@ -28,15 +28,24 @@
 //!   #6068]. A model whose only body is on the root is the file's own pose.
 //!
 //! The collision is posed by the same rule from the same entries, on the physics side
-//! (`crate::phys::prepare`, `fnv_collide::nif::NodeTree`), and held where it lies.
+//! (`crate::phys::prepare`, `fnv_collide::nif::NodeTree`), and held where it lies, but for
+//! the clutter skeletons, which lie loose ([`LooseSkeleton`], #9288).
 //!
-//! Both drawing paths pose through [`drawn`] and [`shape_transform`]: render streaming
+//! A skinned shape (gory corpse parts, teddy bears, mops: issue #8961) hangs on the root
+//! and is bound to the body nodes: it is skinned once from the posed nodes when the
+//! reference is drawn ([`shape_mesh`], `nvf_assets::model::ShapeSkin`), so that it lies
+//! where its collision does.
+//!
+//! Both drawing paths pose through [`drawn`] and [`shape_mesh`]: render streaming
 //! for references enabled at the start (nvforever `world.rs`) and `crate::script_draw`
 //! for those a script, or a save, enables later (issue #2339: the Wild Wasteland
 //! refrigerator skeleton stood upright, drawn by `script_draw` without its `XRGD`). Kept
 //! here, in the crate both use, so the two cannot drift [design, #2339].
 
+use bevy::asset::{Assets, Handle};
 use bevy::math::{Affine3A, Mat3, Vec3};
+use bevy::mesh::Mesh;
+use bevy::prelude::{Component, Entity};
 use fnv_esm::LoadOrder;
 use fnv_nif::scene::Decoded;
 use fnv_nif::NifFile;
@@ -137,6 +146,8 @@ pub fn pose(nodes: &[ModelNode], bodies: &[BodyNode], bones: &[Bone]) -> Result<
 pub struct Posed {
     pub nodes: Vec<Affine3A>,
     pub bodies: usize,
+    /// Each body's node, by its place in the model's nodes (`None`: the root).
+    pub body_nodes: Vec<Option<usize>>,
 }
 
 /// The pose reference `r` (base type `sig`, model `path` with `nodes`) is drawn in, or
@@ -156,12 +167,76 @@ pub fn drawn(lo: &LoadOrder, sig: &[u8; 4], r: u32, path: &str, nodes: &[ModelNo
         // Every body on the root (a lone body there, issue #6068): no entry moves a node,
         // so it is the file's own pose, drawn as an unposed model is.
         Ok(_) if bodies.iter().all(|b| *b == BodyNode::Root) => None,
-        Ok(nodes) => Some(Posed { nodes, bodies: bodies.len() }),
+        Ok(world) => {
+            let at = |b: &BodyNode| match b {
+                BodyNode::Below(Some(name)) => nodes.iter().position(|n| n.name.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(name))),
+                _ => None,
+            };
+            Some(Posed { nodes: world, bodies: bodies.len(), body_nodes: bodies.iter().map(at).collect() })
+        }
         Err(why) => {
             log_refused(path, why, &bones, &bodies);
             None
         }
     }
+}
+
+/// A clutter skeleton that lies loose (#9288), on the entity of its first shape: nvforever's
+/// `loose_skeletons.rs` lays its bodies down asleep and, once something moves them, moves
+/// the shapes with them. An untouched one is drawn as any other posed clutter.
+#[derive(Component, Clone, Debug)]
+pub struct LooseSkeleton {
+    pub reference: u32,
+    /// The model (archive path).
+    pub path: String,
+    /// The reference's own place (position and angles): one a script moves is not loose.
+    pub placed: ([f32; 3], [f32; 3]),
+    /// The reference under the shapes' parent entity.
+    pub at: Affine3A,
+    /// Each body's node in the stored pose, from the model's root, in body order.
+    pub nodes: Vec<Affine3A>,
+    /// The shapes that move: the entity, its body, and its place under that body's node.
+    pub shapes: Vec<(Entity, usize, Affine3A)>,
+}
+
+/// Whether a posed reference lies loose: a moveable static of the clutter skeletons' folder
+/// whose every shape is rigid [observed: the ones measured in the original, dead-on-spawn.md
+/// §5.1]. Other jointed clutter stays held [design: not measured].
+pub fn lies_loose(sig: &[u8; 4], path: &str, skinned: bool) -> bool {
+    sig == b"MSTT" && !skinned && fnv_vfs::normalize(path).contains(r"clutter\skeleton\")
+}
+
+/// The body that moves node `n`: the nearest node above it, itself included, that has one.
+/// `bodies` gives each body's node.
+fn body_of(nodes: &[ModelNode], bodies: &[usize], n: usize) -> Option<usize> {
+    let mut at = Some(n);
+    // A node's parent comes before it (`pose`), so this ends.
+    while let Some(i) = at {
+        if let Some(b) = bodies.iter().position(|&b| b == i) {
+            return Some(b);
+        }
+        at = nodes.get(i)?.parent.filter(|&p| p < i);
+    }
+    None
+}
+
+/// The loose skeleton of posed reference `p` (base type `sig`), whose shapes were spawned as
+/// `spawned` under one parent, at `at` there; `None` when it does not lie loose
+/// ([`lies_loose`]) or has fewer bodies than the joined pair is (physics.md §4.3.1).
+pub fn loose_skeleton(sig: &[u8; 4], p: &fnv_world::placed::Placement, path: &str, nodes: &[ModelNode], posed: &Posed, at: Affine3A, spawned: &[(Entity, &PreparedShape)]) -> Option<LooseSkeleton> {
+    if posed.bodies < 3 || !lies_loose(sig, path, spawned.iter().any(|(_, s)| s.skin.is_some())) {
+        return None;
+    }
+    let bodies: Vec<usize> = posed.body_nodes.iter().copied().collect::<Option<_>>()?;
+    let of: Vec<Affine3A> = bodies.iter().map(|&b| posed.nodes.get(b).copied()).collect::<Option<_>>()?;
+    let shapes = spawned
+        .iter()
+        .filter_map(|&(e, s)| {
+            let b = body_of(nodes, &bodies, s.node?)?;
+            Some((e, b, of[b].inverse() * shape_transform(Some(posed), s)))
+        })
+        .collect();
+    Some(LooseSkeleton { reference: p.form_id, path: path.to_string(), placed: (p.position, p.rotation), at, nodes: of, shapes })
 }
 
 /// Where a shape is drawn under the reference: posed, under its node's stored pose
@@ -171,6 +246,28 @@ pub fn shape_transform(posed: Option<&Posed>, s: &PreparedShape) -> Affine3A {
         (Some(p), Some(n)) => p.nodes.get(n).map_or(s.transform, |t| *t * s.own),
         _ => s.transform,
     }
+}
+
+/// The mesh a shape is drawn with under the reference and its transform there: a
+/// skinned shape of a posed reference skinned once from the posed nodes, in the model's
+/// root space (a mesh of its own, drawn at the reference: issue #8961, a gory corpse
+/// torso stood upright in its bind pose while its collision lay posed); every other
+/// shape, or a skin that does not bake, the shared mesh at [`shape_transform`].
+pub fn shape_mesh(posed: Option<&Posed>, s: &PreparedShape, meshes: &mut Assets<Mesh>) -> (Handle<Mesh>, Affine3A) {
+    match posed_skin(posed, s) {
+        Some(m) => (meshes.add(m), Affine3A::IDENTITY),
+        None => (s.mesh.clone(), shape_transform(posed, s)),
+    }
+}
+
+/// A skinned shape baked in the reference's stored pose ([`shape_mesh`]); `None` when
+/// the reference is not posed or the shape has no skin that bakes.
+pub fn posed_skin(posed: Option<&Posed>, s: &PreparedShape) -> Option<Mesh> {
+    let (p, skin) = (posed?, s.skin.as_ref()?);
+    skin.posed(|n| match n {
+        Some(i) => p.nodes.get(i).copied(),
+        None => Some(Affine3A::IDENTITY),
+    })
 }
 
 /// Once per model, log why a reference's `XRGD` does not pose it (issue #1400). `why` is
@@ -245,6 +342,87 @@ mod tests {
         assert_eq!(pose(&nodes, &bodies[..1], &bones).unwrap_err(), "one body, but more XRGD entries than it can hold");
     }
 
+    /// A gory corpse torso in miniature (issue #8961): a skinned strip on the root, 20
+    /// units tall in its bind pose, bound to `Spine01` (the lower half) and `Spine02` (10
+    /// up, under it, the upper half), each with a body.
+    fn skinned_torso(meshes: &mut Assets<Mesh>) -> (Vec<ModelNode>, PreparedShape) {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::mesh::{Indices, PrimitiveTopology};
+        let nodes = vec![node("Spine01", None, Vec3::ZERO), node("Spine02", Some(0), Vec3::new(0.0, 0.0, 10.0))];
+        let mut bind = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::all());
+        bind.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 20.0], [1.0, 0.0, 20.0]]);
+        bind.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, -1.0, 0.0]; 4]);
+        bind.insert_indices(Indices::U32(vec![0, 1, 2, 2, 1, 3]));
+        let skin = nvf_assets::model::ShapeSkin {
+            bones: vec![(Some(0), Affine3A::IDENTITY), (Some(1), Affine3A::from_translation(Vec3::new(0.0, 0.0, -10.0)))],
+            joints: vec![[0; 4], [0; 4], [1, 0, 0, 0], [1, 0, 0, 0]],
+            weights: vec![[1.0, 0.0, 0.0, 0.0]; 4],
+            bind: bind.clone(),
+        };
+        let shape = PreparedShape {
+            mesh: meshes.add(bind),
+            material: Default::default(),
+            transform: Affine3A::IDENTITY,
+            name: Some("GoryTorso".into()),
+            ancestors: Vec::new(),
+            node: None,
+            own: Affine3A::IDENTITY,
+            cpu: None,
+            segments: Vec::new(),
+            external_emittance: false,
+            look: nvf_assets::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
+            missing_diffuse: None,
+            block: 3,
+            skin: Some(Arc::new(skin)),
+            hidden_at_rest: false,
+        };
+        (nodes, shape)
+    }
+
+    fn positions(m: &Mesh) -> Vec<Vec3> {
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(p)) = m.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!("positions") };
+        p.iter().map(|v| Vec3::from_array(*v)).collect()
+    }
+
+    #[test]
+    fn a_posed_skinned_shape_lies_with_its_bones() {
+        let mut meshes = Assets::<Mesh>::default();
+        let (nodes, shape) = skinned_torso(&mut meshes);
+        let bodies = vec![BodyNode::named("Spine01"), BodyNode::named("Spine02")];
+        // XRGD-like entries: the lower spine at the reference turned a quarter about y,
+        // the upper one 10 along it under the lower, unturned there: the torso lies.
+        let bones = [Bone { position: [0.0; 3], angles: [0.0, std::f32::consts::FRAC_PI_2, 0.0] }, Bone { position: [0.0, 0.0, 10.0], angles: [0.0; 3] }];
+        let posed = Posed { nodes: pose(&nodes, &bodies, &bones).unwrap(), bodies: 2, body_nodes: vec![Some(0), Some(2)] };
+        let (mesh, at) = shape_mesh(Some(&posed), &shape, &mut meshes);
+        assert_ne!(mesh, shape.mesh, "a mesh of its own");
+        assert_eq!(at, Affine3A::IDENTITY, "baked in the model's root space");
+        let p = positions(meshes.get(&mesh).expect("added"));
+        // Lying: every vertex within the strip's half-width of the floor, the top end 20
+        // out along x (one way or the other, by the entry's sense of turn).
+        assert!(p.iter().all(|v| v.z.abs() < 1.0 + 1e-4), "{p:?}");
+        assert!((p[2].x.abs() - 20.0).abs() < 1e-3, "{p:?}");
+        // Each half follows its own bone: the top lies 20 from the bottom, as in the file.
+        assert!((p[2].distance(p[0]) - 20.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn an_unposed_or_unskinned_shape_keeps_the_shared_mesh() {
+        let mut meshes = Assets::<Mesh>::default();
+        let (nodes, shape) = skinned_torso(&mut meshes);
+        assert_eq!(shape_mesh(None, &shape, &mut meshes), (shape.mesh.clone(), shape.transform));
+        // Posed but in the file's own pose: the baked skin is the bind pose.
+        let posed = Posed { nodes: nodes.iter().scan(Affine3A::IDENTITY, |w, n| { *w *= n.local; Some(*w) }).collect(), bodies: 2, body_nodes: vec![Some(0), Some(1)] };
+        let (mesh, _) = shape_mesh(Some(&posed), &shape, &mut meshes);
+        let (a, b) = (positions(meshes.get(&mesh).unwrap()), positions(meshes.get(&shape.mesh).unwrap()));
+        assert!(a.iter().zip(&b).all(|(a, b)| a.distance(*b) < 1e-5), "{a:?} against {b:?}");
+        // No skin: the shared mesh under its node's pose, as before.
+        let plain = PreparedShape { skin: None, ..shape.clone() };
+        assert_eq!(shape_mesh(Some(&posed), &plain, &mut meshes), (plain.mesh.clone(), shape_transform(Some(&posed), &plain)));
+        // A skin bound to a node the pose lacks: not baked.
+        let short = Posed { nodes: posed.nodes[..1].to_vec(), bodies: 1, body_nodes: vec![Some(0)] };
+        assert_eq!(shape_mesh(Some(&short), &shape, &mut meshes).0, shape.mesh);
+    }
+
     #[test]
     fn a_body_on_the_root_keeps_the_reference_place() {
         // The globe (issue #6068): body 0 on the root (`Globe01`, not among the nodes below
@@ -264,5 +442,25 @@ mod tests {
         let three = [world, Bone { position: [-40.0, 0.0, 5.0], angles: [0.0; 3] }, Bone { position: [2.0, 0.0, -30.0], angles: [0.0; 3] }];
         let w = pose(&light, &[BodyNode::Root], &three).unwrap();
         assert_eq!(w, vec![light[0].local]);
+    }
+
+    #[test]
+    fn only_rigid_moveable_statics_of_the_skeletons_folder_lie_loose() {
+        let skeleton = r"Meshes\Clutter/Skeleton\SkeletonMale50sCasual.NIF";
+        assert!(lies_loose(b"MSTT", skeleton, false));
+        assert!(!lies_loose(b"MSTT", skeleton, true), "a skin baked in the pose");
+        assert!(!lies_loose(b"CONT", skeleton, false));
+        assert!(!lies_loose(b"MSTT", r"meshes\clutter\globe01.nif", false));
+    }
+
+    #[test]
+    fn a_shape_moves_with_the_nearest_body_above_it() {
+        let z = Vec3::ZERO;
+        // Torso (body 1) → Ribs → Rib; Skull (body 0); Cloth, under no body.
+        let nodes = [node("Torso", None, z), node("Ribs", Some(0), z), node("Rib", Some(1), z), node("Skull", None, z), node("Cloth", None, z)];
+        let of: Vec<_> = (0..5).map(|n| body_of(&nodes, &[3, 0], n)).collect();
+        assert_eq!(of, [Some(1), Some(1), Some(1), Some(0), None]);
+        // A parent that comes after its node: no body, and it ends.
+        assert_eq!(body_of(&[node("A", Some(1), z), node("B", Some(0), z)], &[1], 0), None);
     }
 }

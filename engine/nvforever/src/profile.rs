@@ -37,6 +37,9 @@
 //! particles whose mesh was rebuilt, and those left out because no active camera drawing
 //! their layers could see them (their render entity hidden): [`ParticleCull`].
 //!
+//! `profile particle cover: <n> frames; per frame: regular squares over <d> screens` (#9463):
+//! how many layers over the main camera's whole picture the model systems' squares make.
+//!
 //! `profile changes:` counts the meshes, images and game materials made, changed and
 //! dropped per frame, and `profile change sources:` splits the changed meshes and game
 //! materials by the system holding them when they changed (faces, vertex morphs,
@@ -56,8 +59,8 @@
 //! (the broad-phase refreshes, `fnv_phys::RefreshStats`) and
 //! `ai-counts: secs=<s> frames=<n> think=<n> path_searches=<n> …` (the residents' AI work).
 //! Every field is `key=value`; the keys are listed in [`phys_refresh_line`] and
-//! [`ai_counts_line`]. Without the variable nothing is logged and the AI counters (here,
-//! `fnv_nav::path::probe` and `fnv_ai::apart::probe`) are not touched.
+//! [`ai_counts_line`]. Without the variable nothing is logged and the AI counters (here and
+//! `fnv_ai::apart::probe`) are not touched; `fnv_nav::path::probe` counts always.
 
 use bevy::log::tracing::field::{Field, Visit};
 use bevy::log::tracing::span::{Attributes, Id};
@@ -362,8 +365,7 @@ impl Plugin for ProfilePlugin {
         }
         if counts_on() {
             info!("test aid NVF_PLAY_TEST_PROFILE_COUNTS: physics refresh and AI counts every {} s", interval().unwrap_or(COUNTS_SECONDS));
-            // The library counters count only from here, like `ai_count`.
-            fnv_nav::path::probe::enable();
+            // This library counter counts only from here, like `ai_count`; `fnv_nav`'s always.
             fnv_ai::apart::probe::enable();
             app.add_systems(Last, report_counts);
         }
@@ -553,6 +555,9 @@ pub struct ParticleCull {
     unseen_quads: [u64; 2],
     /// The largest square count of one system in the window.
     most_quads: [u64; 2],
+    /// The model systems' squares, in layers over the main camera's whole picture, summed
+    /// over the window (#9463).
+    covered: f64,
     /// Active cameras summed over the frames (once a frame, from the regular build).
     views: u64,
 }
@@ -572,6 +577,12 @@ impl ParticleCull {
         self.secs[k] += secs;
         self.unseen_quads[k] += unseen as u64;
         self.most_quads[k] = self.most_quads[k].max(quads as u64);
+    }
+
+    /// A model system's squares cover `screens` of the main camera's picture (1: all of it,
+    /// once).
+    pub fn covered(&mut self, screens: f64) {
+        self.covered += screens;
     }
 
     /// A system with live particles this frame: rebuilt when `seen`, else left out.
@@ -610,6 +621,7 @@ fn report_particles(time: Res<Time<Real>>, mut c: ResMut<ParticleCull>) {
     }
     info!("{}", particles_line(c.frames, c.published, c.culled));
     info!("{}", particle_build_line(&c));
+    info!("{}", particle_cover_line(&c));
     *c = ParticleCull { every: c.every, ..default() };
 }
 
@@ -629,6 +641,14 @@ fn particle_build_line(c: &ParticleCull) -> String {
         )
     };
     format!("profile particle builds: {} frames; per frame: regular {}; effect {}; {:.2} views", c.frames, kind(0), kind(1), per(c.views as f64))
+}
+
+/// `profile particle cover: <n> frames; per frame: regular squares over <d> screens` (#9463):
+/// the layers of particle squares over the main camera's picture, what stands before them
+/// not taken off. An upscaler that draws the particles a second time for its masks (fsr.rs
+/// `particle_layer`) shades them twice.
+fn particle_cover_line(c: &ParticleCull) -> String {
+    format!("profile particle cover: {} frames; per frame: regular squares over {:.3} screens", c.frames, c.covered / f64::from(c.frames.max(1)))
 }
 
 /// The mesh change sync's counts of a window (`mesh_asset_sync`, #7556): Modified mesh
@@ -1220,7 +1240,11 @@ fn report(
     mut last: Local<Option<Instant>>,
     loading: Option<Res<nvf_play::loading::Loading>>,
     mut pipelines_before: Local<u64>,
-    (diagnostics, mut changes): (Res<bevy::diagnostic::DiagnosticsStore>, ResMut<AssetChanges>),
+    (diagnostics, mut changes, split): (
+        Res<bevy::diagnostic::DiagnosticsStore>,
+        ResMut<AssetChanges>,
+        Option<Res<crate::perf_overlay::split::SplitClock>>,
+    ),
     (suns, visibles): (
         Query<(Entity, &bevy::camera::visibility::CascadesVisibleEntities), With<DirectionalLight>>,
         Query<(&InheritedVisibility, Has<Mesh3d>, Has<Children>)>,
@@ -1269,6 +1293,18 @@ fn report(
         Some(c) => text.replacen(" ms; ", &format!(" ms, cpu {c:.1} ms a frame; "), 1),
         None => text,
     });
+    if let Some(m) = split.as_deref().map(|s| s.0.take_profile()).filter(|m| m.main.is_some() || m.render.is_some()) {
+        let fmt = |v: Option<f32>| v.map_or_else(|| "-".to_string(), |ms| format!("{ms:.2} ms"));
+        let main_total = m.main.map(|v| v + m.extract.unwrap_or(0.0));
+        info!(
+            "profile split: main {} + extract {} (total {}), render {} (wait {})",
+            fmt(m.main),
+            fmt(m.extract),
+            fmt(main_total),
+            fmt(m.render),
+            fmt(m.wait),
+        );
+    }
     let (mut visible, mut ids, mut mats) = (0usize, std::collections::HashSet::new(), std::collections::HashSet::new());
     for (mesh, material, vis) in &meshes {
         visible += usize::from(vis.get());
@@ -1667,11 +1703,21 @@ pub(crate) fn threads_line(before: &[ThreadCpu], after: &[ThreadCpu], frames: u3
     format!("cpu time by thread: {} ms a frame ({threads} threads{changed})", groups.join(", "))
 }
 
+/// The processor time each group used between two samples, whole seconds and tenths, for the
+/// stall watch (stall_watch.rs): the main and render threads always, the others from 0.1 s.
+pub(crate) fn threads_secs(before: &[ThreadCpu], after: &[ThreadCpu]) -> String {
+    let (secs, _) = thread_group_secs(before, after);
+    let groups: Vec<String> =
+        THREAD_GROUPS.iter().zip(secs).filter(|((g, _), s)| matches!(*g, "main" | "render") || *s >= 0.05).map(|((g, _), s)| format!("{g} {s:.1}")).collect();
+    groups.join(", ")
+}
+
 /// Every thread of the process with its name and processor time so far: a Toolhelp
 /// snapshot of the threads, then each one opened for `GetThreadTimes` and
 /// `GetThreadDescription` (which std's `thread::Builder::name` sets) and closed. A thread
 /// that ended between the snapshot and its opening is left out. Costs a snapshot of the
-/// machine's threads, so it is only called by the frame-time aid, once a window.
+/// machine's threads, so it is only called by the frame-time aid, once a window, and by the
+/// stall watch while no frame comes (stall_watch.rs).
 #[cfg(windows)]
 pub(crate) fn threads_cpu() -> Option<Vec<ThreadCpu>> {
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
@@ -1869,6 +1915,14 @@ mod tests {
             "profile particles: 10 frames; per frame: regular 2.10 published, 12.30 culled; effect 0.00 published, 0.10 culled"
         );
         assert!(particles_line(0, [0; 2], [0; 2]).starts_with("profile particles: 0 frames; per frame: regular 0.00 published"));
+    }
+
+    #[test]
+    fn the_particle_cover_line_gives_per_frame_layers() {
+        let mut c = ParticleCull { frames: 4, ..default() };
+        c.covered(3.0);
+        c.covered(2.0);
+        assert_eq!(particle_cover_line(&c), "profile particle cover: 4 frames; per frame: regular squares over 1.250 screens");
     }
 
     #[test]

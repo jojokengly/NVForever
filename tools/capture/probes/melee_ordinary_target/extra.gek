@@ -1,0 +1,31 @@
+int iKey
+ref rA
+ref rB
+ref rPipe
+float fX
+float fY
+float fZ
+float fOff
+Begin Function {iKey}
+let rA := GetFormFromMod "FalloutNV.esm" "104C7D"
+let rB := GetFormFromMod "FalloutNV.esm" "096BCE"
+let rPipe := GetFormFromMod "FalloutNV.esm" "004337"
+let fX := player.GetPos X
+let fY := player.GetPos Y
+let fZ := player.GetPos Z
+let fOff := -32
+if iKey == 49
+ let fOff := 25
+endif
+rA.SetPos X (fX - fOff)
+rB.SetPos X (fX + fOff)
+rA.SetPos Y (fY + 100)
+rB.SetPos Y (fY + 100)
+rA.SetPos Z fZ
+rB.SetPos Z fZ
+player.SetAngle X 0
+player.SetAngle Z 0
+PrintToConsole "MELEE key %.0f frame %.0f yaw %.1f pitch %.1f" iKey (Player.AuxVarGetFlt "*meleeFrame") (player.GetAngle Z) (player.GetAngle X)
+PrintToConsole "MELEE A %.1f %.1f %.1f HP %.1f" (rA.GetPos X - fX) (rA.GetPos Y - fY) (rA.GetPos Z - fZ) (rA.GetAV Health)
+PrintToConsole "MELEE B %.1f %.1f %.1f HP %.1f" (rB.GetPos X - fX) (rB.GetPos Y - fY) (rB.GetPos Z - fZ) (rB.GetAV Health)
+End

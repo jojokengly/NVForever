@@ -83,9 +83,9 @@ names]. Locations Discovered also counts the map markers found (`found_markers`)
 | Weapon Modifications | the player attaches a mod to a weapon from the Pip-Boy's mod menu: one per successful attach; taking a mod off, or an attach that fails (the mod or the weapon's unit gone), counts nothing [hypothesis: by the name; observer check 9231-weapon-modifications-stat]. Mod flags a script sets and the mods an NPC's weapon is given count nothing [hypothesis, same] | `Game::player_attach_weapon_mod` (`fnv_game::player_weapon_mods`), called by `nvf-play` Pip-Boy mod menu |
 | Items Repaired | the player repairs an item from the Pip-Boy (a vendor's repair does not count) [hypothesis] | `nvf-play` Pip-Boy repair |
 | Barter Amount Traded | an accepted trade: the caps that changed hands [hypothesis: not the goods' value] | `nvf-play` menu |
-| Roulette / Blackjack Games Played | a spin is paid; a blackjack hand is dealt | `nvf-play` roulette, blackjack |
-| Slots Games Played | a slot machine spin is paid ([slots](slots.md) §4) | `nvf-play` slots |
-| Caravan Games Won / Lost | a Caravan game ends (a forfeit is a loss) | `nvf-play` caravan ([caravan](caravan.md) §7) |
+| Roulette / Blackjack Games Played | a spin is paid; a blackjack hand is dealt | `nvf-minigames` roulette, blackjack |
+| Slots Games Played | a slot machine spin is paid ([slots](slots.md) §4) | `nvf-minigames` slots |
+| Caravan Games Won / Lost | a Caravan game ends (a forfeit is a loss) | `nvf-minigames` caravan ([caravan](caravan.md) §7) |
 | Pockets Picked | an unseen take from a pocket [hypothesis: one per take] | `fnv_game::pickpocket` ([pickpocket](pickpocket.md) §4) |
 | Pants Exploded | a live explosive planted in a pocket goes off | `fnv_game::pickpocket` ([pickpocket](pickpocket.md) §5) |
 

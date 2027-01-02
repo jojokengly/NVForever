@@ -1,0 +1,21 @@
+[[scenario]]
+name = "doc-chair-player-took-it"
+source = "#10827, player report R-2JM96R83 (0.10.2): the player sat on Doc Mitchell's chair as he came to it, got up and sat on the couch; Doc never sat, so the psych test never started and the couch trigger's script held the player. docs/spec-notes/furniture.md §7, \"A seat taken before the actor comes\" [design, #8204]"
+note = "stage 80 sends Doc from his Vigor Tester marker to his chair (DocMitchellChairREF). The player uses that chair at once, uses it again to get up once Doc stands by it, then sits on the couch. Doc looks for his chair every 5 s, sits, and the test starts. NVF_PLAY_TEST_SCRIPT's activate reaches from where the player stands"
+areas = ["ai", "furniture", "quests"]
+paths = ["crates/fnv-ai/src/carry.rs", "crates/fnv-ai/src/goal.rs", "engine/nvforever/src/residents.rs", "engine/nvforever/src/furniture.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SOFTLOCK_SECS = "20", NVF_PLAY_TEST_CONSOLE = "8:setstage 00104C1C 80;8.1:00104C0F.moveto 00104C0E;8.3:close", NVF_PLAY_TEST_SCRIPT = "9:activate:0x001055B8,28:activate:0x001055B8,32:activate:0x00103E55" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 65
+order = [[
+  { text = "furniture: the player is on 001055B8", label = "the player sits on Doc's chair" },
+  { text = "furniture: the player got off 001055B8", label = "and gets up again" },
+  { text = "furniture: the player is on 00103E55", label = "then sits on the couch" },
+], [
+  { text = "furniture: the player got off 001055B8", label = "the chair is free" },
+  { text = "furniture: 00104C0F is on 001055B8", label = "Doc Mitchell sits on it" },
+  { text = "dialogue: conversation with DocMitchellREF started", label = "and the word test starts" },
+]]
+forbid = [
+  { re = 'softlock: controls_held', label = "the player is left held on the couch" },
+]

@@ -306,6 +306,8 @@ impl super::Device {
                         log::error!("Function '{translated_ep_name}' does not exist");
                         crate::PipelineError::EntryPoint(naga_stage)
                     })?;
+                #[cfg(target_os = "macos")]
+                super::nvf_shader_folder::mark(&library, &function);
 
                 // collect sizes indices, immutable buffers, and work group memory sizes
                 let ep_info = &module_info.get_entry_point(ep_index);
@@ -415,9 +417,27 @@ impl super::Device {
                 options.setOptimizationLevel(objc2_metal::MTLLibraryOptimizationLevel::Default);
             }
 
-            self.shared
+            // NVForever (macOS): a library kept in the game's folders (`nvf_shader_folder`).
+            #[cfg(target_os = "macos")]
+            if let Some(library) = super::nvf_shader_folder::find(
+                &self.shared.device,
+                source,
+                self.shared.private_caps.msl_version,
+            ) {
+                return Ok(library);
+            }
+            let library = self
+                .shared
                 .device
-                .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
+                .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))?;
+            #[cfg(target_os = "macos")]
+            super::nvf_shader_folder::compiled(
+                &self.shared.device,
+                &library,
+                source,
+                self.shared.private_caps.msl_version,
+            );
+            Ok(library)
         };
 
         #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -1805,6 +1825,23 @@ impl crate::Device for super::Device {
 
             // Create the pipeline from descriptor
             let raw = match descriptor {
+                // NVForever (macOS): GPU code kept from earlier runs (`nvf_shader_folder`).
+                #[cfg(target_os = "macos")]
+                MetalGenericRenderPipelineDescriptor::Standard(d) => {
+                    let device = &self.shared.device;
+                    super::nvf_shader_folder::render(device, &d, |only_archive| {
+                        if only_archive {
+                            device.newRenderPipelineStateWithDescriptor_options_reflection_error(
+                                &d,
+                                MTLPipelineOption::FailOnBinaryArchiveMiss,
+                                None,
+                            )
+                        } else {
+                            device.newRenderPipelineStateWithDescriptor_error(&d)
+                        }
+                    })
+                }
+                #[cfg(not(target_os = "macos"))]
                 MetalGenericRenderPipelineDescriptor::Standard(d) => self
                     .shared
                     .device
@@ -1915,14 +1952,29 @@ impl crate::Device for super::Device {
                 descriptor.setLabel(Some(&NSString::from_str(name)));
             }
 
-            let raw = self
-                .shared
-                .device
-                .newComputePipelineStateWithDescriptor_options_reflection_error(
-                    &descriptor,
-                    MTLPipelineOption::empty(),
-                    None,
-                );
+            let make = |options| {
+                self.shared
+                    .device
+                    .newComputePipelineStateWithDescriptor_options_reflection_error(
+                        &descriptor,
+                        options,
+                        None,
+                    )
+            };
+            #[cfg(target_os = "macos")]
+            let raw = super::nvf_shader_folder::compute(
+                &self.shared.device,
+                &descriptor,
+                |only_archive| {
+                    make(if only_archive {
+                        MTLPipelineOption::FailOnBinaryArchiveMiss
+                    } else {
+                        MTLPipelineOption::empty()
+                    })
+                },
+            );
+            #[cfg(not(target_os = "macos"))]
+            let raw = make(MTLPipelineOption::empty());
 
             let raw: Retained<ProtocolObject<dyn MTLComputePipelineState>> =
                 raw.map_err(|e: Retained<NSError>| {

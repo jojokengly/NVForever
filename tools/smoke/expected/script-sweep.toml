@@ -20,7 +20,11 @@ run = 8639
 # w6d7p2_28/w6d7p2_29), so INFO 0x00157ECF and three others no longer stop (#5716).
 # 100 before main reached 82 by 2026-12-09 (1564a813c's base; the same with and
 # without #6987's change, so not that branch's doing).
-with_problems = 82
+# 82 before #10655: a call on an empty reference in an object's script acts on the last
+# reference called on, else on the object, as in the original (scripts.md §4.2). In 10
+# lines, and 4 stage scripts below, the only failed call was such a one, in the script of
+# an object that the result script set off.
+with_problems = 72
 
 [summary.scripts.package]
 run = 558
@@ -32,7 +36,8 @@ with_problems = 91
 run = 1040
 # 1 of them since #1299: VMS20 stage 100 entry 1 stops at `AddReputation RepNVGreatKhans
 # 2 5`, as in the original (o11_05); the stage's Complete Quest flag still completes it.
-with_problems = 6
+# 6 before #10655 (as for the dialogue lines).
+with_problems = 2
 
 [summary.scripts.terminal]
 run = 384
@@ -47,8 +52,9 @@ with_problems = 50
 # 55 causes, 390 scripts before #5035: "EquipItem: # has no unequipped #" (8 scripts) is
 # gone, a not-carried item's EquipItem going on (#5716).
 # 54 causes, 382 scripts before main reached 53 and 361 by 2026-12-09 (as above).
-causes = 53
-scripts = 361
+# 53 causes, 361 scripts before #10655 (the 14 scripts above).
+causes = 52
+scripts = 347
 
 [summary.problems.script_error]
 causes = 1

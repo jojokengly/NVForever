@@ -75,6 +75,7 @@ pub(super) struct Studio {
     last_error: String,
     build: Option<package::Build>,
     current_name: String,
+    owned_name: Option<String>,
 }
 pub(super) enum Placed {
     Live(Selection, Option<String>),
@@ -181,17 +182,21 @@ impl Studio {
             },
         }
     }
+    fn ref_quat(rot: [f32; 3]) -> Quat {
+        let [x, y, z] = rot;
+        Quat::from_euler(EulerRot::XYZ, -x, -y, -z)
+    }
     fn group_pose(primary: Pose, to: Pose, other: Pose) -> Pose {
-        let a = Quat::from_array(primary.quaternion());
-        let b = Quat::from_array(to.quaternion());
+        let a = Self::ref_quat(primary.rot);
+        let b = Self::ref_quat(to.rot);
         let q = b * a.inverse();
         let k = to.scale / primary.scale;
         let p = Vec3::from_array(to.pos)
             + q * (Vec3::from_array(other.pos) - Vec3::from_array(primary.pos)) * k;
-        let (x, y, z) = (q * Quat::from_array(other.quaternion())).to_euler(EulerRot::XYZ);
+        let (x, y, z) = (q * Self::ref_quat(other.rot)).to_euler(EulerRot::XYZ);
         Pose {
             pos: p.to_array(),
-            rot: [x, y, z],
+            rot: [-x, -y, -z],
             scale: other.scale * k,
         }
     }
@@ -202,6 +207,9 @@ impl Studio {
         p: Pose,
         drag: bool,
     ) -> Result<Vec<Selection>, String> {
+        if p == primary.pose {
+            return Ok(Vec::new());
+        }
         let mut moves = Vec::new();
         for target in self.targets(primary) {
             let old = scene
@@ -594,6 +602,7 @@ impl Studio {
                 self.detach();
                 self.reset_area(self.area.clone());
                 self.current_name = self.name.clone();
+                self.owned_name = Some(self.name.clone());
                 self.data = Project::default();
                 ed.selected = None;
                 ed.layout.clear();
@@ -601,10 +610,10 @@ impl Studio {
                 return Ok("New project. Earlier world edits remain in the game.".into());
             }
             Action::Save => {
-                let msg = self.data.save(&ed.preview, &self.name, false)?;
-                self.current_name = self.name.clone();
-                self.dirty = false;
-                return Ok(msg);
+                let name = self.name.clone();
+                return self.save_with(&name, project::exists, |data, name| {
+                    data.save(&ed.preview, name, false)
+                });
             }
             Action::Open(auto) => {
                 let (data, preview) = Project::open(&self.name, auto)?;
@@ -615,17 +624,7 @@ impl Studio {
                     }
                 }
                 ed.author.cancel();
-                self.reset_area(self.area.clone());
-                if self.current_name != self.name {
-                    self.detach();
-                } else {
-                    self.bindings
-                        .retain(|id, _| data.areas.values().any(|a| a.objects.contains_key(id)));
-                    self.releases.retain(|id, _| self.bindings.contains_key(id));
-                }
-                self.current_name = self.name.clone();
-                self.data = data;
-                self.dirty = false;
+                self.load_opened(self.name.clone(), data);
                 ed.preview = preview;
                 ed.selected = None;
                 ed.layout.clear();
@@ -1013,11 +1012,51 @@ impl Studio {
         studio.autosave(&ed.preview, &mut ed.status, false);
         ed.studio = studio;
     }
-    pub(super) fn autosave(&mut self, b: &preview::Browser, status: &mut String, force: bool) {
+    fn is_owned(&self, name: &str) -> bool {
+        self.owned_name.as_deref() == Some(name)
+    }
+    fn check_overwrite(
+        &self,
+        name: &str,
+        exists: impl FnOnce(&str) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        if !self.is_owned(name) && exists(name)? {
+            return Err("Project exists. Open it or choose a different name.".into());
+        }
+        Ok(())
+    }
+    fn save_with(
+        &mut self,
+        name: &str,
+        exists: impl FnOnce(&str) -> Result<bool, String>,
+        write: impl FnOnce(&Project, &str) -> Result<String, String>,
+    ) -> Result<String, String> {
+        self.check_overwrite(name, exists)?;
+        let msg = write(&self.data, name)?;
+        self.current_name = name.to_owned();
+        self.owned_name = Some(name.to_owned());
+        self.dirty = false;
+        Ok(msg)
+    }
+    fn load_opened(&mut self, name: String, data: Project) {
+        self.reset_area(self.area.clone());
+        self.detach();
+        self.current_name = name.clone();
+        self.owned_name = Some(name);
+        self.data = data;
+        self.dirty = false;
+    }
+    fn autosave_with(
+        &mut self,
+        status: &mut String,
+        force: bool,
+        exists: impl FnOnce(&str) -> Result<bool, String>,
+        write: impl FnOnce(&Project, &str) -> Result<String, String>,
+    ) {
         let target = if self.current_name.is_empty() {
-            &self.name
+            self.name.clone()
         } else {
-            &self.current_name
+            self.current_name.clone()
         };
         if !self.dirty
             || target.is_empty()
@@ -1026,18 +1065,31 @@ impl Studio {
             return;
         }
         self.last_save = Some(std::time::Instant::now());
-        match self.data.save(b, target, true) {
+        if let Err(msg) = self.check_overwrite(&target, exists) {
+            if self.last_error != msg {
+                *status = format!("Autosave: {msg}");
+                self.last_error = msg;
+            }
+            return;
+        }
+        match write(&self.data, &target) {
             Ok(_) => {
+                self.owned_name = Some(target);
                 self.dirty = false;
-                self.last_error.clear()
+                self.last_error.clear();
             }
             Err(msg) => {
                 if self.last_error != msg {
                     *status = format!("Autosave: {msg}");
-                    self.last_error = msg
+                    self.last_error = msg;
                 }
             }
         }
+    }
+    pub(super) fn autosave(&mut self, b: &preview::Browser, status: &mut String, force: bool) {
+        self.autosave_with(status, force, project::exists, |data, target| {
+            data.save(b, target, true)
+        });
     }
     pub(super) fn raw(&mut self, s: &Selection) {
         self.bind(s, None, None);
@@ -1094,7 +1146,90 @@ mod tests {
         b.rot[2] = std::f32::consts::FRAC_PI_2;
         b.scale = 2.;
         let p = Studio::group_pose(a, b, Pose::at([1., 0., 0.]));
-        assert!((Vec3::from_array(p.pos) - Vec3::new(5., 6., 0.)).length() < 0.001);
+        assert!((Vec3::from_array(p.pos) - Vec3::new(5., 2., 0.)).length() < 0.001);
+        assert!((p.rot[2] - std::f32::consts::FRAC_PI_2).abs() < 0.001);
+        assert!((p.scale - 2.).abs() < 0.001);
+    }
+    #[test]
+    fn unowned_session_refuses_to_overwrite_existing_project_or_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let preview = preview::Browser::default();
+        let existing = Project { next: 7, ..Project::default() };
+        existing.write(root, &preview, "Workshop", false).unwrap();
+        existing.write(root, &preview, "Workshop", true).unwrap();
+        let orig_saved = std::fs::read(root.join("layout-Workshop.json")).unwrap();
+        let orig_auto = std::fs::read(root.join("layout-Workshop.auto.json")).unwrap();
+
+        let mut st = Studio {
+            name: "Workshop".into(),
+            current_name: "Workshop".into(),
+            dirty: true,
+            ..Studio::default()
+        };
+        let mut status = String::new();
+        st.autosave_with(
+            &mut status,
+            true,
+            |n| project::exists_in(root, n),
+            |d, n| d.write(root, &preview, n, true),
+        );
+        assert!(st.dirty);
+        assert!(status.contains("Project exists"));
+        assert_eq!(std::fs::read(root.join("layout-Workshop.auto.json")).unwrap(), orig_auto);
+
+        assert!(st
+            .save_with(
+                "Workshop",
+                |n| project::exists_in(root, n),
+                |d, n| d.write(root, &preview, n, false),
+            )
+            .is_err());
+        assert_eq!(std::fs::read(root.join("layout-Workshop.json")).unwrap(), orig_saved);
+
+        assert!(st
+            .save_with(
+                "Outpost",
+                |n| project::exists_in(root, n),
+                |d, n| d.write(root, &preview, n, false),
+            )
+            .is_ok());
+        assert!(!st.dirty);
+        assert_eq!(st.owned_name.as_deref(), Some("Outpost"));
+        // Subsequent saves to the owned project succeed.
+        st.dirty = true;
+        assert!(st
+            .save_with(
+                "Outpost",
+                |n| project::exists_in(root, n),
+                |d, n| d.write(root, &preview, n, false),
+            )
+            .is_ok());
+    }
+    #[test]
+    fn open_detaches_live_bindings_even_when_name_matches() {
+        let mut st = Studio {
+            name: "Workshop".into(),
+            current_name: "Workshop".into(),
+            ..Studio::default()
+        };
+        st.bindings.insert(1, Target::Ref(0xFF00_0001));
+        st.releases.insert(1, "_forge_vehicle_1".into());
+        st.issued.insert(1);
+        let mut loaded = Project { next: 1, ..Project::default() };
+        loaded.areas.entry("world/1".into()).or_default().objects.insert(
+            1,
+            Object {
+                asset: Asset::Game(0x1234),
+                pose: Pose::at([1., 2., 3.]),
+                reference: None,
+            },
+        );
+        st.load_opened("Workshop".into(), loaded);
+        assert!(st.bindings.is_empty());
+        assert!(st.releases.is_empty());
+        assert!(st.issued.is_empty());
+        assert_eq!(st.owned_name.as_deref(), Some("Workshop"));
     }
     #[test]
     fn history_coalesces_one_drag_and_resets_on_area_change() {

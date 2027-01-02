@@ -243,12 +243,22 @@ pub enum EventKindV02 {
     VehicleImpact = 1 << 17,
     VehicleAiArrived = 1 << 18,
     VehicleJointBroken = 1 << 19,
+    VehicleHit = 1 << 20,
+    Explosion = 1 << 22,
 }
 
 impl EventKindV02 {
     pub const fn bit(self) -> u32 {
         self as u32
     }
+}
+
+/// A game control's state this frame (`game-controls.control-state`, #8650).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ControlState {
+    pub pressed: bool,
+    pub just_pressed: bool,
+    pub just_released: bool,
 }
 
 /// Maximum rays accepted by a single `spatial-query.raycast-batch` call.
@@ -430,6 +440,25 @@ pub enum EventV02 {
         effect_key: String,
         reason: EffectEndReason,
     },
+    Explosion {
+        point: [f32; 3],
+        radius: f32,
+        damage: f32,
+        force: f32,
+        weapon: u32,
+        explosion: u32,
+        shooter: u32,
+    },
+    VehicleHit {
+        vehicle: u64,
+        point: [f32; 3],
+        normal: [f32; 3],
+        damage: f32,
+        weapon: u32,
+        projectile: u32,
+        shooter: u32,
+        hitscan: bool,
+    },
     VehicleImpact {
         /// Owning mod ID for the vehicle handle.
         owner_mod_id: Option<String>,
@@ -473,10 +502,72 @@ impl EventV02 {
             Self::TerminalChoice { .. } => EventKindV02::TerminalChoice,
             Self::EffectTick { .. } => EventKindV02::EffectTick,
             Self::EffectEnd { .. } => EventKindV02::EffectEnd,
+            Self::Explosion { .. } => EventKindV02::Explosion,
+            Self::VehicleHit { .. } => EventKindV02::VehicleHit,
             Self::VehicleImpact { .. } => EventKindV02::VehicleImpact,
             Self::VehicleAiArrived { .. } => EventKindV02::VehicleAiArrived,
             Self::VehicleJointBroken { .. } => EventKindV02::VehicleJointBroken,
         }
+    }
+}
+
+/// API 0.4 crosshair prompts share the per-frame control command queue.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PromptSpec {
+    pub action: String,
+    pub name: String,
+    pub key: Option<String>,
+    pub form: Option<u32>,
+    pub weight: Option<f32>,
+    pub value: Option<f32>,
+    pub note: Option<String>,
+    pub grey: bool,
+    pub lines: Vec<PromptLine>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PromptLine {
+    pub key: Option<String>,
+    pub hold: bool,
+    pub action: String,
+}
+
+impl PromptSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        fn label(s: &str, min: usize, max: usize) -> Result<(), String> {
+            if !(min..=max).contains(&s.len()) || s.chars().any(char::is_control) {
+                return Err(format!(
+                    "prompt text must be {min}..={max} bytes without control characters"
+                ));
+            }
+            Ok(())
+        }
+        label(&self.action, 1, 64)?;
+        label(&self.name, 0, 96)?;
+        if let Some(note) = &self.note {
+            label(note, 0, 64)?;
+        }
+        if self.lines.len() > 4 {
+            return Err("prompt allows at most four extra lines".into());
+        }
+        if let Some(key) = &self.key {
+            validate_action_name(key)?;
+        }
+        for line in &self.lines {
+            label(&line.action, 1, 64)?;
+            if let Some(key) = &line.key {
+                validate_action_name(key)?;
+            }
+        }
+        if self.form == Some(0)
+            || [self.weight, self.value]
+                .into_iter()
+                .flatten()
+                .any(|n| !n.is_finite() || n < 0.0)
+        {
+            return Err("prompt needs a nonzero form and finite nonnegative figures".into());
+        }
+        Ok(())
     }
 }
 
@@ -603,6 +694,11 @@ pub enum Phase2bCommand {
         name: String,
         default_bind: String,
     },
+    Prompt {
+        owner: OwnerScope,
+        load_ordinal: u32,
+        spec: Box<PromptSpec>,
+    },
     ConsumeControl {
         owner: OwnerScope,
         control_name: String,
@@ -661,6 +757,9 @@ pub enum Phase2bAction {
     Scope(ScopeEvent),
 }
 
+/// Reference ID, base ID and live position of a loaded placement.
+pub type PlacedRefHit = (u32, u32, [f32; 3]);
+
 /// Engine bridge for Phase 2B (`physics-movement`, `input-camera`, `animations`,
 /// `spatial-query`, `events-v02`).
 pub trait Phase2bHost: Send + Sync {
@@ -704,6 +803,12 @@ pub trait Phase2bHost: Send + Sync {
         0
     }
 
+    /// A game control's state this frame, by its INI name (`game-controls.control-state`,
+    /// #8650). `None`: no game control has that name. Without an engine nothing is pressed.
+    fn control_state(&self, _name: &str) -> Option<ControlState> {
+        Some(ControlState::default())
+    }
+
     fn is_action_pressed(&self, _owner: &OwnerScope, _name: &str) -> bool {
         false
     }
@@ -734,6 +839,16 @@ pub trait Phase2bHost: Send + Sync {
         Ok(Vec::new())
     }
 
+    fn find_refs(
+        &self,
+        _bases: &[u32],
+        _center: [f32; 3],
+        _radius: f32,
+        _max: u32,
+    ) -> Result<Vec<PlacedRefHit>, &'static str> {
+        Err("placement query unavailable")
+    }
+
     fn refs_in_radius(
         &self,
         _pos: [f32; 3],
@@ -756,6 +871,11 @@ pub trait Phase2bHost: Send + Sync {
         None
     }
 
+    /// The surface of the water a point is in or over.
+    fn water_surface_at(&self, _point: [f32; 3]) -> Result<Option<f32>, &'static str> {
+        Err("water query unavailable")
+    }
+
     fn get_biome(&self, _pos: [f32; 3]) -> Option<String> {
         None
     }
@@ -776,6 +896,12 @@ pub trait Phase2bHost: Send + Sync {
             out.push(self.raycast(r.from, r.to)?);
         }
         Ok(out)
+    }
+
+    /// Whether a prompt can still reach this frame's HUD. Adapters without a
+    /// frame schedule accept requests throughout a gameplay transaction.
+    fn accepts_prompts(&self) -> bool {
+        true
     }
 
     /// Apply a committed Phase 2B command or scope event in chronological order.
@@ -808,6 +934,8 @@ pub struct RecordingPhase2bHost {
 
 #[derive(Debug, Default)]
 struct RecordingState {
+    /// The game controls `control_state` knows, by name (case ignored).
+    controls: Vec<(String, ControlState)>,
     velocity: [f32; 3],
     sweep_hit: Option<SweepHit>,
     ledge_hit: Option<LedgeHit>,
@@ -822,6 +950,7 @@ struct RecordingState {
     refs_in_radius: Vec<u32>,
     navmesh_path: Vec<[f32; 3]>,
     terrain_height: Option<f32>,
+    water_surface: Option<f32>,
     biome: Option<String>,
     ray_hit: Option<RayHit>,
     actions: Vec<Phase2bAction>,
@@ -830,6 +959,13 @@ struct RecordingState {
 }
 
 impl RecordingPhase2bHost {
+    /// A game control `control_state` answers for; any other name is unknown.
+    pub fn set_control(&self, name: &str, state: ControlState) {
+        let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        g.controls.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        g.controls.push((name.to_string(), state));
+    }
+
     pub fn set_velocity_fixture(&self, v: [f32; 3]) {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).velocity = v;
     }
@@ -892,6 +1028,13 @@ impl RecordingPhase2bHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .terrain_height = h;
+    }
+
+    pub fn set_water_surface(&self, h: Option<f32>) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .water_surface = h;
     }
 
     pub fn set_biome(&self, biome: Option<String>) {
@@ -1005,6 +1148,11 @@ impl Phase2bHost for RecordingPhase2bHost {
             .radial_count
     }
 
+    fn control_state(&self, name: &str) -> Option<ControlState> {
+        let g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        g.controls.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, st)| *st)
+    }
+
     fn is_action_pressed(&self, _owner: &OwnerScope, _name: &str) -> bool {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).pressed
     }
@@ -1053,6 +1201,16 @@ impl Phase2bHost for RecordingPhase2bHost {
         Ok(out)
     }
 
+    fn find_refs(
+        &self,
+        _bases: &[u32],
+        _center: [f32; 3],
+        _radius: f32,
+        _max: u32,
+    ) -> Result<Vec<PlacedRefHit>, &'static str> {
+        Ok(Vec::new())
+    }
+
     fn refs_in_radius(
         &self,
         _pos: [f32; 3],
@@ -1088,6 +1246,13 @@ impl Phase2bHost for RecordingPhase2bHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .terrain_height
+    }
+
+    fn water_surface_at(&self, _point: [f32; 3]) -> Result<Option<f32>, &'static str> {
+        Ok(self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .water_surface)
     }
 
     fn get_biome(&self, _pos: [f32; 3]) -> Option<String> {
@@ -1299,7 +1464,7 @@ pub fn validate_camera_patch(patch: &CameraLayerPatch) -> Result<(), String> {
 }
 
 pub fn validate_anim_asset(path: &str) -> Result<(), String> {
-    if path.starts_with("assets/") {
+    if path.starts_with("assets/") || crate::phase2a::is_game_asset_path(path) {
         return validate_asset_path(path, &[".kf"], false, "asset-or-kf");
     }
     // Also allow vanilla BSA-relative `.kf` paths (e.g. `meshes/characters/_male/specialidle.kf`)
@@ -1352,7 +1517,8 @@ pub fn validate_attach_prop(
     if bone_name.chars().any(|c| c.is_control()) {
         return Err("bone-name must not contain control characters".into());
     }
-    validate_asset_path(mesh_asset, &[".nif"], true, "mesh-asset")?;
+    // Bone-prop meshes stay package-only (#7980, kept by #8192): no game:/.
+    crate::phase2a::validate_package_asset_path(mesh_asset, &[".nif"], true, "mesh-asset")?;
     validate_transform(local_transform)
 }
 
@@ -1400,6 +1566,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prompts_bound_utf8_labels_actions_and_figures() {
+        let mut spec = PromptSpec {
+            action: "é".repeat(32),
+            name: "n".repeat(96),
+            note: Some("x".repeat(64)),
+            lines: vec![
+                PromptLine {
+                    action: "Fly".into(),
+                    hold: true,
+                    key: Some("flight.fly".into())
+                };
+                4
+            ],
+            ..Default::default()
+        };
+        assert!(spec.validate().is_ok());
+        spec.action.push('a');
+        assert!(spec.validate().is_err());
+        spec.action.pop();
+        for n in [f32::NAN, f32::INFINITY, -1.0] {
+            spec.weight = Some(n);
+            assert!(spec.validate().is_err());
+        }
+        spec.weight = None;
+        spec.lines.push(spec.lines[0].clone());
+        assert!(spec.validate().is_err());
+        spec.lines.pop();
+        spec.lines[3].action.push('\u{85}');
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
     fn phase2b_validation_rejects_bad_bounds_and_paths() {
         assert!(validate_velocity([100.0, 200.0, 300.0], "vel").is_ok());
         assert!(validate_velocity([6000.0, 0.0, 0.0], "vel").is_err());
@@ -1441,6 +1639,10 @@ mod tests {
         assert!(validate_anim_asset("meshes/characters/_male/specialidle.kf").is_ok());
         assert!(validate_anim_asset("../escape.kf").is_err());
         assert!(validate_anim_asset("assets/anims/not_kf.nif").is_err());
+        // #8192: game-data .kf clips validate through the game:/ prefix.
+        assert!(validate_anim_asset("game:/meshes/characters/_male/specialidle.kf").is_ok());
+        assert!(validate_anim_asset("game:/meshes/../escape.kf").is_err());
+        assert!(validate_anim_asset("game:/meshes/not_kf.nif").is_err());
 
         assert!(validate_attach_prop(
             0x14,
@@ -1464,6 +1666,30 @@ mod tests {
             },
         )
         .is_err());
+
+        // #8192/#7980: a bone prop's mesh stays package-only, never game:/.
+        assert!(validate_attach_prop(
+            0x14,
+            "Bip01 R Hand",
+            "game:/meshes/clutter/crate01.nif",
+            MeshTransform {
+                translation: [0.0; 3],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+            },
+        )
+        .is_err());
+        assert!(validate_attach_prop(
+            0x14,
+            "Bip01 R Hand",
+            "assets/meshes/prop.nif",
+            MeshTransform {
+                translation: [0.0; 3],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+            },
+        )
+        .is_ok());
 
         assert_eq!(
             validate_form_types(&["npc_".into(), "WEAP".into()]).unwrap(),

@@ -5,6 +5,7 @@ use super::{
     types::{self, ErrorCode},
     Data, Game,
 };
+use crate::phase2c::{EquipmentChange, Phase2cCommand, SpawnTarget, MAX_NPC_ITEMS};
 use fnv_game::{
     functions::{
         self,
@@ -63,6 +64,16 @@ impl Data {
         Ok(())
     }
 
+    /// The live reference a `spawn-world-ref` id stands for (#8461): the engine hands out
+    /// its own ids and makes the reference at its next sync, so a mod's calls on its
+    /// spawned references go through the engine's map. Other ids come back unchanged.
+    pub(super) fn live_ref(&self, id: u32) -> u32 {
+        self.scope
+            .state()
+            .phase2c()
+            .map_or(id, |host| host.resolve_world_ref(id))
+    }
+
     pub(super) fn permit(&self, permission: &str) -> GuestResult<()> {
         self.check_permission(permission)?;
         if permission == "game.write" && self.in_hook {
@@ -80,7 +91,7 @@ impl Data {
         Ok(())
     }
 
-    async fn inspect<T: Send + 'static>(
+    pub(super) async fn inspect<T: Send + 'static>(
         &mut self,
         call: impl FnOnce(&Game<'_>) -> GuestResult<T> + Send + 'static,
     ) -> GuestResult<T> {
@@ -93,6 +104,10 @@ impl Data {
         call: impl FnOnce(&mut Game<'_>) -> GuestResult<T> + Send + 'static,
     ) -> GuestResult<T> {
         self.permit(permission)?;
+        // Audio runs on the gameplay store, but without a driver for game requests.
+        if self.in_audio_decide {
+            return Err(error(ErrorCode::WrongStage, "no game access during audio callbacks"));
+        }
         self.bridge
             .request(move |_, game| {
                 let game = game
@@ -326,6 +341,7 @@ impl forms::Host for Data {
 
 impl refs::Host for Data {
     async fn base(&mut self, r: u32) -> HostResult<GuestResult<u32>> {
+        let r = self.live_ref(r);
         Ok(self
             .inspect(move |g| {
                 let id = FormId(r);
@@ -340,12 +356,15 @@ impl refs::Host for Data {
             .await)
     }
     async fn position(&mut self, r: u32) -> HostResult<GuestResult<types::Vec3>> {
+        let r = self.live_ref(r);
         Ok(self.inspect(move |g| Ok(vec3(ref_pose(g, r)?.1))).await)
     }
     async fn angle(&mut self, r: u32) -> HostResult<GuestResult<types::Vec3>> {
+        let r = self.live_ref(r);
         Ok(self.inspect(move |g| Ok(vec3(ref_pose(g, r)?.2))).await)
     }
     async fn cell(&mut self, r: u32) -> HostResult<GuestResult<u32>> {
+        let r = self.live_ref(r);
         Ok(self
             .inspect(move |g| {
                 ref_pose(g, r)?
@@ -356,11 +375,13 @@ impl refs::Host for Data {
             .await)
     }
     async fn is_disabled(&mut self, r: u32) -> HostResult<bool> {
+        let r = self.live_ref(r);
         self.inspect(move |g| Ok(g.world.is_enabled(FormId(r)).is_ok_and(|enabled| !enabled)))
             .await
             .map_err(trap)
     }
     async fn is_3d_loaded(&mut self, r: u32) -> HostResult<bool> {
+        let r = self.live_ref(r);
         self.inspect(move |g| {
             let r = FormId(r);
             Ok(g.present(r) && g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c)))
@@ -369,6 +390,8 @@ impl refs::Host for Data {
         .map_err(trap)
     }
     async fn distance(&mut self, a: u32, b: u32) -> HostResult<GuestResult<f32>> {
+        let a = self.live_ref(a);
+        let b = self.live_ref(b);
         Ok(self
             .inspect(move |g| {
                 let (cell_a, a, _) = ref_pose(g, a)?;
@@ -388,6 +411,8 @@ impl refs::Host for Data {
         target: u32,
         offset: types::Vec3,
     ) -> HostResult<GuestResult<()>> {
+        let r = self.live_ref(r);
+        let target = self.live_ref(target);
         Ok(self
             .game("game.write", move |g| {
                 verb(
@@ -406,6 +431,7 @@ impl refs::Host for Data {
             .await)
     }
     async fn set_position(&mut self, r: u32, p: types::Vec3) -> HostResult<GuestResult<()>> {
+        let r = self.live_ref(r);
         Ok(self
             .game("game.write", move |g| {
                 if ![p.x, p.y, p.z].into_iter().all(f32::is_finite) {
@@ -417,6 +443,7 @@ impl refs::Host for Data {
             .await)
     }
     async fn enable(&mut self, r: u32, fade: bool) -> HostResult<GuestResult<()>> {
+        let r = self.live_ref(r);
         Ok(self
             .game("game.write", move |g| {
                 verb(g, "Enable", Some(r), &[number(u8::from(fade))]).map(|_| ())
@@ -424,6 +451,7 @@ impl refs::Host for Data {
             .await)
     }
     async fn disable(&mut self, r: u32, fade: bool) -> HostResult<GuestResult<()>> {
+        let r = self.live_ref(r);
         Ok(self
             .game("game.write", move |g| {
                 verb(g, "Disable", Some(r), &[number(u8::from(fade))]).map(|_| ())
@@ -431,6 +459,7 @@ impl refs::Host for Data {
             .await)
     }
     async fn place_at(&mut self, base: u32, at: u32, count: i32) -> HostResult<GuestResult<u32>> {
+        let at = self.live_ref(at);
         Ok(self
             .game("game.write", move |g| {
                 if !(1..=1024).contains(&count) {
@@ -454,6 +483,7 @@ impl refs::Host for Data {
 
 impl super::v031::actor_query::Host for Data {
     async fn get_position(&mut self, r: u32) -> HostResult<GuestResult<types::Vec3>> {
+        let r = self.live_ref(r);
         Ok(self.inspect(move |g| {
             actor(g, r)?;
             Ok(vec3(ref_pose(g, r)?.1))
@@ -461,6 +491,7 @@ impl super::v031::actor_query::Host for Data {
     }
 
     async fn get_heading(&mut self, r: u32) -> HostResult<GuestResult<f32>> {
+        let r = self.live_ref(r);
         Ok(self.inspect(move |g| {
             actor(g, r)?;
             Ok(ref_pose(g, r)?.2[2].to_degrees().rem_euclid(360.0))
@@ -468,7 +499,11 @@ impl super::v031::actor_query::Host for Data {
     }
 
     async fn get_equipped_weapon(&mut self, r: u32) -> HostResult<GuestResult<Option<u32>>> {
+        let target = self.scope.state().spawn_target(&self.scope.owner, r);
         Ok(self.inspect(move |g| {
+            let SpawnTarget::Live(r) = target else {
+                return Err(error(ErrorCode::NotFound, "unknown spawn"));
+            };
             let id = actor(g, r)?;
             Ok(g.world.inspect_inventory(id).ok().and_then(|inv| {
                 inv.equipped_iter().find(|&w| g.data.sig(w).as_ref() == Some(b"WEAP")).map(|w| w.0)
@@ -477,8 +512,68 @@ impl super::v031::actor_query::Host for Data {
     }
 }
 
+impl EquipmentChange {
+    fn execute(self, game: &mut Game<'_>, target: u32) -> GuestResult<()> {
+        actor(game, target)?;
+        let name = if self.equip {
+            "EquipItem"
+        } else {
+            "UnequipItem"
+        };
+        verb(
+            game,
+            name,
+            Some(target),
+            &[form(self.item), number(0), number(u8::from(self.silent))],
+        )
+        .map(|_| ())
+    }
+
+    pub fn apply_to_spawn(self, game: &mut Game<'_>, target: u32) -> Result<(), String> {
+        self.execute(game, target).map_err(|e| e.message)
+    }
+}
+
+impl Data {
+    async fn change_equipment(&mut self, ref_id: u32, change: EquipmentChange) -> GuestResult<()> {
+        self.permit("game.write")?;
+        let target = {
+            let mut state = self.scope.state();
+            let owner = &self.scope.owner;
+            // Keep the original alias until ownership, release and pending work are known.
+            match state.spawn_target(owner, ref_id) {
+                SpawnTarget::Live(id) => id,
+                SpawnTarget::Invalid => return Err(error(ErrorCode::NotFound, "unknown spawn")),
+                SpawnTarget::Pending(count) => {
+                    if change.item == 0 || count >= MAX_NPC_ITEMS {
+                        return Err(error(
+                            ErrorCode::InvalidArg,
+                            "invalid item or full spawn queue",
+                        ));
+                    }
+                    let queued = state.record_phase2c_command(
+                        owner,
+                        Phase2cCommand::ChangeSpawnEquipment {
+                            owner: owner.clone(),
+                            ref_id,
+                            change,
+                        },
+                    );
+                    if !queued {
+                        return Err(fail("command queue full"));
+                    }
+                    return Ok(());
+                }
+            }
+        };
+        self.game("game.write", move |game| change.execute(game, target))
+            .await
+    }
+}
+
 impl actors::Host for Data {
     async fn get_av(&mut self, a: u32, name: String) -> HostResult<GuestResult<f64>> {
+        let a = self.live_ref(a);
         Ok(self
             .inspect(move |g| {
                 let id = actor(g, a)?;
@@ -487,6 +582,7 @@ impl actors::Host for Data {
             .await)
     }
     async fn get_base_av(&mut self, a: u32, name: String) -> HostResult<GuestResult<f64>> {
+        let a = self.live_ref(a);
         Ok(self
             .inspect(move |g| {
                 let id = actor(g, a)?;
@@ -495,16 +591,19 @@ impl actors::Host for Data {
             .await)
     }
     async fn is_dead(&mut self, a: u32) -> HostResult<bool> {
+        let a = self.live_ref(a);
         self.inspect(move |g| Ok(g.is_dead(FormId(a))))
             .await
             .map_err(trap)
     }
     async fn level(&mut self, a: u32) -> HostResult<GuestResult<u16>> {
+        let a = self.live_ref(a);
         Ok(self
             .inspect(move |g| Ok(g.actor_level(actor(g, a)?).round() as u16))
             .await)
     }
     async fn race(&mut self, a: u32) -> HostResult<GuestResult<u32>> {
+        let a = self.live_ref(a);
         Ok(self
             .inspect(move |g| {
                 let id = actor(g, a)?;
@@ -515,6 +614,7 @@ impl actors::Host for Data {
             .await)
     }
     async fn is_female(&mut self, a: u32) -> HostResult<GuestResult<bool>> {
+        let a = self.live_ref(a);
         Ok(self
             .inspect(move |g| {
                 let id = actor(g, a)?;
@@ -523,6 +623,7 @@ impl actors::Host for Data {
             .await)
     }
     async fn faction_rank(&mut self, a: u32, f: u32) -> HostResult<Option<i8>> {
+        let a = self.live_ref(a);
         self.inspect(move |g| {
             let rank = functions::faction_rank(g, FormId(a), FormId(f));
             Ok(i8::try_from(rank).ok().filter(|rank| *rank >= 0))
@@ -531,7 +632,11 @@ impl actors::Host for Data {
         .map_err(trap)
     }
     async fn equipped(&mut self, a: u32) -> HostResult<Vec<u32>> {
+        let target = self.scope.state().spawn_target(&self.scope.owner, a);
         self.inspect(move |g| {
+            let SpawnTarget::Live(a) = target else {
+                return Ok(Vec::new());
+            };
             Ok(g.world
                 .inspect_inventory(FormId(a))
                 .ok()
@@ -542,6 +647,7 @@ impl actors::Host for Data {
         .map_err(trap)
     }
     async fn in_combat(&mut self, a: u32) -> HostResult<bool> {
+        let a = self.live_ref(a);
         self.inspect(move |g| {
             let a = FormId(a);
             Ok(if a == FormId::PLAYER_REF {
@@ -554,11 +660,13 @@ impl actors::Host for Data {
         .map_err(trap)
     }
     async fn combat_target(&mut self, a: u32) -> HostResult<Option<u32>> {
+        let a = self.live_ref(a);
         self.inspect(move |g| Ok(g.combat_target_of(FormId(a)).map(|id| id.0)))
             .await
             .map_err(trap)
     }
     async fn set_av(&mut self, a: u32, name: String, value: f64) -> HostResult<GuestResult<()>> {
+        let a = self.live_ref(a);
         Ok(self
             .game("game.write", move |g| {
                 actor(g, a)?;
@@ -568,6 +676,7 @@ impl actors::Host for Data {
             .await)
     }
     async fn mod_av(&mut self, a: u32, name: String, value: f64) -> HostResult<GuestResult<()>> {
+        let a = self.live_ref(a);
         Ok(self
             .game("game.write", move |g| {
                 actor(g, a)?;
@@ -577,6 +686,7 @@ impl actors::Host for Data {
             .await)
     }
     async fn damage_av(&mut self, a: u32, name: String, value: f64) -> HostResult<GuestResult<()>> {
+        let a = self.live_ref(a);
         Ok(self
             .game("game.write", move |g| {
                 actor(g, a)?;
@@ -591,6 +701,7 @@ impl actors::Host for Data {
         name: String,
         value: f64,
     ) -> HostResult<GuestResult<()>> {
+        let a = self.live_ref(a);
         Ok(self
             .game("game.write", move |g| {
                 actor(g, a)?;
@@ -600,34 +711,24 @@ impl actors::Host for Data {
             .await)
     }
     async fn equip(&mut self, a: u32, item: u32, silent: bool) -> HostResult<GuestResult<()>> {
-        Ok(self
-            .game("game.write", move |g| {
-                actor(g, a)?;
-                verb(
-                    g,
-                    "EquipItem",
-                    Some(a),
-                    &[form(item), number(0), number(u8::from(silent))],
-                )
-                .map(|_| ())
-            })
-            .await)
+        let change = EquipmentChange {
+            item,
+            equip: true,
+            silent,
+        };
+        Ok(self.change_equipment(a, change).await)
     }
     async fn unequip(&mut self, a: u32, item: u32, silent: bool) -> HostResult<GuestResult<()>> {
-        Ok(self
-            .game("game.write", move |g| {
-                actor(g, a)?;
-                verb(
-                    g,
-                    "UnequipItem",
-                    Some(a),
-                    &[form(item), number(0), number(u8::from(silent))],
-                )
-                .map(|_| ())
-            })
-            .await)
+        let change = EquipmentChange {
+            item,
+            equip: false,
+            silent,
+        };
+        Ok(self.change_equipment(a, change).await)
     }
     async fn kill(&mut self, a: u32, killer: Option<u32>) -> HostResult<GuestResult<()>> {
+        let a = self.live_ref(a);
+        let killer = killer.map(|k| self.live_ref(k));
         Ok(self
             .game("game.write", move |g| {
                 actor(g, a)?;
@@ -636,6 +737,8 @@ impl actors::Host for Data {
             .await)
     }
     async fn start_combat(&mut self, a: u32, target: u32) -> HostResult<GuestResult<()>> {
+        let a = self.live_ref(a);
+        let target = self.live_ref(target);
         Ok(self
             .game("game.write", move |g| {
                 actor(g, a)?;
@@ -648,6 +751,7 @@ impl actors::Host for Data {
 
 impl inventory::Host for Data {
     async fn count(&mut self, holder: u32, item: u32) -> HostResult<i32> {
+        let holder = self.live_ref(holder);
         self.inspect(move |g| {
             Ok(g.world
                 .inspect_inventory(FormId(holder))
@@ -657,6 +761,7 @@ impl inventory::Host for Data {
         .map_err(trap)
     }
     async fn items(&mut self, holder: u32) -> HostResult<Vec<inventory::Stack>> {
+        let holder = self.live_ref(holder);
         self.inspect(move |g| {
             Ok(g.world
                 .inspect_inventory(FormId(holder))
@@ -679,6 +784,7 @@ impl inventory::Host for Data {
         count: i32,
         silent: bool,
     ) -> HostResult<GuestResult<()>> {
+        let holder = self.live_ref(holder);
         Ok(self
             .game("game.write", move |g| {
                 verb(
@@ -698,6 +804,7 @@ impl inventory::Host for Data {
         count: i32,
         silent: bool,
     ) -> HostResult<GuestResult<()>> {
+        let holder = self.live_ref(holder);
         Ok(self
             .game("game.write", move |g| {
                 verb(
@@ -888,12 +995,54 @@ impl script::Host for Data {
         if let Err(e) = self.permit("game.write") {
             return Ok(Err(e));
         }
-        let ctx = context(format!("codemod[{}]", self.id), on);
+        let lower = name.trim().to_ascii_lowercase();
+        let falloff = matches!(lower.as_str(),
+            "nvfsetsoundfalloff" | "nvfsetsoundfalloffbands" | "nvfsetsoundfalloffalpha" |
+            "nvfsetsoundclassfalloff" | "nvfsetsoundclassfalloffbands" | "nvfsetsoundclassfalloffalpha" |
+            "nvfclearsoundfalloff" | "nvfclearsoundclassfalloff" | "nvfclearallsoundfalloffs"
+        );
+        if falloff {
+            if let Err(e) = self.permit("audio.control") {
+                return Ok(Err(e));
+            }
+        }
+        let instance = self.instance_id;
+        let owner = self.scope.owner.clone();
+        let args: Vec<types::Value> = args
+            .into_iter()
+            .map(|v| match v {
+                types::Value::Form(id) => types::Value::Form(self.live_ref(id)),
+                v => v,
+            })
+            .collect();
+        let mut ctx = context(format!("codemod[{}]", self.id), on);
         Ok(self
             .bridge
             .request(move |host, game| {
                 let game = game
                     .ok_or_else(|| error(ErrorCode::NotLoaded, "no game attached to this call"))?;
+                if let Some(raw) = on {
+                    // Resolve catalogue aliases (e.g. EquipObject) before choosing the
+                    // subject lookup. Form arguments keep the usual live mapping.
+                    let table = &game.data.table;
+                    let canonical = table
+                        .by_name(&name)
+                        .and_then(|op| table.get(op))
+                        .map_or(name.as_str(), |f| f.name.as_str());
+                    let state = super::ownership::lock(&host.scope);
+                    let id = if ["EquipItem", "UnequipItem", "GetEquipped"]
+                        .iter()
+                        .any(|verb| canonical.eq_ignore_ascii_case(verb))
+                    {
+                        let SpawnTarget::Live(id) = state.spawn_target(&owner, raw) else {
+                            return Err(error(ErrorCode::NotFound, "unknown spawn"));
+                        };
+                        id
+                    } else {
+                        state.phase2c().map_or(raw, |h| h.resolve_world_ref(raw))
+                    };
+                    ctx.on = Some(FormId(id));
+                }
                 let args = args.into_iter().map(bridge::from_wit).collect();
                 let kind = match host.registry.by_name(&game.data.table, &name) {
                     Some(Kind::CodeMod { sig, .. }) => host
@@ -902,7 +1051,14 @@ impl script::Host for Data {
                         .map_or(ParamKind::Any, |sig| sig.returns),
                     _ => ParamKind::Any,
                 };
+                if falloff && game.traits.falloff_owner.is_some_and(|owner| owner != instance) {
+                    return Err(error(ErrorCode::Denied, "another mod owns the sound falloff model"));
+                }
                 let value = host.call_function(game, &name, &ctx, args)?;
+                if falloff {
+                    let active = !game.traits.falloffs.is_empty() || !game.traits.falloff_classes.is_empty();
+                    game.traits.falloff_owner = active.then_some(instance);
+                }
                 bridge::to_wit(value, kind).map_err(Into::into)
             })
             .await)

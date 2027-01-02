@@ -1,7 +1,7 @@
 # Live in-game tools and the tool kit
 
 A live tool is a panel over the running game: the visual preset editor today
-(`engine/nvforever/src/preset_editor/`, #5831), Photo Mode and the other panels later
+(`engine/nvf-platform/src/preset_editor/`, #5831), Photo Mode and the other panels later
 (#6016). These are NVForever's additions, not the original game's [design].
 
 ## What a live tool is
@@ -14,7 +14,7 @@ A live tool is a panel over the running game: the visual preset editor today
   with `--play`. No camera carries an egui context until a tool opens, and the close frees
   what egui left behind (its view link and its textures) [observed: the code; the
   `tool-panel` smoke scenario].
-- **The tool kit** (`engine/nvf-play/src/tool_kit/`, slice 1 of #6016): one egui toolkit
+- **The tool kit** (`engine/nvf-tool-kit/`, slice 1 of #6016): one egui toolkit
   and one look for every tool. A tool asks for a `ToolWindow` and fills it with rows; the
   kit draws them and egui does the interaction [design].
 
@@ -24,7 +24,7 @@ The kit shares one colour/font/scale language in two surfaces (`Surface::Soft` a
 `Surface::Framed`), both drawn strictly in the player's HUD colour and Roboto Condensed
 (`tool_kit/look.rs`, each token with where it comes from) [design]:
 
-- **`Surface::Soft`** (Photo Mode's model [observed: `engine/nvf-play/src/photo_mode.rs`]):
+- **`Surface::Soft`** (Photo Mode's model [observed: `engine/nvf-play-photo/src/photo_mode.rs`]):
   a borderless, wide-feathered dark sheet (`SHEET_RINGS = 4`, ~160-unit fade), roomy text
   (`ENTRY_EM = 31`), underlined tabs, and bare-text buttons.
 - **`Surface::Framed`** (utilitarian tools such as the visual preset editor [design]): a

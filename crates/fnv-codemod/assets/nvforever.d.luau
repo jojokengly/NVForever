@@ -3,6 +3,8 @@
 -- Point luau-lsp at this file (definitionFiles) for full autocomplete & typechecking.
 
 export type FormId = number
+-- Luau sends whole signed 32-bit values as int and other finite numbers as number.
+-- Numeric script.call results use int only for a declared int return. Integers through ±2^53 are exact.
 export type ScriptValue = nil | number | string | { form: FormId }
 
 export type ParamKind = "int" | "number" | "form" | "ref" | "text" | "actor-value" | "any"
@@ -122,6 +124,10 @@ declare config: {
 declare script: {
     register_function: (name: string, params: { ScriptParam }, returns: ParamKind) -> number,
     -- API 0.2 and newer. Calling gameplay functions requires game.write.
+    -- Local player: GetDebugModeState (mode 0), IsAiming, GetIsActivationPromptShown,
+    -- GetControl (control, optional device), GetKeyName (code), IsControlPressed (0..27).
+    -- Actor: GetIsRagdolled, StopIdle. Host only: IsToldToWait, GetCoopLeader.
+    -- Weapon: GetAttackDamage and GetWeaponNumProjectiles take { { form = weapon } }.
     call: (name: string, on_ref: FormId?, args: { ScriptValue }?) -> ScriptValue,
 }
 
@@ -136,6 +142,16 @@ declare hooks: {
 
 declare ui: {
     show_message: (message: string) -> (),
+    --- API 0.4. 1 to 8 buttons. Returns the box's id at once; the press comes to
+    --- on_event as "message-box-answer" with that `id` and `answer`, the button counted
+    --- from 0. It needs no subscription and no `events` permission.
+    show_message_box: (message: string, buttons: { string }) -> number,
+    --- API 0.4. A menu tile's trait by its path, such as "HUDMainMenu/Box/text".
+    set_text: (path: string, value: string) -> (),
+    --- API 0.4.
+    set_float: (path: string, value: number) -> (),
+    --- API 0.4.
+    get_float: (path: string) -> number,
 }
 
 declare globals: {
@@ -157,6 +173,7 @@ declare quests: {
 declare actors: {
     get_position: (actor: FormId) -> (Vec3?, HostError?),
     get_heading: (actor: FormId) -> (number?, HostError?),
+    -- game.read (0.3.1+). Before placement this returns nil and a "not-found" error.
     get_equipped_weapon: (actor: FormId) -> (FormId?, HostError?),
     get_av: (id: FormId, av: string) -> number,
     get_base_av: (id: FormId, av: string) -> number,
@@ -165,6 +182,7 @@ declare actors: {
     race: (id: FormId) -> FormId,
     is_female: (id: FormId) -> boolean,
     faction_rank: (id: FormId, faction: FormId) -> number?,
+    -- game.read. Your spawn's ref_id reports an empty list until placement.
     equipped: (id: FormId) -> { FormId },
     in_combat: (id: FormId) -> boolean,
     combat_target: (id: FormId) -> FormId?,
@@ -172,13 +190,44 @@ declare actors: {
     mod_av: (id: FormId, av: string, delta: number) -> (),
     damage_av: (id: FormId, av: string, value: number) -> (),
     restore_av: (id: FormId, av: string, value: number) -> (),
+    -- game.write. Both calls accept your content.spawn_world_ref result's ref_id.
+    -- Before placement, up to 64 changes run in order when the actor appears.
     equip: (id: FormId, item: FormId, silent: boolean?) -> (),
     unequip: (id: FormId, item: FormId, silent: boolean?) -> (),
     kill: (id: FormId, killer: FormId?) -> (),
     start_combat: (id: FormId, target: FormId) -> (),
 }
 
+-- `refs` (game.read; the moves game.write): the WIT `refs` interface. A reference or
+-- actor's base form, place and state; ids `content.spawn_world_ref` gave work too.
+declare refs: {
+    base: (r: FormId) -> FormId,
+    position: (r: FormId) -> Vec3,
+    angle: (r: FormId) -> Vec3,
+    cell: (r: FormId) -> FormId,
+    is_disabled: (r: FormId) -> boolean,
+    is_3d_loaded: (r: FormId) -> boolean,
+    distance: (a: FormId, b: FormId) -> number,
+    move_to: (r: FormId, target: FormId, offset: Vec3?) -> (),
+    set_position: (r: FormId, p: Vec3) -> (),
+    enable: (r: FormId, fade: boolean?) -> (),
+    disable: (r: FormId, fade: boolean?) -> (),
+    place_at: (base: FormId, at: FormId, count: number?) -> FormId,
+    player: () -> FormId,
+}
+
+export type ContainerRules = {
+    only: { { item: FormId, most: number?, text: string? } }?,
+    text: string?,
+    quest_text: string?,
+    max_weight: number?,
+    weight_text: string?,
+}
+
 declare inventory: {
+    -- API 0.4, game.write. A live reference to this mod's container. nil clears its rules.
+    -- Up to 32 changes per callback, including replacements and clears.
+    set_rules: (container: FormId, rules: ContainerRules?) -> (boolean?, HostError?),
     count: (holder: FormId, item: FormId) -> number,
     items: (holder: FormId) -> { InventoryStack },
     add: (holder: FormId, item: FormId, count: number, silent: boolean?) -> (),
@@ -189,6 +238,16 @@ declare forms: {
     resolve: (plugin: string, local_id: number) -> FormId,
     by_editor_id: (name: string) -> FormId?,
     value: (id: FormId) -> { form: FormId },
+    --- API 0.3+, game.read.
+    weight: (id: FormId) -> number?,
+    -- "Quest Item", "Non-Playable", "Power Armor", "Weapon", "Armor"
+    keywords_or_flags: (id: FormId) -> { string },
+    --- API 0.4. The form's displayed name.
+    name: (id: FormId) -> string?,
+    --- API 0.4.
+    editor_id: (id: FormId) -> string?,
+    --- API 0.4. The record's four letters, such as "ARMO". Raises for an unknown form.
+    form_type: (id: FormId) -> string,
 }
 
 export type BlendMode = "add" | "multiply" | "override"
@@ -472,9 +531,25 @@ export type EventKindV02 =
     | "terminal-choice"
     | "effect-tick"
     | "effect-end"
+    -- events, only for the owner of the struck vehicle.
+    | "vehicle-hit"
     | "vehicle-impact"
     | "vehicle-ai-arrived"
     | "vehicle-joint-broken"
+    | "explosion"
+
+-- events permission. One callback per local authoritative blast, in game units.
+-- In co-op only host-simulated detonations count. Replayed effects never count.
+export type ExplosionInfo = {
+    point: Vec3,
+    radius: number,
+    damage: number, -- the explosion's own, before distance and armour
+    force: number,
+    weapon: FormId, -- 0 when there is none
+    explosion: FormId,
+    shooter: FormId, -- 0 when nobody
+    shooter_key: string, -- the shooter for use as a table key
+}
 
 export type SweepHit = {
     point: Vec3,
@@ -539,12 +614,47 @@ declare physics: {
 declare input: {
     set_input_consumed: (name: string, consumed: boolean) -> (boolean?, HostError?),
     set_bind_consumed: (name: string, consumed: boolean) -> (boolean?, HostError?),
+    -- input.bind: Escape and Esc both name the Escape key.
+    -- input.bind. "control:Activate" follows keyboard and mouse remaps. Bind pads separately.
     register_action: (name: string, default_bind: string) -> (OwnedHandle?, HostError?),
     is_pressed: (name: string) -> boolean,
     just_pressed: (name: string) -> boolean,
     just_released: (name: string) -> boolean,
     axis: (kind: AxisKind) -> number,
+    -- input.bind: "prompt" hides this frame's prompt without taking Activate.
+    -- "pause" holds the next frame's pause key (Escape or controller Start).
+    -- The third press gets through when each gap is at most three real seconds.
     consume_control: (control_name: string) -> (boolean?, HostError?),
+    -- api 0.3.1 (`game-controls`): a game control by its INI name ("Activate", "Use"),
+    -- through the player's own bindings. All false outside play.
+    control_state: (name: string) -> (ControlState?, HostError?),
+    set_control_blocked: (name: string, blocked: boolean) -> (boolean?, HostError?),
+}
+
+export type ControlState = { pressed: boolean, just_pressed: boolean, just_released: boolean }
+export type MeleeStrikeSpec = { damage: number, reach: number?, delay: number? }
+export type ViewMotionKey = { time: number, offset: Vec3, turn: Vec3 }
+export type ViewMotionSpec = { keys: { ViewMotionKey }, settle: number? }
+
+-- api 0.3.1 (`player-barrier`, `world.build`): upright walls only the player is stopped
+-- by (actors, projectiles and rays pass), named by the mod's own keys.
+declare player_barrier: {
+    set_wall: (key: string, a: Vec3, b: Vec3, bottom: number, top: number) -> (boolean?, HostError?),
+    remove_wall: (key: string) -> (boolean?, HostError?),
+}
+
+-- api 0.3.1 (`player-weapons`, `game.write`): the player swaps weapons as a hotkey does
+-- (the weapon in hand put away, the item brought out).
+declare player_weapons: {
+    swap_to: (item: FormId) -> (boolean?, HostError?),
+}
+
+-- api 0.3.1 (`viewmodel`, `anim.play`): move the first-person weapon and arms through a
+-- keyframed motion (offset in game units, view frame x right / y ahead / z up; turn in
+-- degrees x pitch / y roll / z yaw), eased from rest through the keys and back to rest.
+declare viewmodel: {
+    play_motion: (spec: ViewMotionSpec) -> (boolean?, HostError?),
+    stop_motions: () -> (boolean?, HostError?),
 }
 
 export type BodyVisibility = "inherit" | "hide-third-person" | "hide-all"
@@ -590,6 +700,10 @@ declare spatial: {
     get_biome: (pos: Vec3) -> string?,
     raycast: (from: Vec3, to: Vec3) -> (SweepHit?, HostError?),
     raycast_batch: (rays: { RaySegment }, filter: RayFilter?) -> ({ SweepHit? }?, HostError?),
+    -- The height of the surface of the water a point is in or over, nil where there is none
+    -- (api 0.4, game.read). Dry ground in a cell that has water gets an answer too: compare it
+    -- with the ground. Rays go through water.
+    water_height: (pos: Vec3) -> (number?, HostError?),
 }
 
 declare events_v02: {
@@ -625,6 +739,8 @@ export type DamageKind = "ballistic" | "melee" | "explosion" | "projectile" | "f
 export type PreDamageEvent = {
     attacker: FormId?, target: FormId, base_damage: number, weapon: FormId?,
     damage_kind: DamageKind, is_critical: boolean, is_headshot: boolean, hit_pos: Vec3?,
+    -- combat.write, only during on_pre_damage.
+    blast_center: Vec3?, source_pos: Vec3?, victim_pos: Vec3?,
 }
 export type DamageDecision = {
     scale: number?, flat_delta: number?, cancel: boolean?, reflect_to_attacker: number?,
@@ -639,7 +755,14 @@ export type ProjectileSpec = {
 
 export type HudStroke = { x: number, y: number, color: Rgba, width: number?, z_order: number?, ttl_secs: number? }
 export type VanillaHudElement = "crosshair" | "compass" | "hp" | "ap" | "ammo" | "sneak"
+export type PromptLine = { key: string?, hold: boolean?, action: string }
+export type PromptSpec = {
+    action: string, name: string?, key: string?, form: FormId?,
+    weight: number?, value: number?, note: string?, grey: boolean?, lines: { PromptLine }?,
+}
 declare hud_overlay: {
+    -- API 0.4, ui.overlay. Call each tick. Keys name your registered actions, nil uses Activate.
+    prompt: (spec: PromptSpec) -> (boolean?, HostError?),
     set_vanilla_hud_hidden: (element: VanillaHudElement, hidden: boolean) -> (boolean?, HostError?),
     draw_image: (spec: HudIconSpec) -> (OwnedHandle?, HostError?),
     draw_line: (spec: HudStroke & { x2: number, y2: number }) -> (OwnedHandle?, HostError?),
@@ -660,6 +783,9 @@ declare combat: {
     unsubscribe_pre_damage: () -> (boolean?, HostError?),
     on_pre_damage: (cb: (event: PreDamageEvent) -> DamageDecision?) -> (boolean?, HostError?),
     spawn_projectile: (spec: ProjectileSpec) -> (OwnedHandle?, HostError?),
+    -- api 0.3.1 (`player-melee`): the player strikes once, with no weapon, through the
+    -- engine's own swing; every actor struck takes `damage` as a melee blow (a `hit` event).
+    melee_strike: (spec: MeleeStrikeSpec) -> (boolean?, HostError?),
 }
 
 --- API 0.5: Live Scene Inspection & Model/Surface/Optic Bindings (game.read; render.rtt / vfx.draw / anim.play) ---
@@ -858,7 +984,11 @@ declare content: {
     define_misc: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_perk: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_faction: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
-    define_npc: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
+    -- API 0.2+, content.define. face_from selects a loaded NPC base for appearance.
+    -- With face_from, only NPC clones apply.
+    -- With clone_from: `inventory` comes on top of the cloned actor's items. An item's
+    -- `equip`, and `level` and `health`, are checked but not used yet.
+    define_npc: (spec: { clone_from: FormId?, face_from: FormId?, [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_world_object: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     resolve_runtime_form: (key: string) -> FormId?,
     spawn_world_ref: (spec: { base: FormId, cell: FormId?, position: Vec3, rotation: Vec3?, scale: number? }) -> (SpawnedRefResult?, HostError?),
@@ -875,6 +1005,7 @@ declare ai_patrols: {
     order_move_to: (actor: FormId, pos: Vec3, speed: MoveSpeed?) -> (OwnedHandle?, HostError?),
     order_sandbox: (actor: FormId, pos: Vec3, radius: number) -> (OwnedHandle?, HostError?),
     order_attack: (actor: FormId, target: FormId) -> (OwnedHandle?, HostError?),
+    set_approach: (actor: FormId, ring: number) -> (boolean?, HostError?),
     clear_orders: (actor: FormId) -> (boolean?, HostError?),
     set_companion: (actor: FormId, enabled: boolean) -> (boolean?, HostError?),
     set_aggression: (spec: LayerSpec, actor: FormId, value: number) -> (boolean?, HostError?),
@@ -883,6 +1014,7 @@ declare ai_patrols: {
 }
 declare ai: typeof(ai_patrols)
 
+-- dialogue.write: say_line and DialogueResponse audio_asset can have a sibling .lip.
 declare dialogue_audio: {
     register_dialogue_root: (target: { actor_ref: FormId? , actor_base: FormId? }, node_id: string, greeting: string, choices: { DialogueChoice }) -> (OwnedHandle?, HostError?),
     open_dialogue: (npc: FormId, node_id: string) -> (boolean?, HostError?),
@@ -891,7 +1023,14 @@ declare dialogue_audio: {
 }
 declare dialogue: typeof(dialogue_audio)
 
+-- API 0.2, game.read.
+declare world: {
+    find_refs: (spec: { base_ids: { FormId }, center: Vec3, radius: number, max: number? }) -> ({ { ref: FormId, base: FormId, pos: Vec3 } }?, HostError?),
+}
+
 declare quests_world: {
+    -- content.define. New active objectives and completions use the game's quest notices.
+    -- Stage or text changes alone are silent. Restoring a save does not replay notices.
     register_quest: (spec: { quest_key: string, title: string, description: string?, priority: number?, active: boolean? }) -> (OwnedHandle?, HostError?),
     set_quest_stage: (quest_key: string, stage: number, log_entry: string?) -> (boolean?, HostError?),
     set_quest_objective: (quest_key: string, obj_id: number, text: string, target: any, state: "active" | "completed" | "failed") -> (boolean?, HostError?),
@@ -928,6 +1067,17 @@ declare vehicles: {
         tuning: { engine_force: number?, brake_force: number?, max_speed_units: number?, anti_roll: number?, bike_lean_max_rad: number?, hover_height: number?, buoyancy_strength: number?, vtol_lift_force: number?, vtol_torque: number?, linear_drag: number?, angular_drag: number? }?,
     }) -> (boolean?, HostError?),
     spawn_vehicle: (vehicle_key: string, pos: Vec3, rot: { x: number, y: number, z: number, w: number }?) -> (OwnedHandle?, HostError?),
+    -- API 0.4, vehicles.control. Pass {} to clear.
+    -- Weapon rays only. Scripted projectiles use ordinary collision geometry.
+    set_shot_boxes: ((vehicle_key: string, boxes: { { center: Vec3, half_extents: Vec3 } }) -> (boolean?, HostError?))?,
+    -- vehicles.control. Power and pass-through writes require host authority.
+    set_pass_through: ((handle: OwnedHandle, refs: { FormId }) -> (boolean?, HostError?))?,
+    set_power_limit: (handle: OwnedHandle, limit: number) -> (boolean?, HostError?),
+    get_power_limit: (handle: OwnedHandle) -> (number?, HostError?),
+    set_model_transform: (vehicle_key: string, transform: { scale: number?, forward: ("+x" | "-x" | "+z" | "-z")? }) -> (boolean?, HostError?),
+    set_use_prompt: (handle: OwnedHandle, prompt: "default" | "none" | { label: string }) -> (boolean?, HostError?),
+    -- API 0.4 only, positive right.
+    get_steering: ((handle: OwnedHandle) -> (number?, HostError?))?,
     set_controls: (handle: OwnedHandle, controls: { throttle: number?, steer: number?, brake: number?, handbrake: boolean?, pitch: number?, roll: number?, lift: number? }) -> (boolean?, HostError?),
     apply_force: (handle: OwnedHandle, force: Vec3, local_point: Vec3?) -> (boolean?, HostError?),
     apply_torque: (handle: OwnedHandle, torque: Vec3) -> (boolean?, HostError?),
@@ -935,7 +1085,8 @@ declare vehicles: {
     mount_actor: (handle: OwnedHandle, seat_index: number, actor: FormId) -> (boolean?, HostError?),
     dismount_actor: (handle: OwnedHandle, actor: FormId) -> (boolean?, HostError?),
     open_vehicle_trunk: (handle: OwnedHandle) -> (boolean?, HostError?),
-    get_vehicle_state: (handle: OwnedHandle) -> ({ pos: Vec3, rot: { x: number, y: number, z: number, w: number }, linear_vel: Vec3, angular_vel: Vec3, speed_kmh: number, rpm: number, altitude: number, submerged: number, wheels: { { grounded: boolean, slip: number, travel: number, contact_pos: Vec3, spin_rad: number } } }?, HostError?),
+    -- Pass true to include the vehicle and wheel surfaces.
+    get_vehicle_state: (handle: OwnedHandle, surfaces: boolean?) -> ({ pos: Vec3, rot: { x: number, y: number, z: number, w: number }, linear_vel: Vec3, angular_vel: Vec3, speed_kmh: number, rpm: number, altitude: number, submerged: number, surface: string?, wheels: { { grounded: boolean, surface: string?, slip: number, travel: number, contact_pos: Vec3, spin_rad: number } } }?, HostError?),
     ai_drive_to: (handle: OwnedHandle, spec: {
         waypoints: { Vec3 },
         max_speed: number?,
@@ -1021,6 +1172,8 @@ type ReplicatedEntityState = {
 }
 
 declare coop_net: {
+    -- API 0.4, net.sync.
+    friendly_fire: (() -> (boolean?, HostError?))?,
     get_lobby_status: () -> LobbyStatus,
     send_to_peer: (peer_id: number, channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
     send_to_host: (channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
@@ -1323,6 +1476,9 @@ type ActiveRagdollSpec = {
 }
 
 declare anim_ik: {
+    -- API 0.3, anim.rig.
+    -- Last propagated actor bone in game space. Poll to renew the sample.
+    actor_bone: (actor: FormId, name: string) -> ({ pos: Vec3, rot: Quat }?, HostError?),
     move_rig_to: (rig: AnimIkOwnedHandle, destination: Vec3, speed: number, ground: boolean?) -> (number?, HostError?),
     motion_status: (ticket: number) -> (("moving" | "arrived" | "cancelled" | "blocked" | "no-support")?, HostError?),
     cancel_motion: (ticket: number) -> (boolean?, HostError?),
@@ -1360,6 +1516,7 @@ type UiMenuEventKind =
 
 type UiPanelSpec = {
     panel_key: string,
+    -- Optional prefixes "layout:carousel|" and "layout:split_work|" select menu layouts.
     title: string?,
     x: number,
     y: number,
@@ -1418,6 +1575,10 @@ type UiWidgetSpec = {
     cols: number?,
     rows: number?,
     slots: { UiGridSlot }?,
+    -- preview-3d accepts a framing query, e.g. "assets/car.glb?focus_node=hood&distance=2".
+    -- Modal live shots require input.bind and vehicles.control. Append "&vehicle=" .. tostring(mod_scope.token(car)).
+    -- Without distance or focus_node a live shot fits the whole vehicle in the preview's space; zoom divides that distance.
+    -- Non-modal panels ignore the vehicle token and load the model from the base path.
     asset_path: string?,
     width_px: number?,
     height_px: number?,
@@ -1625,103 +1786,121 @@ export type RadioTrack = {
 }
 
 export type RadioTransmitter = {
-    world_id: number,
-    position: Vec3,
-    radius: number,
-    static_falloff: number,
+    world_id: number?,
+    position: Vec3?,
+    radius: number?,
+    static_falloff: number?,
 }
 
 export type RadioStationSpec = {
     key: string,
     name: string,
     transmitter: RadioTransmitter?,
-    tracks: { RadioTrack },
-    shuffle: boolean,
-    loop_playlist: boolean,
-    initial_enabled: boolean,
+    tracks: { RadioTrack }?,
+    shuffle: boolean?,
+    loop_playlist: boolean?,
+    initial_enabled: boolean?,
 }
 
 export type MusicStem = {
     name: string,
     asset: string,
-    weight: number,
+    weight: number?,
 }
 
 export type MusicStemsSpec = {
     key: string,
-    stems: { MusicStem },
-    crossfade_ms: number,
-    volume: number,
+    stems: { MusicStem }?,
+    crossfade_ms: number?,
+    volume: number?,
 }
 
 export type VatsPartSpec = {
     part_id: string,
     display_name: string,
     bone_or_node: string,
-    local_offset: Vec3,
-    hit_radius: number,
-    hit_chance_mod: number,
-    damage_mult: number,
-    max_hp: number,
-    destructible: boolean,
+    local_offset: Vec3?,
+    hit_radius: number?,
+    hit_chance_mod: number?,
+    damage_mult: number?,
+    max_hp: number?,
+    destructible: boolean?,
 }
 
 export type CameraKeyframe = {
-    time_secs: number,
-    position: Vec3,
-    look_at: Vec3,
-    fov_deg: number,
-    roll_deg: number,
+    time_secs: number?,
+    position: Vec3?,
+    look_at: Vec3?,
+    fov_deg: number?,
+    roll_deg: number?,
 }
 
 export type CutsceneSpec = {
     key: string,
-    duration_secs: number,
-    camera_track: { CameraKeyframe },
-    letterbox: boolean,
-    body_visibility: "inherit" | "hide-third-person" | "hide-all",
-    skippable: boolean,
-    lock_movement: boolean,
-    priority: number,
+    duration_secs: number?,
+    camera_track: { CameraKeyframe }?,
+    letterbox: boolean?,
+    actor_cues: { { time_secs: number?, actor: FormId?, move_to: Vec3?, anim_group: string?, look_at: Vec3? } }?,
+    subtitles: { { time_secs: number?, duration_secs: number?, speaker: string, text: string, voice_asset: string? } }?,
+    body_visibility: ("inherit" | "hide_third_person" | "hide-third-person" | "hide_all" | "hide-all" | "hide")?,
+    skippable: boolean?,
+    lock_movement: boolean?,
+    priority: number?,
 }
 
 export type CutsceneState = "playing" | "completed" | "skipped" | "cancelled"
 
 export type FractureStage = {
-    hp_threshold: number,
+    hp_threshold: number?,
     replacement_asset: string?,
     sound_asset: string?,
     vfx_id: string?,
 }
 
 export type DebrisSpec = {
-    chunk_count: number,
+    chunk_count: number?,
     chunk_asset: string?,
-    impulse_scale: number,
-    lifetime_secs: number,
+    impulse_scale: number?,
+    lifetime_secs: number?,
 }
 
 export type DestructibleSpec = {
-    max_hp: number,
-    stages: { FractureStage },
+    max_hp: number?,
+    stages: { FractureStage }?,
     debris: DebrisSpec?,
-    invalidate_navmesh: boolean,
-    disable_collision_on_breach: boolean,
+    invalidate_navmesh: boolean?,
+    disable_collision_on_breach: boolean?,
 }
 
 export type EventV04Kind =
-    | "radio-track-finished"
-    | "radio-quest-news"
-    | "vats-part-hit"
-    | "vats-part-destroyed"
-    | "cutscene-finished"
-    | "prop-stage-changed"
-    | "prop-fractured"
-    | "net-http-response"
-    | "net-ws-message"
-    | "net-ws-closed"
-    | "dialogue-choice"
-    | "dialogue-closed"
+    | "radio-track-finished" | "radio_track_finished"
+    | "radio-quest-news" | "radio_quest_news"
+    | "vats-part-hit" | "vats_part_hit"
+    | "vats-part-destroyed" | "vats_part_destroyed"
+    | "cutscene-finished" | "cutscene_finished"
+    | "prop-stage-changed" | "prop_stage_changed"
+    | "prop-fractured" | "prop_fractured"
+    | "net-http-response" | "net_http_response"
+    | "net-ws-message" | "net_ws_message"
+    | "net-ws-closed" | "net_ws_closed"
+    | "dialogue-choice" | "dialogue_choice"
+    | "dialogue-closed" | "dialogue_closed"
+
+-- API 0.4, permission audio.radio: the game's own stations, played from a mod's source (a car radio).
+declare radio_audio: {
+    stations: (() -> ({ { form: FormId, name: string, receivable: boolean } }?, HostError?)),
+    set_source: ((key: string, spec: { station: FormId, pos: Vec3, range: number, volume: number, listener_inside: boolean?, line: { file: string, flat_file: string, into: number, song: boolean? }? }?) -> (boolean?, HostError?)),
+    source_line: ((key: string) -> ({ file: string, flat_file: string, into: number, song: boolean }?, HostError?)),
+    register_radio_station: (spec: RadioStationSpec) -> (number?, HostError?),
+    unregister_radio_station: (handle: number) -> (boolean?, HostError?),
+    -- audio.radio. True once per pending local Pip-Boy selection. Multiple picks coalesce.
+    -- Queued travel clears pending picks before the tick runs.
+    take_tune: (handle: number) -> (boolean?, HostError?),
+    queue_radio_dj_line: (station: number, asset: string, subtitle: string?, interrupt: boolean?) -> (boolean?, HostError?),
+    set_music_stems: (spec: MusicStemsSpec) -> (number?, HostError?),
+    update_music_stem_weights: (handle: number, weights: { [string]: number }, crossfade_ms: number?) -> (boolean?, HostError?),
+    clear_music_stems: (handle: number, fade_ms: number?) -> (boolean?, HostError?),
+}
 
 export type PlaceKey = {
     mod_id: string,
@@ -1779,7 +1958,7 @@ export type HeightfieldSpec = {
 
 export type LightingVolumeSpec = {
     key: string,
-    shape: "box" | "sphere",
+    shape: ("box" | "sphere" | "sphere_volume")?,
     center: Vec3?,
     half_extents: Vec3?,
     radius: number?,
@@ -1795,7 +1974,7 @@ export type LightingVolumeSpec = {
 }
 
 export type BatchInstance = {
-    position: Vec3,
+    position: Vec3?,
     rotation_deg: Vec3?,
     scale: number?,
 }
@@ -1810,8 +1989,8 @@ export type StaticBatchSpec = {
 
 export type ReflectionProbeSpec = {
     key: string,
-    center: Vec3,
-    half_extents: Vec3,
+    center: Vec3?,
+    half_extents: Vec3?,
     priority: number?,
     feather: number?,
     sky_tint: Rgb?,
@@ -1832,7 +2011,7 @@ export type RigProxySpec = {
     part_id: string,
     display_name: string,
     joint: string,
-    shape: "box" | "capsule",
+    shape: ("box" | "capsule" | "capsule_shape")?,
     local_offset: Vec3?,
     half_extents: Vec3?,
     radius: number?,
@@ -1852,8 +2031,8 @@ export type DialogueChoiceSpec = {
 
 export type DialogueStageSpec = {
     speaker: string,
-    lines: { string },
-    layout: "list" | "wheel"?,
+    lines: { string }?,
+    layout: ("list" | "wheel")?,
     choices: { DialogueChoiceSpec }?,
     voice_asset: string?,
     voice_actor: number?,
@@ -1867,82 +2046,185 @@ export type DialogueSceneSpec = {
     allow_escape: boolean?,
 }
 
-declare radio_audio: {
-    register_radio_station: (spec: RadioStationSpec) -> number,
-    unregister_radio_station: (handle: number) -> boolean,
-    queue_radio_dj_line: (station: number, asset: string, subtitle: string?, interrupt: boolean) -> (),
-    set_music_stems: (spec: MusicStemsSpec) -> number,
-    update_music_stem_weights: (handle: number, weights: { { any } }, crossfade_ms: number) -> (),
-    clear_music_stems: (handle: number, fade_ms: number) -> boolean,
+export type BipedSlot =
+    "head" | "hair" | "upper-body" | "left-hand" | "right-hand" | "weapon" | "pip-boy"
+    | "backpack" | "necklace" | "headband" | "hat" | "eye-glasses" | "nose-ring"
+    | "earrings" | "mask" | "choker" | "mouth-object" | "body-addon1" | "body-addon2"
+    | "body-addon3"
+
+export type ApparelBonus = {
+    actor_value: string,
+    magnitude: number,
+    conditional: boolean,
 }
 
-declare combat_vats: {
-    register_vats_part: (target: { kind: "actor-ref" | "vehicle" | "rig", id: number }, spec: VatsPartSpec) -> number,
-    unregister_vats_part: (handle: number) -> boolean,
-    get_vats_part_hp: (handle: number) -> number,
+export type ApparelStats = {
+    damage_threshold: number,
+    damage_resistance: number,
+    slots: { BipedSlot },
+    full_condition: number,
+    bonuses: { ApparelBonus },
 }
 
-declare camera_cinematic: {
-    play_cutscene: (spec: CutsceneSpec) -> number,
-    stop_cutscene: (handle: number) -> boolean,
-    cutscene_status: (handle: number) -> CutsceneState,
+declare nvf: {
+    hud_overlay: typeof(hud_overlay),
+    combat: typeof(combat),
+    radio_audio: typeof(radio_audio),
+
+    combat_vats: {
+        register_vats_part: (target_kind: "actor_ref" | "actor" | "vehicle" | "rig", target_id: number, spec: VatsPartSpec) -> (number?, HostError?),
+        unregister_vats_part: (handle: number) -> (boolean?, HostError?),
+        get_vats_part_hp: (handle: number) -> (number?, HostError?),
+    },
+
+    camera_cinematic: {
+        play_cutscene: (spec: CutsceneSpec) -> (number?, HostError?),
+        stop_cutscene: (handle: number) -> (boolean?, HostError?),
+        cutscene_status: (handle: number) -> (CutsceneState?, HostError?),
+    },
+
+    world_destruct: {
+        register_destructible: (target_kind: "world_ref" | "prop_handle" | "prop", target_id: number, spec: DestructibleSpec) -> (number?, HostError?),
+        unregister_destructible: (handle: number) -> (boolean?, HostError?),
+        fracture_prop: (handle: number, impact_point: Vec3, impulse: Vec3, damage: number) -> (boolean?, HostError?),
+        get_destructible_hp: (handle: number) -> (number?, HostError?),
+    },
+
+    procedural_gfx: {
+        create_dynamic_texture: (width: number, height: number) -> (number?, string?),
+        draw_canvas_ops: (tex: number, ops: { any }) -> (boolean?, string?),
+        bind_dynamic_texture: (target_kind: "prop_handle" | "prop" | "procedural_mesh" | "mesh" | "hud_element" | "hud", target: number, tex: number) -> (boolean?, string?),
+        create_procedural_mesh: (spec: { positions: { Vec3 }, normals: { Vec3 }?, uvs: { { x: number, y: number } }?, indices: { number }, world_pos: Vec3?, double_sided: boolean? }) -> (number?, string?),
+        update_procedural_mesh: (mesh: number, spec: { positions: { Vec3 }, normals: { Vec3 }?, uvs: { { x: number, y: number } }?, indices: { number }, world_pos: Vec3?, double_sided: boolean? }) -> (boolean?, string?),
+        destroy_dynamic_texture: (tex: number) -> (boolean?, string?),
+        destroy_procedural_mesh: (mesh: number) -> (boolean?, string?),
+    },
+
+    external_bridge: {
+        http_request: (req: { method: string?, url: string, headers: { [string]: string }?, body: string?, timeout_ms: number? }) -> (number?, string?),
+        ws_connect: (url: string) -> (number?, string?),
+        ws_send: (ws: number, payload: string, is_binary: boolean?) -> (boolean?, string?),
+        ws_close: (ws: number) -> (boolean?, string?),
+        telemetry_broadcast: (channel: string, payload: string) -> (boolean?, string?),
+    },
+
+    world_builder_v04: {
+        define_worldspace: (spec: WorldspaceSpec) -> (number?, HostError?),
+        define_cell: (spec: CellDefSpec) -> (number?, HostError?),
+        register_static_chunk: (spec: StaticChunkSpec) -> (number?, HostError?),
+        register_heightfield: (spec: HeightfieldSpec) -> (number?, HostError?),
+        register_lighting_volume: (spec: LightingVolumeSpec) -> (number?, HostError?),
+        current_place: () -> PlaceKey,
+    },
+
+    vfx_render_v04: {
+        spawn_static_batch: (spec: StaticBatchSpec) -> (number?, HostError?),
+        register_reflection_probe: (spec: ReflectionProbeSpec) -> (number?, HostError?),
+        texture_capabilities: () -> TextureCaps,
+    },
+
+    anim_ik_v04: {
+        move_rig_to_navmesh: (rig: number, goal: Vec3, speed: number, max_replans: number?) -> (boolean?, HostError?),
+        stop_rig_locomotion: (rig: number) -> (boolean?, HostError?),
+        attach_rig_proxy: (rig: number, spec: RigProxySpec) -> (number?, HostError?),
+    },
+
+    dialogue_v04: {
+        open_dialogue_scene: (spec: DialogueSceneSpec) -> (number?, HostError?),
+        set_dialogue_stage: (scene: number, stage: DialogueStageSpec) -> (boolean?, HostError?),
+        close_dialogue_scene: (scene: number) -> (boolean?, HostError?),
+    },
+
+    forms_v04: {
+        --- Requires `game.read`. The figures as the game uses them now.
+        apparel: (id: FormId) -> (ApparelStats?, HostError?),
+    },
+
+    -- A co-op revive (the revive itself is the engine's). Its events come to the
+    -- global function on_coop_revive_event(e), with e.kind one of "player_downed" /
+    -- "player_up" ({ peer_id }), "revive_given" ({ target_peer, item }) and
+    -- "revived" ({ by_peer }).
+    coop_revive_v04: {
+        -- This player's revives use `item` (an ingestible carried) instead of a
+        -- Stimpak; nil takes the claim back.
+        set_revive_item: (item: number?) -> (boolean?, HostError?),
+        downed_peers: () -> { number },
+        subscribe: (kind: "player-downed" | "player-up" | "revive-given" | "revived") -> (),
+        unsubscribe: (kind: "player-downed" | "player-up" | "revive-given" | "revived") -> (),
+    },
+
+    -- A second action beside an object's own activation (input.bind). The press of
+    -- Ready Item on the claimed reference calls the global on_second_action(target).
+    second_action_v04: {
+        set: (target: number, word: string, activate_word: string?) -> (boolean?, HostError?),
+        clear: () -> (),
+    },
+
+    -- The mod's own words in the player's language: assets/lang/<id>.toml in the
+    -- package, [words] "English" = "translation". No permission.
+    lang_v04: {
+        language: () -> string,
+        translate: (text: string) -> string,
+    },
+
+    -- A premade character for split screen's player 2 (content.define): seven
+    -- S.P.E.C.I.A.L. values, three tagged skills by actor value code, one trait by
+    -- the perk's Editor ID (or none).
+    split_premades_v04: {
+        register: (spec: { name: string, special: { number }, tags: { number }, trait: string? }) -> (boolean?, HostError?),
+    },
+
+    -- Laying an actor down, the player (0x14) included (game.write).
+    actor_control_v04: {
+        -- False when it cannot be knocked down now. shove: game units a second.
+        knock_down: (actor: number, shove: { x: number, y: number, z: number }?) -> (boolean?, HostError?),
+        -- Held, it stays down until this is called with false, or the mod unloads.
+        set_held_down: (actor: number, held: boolean) -> (boolean?, HostError?),
+    },
+
+    -- The screen's size in logical pixels, the unit of a stroke's width and a
+    -- circle's radius (ui.overlay). nil before there is a window.
+    screen_v04: {
+        size: () -> { width: number, height: number }?,
+    },
+
+    -- Two reads of the world (game.read).
+    world_read_v04: {
+        -- The enabled references in `of`'s cell within `radius`, nearest first,
+        -- whether or not they have a physics body. form_types: {"LIGH", ...}.
+        refs_near: (of: number, radius: number, form_types: { string }?, max_count: number?) -> ({ number }?, HostError?),
+        -- The forms the base's script names.
+        script_forms: (base: number) -> ({ number }?, HostError?),
+    },
+
+    content_v04: {
+        -- content.define_perk's fields (key, name, description, clone_from, min_level,
+        -- ranks, playable) plus a picture, requirements and "only in co-op".
+        define_perk: (spec: {
+            key: string,
+            name: string,
+            description: string?,
+            clone_from: number?,
+            min_level: number?,
+            ranks: number?,
+            playable: boolean?,
+            icon: string?,
+            requirements: { { actor_value: number, at_least: number } }?,
+            coop_only: boolean?,
+        }) -> (RuntimeFormResult?, HostError?),
+    },
+
+    events_v04: {
+        subscribe: (kind: EventV04Kind) -> (),
+        unsubscribe: (kind: EventV04Kind) -> (),
+    },
 }
 
-declare world_destruct: {
-    register_destructible: (target: { kind: "world-ref" | "prop-handle", id: number }, spec: DestructibleSpec) -> number,
-    unregister_destructible: (handle: number) -> boolean,
-    fracture_prop: (handle: number, impact_point: Vec3, impulse: Vec3, damage: number) -> boolean,
-    get_destructible_hp: (handle: number) -> number,
-}
-
-declare procedural_gfx: {
-    create_dynamic_texture: (width: number, height: number) -> (number?, string?),
-    draw_canvas_ops: (tex: number, ops: { any }) -> (boolean?, string?),
-    bind_dynamic_texture: (target_kind: "prop" | "mesh" | "hud", target: number, tex: number) -> (boolean?, string?),
-    create_procedural_mesh: (spec: { positions: { Vec3 }, normals: { Vec3 }?, uvs: { { x: number, y: number } }?, indices: { number }, world_pos: Vec3?, double_sided: boolean? }) -> (number?, string?),
-    update_procedural_mesh: (mesh: number, spec: { positions: { Vec3 }, normals: { Vec3 }?, uvs: { { x: number, y: number } }?, indices: { number }, world_pos: Vec3?, double_sided: boolean? }) -> (boolean?, string?),
-    destroy_dynamic_texture: (tex: number) -> (boolean?, string?),
-    destroy_procedural_mesh: (mesh: number) -> (boolean?, string?),
-}
-
-declare external_bridge: {
-    http_request: (req: { method: string?, url: string, headers: { [string]: string }?, body: string?, timeout_ms: number? }) -> (number?, string?),
-    ws_connect: (url: string) -> (number?, string?),
-    ws_send: (ws: number, payload: string, is_binary: boolean?) -> (boolean?, string?),
-    ws_close: (ws: number) -> (boolean?, string?),
-    telemetry_broadcast: (channel: string, payload: string) -> (boolean?, string?),
-}
-
-declare world_builder_v04: {
-    define_worldspace: (spec: WorldspaceSpec) -> (number?, HostError?),
-    define_cell: (spec: CellDefSpec) -> (number?, HostError?),
-    register_static_chunk: (spec: StaticChunkSpec) -> (number?, HostError?),
-    register_heightfield: (spec: HeightfieldSpec) -> (number?, HostError?),
-    register_lighting_volume: (spec: LightingVolumeSpec) -> (number?, HostError?),
-    current_place: () -> PlaceKey,
-}
-
-declare vfx_render_v04: {
-    spawn_static_batch: (spec: StaticBatchSpec) -> (number?, HostError?),
-    register_reflection_probe: (spec: ReflectionProbeSpec) -> (number?, HostError?),
-    texture_capabilities: () -> TextureCaps,
-}
-
-declare anim_ik_v04: {
-    move_rig_to_navmesh: (rig: number, goal: Vec3, speed: number, max_replans: number?) -> (boolean?, HostError?),
-    stop_rig_locomotion: (rig: number) -> (boolean?, HostError?),
-    attach_rig_proxy: (rig: number, spec: RigProxySpec) -> (number?, HostError?),
-}
-
-declare dialogue_v04: {
-    open_dialogue_scene: (spec: DialogueSceneSpec) -> (number?, HostError?),
-    set_dialogue_stage: (scene: number, stage: DialogueStageSpec) -> (boolean?, HostError?),
-    close_dialogue_scene: (scene: number) -> (boolean?, HostError?),
-}
-
-declare events_v04: {
-    subscribe: (kind: EventV04Kind) -> (),
-    unsubscribe: (kind: EventV04Kind) -> (),
-    subscribe_v04: (kind: EventV04Kind) -> (),
-    unsubscribe_v04: (kind: EventV04Kind) -> (),
+-- API 0.4+ read-only access to `Data/config/` through the layered VFS (`game.read`).
+declare vfs_config: {
+    -- Read a UTF-8 file relative to `Data/config/` (max 1 MiB).
+    read_text: (rel_path: string) -> (string?, HostError?),
+    -- List sorted, deduplicated forward-slash file paths relative to `Data/config/` (max 1024).
+    -- Defaults: `rel_dir = ""`, `recursive = false`.
+    list_files: (rel_dir: string?, recursive: boolean?) -> ({ string }?, HostError?),
 }

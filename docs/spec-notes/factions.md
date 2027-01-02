@@ -334,3 +334,25 @@ credit. Earlier failure history remains recorded in PR #2888.
   sight; sharing GoodspringsFaction (XNAM to itself, Ally) it joined within 2 s. So help
   comes through a faction's own reactions, not through membership alone; observer check
   [8576-help-through-a-bare-faction](../handoff/observer-checks/8576-help-through-a-bare-faction.md).
+
+## ModFactionRank
+
+[design] This vanilla command has no opcode in its `schemas/script/functions.json`
+catalogue entry. Source scripts and UDFs use the named call through `Exec::ext_call`,
+as for `ModScale`, `SetDefaultOpen` and `SkipAnim`.
+
+[documented: GECK wiki [ModFactionRank](https://geckwiki.com/index.php/ModFactionRank),
+also schemas/script/functions.json] The actor supplies the calling reference. The
+arguments are a faction and signed integer delta. The result cannot fall below zero.
+
+[observed: FNV 1.4.0.525, setup and console capture in section 1,
+`w6d8_27_faction_rank_bounds_mod_remove_samefaction`, commands in
+`tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`] A nonmember
+at -1 gained two ranks and read back 1, contrary to the wiki's no-effect claim.
+After AddToFaction at 0, adding three yielded 3. No extender implementation consulted.
+
+[design] A nonmember at -1 stays outside the faction for a zero or negative delta.
+
+[design] Add to the effective rank, including a negative rank, and cap at 127 to
+fit signed rank storage. Save the change on the actor reference like AddToFaction.
+The capture does not establish overflow behavior or propagation to shared bases.

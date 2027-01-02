@@ -1,0 +1,83 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "stubs-a-set-ref-name",
+  "description": "Isolated clean-room staging probes for SetRefName per-reference display name override, LNGetName vs GetName, sibling reference and base-form isolation, and empty-string or 0-arg clearing.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "jip_nvse.dll": "57.30"
+  },
+  "batches": [
+    {
+      "id": "stubs_a_set_ref_name",
+      "title": "Stubs Group A: SetRefName per-reference naming, sibling isolation, and clearing",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "sa_02_set_ref_name_and_clear",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9 + JIP LN 57.30",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/jip-strings.md",
+          "spec_line": 69,
+          "functions_tested": [
+            "SetRefName",
+            "LNGetName",
+            "GetName"
+          ],
+          "claim": "Verify SetRefName renames only the calling placed reference for LNGetName without changing GetName, sibling references of the same base form, or the base form itself, and both empty-string and 0-arg SetRefName restore the base name.",
+          "expected": "On placed NPC ref 0x104C0F and two placed sibling refs of base 0x434F, SetRefName updates only the targeted reference's LNGetName while GetName, the sibling reference, and the base form remain unchanged; both SetRefName \"\" and 0-arg SetRefName restore the base name.",
+          "script_lines": [
+            "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+            "string_var sDocOrig = rDoc.LNGetName",
+            "rDoc.SetRefName \"NVFDocTest\"",
+            "string_var sDocSet = rDoc.LNGetName",
+            "rDoc.SetRefName \"\"",
+            "string_var sDocClr = rDoc.LNGetName",
+            "PrintToConsole \"PROBE|sa_02_set_ref_name_and_clear|doc(orig=%z,set=%z,clr=%z)\" sDocOrig sDocSet sDocClr",
+            "ref rBase = GetFormFromMod \"FalloutNV.esm\" \"434F\"",
+            "ref rS1 = Player.PlaceAtMe rBase 1",
+            "ref rS2 = Player.PlaceAtMe rBase 1",
+            "rS1.SetRefName \"NVFSiblingOne\"",
+            "string_var s1Ln = rS1.LNGetName",
+            "string_var s1Get = rS1.GetName",
+            "string_var s2Ln = rS2.LNGetName",
+            "string_var sBaseLn = LNGetName rBase",
+            "rS1.SetRefName \"\"",
+            "string_var sClrE = rS1.LNGetName",
+            "rS1.SetRefName \"NVFRefCheck\"",
+            "rS1.SetRefName",
+            "string_var sClr0 = rS1.LNGetName",
+            "rS1.Disable",
+            "rS1.MarkForDelete",
+            "rS2.Disable",
+            "rS2.MarkForDelete",
+            "PrintToConsole \"PROBE|sa_02_set_ref_name_and_clear|sib(s1Ln=%z,s1Get=%z,s2Ln=%z,base=%z,clrE=%z,clr0=%z)\" s1Ln s1Get s2Ln sBaseLn sClrE sClr0"
+          ]
+        }
+      ]
+    }
+  ]
+}

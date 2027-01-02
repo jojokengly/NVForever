@@ -89,9 +89,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: stable
+          toolchain: "1.101.0"
       # The same libraries as the engine job: the launcher's window (eframe) links some.
       - name: Linux system libraries
         if: runner.os == 'Linux'
@@ -130,9 +131,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: stable
+          toolchain: "1.101.0"
       - name: Linux system libraries for Bevy
         if: runner.os == 'Linux'
         run: bash .github/scripts/linux-libs.sh
@@ -171,7 +173,7 @@ jobs:
             *tracy*) export TRACY_CLIENT_SYS_CXXFLAGS="-DTRACY_NO_CRASH_HANDLER" ;;
           esac
           cargo build --release --locked -p nvf-viewer
-          cargo build --release --locked -p nvforever --features "${{ inputs.engine_features }}"
+          cargo build --release --locked -p nvforever --features "$ENGINE_FEATURES"
       # tracy-capture v0.14.1 with NVForever's patch, from sources checked by SHA-256.
       - name: Build tracy-capture
         if: inputs.bundle_tracy
@@ -182,7 +184,9 @@ jobs:
       # the package job needs no Rust; it travels with the programs.
       - name: Third-party notices
         shell: bash
-        run: python tools/release/third_party_licenses.py --target "${{ matrix.target }}" --out "engine/target/release/THIRD-PARTY-LICENSES.txt" --nvforever-features "${{ inputs.engine_features }}" ${{ inputs.bundle_tracy && '--bundle-tracy' || '' }}
+        env:
+          ENGINE_FEATURES: ${{ inputs.engine_features }}
+        run: python tools/release/third_party_licenses.py --target "${{ matrix.target }}" --out "engine/target/release/THIRD-PARTY-LICENSES.txt" --nvforever-features "$ENGINE_FEATURES" ${{ inputs.bundle_tracy && '--bundle-tracy' || '' }}
       - uses: actions/upload-artifact@v7
         with:
           name: bin-engine-${{ matrix.target }}
@@ -192,6 +196,17 @@ jobs:
             engine/target/release/THIRD-PARTY-LICENSES.txt
           if-no-files-found: error
           retention-days: 1
+      # The Windows program's symbols (#10782), to name the addresses in a player's crash
+      # report. Only the PDB of this very build fits its program, so it is kept with the run
+      # and never packed: neither package nor a publish job downloads it. The Linux program
+      # carries its own. docs/releasing.md says how to keep a release's for longer.
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows'
+        with:
+          name: symbols-${{ matrix.target }}
+          path: engine/target/release/nvforever.pdb
+          if-no-files-found: error
+          retention-days: 90
       - uses: actions/upload-artifact@v7
         if: inputs.bundle_tracy
         with:
@@ -223,6 +238,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: bin-tools-${{ matrix.target }}
@@ -260,6 +276,26 @@ jobs:
           done
           exit $fail
 
+      # DXC, the DirectX shader compiler (#10259): dxcompiler.dll, built by dxc.yml from its
+      # open source, goes beside the programs with its licence texts when it is there and
+      # matches the checksum pinned in tools/release/dxc/dxc.json; the game then compiles
+      # DX12 shaders with it (FXC without it). DXC_URL, a repository variable, names the
+      # zip of dxc.yml's artifact; unset, or a file missing, the step says so and the
+      # package goes on without DXC. A file that does not match fails the build.
+      # tools/release/dxc.py; docs/releasing.md.
+      - name: DXC shader compiler
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          DXC_URL: ${{ vars.DXC_URL }}
+        run: |
+          if [ -n "$DXC_URL" ]; then
+            python tools/release/dxc.py fetch --url "$DXC_URL" --into "$RUNNER_TEMP/dxc"
+          else
+            echo "::warning title=DXC::the DXC_URL variable is not set: the package ships without dxcompiler.dll, DX12 uses FXC"
+          fi
+          python tools/release/dxc.py stage --from "$RUNNER_TEMP/dxc" --into engine/target/release
+
       # Authenticode signing of the four Windows programs, before they are zipped (#6163).
       # Runs only when the repository has a code-signing certificate in its secrets
       # (WINDOWS_CERT_PFX_BASE64, the .pfx file in base64; WINDOWS_CERT_PASSWORD, its
@@ -287,6 +323,8 @@ jobs:
             "engine/target/release/nvf-viewer.exe"
           )
           if ($env:BUNDLE_TRACY -eq "true") { $files += "engine/target/release/tracy-capture.exe" }
+          # DXC, when the step above put it there: our own build of it (#10259).
+          if (Test-Path "engine/target/release/dxcompiler.dll") { $files += "engine/target/release/dxcompiler.dll" }
           # The newest signtool of the Windows SDKs on the runner.
           $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
             Where-Object { $_.Directory.Parent.Name -match '^\d+(\.\d+)+$' } |
@@ -313,6 +351,11 @@ jobs:
           ARCHIVE_NAME: ${{ inputs.archive_name }}
           BUNDLE_TRACY: ${{ inputs.bundle_tracy }}
         run: |
+          LC_ALL=C
+          if [[ ! "$ARCHIVE_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || "$ARCHIVE_NAME" == *..* ]]; then
+            echo "::error file=.github/workflows/build.yml::Invalid archive_name '$ARCHIVE_NAME'"
+            exit 1
+          fi
           name="${ARCHIVE_NAME}-${{ matrix.target }}"
           mkdir -p "dist/$name"
           cp "target/release/fnvtool${{ matrix.exe }}" "dist/$name/"
@@ -330,6 +373,10 @@ jobs:
           cp engine/target/release/THIRD-PARTY-LICENSES.txt "dist/$name/"
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp tools/release/nvforever.cmd tools/release/nvf-viewer.cmd "dist/$name/"
+            # DXC beside the exe, where the game looks for it (#10259), when it was staged.
+            if [ -f engine/target/release/dxcompiler.dll ]; then
+              cp engine/target/release/dxcompiler.dll engine/target/release/DXC-LICENSE.TXT engine/target/release/DXC-ThirdPartyNotices.txt "dist/$name/"
+            fi
             (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
           else
             cp tools/release/nvforever.sh tools/release/nvf-viewer.sh "dist/$name/"

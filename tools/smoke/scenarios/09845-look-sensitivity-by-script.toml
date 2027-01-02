@@ -1,0 +1,14 @@
+[[scenario]]
+name = "look-sensitivity-by-script"
+source = "SetNumericINISetting fMouseSensitivity:Controls scales the mouse's look at once (fnv-game nvse_settings.rs IniState::mouse_scale, nvf-play script_switches.rs)"
+note = "As mods that slow the look for a while: a script halves fMouseSensitivity and two seconds later doubles it back. Before, nothing read the setting. The turn itself is not measured: a smoke window has no focus, so the mouse does not look there (nvf-play player.rs a_scripts_mouse_sensitivity_scales_the_mouse_look_only covers it)"
+areas = ["controls", "scripts"]
+paths = ["engine/nvf-play/src/script_switches.rs", "engine/nvf-play/src/player.rs", "crates/fnv-extender/src/nvse_settings.rs", "crates/fnv-game/src/ext_state/nvse_settings.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "9:RunScriptSnippet 0 \"SetNumericINISetting %qfMouseSensitivity:Controls%q (0.5 * (GetNumericINISetting %qfMouseSensitivity:Controls%q))\";9.2:close;11:RunScriptSnippet 0 \"SetNumericINISetting %qfMouseSensitivity:Controls%q (2 * (GetNumericINISetting %qfMouseSensitivity:Controls%q))\";11.2:close" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 14
+expect = [
+  { re = 'script switches: mouse sensitivity x0\.50', label = "half the setting, half the look" },
+  { re = 'script switches: mouse sensitivity x1\.00', label = "put back, the look is as it was" },
+]
+order = [["script switches: mouse sensitivity x0.50", "script switches: mouse sensitivity x1.00"]]

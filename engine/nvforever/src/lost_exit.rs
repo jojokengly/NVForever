@@ -10,10 +10,11 @@
 //! (`vkDeviceWaitIdle` in a surface's teardown) can each hold `main` without a deadline.
 //!
 //! So once the report is written, a detached thread ("nvf-lost-exit") ends the process
-//! with exit code 1 after a grace period, whatever the shutdown is waiting for. The normal
-//! shutdown (`main`'s return and `crash::exit_now`) still runs and usually wins: it ends
-//! with the same code, as `AppExit::error()` is 1. Either way the exit watcher
-//! (exit_watch.rs) sees code 1 and writes its line.
+//! with exit code 1 after a grace period, whatever the shutdown is waiting for. The thread
+//! that wrote the report ends the process itself and usually wins (`crash::end_lost_run`, or
+//! the panic hook; #10017): the normal shutdown would drop the window's surface, which waits
+//! for the lost device and can panic. It waits only for a save under way. Either way the exit
+//! watcher (exit_watch.rs) sees code 1 and writes its line.
 //!
 //! The order is fixed (and tested below): report first, watchdog armed second, the player's
 //! message box third. A message box being read holds the end: the grace starts when the
@@ -107,7 +108,7 @@ impl Watch {
 
 /// End a run for a lost device in the fixed order: `report` (the crash report, already
 /// written by the caller or written here), then `arm` the watchdog, then `tell` the player
-/// (the message box, marked open and closed on the watch), then `stop` (post `AppExit`).
+/// (the message box, marked open and closed on the watch), then `stop` (end the process).
 /// When the watchdog cannot be started, `end_now` ends the process right after the player
 /// was told, so the run cannot hang with no deadline.
 pub fn end_run(

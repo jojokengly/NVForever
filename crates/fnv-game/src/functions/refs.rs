@@ -13,7 +13,7 @@ use fnv_sim::FormId;
 /// `Disable 1` holds the reference ([`FADE_OUT_HOLD`]) ends the hold and fades it back.
 pub fn enable(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
-    if has_enable_parent(g, r) {
+    if host_controls_enable(g, r) || has_enable_parent(g, r) {
         return none();
     }
     enable_ref(g, r, a.num_or(0, 1.0) != 0.0)
@@ -73,7 +73,7 @@ pub fn disable(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if g.spend_perk_trigger(r) {
         return none();
     }
-    if has_enable_parent(g, r) {
+    if host_controls_enable(g, r) || has_enable_parent(g, r) {
         return none();
     }
     disable_ref(g, r, a.num_or(0, 0.0) != 0.0)
@@ -143,6 +143,12 @@ pub(crate) fn drop_orders(g: &mut Game, r: FormId) {
     g.walk_up_greets.remove(&r);
 }
 
+/// A guest's periodic quest scripts leave placed references' enable state to the host [design: the host owns the world's placed references,
+/// docs/spec-notes/coop-guest-quest-enables.md].
+pub fn host_controls_enable(g: &Game, r: FormId) -> bool {
+    g.coop_guest && g.guest_quest_pass && g.world.placed.get(r).is_some()
+}
+
 /// A reference whose enable state is its enable parent's: Enable and Disable called on
 /// it have no effect [documented: GECK wiki Enable and Disable notes, "If Enable is
 /// called on a reference with an Enable Parent, it will have no effect"]. A parent that
@@ -170,12 +176,42 @@ fn move_offsets(a: &Args) -> [f64; 3] {
     [a.num_or(1, 0.0), a.num_or(2, 0.0), a.num_or(3, 0.0)]
 }
 
+/// Keep which script moved the player, for the engine's log ([`Game::player_moved_by`]).
+fn note_player_mover(g: &mut Game, ctx: &Ctx, r: FormId, function: &'static str) {
+    if r == FormId::PLAYER_REF {
+        g.player_moved_by = Some((ctx.unit.clone(), function));
+    }
+}
+
 /// `MoveTo marker [x y z]`: the calling reference goes to the marker's cell and position
 /// plus the offsets. Moving the player loads the destination's cells.
 pub fn move_to(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let marker = a.form(0)?;
+    // An arena moves its fighter, another player's character (`crate::coop_bout`): that
+    // player's own game makes the move, and the actor here follows it.
+    if g.player_is == Some(r) {
+        let (cell, pos, rot) = place(g, marker)?;
+        let cell = cell.ok_or_else(|| format!("{} is in no cell", g.data.name(marker)))?;
+        let offset = move_offsets(a);
+        let pos = std::array::from_fn(|i| pos[i] + offset[i] as f32);
+        if let Some(out) = g.coop_effects.as_mut().filter(|o| o.len() < crate::sound::MAX_PENDING) {
+            out.push(crate::sound::CoopEffect::GuestMoved { who: r, cell, pos, yaw: rot[2] });
+        }
+        return none();
+    }
     move_ref(g, r, marker, move_offsets(a))?;
+    note_player_mover(g, ctx, r, "MoveTo");
+    // A script's MoveTo of the player lifts EnableFastTravel's ban made without the keep
+    // flag, within one worldspace or into another: five of five in the original, where
+    // waiting, a walk of about 8,000 units, a short SetPos and coc/cow did not [observed:
+    // base game, capture p154_fast_travel_ban_10423]. It does so with the keep flag too,
+    // short (600 units inside the loaded cells) or far, into and out of interiors
+    // [observed: base game, capture p154b_fast_travel_ban_moveto_10423] (#10423,
+    // docs/spec-notes/fast-travel.md §2).
+    if r == FormId::PLAYER_REF {
+        g.player.fast_travel.travel_disabled = false;
+    }
     none()
 }
 
@@ -195,6 +231,7 @@ pub fn move_to_marker_with_fade(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Val
     place(g, marker)?;
     if r == FormId::PLAYER_REF || !g.present(r) {
         move_ref(g, r, marker, offset)?;
+        note_player_mover(g, ctx, r, "MoveToMarkerWithFade");
         return none();
     }
     start_fade_move(g, r, marker, offset);
@@ -208,19 +245,19 @@ pub(crate) fn start_fade_move(g: &mut Game, r: FormId, marker: FormId, offset: [
         let _ = move_ref(g, r, marker, offset);
         return;
     }
-    let at = match g.script_looks.fade_moves.get(&r) {
-        Some(m) => m.at,
+    let (at, ended) = match g.script_looks.fade_moves.get(&r) {
+        Some(m) => (m.at, m.ended),
         None => {
             g.script_looks.fades.push((r, false));
-            g.time + FADE_OUT_HOLD
+            (g.time + FADE_OUT_HOLD, None)
         }
     };
-    g.script_looks.fade_moves.insert(r, super::misc::FadeMove { marker, offset, at });
+    g.script_looks.fade_moves.insert(r, super::misc::FadeMove { marker, offset, at, ended });
 }
 
 /// Put `r` at `pos` in `cell` (with `angles` in radians, else its own), told as MoveTo
 /// tells a move ([`move_ref`]); JIP's moves and rotations (`crate::nvse_jip13`).
-pub(crate) fn put_ref(g: &mut Game, r: FormId, cell: Option<FormId>, pos: [f32; 3], angles: Option<[f32; 3]>) {
+pub fn put_ref(g: &mut Game, r: FormId, cell: Option<FormId>, pos: [f32; 3], angles: Option<[f32; 3]>) {
     let from = (r == FormId::PLAYER_REF).then(|| g.world.peek(r).map(|p| (p.cell, p.pos))).flatten();
     let cell = cell.map(|c| g.world.placed.exterior_cell_at(c, pos).unwrap_or(c));
     let Ok(s) = g.world.get(r) else { return };
@@ -311,8 +348,9 @@ pub(crate) fn move_ref(g: &mut Game, r: FormId, marker: FormId, offset: [f64; 3]
         g.player_entered(cell);
         g.bring_teammates(from);
         // A co-op host's guests go with it (a script's move, not a door's or travel's)
-        // [design].
-        if let Some(out) = g.coop_effects.as_mut().filter(|o| o.len() < crate::sound::MAX_PENDING) {
+        // [design]. Not into an arena's cage: that is the fighter's alone (`crate::coop_bout`).
+        let alone = g.moves_alone;
+        if let Some(out) = g.coop_effects.as_mut().filter(|o| !alone && o.len() < crate::sound::MAX_PENDING) {
             out.push(crate::sound::CoopEffect::PlayerMoved);
         }
     }
@@ -350,7 +388,7 @@ pub fn get_is_reference(_g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Str
 pub fn get_in_cell(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = g.party_place_of(ctx.in_condition, ctx.subject()?);
     let want = a.form(0)?;
-    if r == FormId::PLAYER_REF && ctx.self_ref.is_some_and(|s| g.coop_encounter(s)) {
+    if r == FormId::PLAYER_REF && ctx.self_ref.is_some_and(|s| g.any_player_is_the_player(s)) {
         return yes(g.any_player(|g, p| in_cell(g, p, want)));
     }
     yes(in_cell(g, r, want))
@@ -415,7 +453,7 @@ pub fn get_distance(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     let Some(t) = a.opt_form(0) else { return Ok(Value::ZERO) };
     // A co-op random encounter's `player.GetDistance X` and `GetDistance player`: the
     // nearest player's (`crate::coop`, the encounter notes).
-    if (r == FormId::PLAYER_REF || t == FormId::PLAYER_REF) && ctx.self_ref.is_some_and(|s| g.coop_encounter(s)) {
+    if (r == FormId::PLAYER_REF || t == FormId::PLAYER_REF) && ctx.self_ref.is_some_and(|s| g.any_player_is_the_player(s)) {
         let from = if r == FormId::PLAYER_REF { t } else { r };
         if let Some(d) = g.nearest_player_distance(from) {
             return Ok(Value::Num(d as f64));
@@ -449,6 +487,7 @@ pub fn set_pos(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let mut pos = g.world.get(r).map_err(|e| e.to_string())?.pos;
     pos[i] = v;
     g.set_ref_position_by_script(r, pos)?;
+    note_player_mover(g, ctx, r, "SetPos");
     none()
 }
 
@@ -581,7 +620,14 @@ pub fn mark_for_delete(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Stri
         return none();
     }
     let r = ctx.subject()?;
-    g.extra.entry(r).or_default().marked_for_delete = true;
+    // Claim the deletion before running scripts: a handler can call MarkForDelete again.
+    let extra = g.extra.entry(r).or_default();
+    let marked = extra.marked_for_delete;
+    extra.marked_for_delete = true;
+    // Engine shots keep their own retirement path, with owner and weapon still readable.
+    if !marked && g.world.peek(r).is_some_and(|s| !s.deleted() && !s.shot && g.data.sig(s.base) == Some(*b"PROJ")) {
+        (crate::ext_calls::EXTENDER.showoff_projectile_destroy)(g, r);
+    }
     g.world.set_deleted(r, true).map_err(|e| e.to_string())?;
     // Gone for good: what scripts had it do ends, as on Disable (#7043).
     drop_orders(g, r);
@@ -620,16 +666,30 @@ pub fn lock(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     // "Lock 0 (default) will lock it but NOT change the lock level"].
     let level = a.num(0).ok().filter(|&l| l != 0.0).map(|l| l.clamp(0.0, 255.0) as u8);
     g.world.lock(r, level).map_err(|e| e.to_string())?;
+    // A door standing open in place shuts, so that none is open and locked [observed,
+    // #11173, job p397: doors.md §3.1].
+    let door = crate::functions::base_of(g, r).is_some_and(|b| g.data.sig(b).as_ref() == Some(b"DOOR"));
+    if door && g.world.placed.get(r).is_none_or(|p| p.teleport.is_none()) && g.world.peek(r).is_some_and(|s| s.open) {
+        g.set_ref_open(r, false)?;
+    }
     none()
 }
 
 pub fn unlock(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     if is_terminal(g, r) {
+        let locked = crate::terminal::locked(g, r) != 0;
         crate::terminal::unlock(g, r);
+        if locked {
+            g.note_script_unlock(ctx, r, true);
+        }
         return none();
     }
+    let locked = g.world.lock_of(r).is_some_and(|l| l.locked);
     g.world.unlock(r).map_err(|e| e.to_string())?;
+    if locked {
+        g.note_script_unlock(ctx, r, false);
+    }
     none()
 }
 
@@ -689,7 +749,9 @@ pub fn activate(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         return none();
     }
     let mode = if a.num_or(1, 0.0) != 0.0 { ActMode::Block } else { ActMode::Default };
+    let lock = g.world.lock_of(target);
     g.activate(actor, target, mode)?;
+    g.note_script_use(ctx, actor, target, lock);
     none()
 }
 
@@ -697,8 +759,12 @@ pub fn get_action_ref(_g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Stri
     Ok(ctx.action_ref.map(|r| Value::Ref(r.0)).unwrap_or(Value::NONE))
 }
 
-pub fn is_action_ref(_g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
-    yes(ctx.action_ref.is_some() && ctx.action_ref == a.opt_form(0))
+pub fn is_action_ref(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    // A trigger run on another player's behalf (`Game::coop_acting`): that player is who
+    // the script takes for the player, though the action reference is its own actor.
+    let asked = a.opt_form(0);
+    let for_player = asked == Some(FormId::PLAYER_REF) && g.coop_acting.is_some() && ctx.action_ref == g.coop_acting;
+    yes(for_player || (ctx.action_ref.is_some() && ctx.action_ref == asked))
 }
 
 fn base_sig(g: &Game, r: FormId) -> Option<[u8; 4]> {
@@ -763,7 +829,7 @@ pub fn is_in_list(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 pub fn add_form_to_form_list(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let list = a.form(0)?;
     let f = a.form(1)?;
-    if g.data.sig(list).as_ref() != Some(b"FLST") {
+    if !g.is_form_list(list) {
         return Err(format!("{} is not a form list", g.data.name(list)));
     }
     // A list the xNVSE functions edited this session gets the form too, at the top.

@@ -7,14 +7,14 @@
 
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
-use nvf_play::codemod_p2a::fnv_codemod;
+use nvf_codemods::codemod_p2a::fnv_codemod;
 use fnv_codemod::modifiers::{BlendMode, LayerName, OwnerScope};
 use fnv_codemod::phase2a::{
     LayerMeta, Phase2aAction, Phase2aCommand, PrecipitationKind, PrecipitationSpec, Rgb,
     WeatherLayerPatch, WeatherStateSnapshot,
 };
 use fnv_codemod::ScopeEvent;
-use nvf_play::codemod_p2a::Phase2aBridge;
+use nvf_codemods::codemod_p2a::Phase2aBridge;
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::sky::SkyState;
@@ -161,6 +161,7 @@ struct CodemodFlash {
 }
 
 #[derive(Component)]
+#[require(crate::place_layers::InCurrentPlace)]
 pub(crate) struct CodemodPrecipTag {
     offset_bevy: Vec3,
     scale: f32,
@@ -486,6 +487,7 @@ pub fn sync_and_fold(
                                             ..default()
                                         },
                                         Transform::from_translation(bevy_pos),
+                                        crate::place_layers::InCurrentPlace,
                                     ))
                                     .id(),
                             )
@@ -831,7 +833,7 @@ pub fn sync_and_fold(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nvf_play::codemod_p2a::fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+    use nvf_codemods::codemod_p2a::fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
 
     fn owner(id: &str, gen: u64) -> OwnerScope {
         OwnerScope::new(
@@ -936,7 +938,7 @@ mod tests {
 
     #[test]
     fn weather_bridge_preserves_clear_then_set_action_order() {
-        use nvf_play::codemod_p2a::fnv_codemod::phase2a::Phase2aHost;
+        use nvf_codemods::codemod_p2a::fnv_codemod::phase2a::Phase2aHost;
 
         let bridge = Phase2aBridge::default();
         let o = owner("storm-mod", 1);
@@ -1003,7 +1005,7 @@ mod tests {
 
     #[test]
     fn replacing_precip_tint_at_same_kind_and_count_updates_active_material() {
-        use nvf_play::codemod_p2a::fnv_codemod::phase2a::Phase2aHost;
+        use nvf_codemods::codemod_p2a::fnv_codemod::phase2a::Phase2aHost;
 
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)

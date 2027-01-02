@@ -87,9 +87,12 @@ torque, wear, Force Lock, what opening and breaking do). Engine:
   a ring around it (§3).
 
 The lock itself is not in the menu file: the game draws the two models (§2.1) behind it,
-the room dim behind them [observed: screenshots]. NVForever draws the lock on black: a
-see-through shade let the interface under the menu (corner and quest messages) show
-through [design; open].
+the room dim behind them [observed: screenshots] and blurred [hypothesis: a player's memory
+of the original, #10563]. NVForever draws the lock over the room, a third darker (under the
+help box darker, as the lock is) and blurred at radius 3, as behind the menus drawn from
+their tiles (image-modifiers.md §5); both go with the menu's fade [design: the amounts, by
+eye]. Until #10563 the lock stood on black, because the corner and quest messages showed
+through; since #1239 they wait behind menus.
 
 ### 2.0 The help message the first time
 
@@ -128,12 +131,16 @@ has them.
   its `Backward` (0.97 s) twists `bobbypin` back and forth by up to about 80° and ends
   where `Left` (0.47 s) starts; `Left` holds `bobbypin` and sends `Pin2` off sideways and
   towards the viewer, turning it.
-- NVForever plays the lock's `Forward` as the menu opens and holds its end; the pin's
-  `Forward` as each pin goes in; for a broken pin `Backward` then `Left`, hiding `Pin2`
+- NVForever plays the lock's `Forward` as the menu opens and holds its end; until then the
+  pin does not turn [hypothesis: a player's memory of the original, who could turn it only
+  after the opening] and torque does nothing [design]; the pin's
+  `Forward` as each pin goes in, and a new pin after a broken one waits for its end (1.0 s)
+  the same way [design], so torque held since the break does not wear a pin that is not in
+  yet; for a broken pin `Backward` then `Left`, hiding `Pin2`
   at the end and leaving `bobbypin`, the short piece, in the keyhole until the next pin
   [hypothesis: by the keys; observed: a short piece in the keyhole after a break on a
   screenshot]; and the pin's `Forward` backwards in 0.5 s when the player leaves with a
-  pin in [design]. As the menu ends (opened, broken, out of pins: 1.5 s after) or the
+  pin in [design]. As the menu ends (opened or broken lock: 1.5 s after) or the
   player leaves, everything fades out in 0.5 s [design; observed: the HUD coming back
   over the opened lock still drawn]. The lock's `Backward` is not played (the cylinder
   is turned by the game). The cylinder and the screwdriver turn by the lock's angle, the
@@ -192,10 +199,11 @@ pin and the left stick holds no torque (the touch controls, #2436).
 | Ring around it | 45° beyond each edge; the lock turns 90° at the edge down to nothing at the ring's end, in a straight line | [design] (the file's "Concentric") |
 | Least turn | 3° anywhere, so torque always shows some play | [design] |
 | Turn speed | 120°/s under torque, back at 240°/s without | [design] |
-| The pin moves | only with no torque held and the lock back at rest | [design] |
+| The pin moves | whenever no torque is held, also while the lock is still springing back (#10562) | [hypothesis: a player's memory of the original, not measured] |
+| Torque again before the lock is back at rest | the lock goes on from where it is; turned further than the pin's new angle allows, it springs back to there first and only then strains the pin | [design] |
 | Pin health | 1.0 new | [documented: SetBobbyPinHealth] |
 | Wear | only while torque is held against a stopped lock: a pin lasts 1 s at the lock's own skill, +0.02 s per point above | [design]; the owner: strain once it stops |
-| Broken pin | taken from the inventory; the next goes in after 1.45 s (the pin's break sequences, 0.97 + 0.47 s); none left: the menu ends | the owner; [hypothesis] the second |
+| Broken pin | taken from the inventory; the next goes in after 1.45 s (the pin's break sequences, 0.97 + 0.47 s); none left: wait for Exit | the owner; [observed: ext-showoff.md §15] last pin |
 | Force Lock | chance = 3 % per point of Lockpick above what the lock needs, at most 95 %; success opens, failure breaks the lock for good and the pin in it | [hypothesis: fits "Force Lock [15%]" at 30 on an Easy lock]; [documented: help message] for the breaking |
 | Level classes | 0 Very Easy, 1–25 Easy, 26–50 Average, 51–75 Hard, 76–100 Very Hard, above Requires Key | [documented: GECK wiki GetLockLevel, the levels the editor offers]; [hypothesis] for levels between (placed locks use only the six, simulation.md §5) |
 | Skill needed | 0, 25, 50, 75, 100 | [documented: GECK wiki "Non-NPC population" (Fallout 3)]; the owner |
@@ -247,11 +255,14 @@ pin and the left stick holds no torque (the touch controls, #2436).
 - `ShowLockPickMenu` (console only, `slpm`) opens the menu on a practice lock: nothing in
   the world is opened or broken (`fnv_game::functions::console::show_lock_pick_menu`,
   `nvf_play::lockpick`).
-- The NVSE events `OnLockpickSuccess`, `OnLockpickBroken` and `OnLockBroken` are sent by
-  `fnv_game::lockpick` (`opened` for a picked lock, `pin_broke` with the lock's reference,
-  `broke`), with the object as the handler's argument [documented: NVSE Event Handling;
-  hypothesis: the argument's place, the moment, nothing for a lock forced open or a
-  practice lock; ext-events.md §2.1, observer check 9045-lock-terminal-repair-events].
+- [observed: 2026-12-27, ext-showoff.md §15, observer check 9045] Both picking and
+  forcing open send `OnLockpickSuccess` with the unlocked object. A snapped pin
+  sends `OnLockpickBroken` before inventory removal. Failed forcing sends
+  `OnLockBroken`. ShowOff reports Force (1) before resolution, success (0) after
+  xNVSE success and Exit (3) before menu close. Scripted close skips ShowOff.
+- [hypothesis] Pick-only XP and statistics, XP timing and practice suppression
+  of the xNVSE events remain unverified. Force-failure pin loss remains a design
+  choice pending a repeat inventory check (observer check 9045).
 
 ## 6. Sounds
 

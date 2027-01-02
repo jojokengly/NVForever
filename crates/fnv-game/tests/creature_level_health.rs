@@ -94,7 +94,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.new_game();
     g.player_entered(Some(FormId(CELL)));
     g
@@ -151,4 +151,16 @@ fn zero_health_pc_level_mult_creature_stays_a_corpse() {
     g.player.level = Some(30);
     assert!(g.starts_dead(DEAD_REF));
     assert_eq!(g.max_health(DEAD_REF), 1.0);
+}
+
+/// A Health a script sets on a creature's form counts in its maximum Health, per level
+/// where the record's does.
+#[test]
+fn a_health_set_on_a_creature_form_counts() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.player.level = Some(20); // the scaled one is level 15
+    q_on(&mut g, FIXED_REF, "SetObjectHealth 400 TestFixedRobot\nSetObjectHealth 20 TestScaledRobot\nSetFunctionValue 0");
+    assert_eq!(q_on(&mut g, FIXED_REF, "SetFunctionValue (GetBaseHealth TestFixedRobot)"), 400.0);
+    assert_eq!((g.max_health(FIXED_REF), g.max_health(SCALED_REF)), (400.0, 300.0));
 }

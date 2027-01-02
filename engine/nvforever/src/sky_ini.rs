@@ -13,7 +13,7 @@
 //! file is absent from the VFS (or disabled), vanilla sky lighting and cloud animation
 //! are unchanged `[design]`.
 
-use fnv_world::sky::{Weather, CLOUD_SCROLL_PER_UNIT, MOON_PHASES};
+use fnv_world::sky::{Weather, MOON_PHASES};
 
 /// VFS-relative path for MoonlightNVSE's configuration INI (resolved case-insensitively
 /// through `fnv_vfs::Vfs`) [documented: MoonlightNVSE v2.00
@@ -58,12 +58,6 @@ pub const CLOUD_SPEED_MAX: f32 = 10_000.0;
 pub const CLOUD_MAX_SPEED_CAP: f32 = 50.0;
 pub const CLOUD_SUB_SPEED_MAX: f32 = 50.0;
 pub const CLOUD_VOLATILITY_MAX: f32 = 100.0;
-
-/// Fallback base scroll rate (texture repeats/s, equivalent to ONAM byte 32) used only
-/// when `CloudUpgrade.ini` is present and a weather layer stores ONAM speed 0 [design:
-/// lets horizon/panoramic layers with ONAM 0 animate under `CloudUpgrade.ini` when
-/// `Speed * SubSpeed > 0`; absent INI leaves ONAM 0 strictly still].
-const FALLBACK_BASE_SCROLL: f64 = 32.0 * CLOUD_SCROLL_PER_UNIT as f64;
 
 /// Half-saturation scale mapping `Volatility * SubVolatility` into smooth modulation
 /// depth in `0.0..0.5` [design: keeps instantaneous speed strictly positive and bounded].
@@ -260,14 +254,16 @@ impl CloudUpgradeConfig {
     /// formula and layer-scroll mapping, not the Cloud Upgrade NVSE plugin's
     /// implementation].
     fn effective_rate(&self, weather: &Weather, layer: usize) -> (f64, f64) {
-        if layer >= 4 {
+        // A layer stored with ONAM speed 0 stays still, as without the INI. Weather mods
+        // put whole-sky panoramas there (Desert Natural Weathers' `supreme\skyboxes\…`
+        // on FalloutWeather8 and NVColoradoRiverWeather); scrolled as a tiling texture,
+        // the panorama's rim crept into view after about 15 minutes as a hard line
+        // overhead and an arch on the horizon [observed: NVForever with the Nuclear Sunset mod list, Goodsprings,
+        // 2026-12-03]. The weather record has no other sign of a panorama.
+        if layer >= 4 || weather.cloud_speeds[layer] == 0 {
             return (0.0, 0.0);
         }
-        let base = if weather.cloud_speeds[layer] > 0 {
-            f64::from(weather.cloud_scroll(layer))
-        } else {
-            FALLBACK_BASE_SCROLL
-        };
+        let base = f64::from(weather.cloud_scroll(layer));
         let max_scale = f64::from(self.max_speed).clamp(0.0, f64::from(CLOUD_MAX_SPEED_CAP));
         let raw_scale = (f64::from(self.speed) / 100.0) * f64::from(self.layers[layer].sub_speed);
         let eff_scale = raw_scale.clamp(0.0, max_scale);
@@ -676,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn cloud_upgrade_modulates_layers_smoothly_and_animates_onam_zero_only_when_enabled() {
+    fn cloud_upgrade_modulates_layers_smoothly_and_keeps_onam_zero_still() {
         let w = Weather { cloud_speeds: [52, 0, 0, 65], ..Default::default() };
 
         // Zero volatility: exact linear scaling against vanilla ONAM scroll.
@@ -685,14 +681,21 @@ mod tests {
         );
         assert!((linear.cloud_scroll(&w, 0) - w.cloud_scroll(0) * 0.5).abs() < 1e-7);
         assert!((linear.cloud_scroll(&w, 3) - w.cloud_scroll(3) * 2.0).abs() < 1e-7);
-        assert!(linear.cloud_scroll(&w, 1) > 0.0, "ONAM 0 layer animates when SubSpeed > 0 under CloudUpgrade");
-        assert_eq!(linear.cloud_scroll(&w, 2), 0.0, "SubSpeed = 0 stops layer even with fallback");
+        assert_eq!(linear.cloud_scroll(&w, 1), 0.0, "ONAM 0 layer stays still under CloudUpgrade");
+        assert_eq!(linear.cloud_scroll(&w, 2), 0.0, "ONAM 0 layer stays still with SubSpeed 0 too");
+        for cfg in [&linear, &CloudUpgradeConfig::default()] {
+            for t in [0.0, 60.0, 900.0, 3600.0, 86_400.0] {
+                for layer in [1, 2] {
+                    assert_eq!(cfg.cloud_offset(&w, layer, t), 0.0, "ONAM 0 layer {layer} at {t} s");
+                }
+            }
+        }
         assert_eq!(linear.cloud_scroll(&w, 4), 0.0, "out-of-range layer returns 0");
 
         // Positive volatility: offset is smooth, monotonic, and its derivative matches cloud_scroll_at.
         let modulated = CloudUpgradeConfig::default();
         let dt = 0.05_f64;
-        for layer in 0..4 {
+        for layer in [0, 3] {
             let mut prev_t = 0.0;
             let mut min_rate = f32::INFINITY;
             let mut max_rate = 0.0f32;

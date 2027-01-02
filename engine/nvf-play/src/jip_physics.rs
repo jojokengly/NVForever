@@ -1,4 +1,4 @@
-//! JIP's physics functions on the engine's side (`fnv_game::nvse_jip13`): a script's first
+//! JIP's physics functions on the engine's side (`fnv_extender::nvse_jip13`): a script's first
 //! question about a reference is answered at once ([`PhysAnswer`], lent for the script
 //! tick, #7900), and each frame the references the scripts asked about are told as the
 //! physics has them (their bodies,
@@ -6,12 +6,13 @@
 //! scripts asked is done (velocities, layers, properties, collision on and off, the
 //! gravity, shoves along the ground).
 
+use fnv_extender::traits::*;
 use crate::combat::Knockback;
 use crate::phys::PhysState;
 use crate::script::ScriptState;
 use crate::PlaySet;
 use bevy::prelude::*;
-use fnv_game::nvse_jip13::{PhysBody, PhysRequest, PhysView};
+use fnv_extender::nvse_jip13::{PhysBody, PhysRequest, PhysView};
 use fnv_phys::script::BodyProperty;
 use fnv_phys::world::{Filter, Owner};
 use fnv_sim::FormId;
@@ -30,18 +31,18 @@ const GROUND_REACH: f32 = 24.0;
 /// The physics world answering the scripts' first question about a reference during a
 /// script tick (`fnv_game::phys_ask`, lent by `crate::script`): the view [`apply`] tells
 /// every frame after, now (#7900).
-pub(crate) struct PhysAnswer<'a, 'b>(pub(crate) &'a std::cell::RefCell<&'b mut PhysState>);
+pub(crate) struct PhysAnswer<'a, 'b>(pub(crate) &'a std::sync::Mutex<&'b mut PhysState>);
 
 impl fnv_game::phys_ask::PhysAsk for PhysAnswer<'_, '_> {
     fn view(&self, r: FormId) -> Option<PhysView> {
         // Taken while a ray cast holds it: unanswered then, told from the next frame.
-        let mut p = self.0.try_borrow_mut().ok()?;
+        let mut p = self.0.try_lock().ok()?;
         p.world.update_queries_no_hitvol();
         view_of(&mut p, r)
     }
 
     fn velocity(&self, r: FormId) -> Option<[f32; 3]> {
-        let p = self.0.try_borrow().ok()?;
+        let p = self.0.try_lock().ok()?;
         if r == FormId::PLAYER_REF {
             p.player_velocity()
         } else {
@@ -83,8 +84,8 @@ fn is_character(p: &PhysState, r: FormId) -> bool {
 /// the references that still have a character: a later question about one that left is
 /// answered by the lent physics (`fnv_game::phys_ask::velocity`) and asks it in again
 /// [design].
-pub(crate) fn sync_asked_velocities(j: &mut fnv_game::nvse_jip2::Jip2State, p: &PhysState) {
-    let fnv_game::nvse_jip2::Jip2State { velocity_asked, phys_velocity, .. } = j;
+pub(crate) fn sync_asked_velocities(j: &mut fnv_extender::nvse_jip2::Jip2State, p: &PhysState) {
+    let fnv_extender::nvse_jip2::Jip2State { velocity_asked, phys_velocity, .. } = j;
     phys_velocity.clear();
     velocity_asked.retain(|&r| {
         let v = if r == FormId::PLAYER_REF { p.player_velocity() } else { p.npc_velocity(r.0) };
@@ -125,6 +126,11 @@ fn apply(
         match req {
             PhysRequest::Velocity { r, body, linvel, angvel } => {
                 p.world.set_script_velocity(r.0, body, linvel, angvel);
+            }
+            PhysRequest::RigidBodyMass { r, mass } => {
+                if !is_character(p, r) {
+                    p.world.set_ref_mass(r.0, mass);
+                }
             }
             PhysRequest::Property { r, body, property, value } => {
                 if let Some(prop) = BodyProperty::from_index(property) {
@@ -310,7 +316,7 @@ mod actor_velocity_gate_tests {
         let npc = 0x7701;
         add_body(&mut p, FormId::PLAYER_REF.0, [0.0, 0.0, 10.0], [50.0, -25.0, 12.0]);
         add_body(&mut p, npc, [100.0, 0.0, 10.0], [15.0, 20.0, -5.0]);
-        let mut j = fnv_game::nvse_jip2::Jip2State::default();
+        let mut j = fnv_extender::nvse_jip2::Jip2State::default();
         j.velocity_asked.extend([FormId::PLAYER_REF, FormId(npc), FormId(0x7799)]);
         j.phys_velocity.insert(FormId(0x7798), [1.0, 2.0, 3.0]);
         sync_asked_velocities(&mut j, &p);

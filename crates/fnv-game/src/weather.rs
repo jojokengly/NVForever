@@ -82,9 +82,31 @@ impl WeatherState {
         self.last_confirmed = None;
         self.itr_changes.clear();
     }
+
+    /// Weather returned by ClimateControl's `GetOutgoingWeather`: the outgoing weather
+    /// while transitioning (`settled == false`), or the current shown weather once
+    /// settled (including cold start and instant `ForceWeather 1`) [observed:
+    /// `fix_ow_01_getoutgoingweather`].
+    pub fn outgoing_weather(&self) -> Option<FormId> {
+        let settled = self
+            .measured_classification
+            .map(|(_, s)| s)
+            .or_else(|| self.measured_fraction.map(|f| f >= 1.0))
+            .unwrap_or(false);
+        if settled {
+            self.shown.or(self.outgoing)
+        } else {
+            self.outgoing.or(self.shown)
+        }
+    }
 }
 
 impl Game<'_> {
+    /// Take a pending cloud-layer refresh without changing weather or its overrides.
+    pub fn take_cloud_resets(&mut self) -> bool {
+        std::mem::take(&mut self.other.unlisted2.reset_clouds)
+    }
+
     /// The sky takes the script's weather request, if one is waiting.
     pub fn take_weather_request(&mut self) -> Option<WeatherRequest> {
         self.weather.request.take()

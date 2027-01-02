@@ -8,10 +8,12 @@ samples, a person at the keyboard with a video for the steps on and off
 Spec: #5550, [furniture.md](../../spec-notes/furniture.md) §3 and §7 (Work spots),
 [npc-behaviour-compare.md](../../spec-notes/npc-behaviour-compare.md) §15.8
 
-Ours (since #5550): an actor sent to a work spot (marker ID 22) that the IDLE tree gives
-no getting-on clip walks the last steps to the entry point, turns to its heading and is on
-at once, in its standing pose; with only a loop (The Pitt's `DLCPittSlaveDynamicIdle`) the
-loop gets it on; getting off has no clip and it is off at once at the entry point
+Ours (since #7147): an actor sent to a work spot (marker ID 22) that the IDLE tree gives
+no clip, or none whose conditions hold for the actor, stands at it and does not get on, as
+the Atomic Wrangler's roulette dealer, who read `GetSitting` 0 for a game hour [observed:
+check 7147-wrangler-dealers-stand-at-marker; hypothesis: that the missing clip is why, and
+that every such spot is like his]; from #5550 to then it stepped on, in its standing pose.
+With only a loop (The Pitt's `DLCPittSlaveDynamicIdle`) the loop gets it on; getting off has no clip and it is off at once at the entry point
 [design]. Scripts read `GetSitting` 4 and `GetCurrentAIProcedure` 21 while it is on, 2
 while it gets on [observed for the 4 and 21: §15.8; hypothesis for the 2]. Sandboxers
 choose a work spot by themselves only when its base sets MNAM bit 30 ("sit", 7 of 30
@@ -19,6 +21,9 @@ bases) [hypothesis].
 
 In the original:
 
+- At any other work spot with no clip that a package names (NVForever's log says
+  `reason=work-spot-without-clip` for one): whether the actor sent there ever reads
+  `GetSitting` other than 0, and which way it faces.
 - A bartender's package beginning (wait in the Wait menu to the start of bar hours, or
   enter the casino as it begins): sample `GetSitting`, `GetFurnitureMarkerID` and
   `GetCurrentAIProcedure` every 0.25 s from 10 s before the bartender reaches the bar to

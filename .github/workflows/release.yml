@@ -15,6 +15,14 @@ on:
       tag:
         description: "Tag to publish (e.g. v0.1.0); created at the branch head if new"
         required: true
+      # A test of the workflow (a fork's, say): every build job runs and the archives and the
+      # AppImage are kept as the run's artifacts, but nothing is published and no tag is made.
+      # A published test release would be offered to every player's launcher (news.rs reads
+      # pre-releases too), so a test run never publishes.
+      dry_run:
+        description: "Build only: no release, no tag"
+        type: boolean
+        default: false
 
 # Read only for every job; the publish job alone may write (it creates the release and
 # uploads its files). The build jobs run every dependency's build script, so they hold no
@@ -30,10 +38,28 @@ env:
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  # Reject malformed release tags before any build job runs.
+  # Follows SemVer vMAJOR.MINOR.PATCH[-PRERELEASE] (no leading zeros on numeric
+  # components or numeric-only prerelease identifiers); `+build` metadata is
+  # disallowed because TAG is interpolated into archive and artifact filenames
+  # (matching build.yml's `[A-Za-z0-9._-]` archive_name contract).
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate release tag
+        shell: bash
+        run: |
+          LC_ALL=C
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][A-Za-z0-9-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][A-Za-z0-9-]*))*)?$ ]]; then
+            echo "::error file=.github/workflows/release.yml::Invalid release tag '$TAG' (expected SemVer vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-PRERELEASE without +build metadata)"
+            exit 1
+          fi
+
   # Builds and packs every program, the Windows ones signed when the repository has a
   # certificate (#6163): build.yml, shared with nightly.yml (#7914). The signing secrets
   # go there by name and reach its package job alone; see build.yml.
   build:
+    needs: validate
     uses: ./.github/workflows/build.yml
     with:
       archive_name: NVForever-${{ inputs.tag || github.ref_name }}
@@ -41,19 +67,81 @@ jobs:
       WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
       WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
 
-  publish:
+  # NVForever-x86_64.AppImage, from the Linux tarball's programs, unchanged
+  # (tools/release/appimage.sh, docs/design/linux-appimage.md, #6630). A job of its own: when
+  # it fails (an upstream tool re-uploaded, so its pinned sha256 no longer matches), the
+  # release still goes out without the AppImage and the run shows a warning.
+  appimage:
+    # The switch: `true` puts an AppImage into every release, `false` into none (no warning then).
+    if: true
     needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # The job runs two downloaded programs (appimagetool, its runtime); no token stays in
+      # the checkout for them.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: archive-x86_64-unknown-linux-gnu
+          path: dist
+          merge-multiple: true
+      # `file` for appimagetool, appstreamcli for the metadata check the script runs.
+      - name: Tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y file appstream
+          appstreamcli --version
+      - name: Build the AppImage
+        run: tools/release/appimage.sh "dist/NVForever-${TAG}-x86_64-unknown-linux-gnu.tar.gz" appimage "${TAG}"
+      # Started unpacked (no FUSE needed): the three command-line programs answer.
+      - name: Run it
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NVF_REPORTS: "0"
+        run: |
+          ./appimage/NVForever-x86_64.AppImage --fnvtool --help > /dev/null
+          ./appimage/NVForever-x86_64.AppImage --viewer --help > /dev/null
+          ./appimage/NVForever-x86_64.AppImage --game --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: appimage-x86_64
+          path: appimage/NVForever-x86_64.AppImage
+          if-no-files-found: error
+
+  publish:
+    needs: [build, appimage]
+    # Also when the AppImage failed or is switched off (above); never on a dry run.
+    if: ${{ !cancelled() && needs.build.result == 'success' && !inputs.dry_run }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           # The archives only, not the build jobs' loose programs.
           pattern: archive-*
           path: dist
           merge-multiple: true
+      # Into a folder of its own, then exactly the one file into dist: nothing else the
+      # artifact might hold gets a checksum the updater trusts.
+      - uses: actions/download-artifact@v8
+        if: needs.appimage.result == 'success'
+        with:
+          name: appimage-x86_64
+          path: appimage
+      - name: The AppImage
+        if: needs.appimage.result == 'success'
+        run: |
+          test -f appimage/NVForever-x86_64.AppImage
+          cp appimage/NVForever-x86_64.AppImage dist/
+      - name: No AppImage
+        if: needs.appimage.result != 'success' && needs.appimage.result != 'skipped'
+        run: echo "::warning file=.github/workflows/release.yml::The AppImage job ${{ needs.appimage.result }}; this release ships without NVForever-x86_64.AppImage."
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS.txt
       # The tag's notes, then the note on code signing (#6163): which one follows from
@@ -67,7 +155,7 @@ jobs:
           if [ "$SIGNED" = "true" ]; then note=windows-signed.md; else note=windows-unsigned.md; fi
           { cat "tools/release/notes/${TAG}.md"; echo; cat "tools/release/notes-footer/$note"; } > "$RUNNER_TEMP/notes.md"
           echo "Release notes end with tools/release/notes-footer/$note"
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           tag_name: ${{ env.TAG }}
           target_commitish: ${{ github.sha }}

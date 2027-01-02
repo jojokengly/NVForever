@@ -534,7 +534,7 @@ only. What was added, with its sources:
   `SetNativeEventHandler` / `RemoveNativeEventHandler` [documented: xNVSE 6.4.9
   PluginAPI.h, `NVSEEventManagerInterface`, function pointers from its start]). xNVSE
   calls a native handler with a null reference and an array of the event's two
-  arguments, first and second [documented: xNVSE 6.4.9 EventManager.cpp]; the events and
+  arguments, first and second [hypothesis: xnvse-capture.md §1]; the events and
   what their arguments are come from the wiki [documented: GECK wiki NVSE Event
   Handling: OnHit target and attacker, before the damage; OnHitWith target and weapon;
   OnDeath killed and killer; OnMurder; OnStartCombat target and starter; OnCombatEnd;
@@ -542,13 +542,13 @@ only. What was added, with its sources:
   reference; OnActorEquip / Unequip; OnMagicEffectHit target and effect; OnLoad;
   SayToDone speaker and info; OnTriggerEnter]. For each event heard the plugin at once
   runs a probe function on the two arguments (`CallFunction` passes forms as pointers
-  [documented: xNVSE FunctionScripts.cpp, `InternalFunctionCaller::PopulateArgs`]); the
+  [hypothesis: xnvse-capture.md §1]); the
   probe (`observe.event_probe`) returns both FormIDs, GameDaysPassed, GameHour and, for a
   first argument that is an actor (IsFormValid, IsReference, IsActor), its Health,
   GetKnockedState and GetDead. Output `{"kind": "event", step, n, name, value}`; events
   heard while a probe ran (one setting off another) are counted as `events_lost`. xNVSE
   drops an OnHit or OnHitWith with the same pair as the one before it in the same frame
-  [documented: EventManager.cpp, HandleGameEvent; its `Tick` clears the pair]. The
+  [hypothesis: xnvse-capture.md §1; not checked by a capture]. The
   timeline (`report`) lists them as `game_events` with Editor IDs.
 - **Timed scene actions** (campaign key `timed`): a statement or a short script run once
   at a set sample (a hook with `once`, plugin version 9), once a condition has held for

@@ -12,6 +12,19 @@ use crate::tiles::runtime_images::RuntimeImages;
 use fnv_sim::FormId;
 use fnv_ui::MemSource;
 
+#[test]
+fn fitted_projection_margins_never_repeat_the_opposite_edge() {
+    for supported in [false, true] {
+        let features = if supported { WgpuFeatures::ADDRESS_MODE_CLAMP_TO_BORDER } else { WgpuFeatures::empty() };
+        let image = new_target_image(24, 18, features);
+        let ImageSampler::Descriptor(sampler) = image.sampler else { panic!("inherited repeat sampler") };
+        let mode = if supported { ImageAddressMode::ClampToBorder } else { ImageAddressMode::ClampToEdge };
+        assert_eq!(sampler.address_mode_u, mode);
+        assert_eq!(sampler.address_mode_v, mode);
+        assert_eq!(sampler.border_color, supported.then_some(ImageSamplerBorderColor::TransparentBlack));
+    }
+}
+
 fn projected_local_map_xml() -> &'static str {
     r#"<menu name="HUDMainMenu">
   <rect name="HiddenHost">
@@ -271,24 +284,24 @@ fn viewport_offset_clip_validation_and_hidden_ancestor_isolation() {
       <y>-20</y>
       <width>100</width>
       <height>60</height>
-      <rect name="Inside">
+      <hotrect name="Inside">
         <x>10</x>
         <y>5</y>
         <width>30</width>
         <height>20</height>
-        <red>255</red><green>128</green><blue>0</blue>
-      </rect>
+        <alpha>255</alpha><red>255</red><green>128</green><blue>0</blue>
+      </hotrect>
       <rect name="ClippedOff">
         <clips>1</clips>
         <x>200</x>
         <y>200</y>
         <width>20</width>
         <height>20</height>
-        <rect name="OffChild">
+        <hotrect name="OffChild">
           <width>10</width>
           <height>10</height>
-          <red>255</red><green>0</green><blue>0</blue>
-        </rect>
+          <alpha>255</alpha><red>255</red><green>0</green><blue>0</blue>
+        </hotrect>
       </rect>
     </rect>
   </rect>

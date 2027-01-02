@@ -2,7 +2,7 @@
 name = "native-crash-exit-code"
 source = "#2755: a watcher process adds the process's exit code to the end of the run log of a run that did not exit normally, and the next start names it (engine/nvforever/src/exit_watch.rs, crash.rs)"
 areas = ["crash"]
-paths = ["engine/nvforever/src/exit_watch.rs", "engine/nvforever/src/native_crash.rs", "engine/nvforever/src/crash.rs"]
+paths = ["engine/nvforever/src/exit_watch.rs", "engine/nvf-platform/src/native_crash.rs", "engine/nvf-platform/src/crash.rs"]
 # Windows only, as the watcher is. The run after native-crash-dump in the same home: that run's process ended with 0xC0000005.
 requires = ["WINDIR"]
 env = { NVFOREVER_HOME = "native-crash-home" }

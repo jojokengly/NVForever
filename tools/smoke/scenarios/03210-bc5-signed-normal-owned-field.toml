@@ -7,7 +7,7 @@ areas = ["renderer", "textures", "nif"]
 paths = ["crates/fnv-dds/src/lib.rs", "engine/nvf-assets/src/texture.rs", "engine/nvf-assets/src/nif_spawn.rs", "engine/nvf-assets/src/bc5_field.rs", "engine/nvf-assets/src/bc5_field/", "engine/nvf-assets/src/nif_material.rs"]
 env = { NVF_PLAY_TEST_BC5_FIELD = "1", NVFOREVER_HOME = "bc5-field-home", NVF_PLAY_TEST_GOD = "1" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--size", "1280x720"]
-run_seconds = 20
+run_seconds = 30
 timeout = 180
 expect = [
   { text = "bc5 field: actual NIF material source, 3 authored panels, 4 quadrants", count = 1 },

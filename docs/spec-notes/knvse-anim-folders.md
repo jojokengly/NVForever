@@ -1,7 +1,7 @@
 # kNVSE's AnimGroupOverride folders (#1461)
 
 kNVSE replaces actors' and weapons' animations with files a mod puts in a folder, with no
-plugin and no script. NVForever reads the folders in `crates/fnv-game/src/nvse_anim_folders.rs`
+plugin and no script. NVForever reads the folders in `crates/fnv-extender/src/nvse_anim_folders.rs`
 and plays what they give through the override layer of the kNVSE functions
 (docs/design/knvse-anim.md §2).
 
@@ -93,8 +93,30 @@ A file is a list of entries, or one entry; 59 files are empty. An entry's keys:
   without a folder, and one whose folder is missing or empty are logged and skipped
   (the broken-files rule). An entry naming a plugin and no form is for that plugin's
   forms (below, #8613). The start-up line `AnimGroupOverride: N entries from M files`
-  says what was read. Only loose files are read [hypothesis: mods ship them loose; none
-  was seen in an archive].
+  says what was read. The read runs on a thread of its own from when the scripts are
+  ready and the Data folder's roots are set, under the loading screen
+  (`Game::prefetch_anim_folders`); the first use takes it, or reads the folders itself
+  when the roots changed since [design: read at the first use, the first play frame's
+  RefreshAnimData, it took 0.61-0.74 s of that frame with a 250-plugin list, #9440].
+- **Sets with a condition are read ahead** for the player: whenever the entries with a
+  condition that name the player or the weapon in hand change, their files (up to 4096) go to
+  the read pool, at most eight at a time and after the files of a set that applies now, whether the
+  condition holds or not (`AnimFolders::ahead`, `apply_anim_overrides`), so a set plays
+  the moment its condition turns true. Read only then, the stance before it stayed until the
+  set's last file was in, 0.2-1.4 s the first time [observed: NVForever, a mod's crouched and prone sets; design: the reading ahead].
+- **Sets in an archive:** a set's `.kf` files and `chances.txt` are read from the loaded
+  archives as from disk, and a loose file hides the archived one of the same path
+  (`mod_files::files_under_with_archives`). So are the folders by plugin and form, and a
+  folder a script names (`nvse_anim::kf_files`). A folder that is in the archives only is
+  not looked for on disk [design: looking for a missing one cost 26 ms each through Mod
+  Organizer 2's virtual folder, `folder_may_exist`]. [observed: a public mod list ships an
+  archive with 4,745 files under `meshes\AnimGroupOverride` (4,735 `.kf`, 10 `chances.txt`)
+  in 449 folders, and its JSON files loose; 315 of the 415 folders those name have their
+  animations only there: the archive's file table and the mods' loose files, read with a
+  script of our own, 2027-01-01. hypothesis: kNVSE reads archived files; the list is made
+  for the original game with kNVSE, but nobody has tested it there.] JSON files are read
+  loose only [hypothesis: none was seen in an archive]. A file an archive holds by its
+  hashes only, without a name, cannot be listed.
 - **Folders by plugin and form (§1.1, #7670):** after the JSON files are parsed, each
   folder directly under `AnimGroupOverride` named as a loaded plugin (`.esm`, `.esp`,
   `.esl`, any case) is listed, and each folder in it whose name is one to eight hex
@@ -190,11 +212,36 @@ A file is a list of entries, or one entry; 59 files are empty. An entry's keys:
   (`mtidle.kf`, `mtforward.kf` …) on drawn actors, as it plays SetActorAnimationPath's
   (`engine/nvforever/src/anim_paths.rs`), and applies player first- and third-person
   overrides through `engine/nvforever/src/player_body.rs` (`apply_anim_overrides`). An
-  NPC's idles take a replacement of the idle's file name (`idles.rs`, `clip_path_for`), and
-  its attack, reload, block and aim-form clips one of the clip's file name
-  (`attack_anims.rs`, #1461), the later of two [hypothesis: as the locomotion files]. A
+  NPC's idles take the replacement that stands for the idle's file (`idles.rs`,
+  `clip_path_for`), and its attack, reload, block and aim-form clips the one that stands for
+  the clip (`attack_anims.rs`, #1461), the later of two [hypothesis: as the locomotion
+  files]; the next point says which clip that is. A
   file's group is read from its name, not its sequence [hypothesis, as knvse-anim.md §2;
   the mods' `1hpReloadL v2.14.kf` shows names can differ].
+- **Which clip a file stands for** (#9842, `crates/fnv-actor/src/clip_names.rs`, asked by
+  every player of clips above): names compare in any case, without `.kf`. A file named as a
+  clip is that clip's; any other stands for the longest clip name it starts with that is
+  followed by a space, `_`, `-` or `.` (`1hpReloadL v2.14.kf` for `1hpreloadl.kf`,
+  `2haJamF_a.kf` for `2hajamf.kf`; `2haAimIS v2.kf` would be `2haaimis.kf`'s and not
+  `2haaim.kf`'s) [hypothesis: it fits the names in §1 and the `2hlAim v1.9.kf` that #9842
+  reports of Another Millenia's rocket launcher; how kNVSE tells the group of such a file is not written anywhere
+  reachable].
+  - Clips of the game with a separator in their own name stay clips of their own: the melee
+    `1hmattackright_a.kf` and `_b`, `2hrhandgrip3_combatshotgun.kf`, the creatures'
+    `h2hattackright_chop.kf` (the protectron), the limping `mtforward_hurt.kf` and the first
+    person's `mtforward_toddler.kf` [observed: `fnvtool bsa list` of `Fallout - Meshes.bsa`]. They are told by the file being
+    there in the replaced clip's folder, the last two by their ending, as they lie in other
+    folders.
+  - Of several files for one clip the later wins, as above, whatever more its name has: a
+    weapon's `2hlAim v1.9.kf` over a general set's `2hlAim.kf`, a `Mod1` folder's over the
+    plain files', a script's path over the folders' [hypothesis: as "Which wins"]. Only
+    within the folder of the file that wins does one of exactly the clip's name come first
+    [design].
+  - A replaced attack's up and down forms are looked for in the folder of the file that
+    plays, the ending after the clip's name (`2hrAttack3Up v2.kf` beside
+    `2hrAttack3 v2.kf`), then `2hrAttack3Up.kf`, then another of the actor's files there
+    that stands for the form; an NPC without any takes the form as if the attack were not
+    replaced [design]. The aim's level, up and down clips are each chosen by themselves.
 
 ## 4. Not built (follow-ups)
 
@@ -209,15 +256,23 @@ A file is a list of entries, or one entry; 59 files are empty. An entry's keys:
 - Worn armour as an entry's form: no source reachable says kNVSE matches it, so it is
   not matched.
 
-- An NPC's draw, holster and level aim clips (`weapons.rs`'s stances, loaded once per
-  skeleton and weapon type and shared by every actor) take no replacement yet; its
-  attack, reload, block and aim-form clips do (`attack_anims.rs`, #1461: the actor's
-  files from `anim_paths::ActorAnimFiles`, by file name). Weapon sets (including
+- An NPC's draw, holster and level aim clips, standing and crouched, and its walks, runs
+  and turns with the weapon drawn take their replacements by the clip each file stands for (§3)
+  (`anim_paths::apply_stances`, `weapons::Stance::with_replacements`, #1461): the stance is
+  shared by every actor of a skeleton and weapon type, so an actor with files holds one of
+  its own. A replacement without the `prn:` or `Attach`/`Detach` keys keeps those of the
+  clip it replaces, and the stance takes a crouched draw, holster or aim file only where the
+  game has that crouched clip [design]. Its attack, reload, block and aim-form clips do so too
+  (`attack_anims.rs`: the actor's files from `anim_paths::ActorAnimFiles`, by the clip
+  each stands for, §3). Weapon sets (including
   `Mod1`–`Mod3`, direct `.kf` folders, and `chances.txt` weighted picks) are read and
   resolved game-side into `Game::anim_overrides` / `Game::anim_overrides_now`.
-- The group of a file from its sequence name instead of its file name, and engine-side
-  variant-stem mapping when a selected file name carries a variant suffix (`2haJamF_a.kf`)
-  for a base group (`2haJamF.kf`).
+- The group of a file from its sequence name instead of its file name.
+- Files with `_order_` or `_partial` in their name (#9842): they seem to go by a rule of
+  their own [hypothesis], which no source reachable describes. They are taken for a clip of
+  exactly their name only, and the log says so once for each.
+- Whether the original's kNVSE reads `.kf` files, `chances.txt` and JSON files from an
+  archive (§3) has not been checked in the original.
 - An observer check in the original: which of two holding entries wins at equal and at
   different priorities, whether a script's SetActorAnimationPath beats a folder, and exact
   tie-breaking across simultaneous `Mod1`/`Mod2`/`Mod3` subfolders.

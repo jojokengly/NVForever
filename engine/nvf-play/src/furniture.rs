@@ -54,10 +54,10 @@ pub struct PlayerSeat {
     /// The furniture reference holding the player.
     pub on: Option<u32>,
     /// On it: neither getting on nor getting off (a slot machine's menu opens then,
-    /// `crate::slots::seat`).
+    /// `nvf_minigames::slots::seat`).
     pub seated: bool,
     /// A game played from the seat has the keys (the arm-wrestling chairs,
-    /// `crate::armwrestle`): no movement control asks to get up, the game's own key does
+    /// `nvf_minigames::armwrestle`): no movement control asks to get up, the game's own key does
     /// (the tap key is also Jump's, which stood the player up) [design]. Set by that game
     /// each frame.
     pub game: bool,

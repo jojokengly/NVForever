@@ -90,8 +90,22 @@ the UI premultiplied by its coverage, and `frame = layer.rgb + (1 - layer.a) * f
 UI`. The passes then interpolate the frames without the HUD only (no HUD-less mode), and the
 layer is drawn over the generated frame (premultiplied "over"). The generated frame carries
 this real frame's HUD exactly, its see-through and faint parts included. Cost: the UI drawn
-twice and one full-screen blend a real frame. `NVF_FG_UI_LAYER=0` keeps the mode below, for
+twice and one full-screen blend a real frame. The blood splats multiply the picture under them, so
+over transparent black their red is lost; the blend over the generated frame therefore takes the
+layer's alpha, and as colour `real frame - (1 - layer.a) * frame without UI`, as DLSS's UI colour
+does. For every other UI draw that is the layer's own colour.
+*Observed* (2027-01-01, `tools/capture/hurt_blood/counts/nvforever-framegen.txt`, 16 pairs of frames
+each): the splats' red cores are 72 of 255 on the real frames; the generated ones had 1 before and have
+72 now, and the HUD differs by less than 0.1 of 255 while the view is still, as before. `NVF_FG_UI_LAYER=0` keeps the mode below, for
 comparisons.
+
+*A tool's panel* (2026-12-26, #8789): the visual preset editor and the Code Mod DevTools are
+drawn by egui in a pass of its own after `ui_pass`, not in the UI phase, so the layer had no
+panel and the panel was on the real frames only: it flashed at the real frame rate. While a
+panel is open egui's pass is now drawn a second time, alone, into the camera's second main
+texture, and put over the layer; DLSS's UI colour and alpha is made from the same layer. The
+order of egui's pass and the generated frame was also not fixed; it is now (the panel first).
+Nothing of it runs with frame generation off or no panel open.
 
 *Why it was needed* [observed: #3595, the HP bar's ticks doubled or
 smeared in motion]: the HUD-less mode below takes the HUD's pixel in proportion to how much the

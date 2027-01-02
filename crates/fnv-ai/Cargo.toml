@@ -14,5 +14,9 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+fnv-extender = { path = "../fnv-extender" }
 fnv-esm = { path = "../fnv-esm" }
 fnv-script = { path = "../fnv-script" }
+
+[lints.rust]
+unsafe_code = "forbid"

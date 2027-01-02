@@ -1,0 +1,13 @@
+[[scenario]]
+name = "tiles-hud-prompt-words"
+source = "[observed + design, #11194] docs/spec-notes/menu-xml.md §3.1.1: a rect's alpha is not passed to its children; the crosshair prompt's box in hud_main_menu.xml is a rect of alpha 0 with the key and the word inside, and with [UI] TileMenus=HUDMainMenu neither was drawn"
+note = "the front door of Doc Mitchell's house from the inside, the HUD drawn from its menu file (the floor keeps the player there: at the cave door of activation-prompt-door the aid puts them over a hole in the ground, and the prompt is gone within half a second)"
+areas = ["ui", "hud", "activation"]
+paths = ["engine/nvf-ui/src/tiles/layout.rs", "engine/nvf-play/src/tiles/draw.rs", "crates/fnv-game/src/ui_hud.rs", "crates/fnv-game/src/ui_hud/copies.rs"]
+env = { NVF_PLAY_TEST_TILE_MENUS = "HUDMainMenu", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_FACE = "5:00103E61", NVF_PLAY_TEST_SHOTS = "8:tiles_hud_prompt_words.png" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--hour", "12", "--no-voice", "--no-messages", "--size", "1280x720"]
+run_seconds = 12
+expect = [
+  { re = 'tiles: HUDMainMenu: the prompt.s key "E\)" and word "Open" drawn', label = "both texts are among the drawn pieces" },
+]
+manual = "tiles_hud_prompt_words.png: \"E)\" and the action on one line above the name, centred on it, in the HUD's colour, nothing on top of each other"

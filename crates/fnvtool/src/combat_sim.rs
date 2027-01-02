@@ -65,7 +65,7 @@ pub fn damage_report(c: &CombatForms, weapon: FormId, ammo: Option<FormId>, f: &
     let Some(w) = c.weapons.get(&weapon) else { bail!("not a weapon") };
     let ch = c.chain(weapon, ammo).expect("weapon present");
     let rules = Rules::from_forms(c);
-    let t = CombatTuning::default();
+    let t = CombatTuning { dt_floor: CombatTuning::floor_of(c), ..CombatTuning::default() };
     let eff = ammo_effects(c, &ch.ammo_effects);
     let h = HitInput { weapon: w, projectiles: ch.projectiles_per_shot, condition: f.condition, ammo_effects: &eff, part: HitPart { damage_mult: f.part_mult, head: f.head }, power: 1.0 };
     let normal = damage::hit(&rules, &t, &h, &attacker(f), &target(f), &NoPerks, &NoPerks, 0.999_999);
@@ -155,8 +155,7 @@ pub struct Shooting {
 
 /// Fire at a target until it dies or time runs out (fnv.combat.sim/1). The shooter stands
 /// at the origin with the eye at 100 units, aiming at the target's centre at the same
-/// height; recoil climbs the aim within a burst (the shooter brings it back between
-/// bursts), bloom and the documented spread size the cone.
+/// height, which no shot moves (the game's default); bloom and the documented spread size the cone.
 pub fn sim(c: &CombatForms, weapon: FormId, ammo: Option<FormId>, f: &Fight, r: &Shooting) -> Result<Value> {
     let Some(w) = c.weapons.get(&weapon) else { bail!("not a weapon") };
     let ch = c.chain(weapon, ammo).expect("weapon present");
@@ -164,7 +163,7 @@ pub fn sim(c: &CombatForms, weapon: FormId, ammo: Option<FormId>, f: &Fight, r: 
         bail!("{} fires no projectile (melee or tool)", w.edid.as_deref().unwrap_or("weapon"));
     }
     let rules = Rules::from_forms(c);
-    let t = CombatTuning::default();
+    let t = CombatTuning { dt_floor: CombatTuning::floor_of(c), ..CombatTuning::default() };
     let eff = ammo_effects(c, &ch.ammo_effects);
     let eye = [0.0, 0.0, 100.0];
     let world = Range { target: [r.distance, 0.0, 100.0], radius: r.radius };
@@ -192,13 +191,9 @@ pub fn sim(c: &CombatForms, weapon: FormId, ammo: Option<FormId>, f: &Fight, r: 
                 Event::Fired { .. } => {
                     shots += 1;
                     let cone = spread::cone_deg(actor_spread, kick.bloom, w, &eff);
-                    // The shooter holds against the climb only between bursts: within
-                    // one the aim rises by the burst's kicks.
-                    let (pitch, yaw) = (kick.climb_deg.to_radians(), kick.climb_yaw_deg.to_radians());
-                    let aim = [pitch.cos() * yaw.cos(), pitch.cos() * yaw.sin(), pitch.sin()];
                     let mut rnd = || rng.next_f32();
-                    flying.extend(shot::fire(c, &ch, eye, aim, cone, Some(SHOOTER), g, &t, &mut rnd));
-                    kick.shot(&t, w, timing.interval, &mut rnd);
+                    flying.extend(shot::fire(c, &ch, eye, [1.0, 0.0, 0.0], cone, Some(SHOOTER), g, &t, &mut rnd));
+                    kick.shot(&t, w, timing.interval, false, &mut rnd);
                 }
                 Event::Reloaded { taken } => {
                     carried -= taken;
@@ -241,7 +236,7 @@ pub fn sim(c: &CombatForms, weapon: FormId, ammo: Option<FormId>, f: &Fight, r: 
             health -= d.dealt;
             dealt += d.dealt;
         }
-        if health <= 0.0 && killed_at.is_none() {
+        if fnv_game::combat::out_of_health(health.into()) && killed_at.is_none() {
             killed_at = Some(time);
         }
         time += dt;

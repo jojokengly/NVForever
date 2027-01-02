@@ -1,7 +1,7 @@
 # kNVSE's animation functions, second slice (2026-11-01, #1018)
 
 The 16 kNVSE functions left after the first slice (docs/design/knvse-anim.md,
-`crates/fnv-game/src/nvse_anim.rs`), built in `crates/fnv-game/src/nvse_knvse.rs`.
+`crates/fnv-extender/src/nvse_anim.rs`), built in `crates/fnv-extender/src/nvse_knvse.rs`.
 Sources: the GECK wiki export [documented: the page named], and the original game with
 kNVSE installed [observed: probe set `knvse2` of `tools/capture/jip_probes.py`, lab
 scenario `L5.ext.knvse2`; the first slice's `knvse-anim`]. No kNVSE source is read.
@@ -17,7 +17,7 @@ Paths compare without regard to case [decision: as the first slice, knvse-anim.m
 | GetGlobalAnimTime `[first]` | what SetGlobalAnimTime gave plus the game seconds since; else the game seconds since the game first asked about the actor, that first frame counted [hypothesis: the clock starts with the actor's 3D; observed: knvse-anim and knvse2, `Ceil` of it reads 1 a few frames after placing an actor] |
 | SetGlobalAnimTime `time [first]` | sets it, per view [documented]; the page's freeze example (`Set… (Get… − GetSecondsPassed)` each frame) holds the value |
 | GetAnimCurrentTime `path` | the sequence's offset plus the actor's clock [documented: "the sum of the offset field … and … GetGlobalAnimTime"]; a sequence starting to play (PlayAnimationPath, ActivateAnim, the blends) gets the offset that makes its time 0 [observed: knvse2, under 0.1 the frame after PlayAnimationPath] |
-| SetAnimCurrentTime `path time` | from the next frame, the offset that makes the current time `time` [documented; observed: knvse2, the same frame still reads the time from before, the next 1.5 and a frame] |
+| SetAnimCurrentTime `path time` | from the next frame, the offset that makes the current time `time` [documented; observed: knvse2, the same frame still reads the time from before, the next 1.5 and a frame]; a clip the engine plays by itself is moved too, and the weapon's cycle with it (docs/design/knvse-anim.md §4.1) |
 
 - **First-person Pip-Boy device clip (`KnvseState::pipboy_sequence`, `#6916`):**
   [design] While the first-person Pip-Boy arm clip is posed on `TAG_PIPBOY`, `anim_state.rs` publishes its sampled time to `Game::publish_pipboy_sequence` (`KnvseState::pipboy_sequence`) separately from the body's `AnimState::clip`, so `GetAnimCurrentTime` on that `.kf` reports the live device pose, `SetAnimCurrentTime` seeks it clamped to `[start, stop]` while held open, and `IsAnimPlayingAlt "PipBoy"` reads `1` across raising, held, and lowering ([hypothesis]: whether the original reads `1` during raising/lowering or only while held).
@@ -97,7 +97,9 @@ Follow-ups (engine side, slice 2 of knvse-anim.md):
   NPCs, layered `ActivateAnim` sequences on `BlendPlayer::script_layers` with sequence
   priority, weight, ease-in/ease-out, sequence clocks, additive poses (`SetAnimAdditive`),
   and `Game::set_sequence_info` clip metadata publication in `play_npc_sequences`.
-- **Remaining:** runtime text-key triggers (`AddAnimTextKey` / `SetAnimTextKeys`).
+- **Wired [design]:** the clips the engine plays by itself (a reload, an attack, a walk):
+  times, weights, frequencies and text keys (`AddAnimTextKey` / `SetAnimTextKeys`);
+  docs/design/knvse-anim.md §4.1, with what is left.
 
 ### 4.1 Wave 6D-4 clean-room `[observed]` confirmations
 

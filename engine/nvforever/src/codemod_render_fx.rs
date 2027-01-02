@@ -46,8 +46,8 @@ use fnv_codemod::phase3c::{
     MaterialOverrideSpec, MaterialTarget, MAX_GLOBAL_POST_SHADERS,
 };
 use nvf_assets::NifMaterial;
-use nvf_play::codemod_p2a::fnv_codemod;
-use nvf_play::codemod_p3c::{ActiveMaterialLayer, Phase3cBridge, Phase3cEngineOp};
+use nvf_codemods::codemod_p2a::fnv_codemod;
+use nvf_codemods::codemod_p3c::{ActiveMaterialLayer, Phase3cBridge, Phase3cEngineOp};
 use nvf_play::hud::HudView;
 use nvf_play::RefVisual;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -565,7 +565,6 @@ fn sync_scope_surface(
     bridge: Option<Res<Phase3cBridge>>,
     state: Res<CodemodRenderFxState>,
     vfx: Option<Res<CodemodVfxState>>,
-    scope: Option<Res<nvf_play::aim_zoom::Scope>>,
     body: Option<Res<crate::player_body::PlayerBody>>,
     mounts: Query<(Entity, &ChildOf, &crate::scope_lens::LensMount)>,
     surfaces: Query<&MeshMaterial3d<NifMaterial>>,
@@ -576,7 +575,7 @@ fn sync_scope_surface(
     let wanted = (|| {
         let bridge = bridge.as_deref()?;
         let vfx = vfx.as_deref()?;
-        if scope.as_deref().is_some_and(|s| s.lens_3d) || state.scene.optic_disc.is_some() {
+        if state.scene.optic_disc.is_some() {
             return None;
         }
         let model = body.as_deref()?.aimed_lens_model()?;
@@ -632,7 +631,7 @@ fn world_rtt_camera(image: Handle<Image>, order: isize, fov: f32, aspect_ratio: 
         Camera { order, ..default() },
         RenderTarget::Image(ImageRenderTarget::from(image)),
         Hdr,
-        // The main pass grades the displayed texture, as for the native lens.
+        // The main pass grades the displayed texture.
         bevy::core_pipeline::tonemapping::Tonemapping::Linear,
         DepthPrepass,
         crate::place_layers::SlotAware,
@@ -651,7 +650,7 @@ fn world_rtt_camera(image: Handle<Image>, order: isize, fov: f32, aspect_ratio: 
 /// the loading screen's existing pipeline gate. No guest texture or handle.
 fn warm_world_rtt(
     mut commands: Commands,
-    (loading, launch): (Option<Res<nvf_play::loading::Loading>>, Option<Res<nvf_play::codemods::Launch>>),
+    (loading, launch): (Option<Res<nvf_play::loading::Loading>>, Option<Res<nvf_codemods::codemods::Launch>>),
     camera: Query<&Transform, With<FlyCam>>,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -920,7 +919,7 @@ fn apply_mesh_rtt(world: &mut World, entity: Entity, image: Handle<Image>, viewm
         viewmodel: saved,
     });
     if viewmodel {
-        // Same depth range as the arms and native lens in scope_view::draw_lens.
+        // Same depth range as the arms (docs/design/first-person-depth.md).
         let handle = world.resource_mut::<Assets<NifMaterial>>().add(viewmodel_display(image));
         world.entity_mut(entity).insert((
             MeshMaterial3d(handle),
@@ -948,7 +947,9 @@ fn restore_mesh_rtt(world: &mut World, entity: Entity) {
     let Some(orig) = e.take::<RttOriginal>() else { return };
     if let Some((layers, no_shadow)) = orig.viewmodel {
         e.remove::<MeshMaterial3d<NifMaterial>>();
-        if let Some(layers) = layers {
+        // As its place's slot wants them now: a seamless door may have been crossed since.
+        let placed = e.get::<crate::place_layers::PlaceLayered>().copied();
+        if let Some(layers) = crate::place_layers::restored(placed.as_ref(), layers.as_ref()) {
             e.insert(layers);
         } else {
             e.remove::<RenderLayers>();
@@ -987,7 +988,7 @@ fn sync_render_fx(
         Option<Res<CodemodVfxState>>,
         Option<Res<HudView>>,
         Option<Res<nvf_play::sim::SimState>>,
-        Option<Res<nvf_play::codemod_p2c::Phase2cBridge>>,
+        Option<Res<nvf_codemods::codemod_p2c::Phase2cBridge>>,
     ),
     time: Res<Time>,
     mut shaders: ResMut<Assets<Shader>>,
@@ -1859,7 +1860,7 @@ fn track_optic_eye(
 }
 
 fn needs_player_view(script: Option<Res<nvf_play::script::ScriptState>>, scene: Option<Res<Phase3cBridge>>) -> bool {
-    nvf_play::codemods::host_active(script) || scene.is_some_and(|b| b.scene().active())
+    nvf_codemods::codemods::host_active(script) || scene.is_some_and(|b| b.scene().active())
 }
 
 /// Bevy plugin wiring Code Mods 0.3 Pillar 3 (`render-fx`).

@@ -9,14 +9,15 @@
 use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
 use bevy::prelude::*;
 use fnv_sim::FormId;
-use nvf_play::codemod_p2a::Phase2aBridge;
-use nvf_play::codemod_p4b::{DestructTarget, Phase4bBridge};
+use nvf_codemods::codemod_p2a::Phase2aBridge;
+use nvf_codemods::codemod_p4b::{DestructTarget, Phase4bBridge};
 use nvf_play::phys::PhysState;
 use nvf_play::sim::SimState;
 use nvf_play::RefVisual;
 use std::collections::BTreeMap;
 
 #[derive(Component)]
+#[require(crate::place_layers::InCurrentPlace)]
 pub struct CodemodDebrisChunk {
     pub owner_mod_id: String,
     pub owner_generation: u64,
@@ -563,6 +564,7 @@ fn spawn_and_sync_destructibles(
         if let Some(prev) = state.replacements.remove(&handle_raw) {
             commands.entity(prev).despawn();
         }
+        let original = hidden.first().copied();
         if !hidden.is_empty() {
             state
                 .hidden_originals
@@ -603,6 +605,10 @@ fn spawn_and_sync_destructibles(
             None
         };
         if let Some(root) = spawned_root {
+            // Drawn where the original is, which may be the place staged behind a door.
+            if let Some(orig) = original {
+                commands.entity(root).insert(crate::place_layers::InPlaceOf::new(orig));
+            }
             commands.entity(root).insert(CodemodDestructReplacement {
                 owner_mod_id: swap.owner_mod_id,
                 owner_generation: swap.owner_generation,
@@ -728,7 +734,7 @@ mod tests {
     use super::*;
     use bevy::ecs::system::SystemState;
     use fnv_nav::{NavGraph, RuntimeNavRegion, Space};
-    use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
+    use nvf_codemods::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
 
     #[test]
     fn world_ref_full_transform_hide_and_restore_on_release() {
@@ -808,11 +814,11 @@ mod tests {
 
     #[test]
     fn same_frame_release_and_retire_deduplicates_debris_reclamation() {
-        use nvf_play::codemod_p2a::fnv_codemod::modifiers::{
+        use nvf_codemods::codemod_p2a::fnv_codemod::modifiers::{
             InstanceGeneration, OwnerScope, SessionEpoch, TierKind,
         };
-        use nvf_play::codemod_p2a::fnv_codemod::owned_handles::{HandleKind, OwnedResource};
-        use nvf_play::codemod_p2a::fnv_codemod::phase4b::{
+        use nvf_codemods::codemod_p2a::fnv_codemod::owned_handles::{HandleKind, OwnedResource};
+        use nvf_codemods::codemod_p2a::fnv_codemod::phase4b::{
             DebrisSpec, DestructibleSpec, Phase4bCommand, Phase4bHost,
         };
 
@@ -939,16 +945,16 @@ mod tests {
 
     #[test]
     fn prop_destructible_production_collider_and_distinct_nav_region_removal() {
-        use nvf_play::codemod_p2a::fnv_codemod::modifiers::{
+        use nvf_codemods::codemod_p2a::fnv_codemod::modifiers::{
             InstanceGeneration, OwnerScope, SessionEpoch, TierKind,
         };
-        use nvf_play::codemod_p2a::fnv_codemod::phase3b::{
+        use nvf_codemods::codemod_p2a::fnv_codemod::phase3b::{
             NavmeshQuad, NavmeshRegionSpec, Phase3bAction, Phase3bCommand, Phase3bHost,
         };
-        use nvf_play::codemod_p2a::fnv_codemod::phase4b::{
+        use nvf_codemods::codemod_p2a::fnv_codemod::phase4b::{
             DestructibleSpec, Phase4bCommand, Phase4bHost,
         };
-        use nvf_play::codemod_p3b::Phase3bBridge;
+        use nvf_codemods::codemod_p3b::Phase3bBridge;
 
         let owner = OwnerScope::new(
             SessionEpoch(1),
@@ -1086,11 +1092,11 @@ mod tests {
 
     #[test]
     fn unbreached_prop_collider_removed_on_release_and_owner_retire() {
-        use nvf_play::codemod_p2a::fnv_codemod::modifiers::{
+        use nvf_codemods::codemod_p2a::fnv_codemod::modifiers::{
             InstanceGeneration, OwnerScope, SessionEpoch, TierKind,
         };
-        use nvf_play::codemod_p2a::fnv_codemod::owned_handles::{HandleKind, OwnedResource};
-        use nvf_play::codemod_p2a::fnv_codemod::phase4b::{
+        use nvf_codemods::codemod_p2a::fnv_codemod::owned_handles::{HandleKind, OwnedResource};
+        use nvf_codemods::codemod_p2a::fnv_codemod::phase4b::{
             DestructibleSpec, Phase4bCommand, Phase4bHost,
         };
 

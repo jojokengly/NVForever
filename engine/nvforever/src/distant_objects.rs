@@ -18,7 +18,10 @@
 //!   stage, a swap) is not drawn here at all: when its override comes, its shapes are
 //!   despawned at once from every distant cell holding it (drawn, replaced or being
 //!   spawned), and when the overrides of a cell's references change either way, the cell
-//!   is judged again ([`override_changes`]). Conservative first rule, free of doubling while
+//!   is judged again ([`override_changes`]). A base a script gave another model
+//!   (`Streamer::base_models`) is drawn from that one and its LOD model by the cells listed
+//!   from then on; the lists that hold it are read again ([`forget_remodelled`]), and a cell
+//!   drawn already keeps what it draws until it is built again. Conservative first rule, free of doubling while
 //!   the blocks match the load order: a reference flagged visible when distant (its own
 //!   flag or its base's, in any plugin's version: `fnv_world::placed::visible_when_distant`)
 //!   is left to the block while its cell's segment is not empty or not known yet
@@ -131,7 +134,8 @@ use fnv_world::alt_textures::AltTexture;
 use fnv_world::placed::{base_object, placement_visible_when_distant, BaseObject, Placement};
 use fnv_world::CELL_SIZE;
 use nvf_assets::model::ModelCtx;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use nvf_play::script_draw::EditedModels;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -284,8 +288,10 @@ fn listed_ref(p: &Placement) -> bool {
 }
 
 /// Read cell list: the STAT and SCOL references of `refs` that pass the scenery filter
-/// (module notes), each with what [`choose`] needs. Runs on a worker thread.
-pub fn list_cell(lo: &LoadOrder, schema: &EsmSchema, index: &fnv_world::WorldIndex, refs: &[u32], hide: &[String], inner: i32, exists: impl Fn(&str) -> bool) -> CellList {
+/// (module notes), each with what [`choose`] needs; `edits`: the models scripts gave bases.
+/// Runs on a worker thread.
+#[allow(clippy::too_many_arguments)]
+pub fn list_cell(lo: &LoadOrder, schema: &EsmSchema, index: &fnv_world::WorldIndex, refs: &[u32], hide: &[String], edits: &EditedModels, inner: i32, exists: impl Fn(&str) -> bool) -> CellList {
     let mut out = CellList { inner, ..default() };
     let mut bases: HashMap<u32, ListedBase> = HashMap::new();
     let small = SIZE_RATIO * HYSTERESIS * nearest(inner);
@@ -296,7 +302,7 @@ pub fn list_cell(lo: &LoadOrder, schema: &EsmSchema, index: &fnv_world::WorldInd
         }
         let Some(b) = p.base else { continue };
         let found = bases.entry(b).or_insert_with(|| {
-            let base = base_object(lo, schema, b)?;
+            let base = edits.apply(base_object(lo, schema, b)?);
             if !matches!(&base.sig, b"STAT" | b"SCOL") || base.is_speedtree() {
                 return None;
             }
@@ -689,6 +695,12 @@ impl CellState {
 }
 
 impl DistantState {
+    /// Whether reference `r` of cell `c` is drawn here (imposters.rs: a region's listed
+    /// reference is not drawn a second time).
+    pub(crate) fn draws(&self, c: Grid, r: u32) -> bool {
+        self.cells.get(&c).is_some_and(|cell| !cell.leaving && cell.plan.get(&r).is_some_and(|k| k.drawn()))
+    }
+
     /// Whether reference `form_id` in cell `grid` is currently drawn as a full model by
     /// distant objects (`Choice::Full` and visible past half fade), so distant lights do not
     /// stack a synthetic glow on top of the real glowing model.
@@ -796,6 +808,8 @@ pub struct DistantState {
     ratio_rev: u64,
     /// The references with a model override last seen ([`override_changes`]).
     overrides_seen: HashSet<u32>,
+    /// The models scripts gave bases, as last seen.
+    models_seen: EditedModels,
     /// The centre the budget's raise was last logged for.
     budget_logged: Option<Grid>,
     /// Triangles of each full model drawn so far, by path.
@@ -979,6 +993,17 @@ pub fn override_changes(seen: &HashSet<u32>, now: &HashMap<u32, String>) -> Hash
     out
 }
 
+/// Let go of the cell lists holding a base of `changed` (a script gave it another model),
+/// to be read again, and of those being read.
+fn forget_remodelled(st: &mut DistantState, changed: &BTreeSet<u32>) {
+    if changed.is_empty() {
+        return;
+    }
+    st.listing.clear();
+    st.listed.retain(|_, l| !l.entries.iter().any(|e| changed.contains(&e.base.form_id)));
+    st.quiet = false;
+}
+
 /// The plan of cell `c` from its list: each entry's [`Choice`] (module notes); `skip`
 /// leaves an entry out for its state ([`Choice::Skipped`]).
 fn plan_cell(list: &CellList, c: Grid, centre: Grid, ratios: &[f32], segment: Option<bool>, before: Option<&HashMap<u32, Choice>>, skip: &dyn Fn(&Entry) -> bool) -> Vec<(usize, Choice)> {
@@ -1097,6 +1122,11 @@ pub fn stream(
     };
     // Model overrides that came or went (one pass over the overrides, every frame).
     let changed = override_changes(&st.overrides_seen, &streamer.model_overrides);
+    if !st.models_seen.same(&streamer.base_models) {
+        let remodelled = streamer.base_models.changed(&st.models_seen);
+        st.models_seen = streamer.base_models.clone();
+        forget_remodelled(st, &remodelled);
+    }
     if st.quiet && st.settled == settle && changed.is_empty() {
         st.stats.ms += started.elapsed().as_secs_f64() * 1000.0;
         return;
@@ -1170,7 +1200,7 @@ pub fn stream(
     let loaded = streamer.radius;
     let complete = (-loaded..=loaded).all(|dx| (-loaded..=loaded).all(|dy| streamer.loaded.contains_key(&(centre.0 + dx, centre.1 + dy))));
     let idle = streamer.settled && complete && streamer.spawning.is_empty() && !behind_screen && ring.idle(centre, loaded);
-    list_cells(&world, st, &want, centre, inner, idle && !streamer.ahead.busy(), &streamer.hide, &models.data.vfs, deadline);
+    list_cells(&world, st, &want, centre, inner, idle && !streamer.ahead.busy(), &streamer.hide, &streamer.base_models, &models.data.vfs, deadline);
     if !idle {
         st.want = want;
         st.stats.ms += started.elapsed().as_secs_f64() * 1000.0;
@@ -1503,7 +1533,7 @@ fn busy_reason(st: &DistantState, (stopped, ring_moving, loaded_fading, waiting)
 /// only when `start`); take in the lists done; forget those far beyond the reach or read
 /// for a larger inner radius than now.
 #[allow(clippy::too_many_arguments)]
-fn list_cells(world: &WorldData, st: &mut DistantState, want: &[Grid], centre: Grid, inner: i32, start: bool, hide: &[String], vfs: &Arc<fnv_vfs::Vfs>, deadline: Instant) {
+fn list_cells(world: &WorldData, st: &mut DistantState, want: &[Grid], centre: Grid, inner: i32, start: bool, hide: &[String], edits: &EditedModels, vfs: &Arc<fnv_vfs::Vfs>, deadline: Instant) {
     let keep = st.reach + KEEP_LISTS;
     st.listing.retain(|c, _| steps(*c, centre) <= keep);
     st.listed.retain(|c, l| steps(*c, centre) <= keep && l.inner <= inner);
@@ -1541,8 +1571,8 @@ fn list_cells(world: &WorldData, st: &mut DistantState, want: &[Grid], centre: G
             st.listed.insert(c, Arc::new(CellList { inner, ..default() }));
             continue;
         }
-        let (lo, schema, index, hide, vfs) = (world.lo, world.schema, world.index, hide.to_vec(), vfs.clone());
-        let task = nvf_assets::read_pool::read_pool().spawn(async move { list_cell(lo, schema, index, &refs, &hide, inner, |p| vfs.exists(p)) });
+        let (lo, schema, index, hide, edits, vfs) = (world.lo, world.schema, world.index, hide.to_vec(), edits.clone(), vfs.clone());
+        let task = nvf_assets::read_pool::read_pool().spawn(async move { list_cell(lo, schema, index, &refs, &hide, &edits, inner, |p| vfs.exists(p)) });
         st.listing.insert(c, task);
     }
 }
@@ -1844,7 +1874,7 @@ fn spawn_one(commands: &mut Commands, ctx: &SpawnCtx, st: &mut DistantState, sp:
         _ => BaseObject { world_model: Some(path.to_string()), world_alt_textures: Vec::new(), ..(*e.base).clone() },
     };
     let rt = Affine3A::from_translation(-sp.origin) * world::ref_affine(&e.p);
-    let drawn = world::spawn_model(commands, sp.entity, ctx.world, &e.p, r, &base, rt, models, emittance, &ctx.streamer.hide, &mut st.models, SpawnMode::Scenery);
+    let drawn = world::spawn_model(commands, sp.entity, ctx.world, &e.p, r, &base, rt, models, emittance, &ctx.streamer.hide, &mut st.models, SpawnMode::Scenery, false);
     // The cell's reservation (read back by [`DistantState::budget`]) and this frame's copy.
     if drawn && ch == Choice::Full {
         sp.full_of.insert(r, tris);
@@ -2055,7 +2085,7 @@ impl Plugin for DistantObjectsPlugin {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const J: Judge = Judge { flagged: false, has_lod: false, radius: 400.0 };
@@ -2592,8 +2622,33 @@ mod tests {
         assert!(!regive(short, DistantRange::Own(15), REACH_NEAR, 0, Some(eye + Vec3::X * 1000.0)), "short of the band: the eye does not matter");
     }
 
+    /// A cell's list names the model a script gave a static's base and that model's LOD; the
+    /// lists holding such a base are read again when its model changes, the others stay.
+    #[test]
+    fn a_distant_cells_list_follows_the_models_scripts_set() {
+        use crate::destroyed::tests::{lamp_app, LAMP, LAMP_REF};
+        let (app, _files) = lamp_app();
+        let world = app.world().resource::<WorldData>();
+        let list = |edits: &EditedModels| list_cell(world.lo, world.schema, world.index, &[LAMP_REF], &[], edits, 3, |p| p.ends_with("_lod.nif"));
+        let lit = EditedModels::new(HashMap::from([(LAMP, "pack.nif".to_string())]));
+        for (edits, name) in [(EditedModels::default(), "bare"), (lit.clone(), "pack")] {
+            let found = list(&edits);
+            assert_eq!(found.entries.len(), 1);
+            assert_eq!(found.entries[0].full, format!("meshes\\{name}.nif"));
+            assert_eq!(found.entries[0].lod, Some(format!("meshes\\{name}_lod.nif")));
+        }
+        let mut st = DistantState { quiet: true, ..default() };
+        st.listed.insert((5, 0), Arc::new(list(&EditedModels::default())));
+        st.listed.insert((6, 0), Arc::new(CellList::default()));
+        forget_remodelled(&mut st, &lit.changed(&lit));
+        assert!(st.quiet && st.listed.len() == 2, "nothing changed");
+        forget_remodelled(&mut st, &lit.changed(&EditedModels::default()));
+        assert!(!st.quiet);
+        assert_eq!(st.listed.keys().copied().collect::<Vec<_>>(), [(6, 0)]);
+    }
+
     /// A [`Streamer`] with nothing loaded, for the systems' tests.
-    fn test_streamer() -> Streamer {
+    pub(crate) fn test_streamer() -> Streamer {
         Streamer {
             radius: 2,
             loaded: default(),
@@ -2615,6 +2670,7 @@ mod tests {
             centre: None,
             waiting: default(),
             model_overrides: default(),
+            base_models: Default::default(),
             coop_areas: Vec::new(),
             travels: 0,
         }

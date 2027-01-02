@@ -79,6 +79,7 @@ one while a lobby is open (docs/design/coop-shared-progress.md, `nvf_coop`).
 | A guest's own game as it was when it joined (place, world, quests, time) | in memory while it is a guest | `nvf_play::save::KeepSolo` asks, `SoloBase` holds |
 | A guest's save | its own game with the character as it is now: the place, world, quests and time are its own; inventory, values, level, XP and perks are what it has now | `save_now` with `SoloBase`, `GameSnapshot::with_character_of` |
 | What the host's story gave or took (its quest items, the perks its scripts gave) | taken off the guest's save, except the unique rewards of the stages it claimed | `fnv_game::coop_story` (`CoopStory::undo_on`) |
+| What Doc Mitchell gives, on a guest that joined before he spoke (#10680) | given in the host's world only (`CoopStory`, taken off the guest's save): in its own game he gives it himself; owed again after that save is loaded and joins | `Game::give_opening_kit` (`fnv_game::coop_opening`) |
 | The character's stable ID | `PlayerState::character_id`, made at its first join as a guest | `Game::ensure_character_id` |
 | Stages it claimed, reputation from its own acts in them | `PlayerState::claims` (`coop_joint::ClaimLedger`), replayed when its own world next loads, then cleared | `Game::replay_claims`, `nvf_play::save::replay_claims` |
 | Map markers it found while visiting | its save's found set (the engine part's `map_markers_found`): its own game's, plus the markers it claimed (`ClaimLedger::markers`, taken out of the character as it is written) and every marker this game found by walking near it since its own game was kept (`DataState::found_since_kept`, cleared by `keep_solo`), so one found before the game was flagged a guest (the trip beside the host) is kept too; never the live found set as a whole, nor a marker found in the run before this save was loaded (#6221, #7744) | `nvf_play::save::guest_engine` |
@@ -90,6 +91,61 @@ The new fields are optional like §2's: `fnv.game.state/1` stays, a solo game ne
 writes them, and a load gives it none (test:
 `network_co_ops_save_fields_are_absent_solo_and_round_trip_when_set`, beside §3's).
 
+What a guest loots, buys and wears stays in its own save through the file, after leaving and
+joining again and after hosting from it (`nvf_play::save`,
+`a_guests_loot_purchases_and_worn_gear_survive_leaving_joining_again_and_hosting`, #9521)
+[design].
+
 The map markers' round trip (join, find places beside the host, leave, load the guest's
 own save, join again) is `a_guests_map_markers_survive_joining_leaving_and_joining_again`
 (`nvf_play::save`) [design].
+
+### What a guest took, when it comes back (#6098) [design, proposed]
+
+A guest's save is its own game, so what it took in the host's world would be there again at its
+next visit. With the host's **Shared loot** off (each player loots their own copy,
+docs/design/coop-social.md), what a guest took stays taken for that guest:
+
+- [design] Once the guest hears sharing is off, new pickups are private, including
+  Take All on menu close. Earlier shared requests settle separately with the host.
+- After keeping the solo game, wait for the first setting and any private replay
+  before allowing loose pickups or menu takes from sources tracked for this host.
+  The player can retry after the wait. Hold receipts from other sources in memory
+  within the reference and row limits. On a private start, deduct those takes during
+  replay. A shared start or departure discards the pending pickups. Saving before
+  the first setting arrives keeps only previously confirmed history.
+- A private join hides picked-up placed items. A container in the frozen solo snapshot
+  gets ceilings only on the forms taken. For a new roll, keep the last remainder too
+  (including empty), even if replication materializes the reference before restore.
+  Depositing and taking the same form cannot raise its ceiling.
+- Leave uncarried quest gear accessible. Use the authored and current quest flags.
+  If a taken quest form is missing from the container, restore one, whether or not
+  the container had one of its own: losing it could block a quest.
+- An uncarried item that only has a script comes back as one unit, and only to a
+  container that had it in the guest's own game or in the new roll. One the guest put
+  in and took out again does not come back, so it cannot be sold again and again. A
+  placed scripted item stays where it lies while the guest does not carry it.
+- A quest flag set only during the visit can vanish with the host's story. Leave
+  those loose items out of the record and mark those container forms as protected
+  (`null` ceiling), even if carried. A hand-in or storage can thus leave duplicates.
+- A respawning container in a resettable cell loses its ceiling on a return after
+  `iHoursToRespawnCell` since the take on the host clock. Normal cell resets govern
+  actual refill. Taking another item while the cell stays loaded keeps earlier
+  limits. An unchanged receipt does not restart the timer. A refill, including a merchant restock or ResetInventory,
+  clears only that container's history even on the frame sharing starts or the link ends. If the frozen
+  solo game already had the cell unloaded, the first entry keeps recent or undated
+  restored contents through a timed reset. Other containers and actors reset as
+  usual. A scripted reset still wins. No cell timestamp changes. If the clock is
+  late, apply history conservatively at join and date new takes at the first available
+  host time, possibly on a later visit. Never replay again when the clock arrives.
+- Use `engine.extra.guest_loot` by host key, including a session peer key for address
+  joins when available. Keyless visits share `direct`. Old mixed records cannot be
+  attributed to individual peers. Campaigns using one key share history. Quest sync
+  still requires its proven key. Only a private start replays history. Switching
+  sharing off keeps the current copy (coop-social.md). Solo and host play never replay.
+- Bound save size and join work to 32 hosts per character, 2,048 references and
+  4,096 combined item rows per host. Cap stored stacks at 1,000,000 for arithmetic
+  headroom. Skip excess updates, oversized histories and invalid containers.
+- Excludes bodies, drops, temporary clones, deposits after the last take, condition
+  and mods. Older saves start empty. A build unaware of this optional engine part
+  can load the save but loses that history on resave.

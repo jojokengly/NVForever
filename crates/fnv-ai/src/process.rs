@@ -9,8 +9,8 @@
 //! - **Mid-High**: actors in exterior cells not loaded but visited recently and still
 //!   in memory, "processed every ~18 seconds";
 //! - **Mid-Low**: actors in interiors not visited but reached by doors from the loaded
-//!   cells ("unknown at this time");
-//! - **Low**: everyone else, "every ~120 seconds".
+//!   cells ("unknown at this time"; every 36 s [observed: p71d, packages.md §9.1]);
+//! - **Low**: everyone else, "every ~120 seconds" [observed too: p71d].
 //!
 //! An actor whose base has "No Low Level Processing" "does not update its AI unless it
 //! is in the loaded area of the player" [documented: GECK wiki Category:NPC]; and with
@@ -32,6 +32,8 @@
 //!   - [`ProcessLevel::MidHigh`], cells left recently and still in the cell buffer (the
 //!     engine keeps it: `uExterior Cell Buffer`, `uInterior Cell Buffer`): every
 //!     [`LOW_PROCESS_SECONDS`];
+//!   - [`ProcessLevel::MidLow`], an interior behind a door of the loaded cells that the
+//!     cell buffer does not hold: every [`MID_LOW_PROCESS_SECONDS`];
 //!   - [`ProcessLevel::Low`], everyone else: every [`FAR_PROCESS_SECONDS`];
 //!   - [`ProcessLevel::Coming`], whatever the cell, an actor whose walk leads into the
 //!     loaded area (the engine looks at the rest of its path): every frame, so it
@@ -46,11 +48,14 @@
 //!   issue #2445].
 //!
 //!   The original's Mid-Low (interiors reached by doors from the loaded cells, never
-//!   visited, "unknown" rate) is [`ProcessLevel::Low`] here: the engine hands the AI
-//!   the actors of those interiors with the loaded cells' own (Boone leaves his room
+//!   visited) chose its package every 36 s at TimeScale 30, 8 times of 8 [observed: p71d,
+//!   packages.md §9.1]; here it is [`ProcessLevel::MidLow`], updated (walked and chosen
+//!   for) that often (#9141; before it went by the Low level's 120 s). The engine hands
+//!   the AI the actors of those interiors with the loaded cells' own (Boone leaves his room
 //!   for the dinosaur's mouth at 21:00 without the player having been in; owner
 //!   2026-10-26). Actors farther away join when their cell loads, or a script moves
-//!   them.
+//!   them. That the 36 s are both the walk's and the choice's is [hypothesis]: only the
+//!   choice was measured, and the walk keeps the update's pace as at the other levels.
 //!
 //! How the original carries an actor at the Low level to the player, watched with the AI
 //! observer [observed 2026-10-24: Malcolm Holmes after the first star cap,
@@ -67,6 +72,9 @@
 //! - a Dialogue package without a wait location goes towards its target out of the high
 //!   process too, on the route planned when it set off (`Ai::talk_step_far`); one with a
 //!   wait location keeps its actor there [hypothesis: Ringo stays in the gas station].
+//!
+//! An actor's first update of all, out of the loaded area and where it was placed, does not
+//! walk it, whatever its level: it is put at its package's place ([`Ai::start_at_place`]).
 //!
 //! An actor whose base has "No Low Level Processing" gets no update at all out of the
 //! loaded area, not even for hours passed in the Wait menu.
@@ -88,6 +96,12 @@ use serde::Serialize;
 /// every ~18 seconds"].
 pub const LOW_PROCESS_SECONDS: f32 = 18.0;
 
+/// An actor in an interior behind a door of the loaded cells, not in the cell buffer, is
+/// updated this often, seconds [observed: the original's Mid-Low level chose its package
+/// every 0.30 game hours at TimeScale 30, 8 of 8, job p71d_package_interval_long_9141,
+/// packages.md §9.1; the GECK wiki calls Mid-Low's rate unknown].
+pub const MID_LOW_PROCESS_SECONDS: f32 = 36.0;
+
 /// An actor neither in the loaded area nor in the cell buffer is updated this often,
 /// seconds [documented: GECK wiki (JIP) GetActorProcessingLevel, Low "processed every
 /// ~120 seconds"].
@@ -102,6 +116,9 @@ pub enum ProcessLevel {
     /// In a cell not loaded but "recently visited by the player and still buffered in
     /// memory".
     MidHigh,
+    /// In an interior reached by a door from the loaded cells, not buffered (the
+    /// original's Mid-Low).
+    MidLow,
     /// In a cell "neither currently loaded nor buffered".
     Low,
     /// Out of the loaded area but on its way into it (the rest of its path ends there):
@@ -149,6 +166,8 @@ pub struct ProcessStats {
     /// GameMode runs of the scripts of actors out of the loaded cells
     /// ([`Game::run_far_frame`]): at their low-process updates and in each hour of a wait.
     pub far_scripts: usize,
+    /// Actors put at their first package's place, out of sight ([`Ai::start_at_place`]).
+    pub started_there: usize,
 }
 
 /// The loaded area, as the engine has it ([`Ai::set_loaded`]): an interior, or the
@@ -167,6 +186,13 @@ impl LoadedArea {
     }
 }
 
+/// Where `door` stands when it is a door that opens in place: a placed reference that leads
+/// nowhere.
+pub(crate) fn in_place_at(game: &Game, door: FormId) -> Option<(Space, [f32; 3])> {
+    let r = game.world.placed.get(door).filter(|r| r.teleport.is_none())?;
+    Some((crate::goal::space_of_cell(game.world.placed, r.cell?), r.pos))
+}
+
 /// [`crate::Ai::update_low`]'s mover: the walker's own steps, every door open.
 struct Low;
 
@@ -177,6 +203,40 @@ impl Ai {
     /// into the loaded area ([`Ai::low_update`]). `None`: nothing is (headless runs).
     pub fn set_loaded(&mut self, loaded: Option<LoadedArea>) {
         self.loaded = loaded;
+    }
+
+    /// The other places somebody may be looking at: the surroundings of co-op guests away
+    /// from the host, and the far side of a seamless door loaded ahead. A locked door there
+    /// keeps its lock against an actor, as one in the loaded area does ([`Ai::door_unseen`]),
+    /// and nobody is put at its first package's place from or to there ([`Ai::start_at_place`]).
+    pub fn set_also_loaded(&mut self, areas: Vec<LoadedArea>) {
+        self.also_loaded = areas;
+    }
+
+    /// The places last given by [`Ai::set_also_loaded`].
+    pub fn also_loaded(&self) -> &[LoadedArea] {
+        &self.also_loaded
+    }
+
+    /// Whether `door` opens in place (it is no load door) where no player is: in neither the
+    /// loaded area nor the other places of [`Ai::set_also_loaded`]. Its lock does not keep an
+    /// actor out, key or no key, and stays on [observed: base game, door 0x000CE892, runs
+    /// p114b and p115a; docs/spec-notes/packages.md §8.1]. Not while nothing was said to be
+    /// loaded (headless runs, tests) [design].
+    pub(crate) fn door_unseen(&self, game: &Game, door: FormId) -> bool {
+        self.loaded.is_some() && in_place_at(game, door).is_some_and(|(space, pos)| self.out_of_sight(space, pos))
+    }
+
+    /// Whether a place is in neither the loaded area nor the other places of
+    /// [`Ai::set_also_loaded`]; false while nothing was said to be loaded.
+    pub(crate) fn out_of_sight(&self, space: Space, pos: [f32; 3]) -> bool {
+        self.loaded.as_ref().is_some_and(|loaded| !std::iter::once(loaded).chain(&self.also_loaded).any(|l| l.holds(space, pos)))
+    }
+
+    /// Every place somebody may be looking at: the loaded area, then those of
+    /// [`Ai::set_also_loaded`]. `None` while nothing was said to be loaded.
+    pub(crate) fn watched(&self) -> Option<Vec<LoadedArea>> {
+        self.loaded.as_ref().map(|l| std::iter::once(l).chain(&self.also_loaded).cloned().collect())
     }
 
     /// The loaded area last given by [`Ai::set_loaded`].
@@ -200,8 +260,25 @@ impl Ai {
         match (self.is_high(actor), self.far.contains(&actor), self.coming.contains(&actor)) {
             (true, _, _) => ProcessLevel::High,
             (false, _, true) => ProcessLevel::Coming,
+            (false, false, false) if self.mid_low.contains(&actor) => ProcessLevel::MidLow,
             (false, false, false) => ProcessLevel::MidHigh,
             (false, true, false) => ProcessLevel::Low,
+        }
+    }
+
+    /// How often `actor`, out of the loaded area, is updated, seconds: by its level, and
+    /// within [`LOW_PROCESS_SECONDS`] for its first update after a handover (#3052).
+    pub(crate) fn low_interval(&self, actor: FormId) -> f32 {
+        if self.coming.contains(&actor) {
+            0.0
+        } else if self.agents.get(&actor).is_some_and(|a| a.first_low) {
+            LOW_PROCESS_SECONDS
+        } else if self.far.contains(&actor) {
+            FAR_PROCESS_SECONDS
+        } else if self.mid_low.contains(&actor) {
+            MID_LOW_PROCESS_SECONDS
+        } else {
+            LOW_PROCESS_SECONDS
         }
     }
 
@@ -212,7 +289,7 @@ impl Ai {
     fn with_leader(&self, actor: FormId, level: ProcessLevel) -> ProcessLevel {
         let Some(leader) = self.leader_of(actor) else { return level };
         match (level, self.level(leader)) {
-            (ProcessLevel::Low, ProcessLevel::High | ProcessLevel::MidHigh | ProcessLevel::Coming) => ProcessLevel::MidHigh,
+            (ProcessLevel::Low | ProcessLevel::MidLow, ProcessLevel::High | ProcessLevel::MidHigh | ProcessLevel::Coming) => ProcessLevel::MidHigh,
             _ => level,
         }
     }
@@ -249,8 +326,9 @@ impl Ai {
         if !self.agents.contains_key(&actor) || level == self.level(actor) {
             return false;
         }
+        // Out of the high process it starts with a share of [`LOW_PROCESS_SECONDS`] owed.
+        let before = if self.is_high(actor) { LOW_PROCESS_SECONDS } else { self.low_interval(actor) };
         self.set_high(game, actor, level == ProcessLevel::High);
-        let was_far = self.far.contains(&actor);
         if level == ProcessLevel::Coming {
             self.coming.insert(actor);
             self.process_stats.coming += 1;
@@ -267,12 +345,15 @@ impl Ai {
         } else {
             self.far.remove(&actor);
         }
-        // The share of its interval owed stays (updates stay spread over the interval).
-        let rate = match (self.agents[&actor].first_low, was_far, level) {
-            (false, false, ProcessLevel::Low) => FAR_PROCESS_SECONDS / LOW_PROCESS_SECONDS,
-            (false, true, ProcessLevel::MidHigh) => LOW_PROCESS_SECONDS / FAR_PROCESS_SECONDS,
-            _ => 1.0,
-        };
+        if level == ProcessLevel::MidLow {
+            self.mid_low.insert(actor);
+        } else {
+            self.mid_low.remove(&actor);
+        }
+        // The share of its interval owed stays (updates stay spread over the interval),
+        // not from or into coming in (walked every frame).
+        let after = self.low_interval(actor);
+        let rate = if before <= 0.0 || after <= 0.0 { 1.0 } else { after / before };
         if let Some(Some(owed)) = self.low.get_mut(&actor) {
             *owed *= rate;
         }
@@ -304,6 +385,7 @@ impl Ai {
                 agent.first_low = false;
             }
             self.far.remove(&actor);
+            self.mid_low.remove(&actor);
             self.coming.remove(&actor);
             self.process_stats.came_back += 1;
             self.sync_combat_reach_retry(game, actor);
@@ -375,17 +457,16 @@ impl Ai {
         self.process_stats.most_far = self.process_stats.most_far.max(self.far_count());
         let mut due = Vec::new();
         for (actor, owed) in self.low.iter_mut().filter_map(|(a, o)| Some((a, o.as_mut()?))) {
-            let Some(agent) = self.agents.get(actor) else { continue };
+            if !self.agents.contains_key(actor) {
+                continue;
+            }
             *owed += dt;
-            let every = if self.coming.contains(actor) {
-                0.0
-            } else if self.far.contains(actor) && !agent.first_low {
-                FAR_PROCESS_SECONDS
-            } else {
-                LOW_PROCESS_SECONDS
-            };
-            if *owed >= every {
-                due.push((*actor, std::mem::take(owed)));
+            due.push((*actor, *owed));
+        }
+        due.retain(|(actor, owed)| *owed >= self.low_interval(*actor));
+        for (actor, _) in &due {
+            if let Some(Some(owed)) = self.low.get_mut(actor) {
+                *owed = 0.0;
             }
         }
         for (actor, owed) in due {
@@ -414,12 +495,25 @@ impl Ai {
         }
         // Re-check the actor's package before walking a whole low-process interval so a
         // quest flag or schedule change that happened since the last periodic choice takes
-        // effect before path planning (issue #3041) [design].
-        if game.runs_packages() && game.present(actor) && !game.extra.get(&actor).is_some_and(|e| e.dead) && !game.ai_off(actor) {
+        // effect before path planning (issue #3041) [design]. Not one coming into the loaded
+        // area, updated every frame: the periodic choice is often enough for its short steps,
+        // as in sight. Chosen every frame, packages with a random condition were drawn again
+        // each time, until one that keeps the actor at home won (#10408) [documented: GECK
+        // wiki, a change of process level is not among what asks for a choice].
+        self.no_door_out_of_sight(game, actor);
+        let periodic = self.coming.contains(&actor) && game.current_package(actor).is_some();
+        if periodic {
+            game.package_turn_with_loaded(actor);
+        } else if game.runs_packages() && game.present(actor) && !game.extra.get(&actor).is_some_and(|e| e.dead) && !game.ai_off(actor) {
             game.update_package(actor);
+            // This is its periodic choice out here: every 18 s, 36 s or 120 s (#10481, #9141).
+            game.package_chosen(actor);
         }
         let mut left = seconds;
         let package = self.agents.get(&actor).and_then(|a| a.package);
+        if self.start_at_place(game, nav, actor) {
+            return;
+        }
         let far = self.far.contains(&actor);
         let walk = self.calm_speeds(actor).walk;
         while left > 0.0 {

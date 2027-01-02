@@ -1,0 +1,12 @@
+[[scenario]]
+name = "fast-travel-ban-kept-by-coc"
+source = "issue #10423: the console's coc and cow do not lift a script's fast-travel ban, also from an interior to outdoors [observed: base game, capture p154_fast_travel_ban_10423]; before, NVForever's coc out of an interior lifted it as a door would (docs/spec-notes/fast-travel.md section 2 item 1)"
+note = "Doc Mitchell's house; Primm 0x000CDF46 made a travel target by ShowMap and fast travel banned by EnableFastTravel 0 at 4 s; coc Goodsprings at 6 s; the Pip-Boy's map asks for Primm at 20 s outdoors and is refused for the script's ban. The expectations are unrun (no game data where it was written)"
+areas = ["pipboy", "fast-travel", "console"]
+paths = ["crates/fnv-game/src/game.rs", "engine/nvf-play/src/console.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "4:call:-:ShowMap:0x000CDF46:1,4.5:call:-:EnableFastTravel:0", NVF_PLAY_TEST_CONSOLE = "6:coc Goodsprings;6.3:close", NVF_PLAY_TEST_PIPBOY = "16:open,18:page=data,19:tab=1,20:travel=000CDF46,21:key=use,24:close" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 30
+expect = [
+  { re = 'fast travel: to Primm \(0x000CDF46\) refused \(Script\)', label = "out by coc, the ban still holds" },
+]

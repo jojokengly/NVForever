@@ -1,0 +1,16 @@
+[[scenario]]
+name = "actor-facegen-maps"
+kind = "tool"
+source = "#10718, docs/spec-notes/actors.md §4.5: the game's own colour maps per NPC hold the first 30 FaceGen texture modes, which is what is added"
+areas = ["actors", "faces"]
+paths = ["crates/fnv-actor/src/facegen.rs", "crates/fnvtool/src/actor_facegen_maps.rs"]
+commands = [["actor", "facegen-maps", "--schema", "schemas/fnv", "{data}", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm"]]
+expect = [
+  { json = "maps", equals = 3032 },
+  { json = "refused.#", equals = 0 },
+  { json = "modes_used", equals = 30 },
+  { json = "by_modes_added.?modes=30.mean", range = [1.0, 1.2] },
+  { json = "by_modes_added.?modes=50.mean", range = [1.35, 1.5] },
+  { json = "share_per_mode.29", range = [0.7, 1.2] },
+  { json = "share_per_mode.30", range = [-0.2, 0.2] },
+]

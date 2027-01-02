@@ -41,6 +41,12 @@ are unstable until a named release freezes them.
    `HelloScript_Add 2 3` in the console to get `5`. Its call count follows
    the save. Use `fnvtool codemod list` to inspect discovery.
 
+For a larger example on `api = "0.3.1"`, read
+[bunker-rounds](https://github.com/LootJunkieAzza/NVForever-Codemods/tree/main/mods/bunker-rounds). It is a round-based zombie
+mode that builds its map at run time from the game's own pieces, in a Zero-ESP interior
+with baked navmesh. It uses spawned creatures under AI orders, a key bound by the mod and
+HUD prompts.
+
 After the example works, set your mod's ID, name, author, and description.
 Rename the folder to match the new ID. If you change `function-prefix` to
 `MyScript_`, register `MyScript_Add` in `main.lua` and run
@@ -96,7 +102,13 @@ calls are not preflighted at load and remain enforced per call at runtime in the
 mod's store (`Denied: permission <token> is required`; this is not equivalent to
 Wasm link-time import completeness).
 
-- Log with `log.info(text)` and `log.warn(text)`.
+- Log with `log.info(text)` and `log.warn(text)`. The same text again is written
+  three times, then only counted: the log says when it came 10, 100, 1000 times and
+  so on (#10443). A warning or error, a script error included, that comes 10 times
+  tells the player once that the mod is not working. The first
+  `attempt to index nil with 'name'` gets a line saying what the API knows of `name`:
+  a global installed only at a newer API than the manifest declares, or a member of
+  `os`, `io` or `debug`, which mods do not have.
 - Request `save` for `storage.get(key)`, `storage.set(key, bytes)`, and
   `storage.remove(key)`. Lua strings hold the bytes. A missing key yields
   `nil`.
@@ -115,22 +127,31 @@ Wasm link-time import completeness).
 - Request `hooks` for `hooks.register(kind)`. Hook callbacks can read
   permitted data and return an adjusted value. Mutations and random
   draws are forbidden during hooks.
-- Request `ui` for `ui.show_message(text)`.
+- Request `ui` for `ui.show_message(text)`. With `api = "0.4"` also
+  `ui.show_message_box(text, buttons)`, `ui.set_text(path, value)`,
+  `ui.set_float(path, value)`, and `ui.get_float(path)`
+  ([API 0.4](api-0.4.md#12-forms-and-ui-calls-new-to-luau)).
 - [design] Request `ai.control` for `ai_patrols.set_aggression`. Pass the
   `ref_id` returned by `content.spawn_world_ref` (requires `content.define`).
   The layer follows the alias to the live actor and ends when its owner retires.
   Check the returned result and error. A successful `pcall` alone does not
-  establish that the host accepted a command. For `actors.set_av` use a live
-  actor reference after spawning. Aggression changes do not cancel forced
-  combat or erase grudges.
+  establish that the host accepted a command. Once the spawn is live, `actors.set_av` accepts
+  the same `ref_id`. Aggression changes do not cancel forced combat or erase grudges.
 - Request `game.read` for read operations on `globals`, `quests`,
-  `actors`, and `inventory`, and for `forms.resolve(plugin, local_id)`
+  `actors`, `inventory` and `refs` (`refs.position(id)` and the rest, #8681), and for `forms.resolve(plugin, local_id)`
   and `forms.by_editor_id(name)`. Request `game.write` for operations
   such as `globals.set(id, value)`, `quests.set_stage(id, stage)`,
-  `actors.set_av(id, av, value)`, or `inventory.add(holder, item, count)`.
+  `actors.set_av(id, av, value)`, `refs.set_position(id, {x, y, z})` or
+  `inventory.add(holder, item, count)`.
   Member names follow the [WIT interfaces](../../schemas/codemod/wit/world.wit)
   with underscores in place of hyphens. `forms.value(id)` constructs a
-  tagged form value for passing through the script boundary.
+  tagged form value for passing through the script boundary. With
+  `api = "0.4"` also `forms.name(id)`, `forms.editor_id(id)`,
+  `forms.form_type(id)`, and `nvf.forms_v04.apparel(id)`
+  ([API 0.4](api-0.4.md#11-apparel-stats-forms-v04-gameread)).
+- `script.call` reaches vanilla gameplay functions, other code mods' functions,
+  and [a short list of extender functions](../design/code-mods.md#85-script-calling-and-adding-script-functions).
+  Any other extender function answers `NotFound`.
 
 Each mod runs in a separate Wasmtime store. It sees only the script files
 supplied at load and uses its own settings, permissions, storage, and
@@ -138,3 +159,24 @@ random stream. There are no Lua filesystem, network, system clock, or
 external package APIs. An infinite loop consumes the same Wasmtime fuel
 budget as other gameplay code. Use the run log to diagnose syntax errors,
 permission failures, and fuel exhaustion.
+
+### Luau reference access
+
+[design] Luau exposes the WIT `refs` interface directly. Use `refs.position(id)`
+with `game.read` and `refs.place_at(base, at, count)` with `game.write`.
+After the engine creates a reference at its next sync, `refs`, `actors` and
+`inventory` accept the `ref_id` from `content.spawn_world_ref` (#8461).
+The owner can also [queue equipment changes before
+placement](api-0.3.md#equipping-a-spawned-actor).
+API 0.4 tables such as `nvf.events_v04` and `nvf.world_builder_v04` are fields of `nvf`.
+
+### Reading an item before a trade
+
+In API 0.3 and later with `game.read`, use `local weight = forms.weight(id)` for one unit and
+`local flags = forms.keywords_or_flags(id)` for a sorted list. For example,
+`if table.find(flags, "Quest Item") then return end` leaves a quest item alone.
+Read the weight and flags during gameplay and cache them for audio callbacks.
+Calling either form import during audio traps and disables the mod's audio callbacks.
+Look for `Weapon` or `Armor` before moving an item whose condition matters.
+An unknown form gives nil for weight and an empty list for flags.
+In 0.4, `forms.name(id)` reads the display name. `forms.value(id)` wraps the ID for a script call.

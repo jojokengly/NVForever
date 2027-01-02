@@ -4,7 +4,7 @@ Clean-room scope: this note describes NVForever's own Android port design, not t
 
 - [documented] The owner's `gyro-inversion` request asks for independent persisted X/Y
   signs, both off by default, without changing touch/controller inversion or recenter.
-- [documented] `engine/nvforever/src/touch/gyro.rs` admits finite sensor radians after
+- [documented] `engine/nvf-touch/src/touch/gyro.rs` admits finite sensor radians after
   lifecycle, device, modal and ADS gates. The new signs belong at this one gyro-only
   output boundary, after gain and before the existing clamp.
 - [documented] `engine/nvf-play/src/player.rs::mouse_look` combines device counts and

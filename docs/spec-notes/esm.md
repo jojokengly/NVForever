@@ -22,7 +22,15 @@ form version u16, version-control u16. The data that follows is `data size` byte
   [documented][observed: 33,179 compressed records in FalloutNV.esm].
 - Flag 0x1 on the first record (TES4) marks a master file [documented][observed].
 - Flag 0x20 marks a deleted record [documented: xEdit wbFlagsList names bit 5 "Deleted"
-  for every record type].
+  for every record type]. A form whose winning record has it is no form to the
+  engine, even when the record still has its data [hypothesis: as the loaders of base
+  forms, actors and sounds already did; `GameData::build` since #10470]. In the ten
+  masters 67 placed references (all empty: DeadMoney.esm 51, HonestHearts.esm 10,
+  LonesomeRoad.esm 6) and one voice type nothing in its file names (OldWorldBlues.esm, its
+  data left in) are deleted, none in FalloutNV.esm [observed: `flags` of `fnvtool esm
+  inventory`, the data sizes in the record headers and a search of the file for the voice
+  type's FormID, 2026-12-29; English Steam release, each file's SHA-1 the one in Steam's depot
+  manifest, so changed by no tool].
 
 **Record header flags per record type.** The other bits of the flags field mean
 different things per record type. xEdit gives each record type its own list of named
@@ -159,11 +167,10 @@ report what the file holds and the export shows xEdit's own normalisation:
 | OldWorldBlues.esm | CLAS 0x0101533F `NVDLC03SinkVendorClass` | EDID, DESC, DATA, ATTR; **no FULL** | `full: ""` | `full: null` |
 | GunRunnersArsenal.esm | REFR stored as **0x02000801** | that FormID | `0x01000801` | `0x02000801` |
 
-- **xEdit adds missing required subrecords as empty ones** [documented: xEdit
-  `Core/wbImplementation.pas`, branch dev-4.1.6, the record-loading code right after
-  `mrDef.AfterLoad`: for a record that is neither deleted nor a partial form, every member
-  the record definition marks *required* and the file lacks is added as an empty element,
-  logged as "Adding missing record"]. In `wbDefinitionsFNV.pas` DIAL starts with
+- **xEdit's export shows a missing required subrecord as an empty one** [observed: the
+  first three rows above; hypothesis: xEdit adds, as an empty element, every member the
+  record definition marks *required* and the file lacks]. In `wbDefinitionsFNV.pas` DIAL
+  starts with
   `wbEDIDReqKC`, RACE and CLAS with `wbEDIDReq, wbFULLReq` [documented]. The export script
   tests presence (`ElementExists` / `ElementBySignature`), finds the placeholder and writes
   `""`. Check over all 10 masters [observed]: these three are the *only* records that lack
@@ -171,9 +178,9 @@ report what the file holds and the export shows xEdit's own normalisation:
   EDID/FULL values (optional in xEdit) are `null` in the export, as in ours. The file has
   no such subrecord, so `null` (absent) is the faithful reading; the difference is xEdit
   normalisation, not data.
-- **xEdit folds an out-of-range master index into the file's own index** [documented:
-  xEdit `wbImplementation.pas`, `TwbMainRecord.DoGetFixedFormID`: a file index greater
-  than or equal to the plugin's master count is replaced by the plugin's own index]. GRA
+- **xEdit shows an out-of-range master index as the file's own index** [observed: the
+  last row above; hypothesis: any file index greater than or equal to the plugin's master
+  count is replaced by the plugin's own index]. GRA
   has one master, so 0x02000801 is shown as 0x01000801. Our inventory keeps the stored value
   (it describes the file) [observed]. Details of that REFR [observed]: its
   base (NAME) is 0x02000800, also out of range (GRA's own 0x01000800 is the WEAP

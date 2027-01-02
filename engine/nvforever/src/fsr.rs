@@ -49,22 +49,6 @@ use crate::upscaler::prep::{self, Allocation, Policy, PreparedUpscale, UpscaleRe
 /// shared with DLSS and SGSR 2 (`upscaler.rs`). SGSR 2 uses the fixed ratios below.
 pub type FsrQuality = crate::upscaler::UpscaleQuality;
 
-impl FsrQuality {
-    pub fn ratio(self) -> f32 {
-        match self {
-            Self::NativeAa => 1.0,
-            Self::Quality => 1.5,
-            Self::Balanced => 1.7,
-            Self::Performance => 2.0,
-            Self::UltraPerformance => 3.0,
-        }
-    }
-
-    pub fn render_size(self, output: UVec2) -> UVec2 {
-        (output.as_vec2() / self.ratio()).as_uvec2().max(UVec2::ONE)
-    }
-}
-
 /// Enable FSR on a perspective HDR camera. The graphics settings enforce Msaa::Off
 /// and remove competing temporal/spatial anti-aliasing components.
 #[derive(Component, Clone, Copy, Debug)]

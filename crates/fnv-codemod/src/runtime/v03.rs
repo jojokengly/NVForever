@@ -38,61 +38,7 @@ use crate::phase3h::{
     REVERB_LAYER_TARGET_PREFIX,
 };
 
-#[allow(
-    ambiguous_associated_items,
-    reason = "WIT terrain-brush-kind::lower matches wasmtime::component::Lower"
-)]
-mod wit_v03 {
-    wasmtime::component::bindgen!({
-        path: "../../schemas/codemod/wit-v03",
-        world: "code-mod-host-v03",
-        imports: {
-            "nvforever:api/mod-interop": async,
-        },
-        exports: { default: async },
-        with: {
-            "nvforever:api/types@0.1.0": crate::runtime::nvforever::api::types,
-            "nvforever:api/log@0.1.0": crate::runtime::nvforever::api::log,
-            "nvforever:api/game-time@0.1.0": crate::runtime::nvforever::api::game_time,
-            "nvforever:api/random@0.1.0": crate::runtime::nvforever::api::random,
-            "nvforever:api/codemod@0.1.0": crate::runtime::nvforever::api::codemod,
-            "nvforever:api/forms@0.1.0": crate::runtime::nvforever::api::forms,
-            "nvforever:api/refs@0.1.0": crate::runtime::nvforever::api::refs,
-            "nvforever:api/actors@0.1.0": crate::runtime::nvforever::api::actors,
-            "nvforever:api/inventory@0.1.0": crate::runtime::nvforever::api::inventory,
-            "nvforever:api/quests@0.1.0": crate::runtime::nvforever::api::quests,
-            "nvforever:api/globals@0.1.0": crate::runtime::nvforever::api::globals,
-            "nvforever:api/script@0.1.0": crate::runtime::nvforever::api::script,
-            "nvforever:api/storage@0.1.0": crate::runtime::nvforever::api::storage,
-            "nvforever:api/events@0.1.0": crate::runtime::nvforever::api::events,
-            "nvforever:api/hooks@0.1.0": crate::runtime::nvforever::api::hooks,
-            "nvforever:api/config@0.1.0": crate::runtime::nvforever::api::config,
-            "nvforever:api/ui@0.1.0": crate::runtime::nvforever::api::ui,
-            "nvforever:api/visual-bones@0.1.0": crate::runtime::nvforever::api::visual_bones,
-            "nvforever:api/nif-data@0.1.0": crate::runtime::nvforever::api::nif_data,
-            "nvforever:api/world-query@0.1.0": crate::runtime::nvforever::api::world_query,
-            "nvforever:api/modifier-types@0.2.0": crate::runtime::v02::nvforever::api0_2_0::modifier_types,
-            "nvforever:api/mod-scope@0.2.0": crate::runtime::v02::nvforever::api0_2_0::mod_scope,
-            "nvforever:api/weather-sky@0.2.0": crate::runtime::v02::nvforever::api0_2_0::weather_sky,
-            "nvforever:api/vfx-render@0.2.0": crate::runtime::v02::nvforever::api0_2_0::vfx_render,
-            "nvforever:api/audio-3d@0.2.0": crate::runtime::v02::nvforever::api0_2_0::audio_3d,
-            "nvforever:api/physics-movement@0.2.0": crate::runtime::v02::nvforever::api0_2_0::physics_movement,
-            "nvforever:api/input-camera@0.2.0": crate::runtime::v02::nvforever::api0_2_0::input_camera,
-            "nvforever:api/animations@0.2.0": crate::runtime::v02::nvforever::api0_2_0::animations,
-            "nvforever:api/spatial-query@0.2.0": crate::runtime::v02::nvforever::api0_2_0::spatial_query,
-            "nvforever:api/events-v02@0.2.0": crate::runtime::v02::nvforever::api0_2_0::events_v02,
-            "nvforever:api/hud-overlay@0.2.0": crate::runtime::v02::nvforever::api0_2_0::hud_overlay,
-            "nvforever:api/combat-pipeline@0.2.0": crate::runtime::v02::nvforever::api0_2_0::combat_pipeline,
-            "nvforever:api/content@0.2.0": crate::runtime::v02::nvforever::api0_2_0::content,
-            "nvforever:api/ai-patrols@0.2.0": crate::runtime::v02::nvforever::api0_2_0::ai_patrols,
-            "nvforever:api/dialogue-audio@0.2.0": crate::runtime::v02::nvforever::api0_2_0::dialogue_audio,
-            "nvforever:api/quests-world@0.2.0": crate::runtime::v02::nvforever::api0_2_0::quests_world,
-            "nvforever:api/rpg-economy@0.2.0": crate::runtime::v02::nvforever::api0_2_0::rpg_economy,
-            "nvforever:api/status-effects@0.2.0": crate::runtime::v02::nvforever::api0_2_0::status_effects,
-            "nvforever:api/vehicles@0.2.0": crate::runtime::v02::nvforever::api0_2_0::vehicles,
-        },
-    });
-}
+use fnv_codemod_wit::v03 as wit_v03;
 pub(super) use wit_v03::{CodeModHostV03, CodeModHostV03Pre};
 pub use wit_v03::nvforever::api0_3_0::{
     anim_ik, coop_net, events_v03, mod_interop, pad_input, player_facing, render_fx, ui_menus, visual_share,
@@ -846,7 +792,7 @@ impl world_builder::Host for Data {
             shell_asset: spec.shell_asset,
             allow_fast_travel: spec.allow_fast_travel,
         };
-        let validated = phase3b::validate_interior_cell_spec(&domain).map_err(invalid_arg)?;
+        let validated = self.gate_assets(|| phase3b::validate_interior_cell_spec(&domain)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
         state.drain_finished_phase2a_handles();
@@ -902,7 +848,7 @@ impl world_builder::Host for Data {
             prompt_text: spec.prompt_text,
             visual_asset: spec.visual_asset,
         };
-        let validated = phase3b::validate_door_portal_spec(&domain).map_err(invalid_arg)?;
+        let validated = self.gate_assets(|| phase3b::validate_door_portal_spec(&domain)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
         state.drain_finished_phase2a_handles();
@@ -1866,7 +1812,7 @@ impl anim_ik::Host for Data {
             looping: spec.looping,
             speed: spec.speed,
         };
-        let validated = phase3e::validate_skinned_rig_spec(&domain).map_err(invalid_arg)?;
+        let validated = self.gate_assets(|| phase3e::validate_skinned_rig_spec(&domain)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
         state.drain_finished_phase2a_handles();
@@ -2080,6 +2026,39 @@ impl anim_ik::Host for Data {
             .map_err(|e| scope_error(ScopeError::Handle(e)))?;
         state.record_phase3e_command(&owner, Phase3eCommand::DestroySkinnedRig { token });
         Ok(())
+    }
+
+    fn actor_bone(
+        &mut self,
+        actor: u32,
+        name: String,
+    ) -> Result<Option<anim_ik::BonePose>, types::Error> {
+        self.v03_stage("anim-ik", "anim.rig", false)?;
+        if self.motion {
+            return Err(gameplay::error(
+                ErrorCode::WrongStage,
+                "actor-bone requires the gameplay tier",
+            ));
+        }
+        let name = phase3e::validate_name("bone", &name).map_err(invalid_arg)?;
+        let owner = &self.scope.owner;
+        let mut state = self.scope.state();
+        let Some(host) = state.phase3e() else {
+            return Ok(None);
+        };
+        state.record_phase3e_command(
+            owner,
+            Phase3eCommand::SampleBone {
+                actor,
+                name: name.clone(),
+            },
+        );
+        Ok(host
+            .actor_bone(owner, actor, name)
+            .map(|pose| anim_ik::BonePose {
+                pos: to_wit_vec3(pose.pos),
+                rot: to_wit_quat(pose.rot),
+            }))
     }
 
     fn set_ik_target(
@@ -2460,7 +2439,9 @@ impl ui_menus::Host for Data {
         let token = state
             .insert_handle(
                 &owner,
-                OwnedResource::new(owned_handles::HandleKind::UiPanel, 0),
+                // Modality is fixed for the panel's lifetime. Keep it with the handle
+                // so even a same-transaction upsert knows which renderer will run.
+                OwnedResource::new(owned_handles::HandleKind::UiPanel, u64::from(validated.modal)),
                 std::collections::BTreeSet::new(),
             )
             .map_err(scope_error)?;
@@ -2573,13 +2554,29 @@ impl ui_menus::Host for Data {
             order: widget.order,
             grid_span: widget.grid_span,
         };
-        let validated = phase3f::validate_widget_spec(&domain).map_err(invalid_arg)?;
+        let validated = self.gate_assets(|| phase3f::validate_widget_spec(&domain)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
-        state
+        let panel = state
             .handles()
             .get(&owner, token, owned_handles::HandleKind::UiPanel)
             .map_err(|e| scope_error(ScopeError::Handle(e)))?;
+        if panel.resource.backend != 0 {
+            if let UiWidgetKind::Preview3d(preview) = &validated.kind {
+                let (_, framing) = phase3f::split_preview_asset_path(&preview.asset_path)
+                    .map_err(invalid_arg)?;
+                if let Some(raw) = framing.vehicle {
+                    self.permit("input.bind")?;
+                    self.permit("vehicles.control")?;
+                    let vehicle = HandleToken::new(raw)
+                        .ok_or_else(|| invalid_arg("invalid vehicle token"))?;
+                    state
+                        .handles()
+                        .get(&owner, vehicle, owned_handles::HandleKind::Vehicle)
+                        .map_err(|e| scope_error(ScopeError::Handle(e)))?;
+                }
+            }
+        }
         state
             .check_ui_widget_quotas(
                 &owner,
@@ -2642,7 +2639,7 @@ impl ui_menus::Host for Data {
                 })
             }
         };
-        let validated = phase3f::validate_widget_value(&domain_val).map_err(invalid_arg)?;
+        let validated = self.gate_assets(|| phase3f::validate_widget_value(&domain_val)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
         state

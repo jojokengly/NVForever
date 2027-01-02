@@ -1,0 +1,26 @@
+blocks 649 {'rounds': 648, 'cut off': 1}
+blocks that count: 648
+Luck read back: {(10, 'without', 10): 163, (8, 'without', 8): 162, (8, 'with', 10): 162, (10, 'with', 12): 162}
+  blackjack, Luck  8 without: 2016 rounds,  997 won = 49.5% [47.3%, 51.6%]
+  blackjack, Luck  8 with   : 2016 rounds, 1255 won = 62.3% [60.1%, 64.3%]
+  blackjack, Luck 10 without: 2016 rounds, 1227 won = 60.9% [58.7%, 63.0%]
+  blackjack, Luck 10 with   : 2016 rounds, 1230 won = 61.0% [58.9%, 63.1%]
+  slots, Luck  8 without: 2000 rounds,  571 won = 28.5% [26.6%, 30.6%]
+  slots, Luck  8 with   : 2000 rounds,  677 won = 33.9% [31.8%, 36.0%]
+  slots, Luck 10 without: 2000 rounds,  731 won = 36.5% [34.5%, 38.7%]
+  slots, Luck 10 with   : 2000 rounds,  726 won = 36.3% [34.2%, 38.4%]
+  blackjack, Luck 8, with minus without: +12.80 points [+9.76, +15.84], p < 0.0001, by Holm p < 0.0001
+  slots, Luck 8, with minus without: +5.30 points [+2.43, +8.17], p = 0.0003, by Holm p = 0.0009
+  slots, Luck 10, with minus without: -0.25 points [-3.23, +2.73], p = 0.8695, by Holm p = 1.0000
+  blackjack, Luck 10, with minus without: +0.15 points [-2.86, +3.16], p = 0.9229, by Holm p = 1.0000
+
+Blocks cut off before their END line (a crash, or the game stopped by hand), by the rounds they had finished
+  blackjack double, clamp 3, traits and perks 0, Luck  8:   0 of 112 starts
+  blackjack double, clamp 3, traits and perks 0, Luck 10:   1 of 113 starts   after 0:1
+  blackjack double, clamp 3, traits and perks 1, Luck  8:   0 of 112 starts
+  blackjack double, clamp 3, traits and perks 1, Luck 10:   0 of 112 starts
+  slots spin, clamp 3, traits and perks 0, Luck  8:   0 of  50 starts
+  slots spin, clamp 3, traits and perks 0, Luck 10:   0 of  50 starts
+  slots spin, clamp 3, traits and perks 1, Luck  8:   0 of  50 starts
+  slots spin, clamp 3, traits and perks 1, Luck 10:   0 of  50 starts
+  the last screen seen at blackjack: {'between two hands': 1}

@@ -20,12 +20,40 @@ no such run (design/nightly-channel.md: "CI green, nothing more").
 2. Push the tag (`v*`), or run **release** by hand from the Actions tab and name the tag.
    `.github/workflows/release.yml` calls `.github/workflows/build.yml`, which builds
    `fnvtool` and the launcher (`tools` job) and `nvforever` and `nvf-viewer` (`engine` job)
-   for Windows and Linux and packs the archives (`package` job); release.yml then publishes
-   them as a pre-release with `SHA256SUMS.txt` (`publish` job). The nightly workflow calls
-   the same `build.yml` (#7914), so a change to the build reaches both channels.
+   for Windows and Linux and packs the archives (`package` job); release.yml then makes
+   `NVForever-x86_64.AppImage` from the Linux archive (`appimage` job,
+   [design/linux-appimage.md](design/linux-appimage.md)) and publishes
+   them as a pre-release with `SHA256SUMS.txt` (`publish` job). When the AppImage could not be
+   made, the release goes out without it and the run shows a warning. To ship releases without
+   an AppImage, set `if: true` at the top of the `appimage` job to `false`: nothing else
+   changes, and nothing warns. The nightly workflow calls
+   the same `build.yml` (#7914), so a change to the build reaches both channels; it makes no
+   AppImage. To try the workflow, run it by hand with **dry_run** ticked: it builds everything
+   and publishes nothing.
 3. The publish job's release body is the tag's notes followed by one of the footers in
    `tools/release/notes-footer/`: `windows-unsigned.md` when there is no signing
    certificate, `windows-signed.md` when there is one.
+
+4. Save the symbols: download the artifact `symbols-x86_64-pc-windows-msvc` from the run
+   and keep it somewhere lasting (below).
+
+## Symbols (#10782)
+
+The addresses in a crash report (`nvforever.exe+0x…`) get their function names from
+`nvforever.pdb`. Only the file made with the shipped program fits it, and it cannot be made
+again later. `build.yml`'s engine job keeps it as the run's artifact
+`symbols-x86_64-pc-windows-msvc`, for releases, nightlies and profiler builds. It is not in
+the archives players download. The artifact expires after 90 days, so a release's file has to
+be saved elsewhere before that; nothing uploads it to the reports server yet
+(design/player-reports.md §5.4). The releases up to v0.10.2 were built before this, and
+their symbols were not kept by the workflow.
+
+Naming an address, with LLVM's symboliser and the program and its PDB in one folder (the
+address is the offset from the report, without the program's name):
+
+```
+llvm-symbolizer --relative-address --obj=nvforever.exe 0xBFC8714
+```
 
 ## Code signing of the Windows programs (#6163)
 
@@ -64,3 +92,48 @@ Notes:
   one, at the same place in the package job.
 - A newly signed program can still meet a SmartScreen warning until the certificate has
   built up download reputation.
+
+## DXC, the DX12 shader compiler (#10259)
+
+On DX12 the game compiles its shaders with `dxcompiler.dll` when the file is beside
+`nvforever.exe`, and with Windows' own FXC otherwise. FXC takes seconds per pipeline, so a
+start without DXC comes up on a mostly flat view (#10259, measured there). The owner decided
+on 2026-12-27 to ship DXC once its licence was confirmed. Microsoft's ready-made DLL is not
+shipped (its terms could not be confirmed). The project builds the DLL itself from the
+NCSA-licensed source; `dxil.dll` is not needed.
+
+1. **Build it, by hand:** Actions → **dxc** → Run workflow (`.github/workflows/dxc.yml`).
+   It checks out microsoft/DirectXShaderCompiler at the tag and full commit pinned in
+   `tools/release/dxc/dxc.json`, with its submodules, checks that the tag still names that
+   commit, and builds the `dxcompiler` target only (x64, Release, the project's predefined
+   CMake cache, with its tests and the DXBC converter turned off). The artifact `dxc-<tag>` holds `dxcompiler.dll`, `dxcompiler.dll.sha256`,
+   `BUILD-INFO.txt`, `LICENSE.TXT` and `ThirdPartyNotices.txt`. No secrets. It is not one
+   of the checks and runs on nothing else.
+2. **Pin its checksum:** put the SHA-256 from `dxcompiler.dll.sha256` in
+   `dxcompiler_sha256` in `tools/release/dxc/dxc.json`, in a pull request.
+3. **Keep the file where the builds find it:** the artifact expires after 90 days, so the
+   zip must be kept somewhere lasting. Then set the repository variable `DXC_URL` (Settings →
+   Secrets and variables → Actions → Variables) to the zip's download address. It is an
+   asset of a release of its own (owner decision 2026-12-29), tagged `dxc-<tag>` and marked
+   a pre-release: GitHub never calls it the latest, and the launcher, which goes by the
+   highest version, takes the tag for version 0. Set the variable only after the checksum
+   of step 2 is on main: with a file and no checksum every Windows package build fails.
+4. From then on `build.yml`'s package job, and so release.yml, nightly.yml and profiler.yml,
+   fetches the zip, checks `dxcompiler.dll` against the pinned checksum, signs it with the
+   programs when there is a certificate, and puts it in the Windows zip beside the exe with
+   `DXC-LICENSE.TXT` and `DXC-ThirdPartyNotices.txt`. `THIRD-PARTY-LICENSES.txt` names them.
+
+What the step does when something is wrong (`tools/release/dxc.py stage`):
+
+| Case | Result |
+|---|---|
+| `DXC_URL` unset, or the zip has no `dxcompiler.dll` | a warning in the run; the package ships without DXC (DX12 on FXC) |
+| no checksum pinned, no file | a warning; ships without DXC |
+| a file, but no checksum pinned | the build fails: nothing unchecked is shipped |
+| a file that does not match the pinned checksum | the build fails |
+| a file without its licence texts | the build fails |
+| the download itself fails | the build fails |
+
+To update DXC: change the tag and commit in `dxc.json`, set `dxcompiler_sha256` to `null`,
+run **dxc**, and go on from step 2. `WGPU_DX12_COMPILER` (wgpu's own variable) still
+overrides the choice on a player's machine; `fxc` forces the old compiler.

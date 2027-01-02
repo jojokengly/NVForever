@@ -1,0 +1,352 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "issue10351_ui_drag_traits",
+  "description": "Manual snapshots for observer check 90(f). Run each probe separately at its named input phase in an isolated copy. See menu-xml.md section 3.2.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)"
+  },
+  "batches": [
+    {
+      "id": "issue10351_ui_drag_traits_vert",
+      "title": "TraitMenu vertical marker",
+      "extender": "xNVSE 6.4.9",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "vert_before",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/menu-xml.md",
+          "spec_line": 891,
+          "functions_tested": [
+            "GetUIFloat"
+          ],
+          "claim": "TraitMenu vertical marker at before",
+          "expected": "dsy=-1.0 dy=0.0 doy=0.0 y=0.0",
+          "script_lines": [
+            "float fV_dsy = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_PerkList/lb_scrollbar/scrollbar_vert_marker/dragstarty\"",
+            "float fV_dy = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_PerkList/lb_scrollbar/scrollbar_vert_marker/dragy\"",
+            "float fV_doy = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_PerkList/lb_scrollbar/scrollbar_vert_marker/dragoffsety\"",
+            "float fV_pos = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_PerkList/lb_scrollbar/scrollbar_vert_marker/y\"",
+            "PrintToConsole \"PROBE|vert_before|dsy=%.1f dy=%.1f doy=%.1f y=%.1f\" fV_dsy fV_dy fV_doy fV_pos"
+          ]
+        },
+        {
+          "id": "vert_down0",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/menu-xml.md",
+          "spec_line": 891,
+          "functions_tested": [
+            "GetUIFloat"
+          ],
+          "claim": "TraitMenu vertical marker at down0",
+          "expected": "dsy=179.0 dy=23.0 doy=23.0 y=0.0",
+          "script_lines": [
+            "float fV_dsy = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_PerkList/lb_scrollbar/scrollbar_vert_marker/dragstarty\"",
+            "float fV_dy = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_PerkList/lb_scrollbar/scrollbar_vert_marker/dragy\"",
+            "float fV_doy = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_PerkList/lb_scrollbar/scrollbar_vert_marker/dragoffsety\"",
+            "float fV_pos = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_PerkList/lb_scrollbar/scrollbar_vert_marker/y\"",
+            "PrintToConsole \"PROBE|vert_down0|dsy=%.1f dy=%.1f doy=%.1f y=%.1f\" fV_dsy fV_dy fV_doy fV_pos"
+          ]
+        },
+        {
+          "id": "vert_drag90",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/menu-xml.md",
+          "spec_line": 891,
+          "functions_tested": [
+            "GetUIFloat"
+          ],
+          "claim": "TraitMenu vertical marker at drag90",
+          "expected": "dsy=179.0 dy=113.0 doy=23.0 y=90.0",
+          "script_lines": [
+            "float fV_dsy = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_PerkList/lb_scrollbar/scrollbar_vert_marker/dragstarty\"",
+            "float fV_dy = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_PerkList/lb_scrollbar/scrollbar_vert_marker/dragy\"",
+            "float fV_doy = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_PerkList/lb_scrollbar/scrollbar_vert_marker/dragoffsety\"",
+            "float fV_pos = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_PerkList/lb_scrollbar/scrollbar_vert_marker/y\"",
+            "PrintToConsole \"PROBE|vert_drag90|dsy=%.1f dy=%.1f doy=%.1f y=%.1f\" fV_dsy fV_dy fV_doy fV_pos"
+          ]
+        },
+        {
+          "id": "vert_after",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/menu-xml.md",
+          "spec_line": 891,
+          "functions_tested": [
+            "GetUIFloat"
+          ],
+          "claim": "TraitMenu vertical marker at after",
+          "expected": "dsy=-1.0 dy=113.0 doy=23.0 y=90.0",
+          "script_lines": [
+            "float fV_dsy = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_PerkList/lb_scrollbar/scrollbar_vert_marker/dragstarty\"",
+            "float fV_dy = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_PerkList/lb_scrollbar/scrollbar_vert_marker/dragy\"",
+            "float fV_doy = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_PerkList/lb_scrollbar/scrollbar_vert_marker/dragoffsety\"",
+            "float fV_pos = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_PerkList/lb_scrollbar/scrollbar_vert_marker/y\"",
+            "PrintToConsole \"PROBE|vert_after|dsy=%.1f dy=%.1f doy=%.1f y=%.1f\" fV_dsy fV_dy fV_doy fV_pos"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "issue10351_ui_drag_traits_btn",
+      "title": "TraitMenu Reset button mousedown",
+      "extender": "xNVSE 6.4.9",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "btn_hover",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/menu-xml.md",
+          "spec_line": 891,
+          "functions_tested": [
+            "GetUIFloat"
+          ],
+          "claim": "TraitMenu Reset button mousedown at hover",
+          "expected": "md=-999.0 mo=1.0 cl=0.0",
+          "script_lines": [
+            "float fV_md = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_ButtonRect/LUM_ResetButton/mousedown\"",
+            "float fV_mo = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_ButtonRect/LUM_ResetButton/mouseover\"",
+            "float fV_cl = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_ButtonRect/LUM_ResetButton/clicked\"",
+            "PrintToConsole \"PROBE|btn_hover|md=%.1f mo=%.1f cl=%.1f\" fV_md fV_mo fV_cl"
+          ]
+        },
+        {
+          "id": "btn_down",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/menu-xml.md",
+          "spec_line": 891,
+          "functions_tested": [
+            "GetUIFloat"
+          ],
+          "claim": "TraitMenu Reset button mousedown at down",
+          "expected": "md=-999.0 mo=1.0 cl=0.0",
+          "script_lines": [
+            "float fV_md = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_ButtonRect/LUM_ResetButton/mousedown\"",
+            "float fV_mo = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_ButtonRect/LUM_ResetButton/mouseover\"",
+            "float fV_cl = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_ButtonRect/LUM_ResetButton/clicked\"",
+            "PrintToConsole \"PROBE|btn_down|md=%.1f mo=%.1f cl=%.1f\" fV_md fV_mo fV_cl"
+          ]
+        },
+        {
+          "id": "btn_up",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/menu-xml.md",
+          "spec_line": 891,
+          "functions_tested": [
+            "GetUIFloat"
+          ],
+          "claim": "TraitMenu Reset button mousedown at up",
+          "expected": "md=-999.0 mo=1.0 cl=0.0",
+          "script_lines": [
+            "float fV_md = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_ButtonRect/LUM_ResetButton/mousedown\"",
+            "float fV_mo = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_ButtonRect/LUM_ResetButton/mouseover\"",
+            "float fV_cl = GetUIFloat \"TraitMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_ButtonRect/LUM_ResetButton/clicked\"",
+            "PrintToConsole \"PROBE|btn_up|md=%.1f mo=%.1f cl=%.1f\" fV_md fV_mo fV_cl"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "issue10351_ui_drag_traits_horiz",
+      "title": "SleepWaitMenu horizontal marker",
+      "extender": "xNVSE 6.4.9",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "horiz_before",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/menu-xml.md",
+          "spec_line": 891,
+          "functions_tested": [
+            "GetUIFloat"
+          ],
+          "claim": "SleepWaitMenu horizontal marker at before",
+          "expected": "dsx=-1.0 dx=0.0 dox=0.0 md=-999.0 x=0.0",
+          "script_lines": [
+            "float fV_dsx = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/dragstartx\"",
+            "float fV_dx = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/dragx\"",
+            "float fV_dox = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/dragoffsetx\"",
+            "float fV_md = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/mousedown\"",
+            "float fV_pos = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/x\"",
+            "PrintToConsole \"PROBE|horiz_before|dsx=%.1f dx=%.1f dox=%.1f md=%.1f x=%.1f\" fV_dsx fV_dx fV_dox fV_md fV_pos"
+          ]
+        },
+        {
+          "id": "horiz_down0",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/menu-xml.md",
+          "spec_line": 891,
+          "functions_tested": [
+            "GetUIFloat"
+          ],
+          "claim": "SleepWaitMenu horizontal marker at down0",
+          "expected": "dsx=552.0 dx=17.0 dox=17.0 md=-999.0 x=0.0",
+          "script_lines": [
+            "float fV_dsx = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/dragstartx\"",
+            "float fV_dx = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/dragx\"",
+            "float fV_dox = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/dragoffsetx\"",
+            "float fV_md = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/mousedown\"",
+            "float fV_pos = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/x\"",
+            "PrintToConsole \"PROBE|horiz_down0|dsx=%.1f dx=%.1f dox=%.1f md=%.1f x=%.1f\" fV_dsx fV_dx fV_dox fV_md fV_pos"
+          ]
+        },
+        {
+          "id": "horiz_drag140",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/menu-xml.md",
+          "spec_line": 891,
+          "functions_tested": [
+            "GetUIFloat"
+          ],
+          "claim": "SleepWaitMenu horizontal marker at drag140",
+          "expected": "dsx=552.0 dx=157.0 dox=17.0 md=-999.0 x=140.0",
+          "script_lines": [
+            "float fV_dsx = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/dragstartx\"",
+            "float fV_dx = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/dragx\"",
+            "float fV_dox = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/dragoffsetx\"",
+            "float fV_md = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/mousedown\"",
+            "float fV_pos = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/x\"",
+            "PrintToConsole \"PROBE|horiz_drag140|dsx=%.1f dx=%.1f dox=%.1f md=%.1f x=%.1f\" fV_dsx fV_dx fV_dox fV_md fV_pos"
+          ]
+        },
+        {
+          "id": "horiz_after",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/menu-xml.md",
+          "spec_line": 891,
+          "functions_tested": [
+            "GetUIFloat"
+          ],
+          "claim": "SleepWaitMenu horizontal marker at after",
+          "expected": "dsx=-1.0 dx=157.0 dox=17.0 md=-999.0 x=140.0",
+          "script_lines": [
+            "float fV_dsx = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/dragstartx\"",
+            "float fV_dx = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/dragx\"",
+            "float fV_dox = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/dragoffsetx\"",
+            "float fV_md = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/mousedown\"",
+            "float fV_pos = GetUIFloat \"SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar/scrollbar_horiz_marker/x\"",
+            "PrintToConsole \"PROBE|horiz_after|dsx=%.1f dx=%.1f dox=%.1f md=%.1f x=%.1f\" fV_dsx fV_dx fV_dox fV_md fV_pos"
+          ]
+        }
+      ]
+    }
+  ]
+}

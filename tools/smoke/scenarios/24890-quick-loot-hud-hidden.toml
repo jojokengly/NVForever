@@ -1,0 +1,22 @@
+[[scenario]]
+name = "quick-loot-hud-hidden"
+source = "[design] #11212: with the HUD hidden (tm) Quick Loot's list goes too and gives its keys back, so Activate opens the container's own menu; shown again, the list is back"
+note = "the Refrigerator and the setting of quick-loot-container; tm at 14 s, E at 15 s opens the full menu, which E closes at 17 s, and tm at 18 s brings the HUD back. The console closes the list without a line of its own, so the sign is that the list is not shown again until the second tm"
+areas = ["activate", "menus", "hud"]
+paths = ["engine/nvf-play/src/quick_loot.rs", "engine/nvf-play/src/free_cam.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_NEAR = "00105658", NVF_PLAY_TEST_PAUSE = "10:12", NVF_PLAY_TEST_SETTINGS = "10.5:quick-loot", NVF_PLAY_TEST_CONSOLE = "14:tm;14.1:close;18:tm;18.1:close", NVF_PLAY_TEST_KEYS = "15:e,17:e" }
+args = ["--cell", "GSHouseInterior03", "--play", "--no-voice", "--no-messages", "--size", "1280x720"]
+run_seconds = 21
+order = [[
+  { re = 'quick loot: shown on 0x00105658 "Refrigerator" \(Container', label = "the list shows" },
+  { text = "ToggleMenus: the HUD is hidden", label = "tm hides the HUD" },
+  { re = 'menu: open Container\(0x00105658\)', label = "E opens the container's menu" },
+  { text = "ToggleMenus: the HUD is shown", label = "tm again" },
+  { re = 'quick loot: shown on 0x00105658 "Refrigerator" \(Container', label = "the list is back" },
+]]
+expect = [
+  { re = 'quick loot: shown on 0x00105658', count = 2, label = "not shown while the HUD is hidden" },
+]
+forbid = [
+  { re = 'quick loot: (Stack|TakeAll) on 0x00105658', label = "a key acted on the hidden list" },
+]

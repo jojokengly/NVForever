@@ -1,13 +1,13 @@
 [[scenario]]
 name = "head-look-seated"
 source = "owner report 2026-10-16: Doc Mitchell, seated in the opening, looked at the floor while saying \"Whoa, easy there\" to the player (docs/spec-notes/actors.md §12.3: the pitch limits are kept from the level, widened by the spine's lean)"
-note = "Doc sits hunched in his chair playing VCG01DocWhoaThere; speech_look forces his head onto the player's eyes for each line. The 'line over' line says how far the head ended from them: with the limits measured against the hunched spine it stayed well below"
+note = "Doc sits hunched in his chair playing VCG01DocWhoaThere; speech_look forces his head onto the player's eyes for each line. The 'line over' line says (#10594) how the head did through the whole line: one reading at the end fell into his idle's own nod once c93949d01e made the clip wait for its fade-in, so the scene judges the whole line and not the end. Limits from 8 runs at bc4b94cd8 (the coordinator, #10602): with head tracking, 5 runs within 12° for 88-89 % of 2.1-2.2 s, 5-6° on average, 24-36° at most; with --no-head-tracking, 3 runs with no head part at all, so both checks fail. 60 % and 12° leave room under the first and fail the second. The end reading is not checked: in 1 of the 5 runs it was missing (the log now says 'head tracking held no target for it' then)"
 areas = ["head-look", "speech-look"]
 paths = ["crates/fnv-actor/src/head_look.rs", "engine/nvforever/src/head_look.rs", "engine/nvforever/src/speech_look.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05" }
 args = ["--play", "--new-game", "--no-voice"]
 run_seconds = 40
 expect = [
-  { re = 'speech look: line 00104BEF over: DocMitchellREF has the player .*its head is [+-]?\d+° to the right of them and (?P<n>[+-]?\d+)° above', range = [-12, 12], label = "seated Doc Mitchell's head reaches the player's eyes up and down on \"Whoa, easy there\"" },
-  { re = 'speech look: line 00104BEF over: DocMitchellREF has the player .*its head is (?P<n>[+-]?\d+)° to the right of them', range = [-12, 12], label = "and to the side" },
+  { re = 'speech look: line 00104BEF over: DocMitchellREF has the player .*through the line its head was within 12° of them (?P<n>\d+)% of', range = [60, 100], label = "seated Doc Mitchell's head is within reach of the player's eyes for most of line 00104BEF (88-89 % in 5 runs)" },
+  { re = 'speech look: line 00104BEF over: DocMitchellREF has the player .*through the line .*, (?P<n>\d+)° from them on average', range = [0, 12], label = "and no more than 12° off on average (5-6° in 5 runs)" },
 ]

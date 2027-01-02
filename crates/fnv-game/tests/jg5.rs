@@ -30,6 +30,7 @@ const ROOM: u32 = 0x935;
 const REGN_HIGH: u32 = 0x936;
 const REGN_LOW: u32 = 0x937;
 const REGN_BARE: u32 = 0x938;
+const REGN_TIE: u32 = 0x93D;
 const MISC: u32 = 0x939;
 const REF_OUT: u32 = 0x93A;
 const REF_BARE: u32 = 0x93B;
@@ -123,13 +124,14 @@ fn plugin_bytes() -> Vec<u8> {
     let eczn = [edid(b"ECZN", ZONE1, "TestZone1", &[sub(b"DATA", [le(0), vec![0, 1, 0, 0]].concat())]), edid(b"ECZN", ZONE2, "TestZone2", &[sub(b"DATA", [le(0), vec![0, 1, 0, 0]].concat())])].concat();
     let regn = [
         edid(b"REGN", REGN_HIGH, "TestRegionHigh", &[rdat(4, 60), sub(b"RDMP", z("High Place"))]),
+        edid(b"REGN", REGN_TIE, "TestRegionTie", &[rdat(4, 60), sub(b"RDMP", z("Tie Second"))]),
         edid(b"REGN", REGN_LOW, "TestRegionLow", &[rdat(4, 10), sub(b"RDMP", z("Low Place"))]),
         edid(b"REGN", REGN_BARE, "TestRegionBare", &[]),
     ]
     .concat();
     let misc = edid(b"MISC", MISC, "TestThing", &[]);
     let wrld = edid(b"WRLD", WRLD, "TestWorld", &[sub(b"FULL", z("Test World")), sub(b"ICON", z("interface\\worldmap\\test.dds")), sub(b"XEZN", le(ZONE1))]);
-    let ext = edid(b"CELL", EXT, "TestExterior", &[sub(b"DATA", vec![0]), sub(b"XCLC", u32s(&[0, 0])), sub(b"XCLR", u32s(&[REGN_LOW, REGN_HIGH, REGN_BARE]))]);
+    let ext = edid(b"CELL", EXT, "TestExterior", &[sub(b"DATA", vec![0]), sub(b"XCLC", u32s(&[0, 0])), sub(b"XCLR", u32s(&[REGN_LOW, REGN_HIGH, REGN_TIE, REGN_BARE]))]);
     let ext_children = group(EXT.to_le_bytes(), 6, &group(EXT.to_le_bytes(), 9, &placed(REF_OUT, "TestRefOut", MISC)));
     let ext_bare = edid(b"CELL", EXT_BARE, "TestExteriorBare", &[sub(b"DATA", vec![0]), sub(b"XCLC", u32s(&[1, 0]))]);
     let bare_children = group(EXT_BARE.to_le_bytes(), 6, &group(EXT_BARE.to_le_bytes(), 9, &placed(REF_BARE, "TestRefBare", MISC)));
@@ -220,7 +222,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
+    fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
 }
 
 fn q(g: &mut Game, body: &str) -> XVal {
@@ -326,6 +328,36 @@ fn weapon_and_armor_alt_textures() {
     );
     assert_eq!(forms(&mut g, "GetArmorAltTextures TestArmor 1"), vec![TXST1], "source armor isolated from clone");
     assert_eq!(forms(&mut g, "GetWeaponAltTextures TestWeapon"), Vec::<u32>::new(), "source weapon isolated from clone");
+    // [documented: ClearArmorAltTexture, -1 for all on models 1-4; observed: w6t2_30_jg5_get_weapons_for_mod_and_armor_alt_tex].
+    assert_eq!(n(&mut g, "ClearArmorAltTexture TestArmor 0 -1"), 0.0, "model 0 invalid");
+    assert_eq!(n(&mut g, "ClearArmorAltTexture TestArmor 5 -1"), 0.0, "model 5 invalid");
+    assert_eq!(n(&mut g, "ClearArmorAltTexture TestWeapon 1 -1"), 0.0, "non-ARMO rejected");
+    assert_eq!(n(&mut g, "ClearArmorAltTexture TestThing 1 -1"), 0.0, "non-ARMO rejected");
+    assert_eq!(n(&mut g, "ClearArmorAltTexture TestArmor 1 99"), 0.0, "absent index returns 0");
+    // Clear specific runtime-added index on model 4; second clear returns 0; model 1 untouched.
+    assert_eq!(n(&mut g, "ClearArmorAltTexture TestArmor 4 5"), 1.0);
+    assert_eq!(n(&mut g, "ClearArmorAltTexture TestArmor 4 5"), 0.0);
+    assert_eq!(forms(&mut g, "GetArmorAltTextures TestArmor 4"), Vec::<u32>::new());
+    assert_eq!(forms(&mut g, "GetArmorAltTextures TestArmor 1"), vec![TXST1], "other models untouched");
+    // Clearing -1 on an empty valid model still returns 1.
+    assert_eq!(n(&mut g, "ClearArmorAltTexture TestArmor 4 -1"), 1.0);
+    // TempCloneForm ARMO clear isolation: clearing on clone does not clear source armor.
+    assert_eq!(
+        q(
+            &mut g,
+            "ref rC\n             let rC := TempCloneForm TestArmor\n             int iHit\n             let iHit := ClearArmorAltTexture rC 1 0\n             int iMiss\n             let iMiss := ClearArmorAltTexture rC 1 0\n             int iAll\n             let iAll := ClearArmorAltTexture rC 2 -1\n             array_var a1\n             array_var a2\n             let a1 := GetArmorAltTextures rC 1\n             let a2 := GetArmorAltTextures rC 2\n             SetFunctionValue (iHit * 10000 + iMiss * 1000 + iAll * 100 + (ar_Size a1) * 10 + (ar_Size a2))"
+        ),
+        XVal::Num(10100.0),
+    );
+    assert_eq!(forms(&mut g, "GetArmorAltTextures TestArmor 1"), vec![TXST1], "source model 1 untouched by clone clear");
+    assert_eq!(forms(&mut g, "GetArmorAltTextures TestArmor 2"), vec![TXST2], "source model 2 untouched by clone clear");
+    // Clear record-authored entries on source armor (specific index on model 1, -1 on model 3).
+    assert_eq!(n(&mut g, "ClearArmorAltTexture TestArmor 1 0"), 1.0);
+    assert_eq!(forms(&mut g, "GetArmorAltTextures TestArmor 1"), Vec::<u32>::new());
+    assert_eq!(map_at(&mut g, "GetAltTexturesEx TestArmor 1", 0), 0);
+    assert_eq!(n(&mut g, "ClearArmorAltTexture TestArmor 3 -1"), 1.0);
+    assert_eq!(forms(&mut g, "GetArmorAltTextures TestArmor 3"), Vec::<u32>::new());
+    assert_eq!(forms(&mut g, "GetArmorAltTextures TestArmor 2"), vec![TXST2], "model 2 still intact");
 }
 
 #[test]
@@ -406,12 +438,12 @@ fn region_map_names_and_location_name() {
     let fails = |g: &mut Game, body: &str| g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), RunCtx::default()).is_err();
     assert!(fails(&mut g, "string_var sOut\nlet sOut := GetRegionMapName TestRegionBare"));
     assert!(fails(&mut g, "string_var sOut\nlet sOut := GetLocationName"), "no calling reference");
-    // [documented: GetLocationName; observed: jg5]: the first map name in XCLR order.
+    // [observed: fix_ls_02_getlocationname]: highest RDAT priority wins; equal-priority ties pick first XCLR.
     let loc = |g: &mut Game, r: &str| match q(g, &format!("ref rX\nset rX to {r}\nstring_var sOut\nlet sOut := rX.GetLocationName\nSetFunctionValue sOut")) {
         XVal::Str(s) => s,
         v => panic!("{r}: {v:?}"),
     };
-    assert_eq!(loc(&mut g, "TestRefOut"), "Low Place", "listed first, though of lower priority");
+    assert_eq!(loc(&mut g, "TestRefOut"), "High Place", "higher RDAT priority beats earlier XCLR and wins equal-priority tie");
     assert_eq!(loc(&mut g, "TestRefBare"), "Test World", "no region: the worldspace's name");
     assert_eq!(loc(&mut g, "TestRefIn"), "Test Room", "indoors: the cell's name");
     // [documented: SetRegionMapName: a region without map data gains it; observed: jg5, 1].
@@ -419,8 +451,44 @@ fn region_map_names_and_location_name() {
     assert_eq!(n(&mut g, "SetRegionMapName TestRegionBare \"Bare Place\""), 1.0);
     assert_eq!(s(&mut g, "GetRegionMapName TestRegionHigh"), "Higher Place");
     assert_eq!(s(&mut g, "GetRegionMapName TestRegionBare"), "Bare Place");
-    q(&mut g, "SetRegionMapName TestRegionLow \"\"");
-    assert_eq!(loc(&mut g, "TestRefOut"), "Higher Place", "an empty name is passed over");
+    assert_eq!(loc(&mut g, "TestRefOut"), "Higher Place");
+    // Clearing High falls back to equal-priority Tie Second.
+    q(&mut g, "SetRegionMapName TestRegionHigh \"\"");
+    assert_eq!(loc(&mut g, "TestRefOut"), "Tie Second", "clearing first priority-60 region falls back to second priority-60 region");
+    // Both GetLocationName and HUD player_region_name exclude whitespace-only higher-priority region names before priority ranking.
+    fnv_game::functions::refs::put_ref(&mut g, FormId::PLAYER_REF, Some(FormId(EXT)), [0.0; 3], None);
+    q(&mut g, "SetRegionMapName TestRegionTie \"   \"");
+    assert_eq!(loc(&mut g, "TestRefOut"), "Low Place", "whitespace-only high-priority region must not mask valid lower-priority GetLocationName");
+    assert_eq!(fnv_extender::nvse_jg5::player_region_name(&g).as_deref(), Some("Low Place"), "whitespace-only high-priority region must not mask valid lower-priority HUD name");
+    // Clearing Tie as well makes GetLocationName fall back to Low Place.
+    q(&mut g, "SetRegionMapName TestRegionTie \"\"");
+    assert_eq!(loc(&mut g, "TestRefOut"), "Low Place", "clearing all priority-60 names falls back to lower-priority region");
+    // Missing-region / worldspace-only override control: winning override plugin changes REGN_HIGH map name.
+    {
+        let mut hedr = 1.34f32.to_le_bytes().to_vec();
+        hedr.extend(1i32.to_le_bytes());
+        hedr.extend(0x800u32.to_le_bytes());
+        let ovr_bytes = [
+            record(b"TES4", 0, 0, &[sub(b"HEDR", hedr), sub(b"MAST", z("JG5.esm")), sub(b"DATA", vec![0; 8])]),
+            top(b"REGN", &edid(b"REGN", REGN_HIGH, "TestRegionHigh", &[rdat(4, 60), sub(b"RDMP", z("Overridden High"))])),
+        ]
+        .concat();
+        let plugins = vec![
+            Plugin::parse(&plugin_bytes(), "JG5.esm".into()).unwrap(),
+            Plugin::parse(&ovr_bytes, "JG5Override.esp".into()).unwrap(),
+        ];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let catalogue: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let data = GameData::build(&lo, &schema, FunctionTable::load(&p).unwrap(), &catalogue, &refs);
+        let mut g_ovr = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() });
+        fnv_extender::install();
+        assert_eq!(loc(&mut g_ovr, "TestRefOut"), "Overridden High");
+        assert_eq!(loc(&mut g_ovr, "TestRefBare"), "Test World");
+    }
 }
 
 #[test]
@@ -449,7 +517,7 @@ fn camera_shot_traits() {
     assert_eq!(n(&mut g, "GetCameraShotTraitNumeric TestShot 1"), 7.0);
     assert_eq!(n(&mut g, "GetCameraShotTraitNumeric TestShot 6"), 2.5);
     // The kill camera reads the changed shot, keeping the last valid location.
-    let shot = fnv_game::nvse_jg5::camera_shot(&g, FormId(CAMS)).unwrap();
+    let shot = fnv_extender::nvse_jg5::camera_shot(&g, FormId(CAMS)).unwrap();
     assert_eq!((shot.flags, shot.imod, shot.max_time), (33, Some(FormId(IMAD2)), 2.5));
     assert_eq!(shot.location, fnv_game::camera_paths::ShotActor::Target);
     q(&mut g, "SetCameraShotImageSpaceModifier TestShot TestThing");
