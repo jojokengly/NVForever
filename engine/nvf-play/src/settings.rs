@@ -1457,9 +1457,11 @@ pub fn apply_stored(world: &mut World) {
     let mut kept_rows = Vec::new();
     let mut listed = 0;
     for (i, c) in lists {
-        // Its own key, else the older row's it took over from (set_older_key).
+        // Its own key (in `[Settings]` or its configured external section), else the older
+        // row's it took over from (set_older_key).
         let older = world.resource::<Settings>().older_key(i);
-        let Some(v) = ini_get(&text, SECTION, list[i].key).or_else(|| older.and_then(|o| ini_get(&text, SECTION, o))) else { continue };
+        let (section, ini_key) = nvf_settings_layout::ini_location(list[i].key);
+        let Some(v) = ini_get(&text, section, ini_key).or_else(|| older.and_then(|o| ini_get(&text, SECTION, o))) else { continue };
         let v = v.trim();
         let key = list[i].key;
         if (c.save)(world) == v {
@@ -1471,15 +1473,17 @@ pub fn apply_stored(world: &mut World) {
             listed += 1;
             kept += 1;
             kept_rows.push((i, v.to_string()));
-            info!("settings: {key} kept at {} as {f} on the command line set it; [{SECTION}] {key}={v} of {} is not applied in a test run", (c.chosen)(world), path.display());
+            info!("settings: {key} kept at {} as {f} on the command line set it; [{section}] {ini_key}={v} of {} is not applied in a test run", (c.chosen)(world), path.display());
         } else if (c.load)(world, v) {
             listed += 1;
             changed.push(format!("{key} {}", (c.chosen)(world)));
             if let Some(f) = flags {
-                warn!("settings: [{SECTION}] {key}={v} of {} overrides {f} on the command line: {key} {}", path.display(), (c.chosen)(world));
+                warn!("settings: [{section}] {ini_key}={v} of {} overrides {f} on the command line: {key} {}", path.display(), (c.chosen)(world));
             }
+        } else if section == SECTION {
+            bad.push(format!("{ini_key}={v}"));
         } else {
-            bad.push(format!("{key}={v}"));
+            bad.push(format!("[{section}] {ini_key}={v}"));
         }
     }
     let shown = |s: &Setting, v: f32| match s.slider {
@@ -1891,6 +1895,44 @@ mod tests {
         let off = with_switches(&text, &st(&[("grass", "1"), ("native-mcm", "0")]));
         assert_eq!(ini_get(&off, "UI", "NativeMCM").as_deref(), Some("0"));
         assert_eq!(ini_get(&off, SECTION, "native-mcm"), None);
+
+        // External ChoiceList row (native-mcm-layout) writes to [UI] NativeMCMLayout and reloads via apply_stored.
+        let layout_text = with_switches(ini, &st(&[("native-mcm-layout", "1 Column")]));
+        assert_eq!(ini_get(&layout_text, "UI", "NativeMCMLayout").as_deref(), Some("1 Column"));
+        assert_eq!(ini_get(&layout_text, SECTION, "native-mcm-layout"), None);
+
+        let dir = std::env::temp_dir().join(format!("nvf-ext-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini_path = dir.join("NVForever.ini");
+        std::fs::write(&ini_path, &layout_text).unwrap();
+
+        #[derive(Resource, Default)]
+        struct LayoutChoice(String);
+        let mut app = App::new();
+        app.insert_resource(SettingsFile(Some(ini_path)))
+            .insert_resource(LayoutChoice("Auto".into()));
+        add_choice_list(
+            &mut app,
+            setting("native-mcm-layout", "Test"),
+            ChoiceList {
+                names: |_| vec!["Auto".into(), "2 Columns".into(), "1 Column".into()],
+                chosen: |w| w.resource::<LayoutChoice>().0.clone(),
+                pick: |w, v| {
+                    w.resource_mut::<LayoutChoice>().0 = v.to_string();
+                    true
+                },
+                save: |w| w.resource::<LayoutChoice>().0.clone(),
+                load: |w, v| {
+                    w.resource_mut::<LayoutChoice>().0 = v.to_string();
+                    true
+                },
+                ask_keep: false,
+            },
+        );
+        apply_stored(app.world_mut());
+        assert_eq!(app.world().resource::<LayoutChoice>().0, "1 Column");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #9744: a Global Toggle saved off from before it left Advanced Recoil and Weapon Inertia

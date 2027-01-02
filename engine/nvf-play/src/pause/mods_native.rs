@@ -24,6 +24,11 @@ pub const INI_SECTION: &str = "UI";
 pub const INI_KEY: &str = "NativeMCM";
 pub const SETTING_KEY: &str = "native-mcm";
 pub const ENV_OVERRIDE: &str = "NVF_PLAY_NATIVE_MCM";
+/// INI key, settings row key, choices, and note for Native MCM column layout [design].
+pub const LAYOUT_INI_KEY: &str = "NativeMCMLayout";
+pub const LAYOUT_SETTING_KEY: &str = "native-mcm-layout";
+pub const LAYOUT_CHOICES: [&str; 3] = ["Auto", "2 Columns", "1 Column"];
+pub const LAYOUT_SETTING_NOTE: &str = "Columns in Native MCM. Auto uses the mod's layout and collapses to one column when cramped. 2 Columns keeps two-column pages; 1 Column forces one wide list. F2 toggles live.";
 
 /// Persisted preference shown by the Settings page row (defaults to `false`; read from and
 /// written to `[UI] NativeMCM`). Separate from [`NativeMcmConfig::enabled`] so toggling in
@@ -31,6 +36,432 @@ pub const ENV_OVERRIDE: &str = "NVF_PLAY_NATIVE_MCM";
 /// `GameConfig::native_mcm` and the UI systems [design].
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NativeMcmSetting(pub bool);
+
+/// Configurable column layout mode for Native MCM (`[UI] NativeMCMLayout`) [design].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NativeMcmLayout {
+    /// Honor the mod's requested column count (1 or 2), automatically collapsing to 1 column
+    /// when the options pane is too narrow or a high fraction of rows still truncate [design].
+    #[default]
+    Auto,
+    /// Always honor the mod's 2-column layout (never auto-collapse a 2-column mod to 1 column).
+    TwoColumn,
+    /// Force a single full-width option list for all mods.
+    OneColumn,
+}
+
+impl NativeMcmLayout {
+    /// Choice name persisted in `[UI] NativeMCMLayout` and displayed in Settings [design].
+    pub const fn choice_name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::TwoColumn => "2 Columns",
+            Self::OneColumn => "1 Column",
+        }
+    }
+
+    /// Localized compact label shown inside the Native MCM header `[Layout: ...]` button [design].
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => tr("Auto"),
+            Self::TwoColumn => tr("2-Col"),
+            Self::OneColumn => tr("1-Col"),
+        }
+    }
+
+    /// Parse a persisted or typed layout mode name (case-insensitive) [design].
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "automatic" => Some(Self::Auto),
+            "2 columns" | "2-col" | "2col" | "2" | "two" | "twocolumn" | "two-column" => {
+                Some(Self::TwoColumn)
+            }
+            "1 column" | "1-col" | "1col" | "1" | "one" | "onecolumn" | "one-column" => {
+                Some(Self::OneColumn)
+            }
+            _ => None,
+        }
+    }
+
+    /// Cycle through `Auto -> TwoColumn -> OneColumn -> Auto` [design].
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::TwoColumn,
+            Self::TwoColumn => Self::OneColumn,
+            Self::OneColumn => Self::Auto,
+        }
+    }
+}
+
+/// Persisted and live layout preference resource for Native MCM, backed by `[UI] NativeMCMLayout` [design].
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeMcmLayoutSetting(pub NativeMcmLayout);
+
+pub(super) fn layout_chosen(w: &World) -> String {
+    w.get_resource::<NativeMcmLayoutSetting>()
+        .map_or(NativeMcmLayout::Auto, |s| s.0)
+        .choice_name()
+        .to_owned()
+}
+
+pub(super) fn take_layout(w: &mut World, text: &str) -> bool {
+    let Some(mode) = NativeMcmLayout::parse(text) else {
+        return false;
+    };
+    w.get_resource_or_insert_with(NativeMcmLayoutSetting::default).0 = mode;
+    if let Some(mut state) = w.get_resource_mut::<NativeMcmState>() {
+        state.layout_mode = mode;
+        if mode != NativeMcmLayout::Auto {
+            state.auto_collapsed = false;
+        }
+    }
+    true
+}
+
+/// Persist `[UI] NativeMCMLayout` immediately when toggled live from the header or `F2` [design].
+pub fn persist_layout(file: Option<&SettingsFile>, layout: NativeMcmLayout) {
+    let Some(path) = file.and_then(|f| f.0.as_ref()) else {
+        return;
+    };
+    let val = layout.choice_name().to_owned();
+    if let Err(e) = crate::ini_file::edit(path, "native mcm", move |old| {
+        fnv_install::ini_set(old, INI_SECTION, LAYOUT_INI_KEY, &val)
+    }) {
+        warn!("native mcm: [{INI_SECTION}] {LAYOUT_INI_KEY} not kept: {e}");
+    }
+}
+
+/// Horizontal geometry constants for Native MCM option rows and pane layout [design].
+pub const ROW_PAD_LEFT: f32 = 10.0;
+pub const ROW_PAD_RIGHT: f32 = 10.0;
+pub const ROW_MIN_GAP: f32 = 16.0;
+pub const ROW_SWATCH_W: f32 = 22.0;
+pub const ROW_SWATCH_GAP: f32 = 8.0;
+pub const ROW_MAX_VALUE_FRAC: f32 = 0.44;
+pub const ROW_MIN_LABEL_W: f32 = 72.0;
+/// Horizontal gap between the left mod rail and the right options pane [design].
+pub const PANE_GAP: f32 = 18.0;
+/// Horizontal gap between columns when rendering 2-column option pages [design].
+pub const OPTION_COL_GAP: f32 = 12.0;
+/// Minimum per-column width in interface units before `Auto` collapses 2 columns to 1 [design].
+pub const AUTO_TWO_COL_MIN_COL_W: f32 = 300.0;
+/// Minimum non-empty rows required before `Auto` evaluates truncation-ratio collapse [design].
+pub const AUTO_COLLAPSE_MIN_ROWS: usize = 3;
+
+/// Compute the full-width centred container [`ListBox`] for Native MCM in a viewport `view_w`
+/// interface units wide, reclaiming the horizontal room left by hiding the pause column [design].
+pub(super) fn native_mcm_list_box(view_w: f32) -> ListBox {
+    let margin = 56.0;
+    let max_w = 1520.0;
+    let width = (view_w - 2.0 * margin).clamp(640.0, max_w);
+    ListBox { left: -width / 2.0, width }
+}
+
+/// Left mod rail width inside container `lb_width` (tightened to give the options pane more room) [design].
+pub fn native_mcm_rail_width(lb_width: f32) -> f32 {
+    260.0_f32.min(lb_width * 0.28)
+}
+
+/// Right options pane width inside container `lb_width` [design].
+pub fn native_mcm_pane_width(lb_width: f32) -> f32 {
+    (lb_width - native_mcm_rail_width(lb_width) - PANE_GAP).max(200.0)
+}
+
+/// Fitted geometry and display strings for one Native MCM option row [design].
+#[derive(Clone, Debug, PartialEq)]
+pub struct FittedOptionRow {
+    pub label: String,
+    pub value: String,
+    pub label_left: f32,
+    pub value_left: f32,
+    pub swatch_left: Option<f32>,
+    pub label_truncated: bool,
+    pub value_truncated: bool,
+}
+
+impl FittedOptionRow {
+    pub fn any_truncated(&self) -> bool {
+        self.label_truncated || self.value_truncated
+    }
+}
+
+/// Clip `text` strictly inside `max_w` (compensating for `fit_text`'s `0.01` rounding slack
+/// so `width_of(result) <= max_w` always holds) [design].
+fn fit_strict(width_of: impl Fn(&str) -> f32 + Copy, text: &str, max_w: f32) -> String {
+    if max_w <= 0.0 || text.is_empty() {
+        return String::new();
+    }
+    if width_of(text) <= max_w {
+        return text.to_owned();
+    }
+    let fitted = fit_text(width_of, text, (max_w - 0.02).max(0.0));
+    if width_of(&fitted) <= max_w {
+        fitted
+    } else {
+        String::new()
+    }
+}
+
+/// Measure and fit a Native MCM option row's label and value with a strict zero-overlap
+/// guarantee: `label_left + width_of(&label) + ROW_MIN_GAP <= swatch_left.unwrap_or(value_left)`
+/// whenever a value or color swatch is rendered [design].
+pub fn fit_option_row_text(
+    col_w: f32,
+    indent: f32,
+    img_shift: f32,
+    has_swatch: bool,
+    title: &str,
+    raw_value: &str,
+    width_of: impl Fn(&str) -> f32 + Copy,
+) -> FittedOptionRow {
+    let label_left = ROW_PAD_LEFT + indent + img_shift;
+    let right_edge = (col_w - ROW_PAD_RIGHT).max(label_left);
+    let available = (right_edge - label_left).max(0.0);
+
+    if raw_value.is_empty() && !has_swatch {
+        let label = fit_strict(width_of, title, available);
+        let label_truncated = label != title;
+        return FittedOptionRow {
+            label,
+            value: String::new(),
+            label_left,
+            value_left: right_edge,
+            swatch_left: None,
+            label_truncated,
+            value_truncated: false,
+        };
+    }
+
+    let swatch_extra = if has_swatch { ROW_SWATCH_W + ROW_SWATCH_GAP } else { 0.0 };
+    let overhead = ROW_MIN_GAP + swatch_extra;
+    if available <= overhead {
+        let val_budget = (available - swatch_extra).max(0.0);
+        let value = fit_strict(width_of, raw_value, val_budget);
+        let fitted_vw = width_of(&value);
+        let value_left = (right_edge - fitted_vw).max(label_left);
+        let swatch_left = has_swatch.then(|| (value_left - swatch_extra).max(label_left));
+        return FittedOptionRow {
+            label: String::new(),
+            value_truncated: value != raw_value,
+            value,
+            label_left,
+            value_left,
+            swatch_left,
+            label_truncated: !title.is_empty(),
+        };
+    }
+
+    let text_budget = available - overhead;
+    let raw_tw = width_of(title);
+    let raw_vw = width_of(raw_value);
+    let value = if raw_tw + raw_vw <= text_budget {
+        raw_value.to_owned()
+    } else {
+        let base_val_cap = (available * ROW_MAX_VALUE_FRAC - swatch_extra).max(0.0);
+        let min_label = ROW_MIN_LABEL_W.min(raw_tw).min(text_budget);
+        let max_val = (text_budget - min_label).max(0.0);
+        let spare_for_val = (text_budget - raw_tw).max(0.0);
+        let val_cap = base_val_cap.max(spare_for_val).min(max_val);
+        fit_strict(width_of, raw_value, val_cap)
+    };
+    let fitted_vw = width_of(&value);
+    let value_left = (right_edge - fitted_vw).max(label_left);
+    let swatch_left = has_swatch.then(|| (value_left - swatch_extra).max(label_left));
+    let right_barrier = swatch_left.unwrap_or(value_left);
+    let label_max = (right_barrier - ROW_MIN_GAP - label_left).max(0.0);
+    let label = fit_strict(width_of, title, label_max);
+    FittedOptionRow {
+        label_truncated: label != title,
+        value_truncated: value != raw_value,
+        label,
+        value,
+        label_left,
+        value_left,
+        swatch_left,
+    }
+}
+
+/// Compact row sample used by [`resolve_effective_columns`] to detect whether 2-column
+/// display still suffers heavy truncation under [`NativeMcmLayout::Auto`] [design].
+#[derive(Clone, Debug)]
+pub struct OptionRowSample {
+    pub title: String,
+    pub value: String,
+    pub indent: f32,
+    pub img_shift: f32,
+    pub has_swatch: bool,
+}
+
+/// Resolve the effective option column count (`1` or `2`) for the active page given the
+/// player's [`NativeMcmLayout`] preference, the mod's `requested_cols`, the options `pane_w`,
+/// and the current page's row samples measured in the 2-column font (`width_of`) [design].
+pub fn resolve_effective_columns(
+    layout: NativeMcmLayout,
+    requested_cols: usize,
+    pane_w: f32,
+    samples: &[OptionRowSample],
+    width_of: impl Fn(&str) -> f32 + Copy,
+) -> usize {
+    let req = requested_cols.clamp(1, 2);
+    match layout {
+        NativeMcmLayout::OneColumn => 1,
+        NativeMcmLayout::TwoColumn => req,
+        NativeMcmLayout::Auto => {
+            if req <= 1 {
+                return 1;
+            }
+            let col_w = (pane_w - OPTION_COL_GAP) / 2.0;
+            if col_w < AUTO_TWO_COL_MIN_COL_W {
+                return 1;
+            }
+            let mut non_empty = 0usize;
+            let mut truncated = 0usize;
+            for s in samples {
+                if s.title.trim().is_empty() && s.value.trim().is_empty() {
+                    continue;
+                }
+                non_empty += 1;
+                let fitted = fit_option_row_text(
+                    col_w,
+                    s.indent,
+                    s.img_shift,
+                    s.has_swatch,
+                    &s.title,
+                    &s.value,
+                    width_of,
+                );
+                if fitted.any_truncated() {
+                    truncated += 1;
+                }
+            }
+            if non_empty >= AUTO_COLLAPSE_MIN_ROWS && truncated * 2 >= non_empty {
+                1
+            } else {
+                2
+            }
+        }
+    }
+}
+
+/// Build the full untruncated readout for the focused/hovered option row whenever its
+/// rendered title or value had to be clipped [design].
+pub fn focused_truncated_readout(
+    title: &str,
+    raw_value: &str,
+    fitted: &FittedOptionRow,
+) -> Option<String> {
+    if !fitted.any_truncated() {
+        return None;
+    }
+    let t = title.trim();
+    let v = raw_value.trim();
+    if t.is_empty() && v.is_empty() {
+        None
+    } else if v.is_empty() {
+        Some(t.to_owned())
+    } else if t.is_empty() {
+        Some(v.to_owned())
+    } else {
+        Some(format!("{t}: {v}"))
+    }
+}
+
+/// Return the largest UTF-8 character-boundary byte index `<= s.len()` such that
+/// `width_of(&s[..idx]) <= limit` (or `0` if even the first character exceeds `limit`).
+fn longest_fitting_prefix(
+    width_of: impl Fn(&str) -> f32,
+    s: &str,
+    limit: f32,
+) -> usize {
+    let mut split_byte = 0;
+    for (byte_idx, ch) in s.char_indices() {
+        let end = byte_idx + ch.len_utf8();
+        if width_of(&s[..end]) <= limit {
+            split_byte = end;
+        } else {
+            break;
+        }
+    }
+    split_byte
+}
+
+/// Wrap `text` into at most `max_lines` lines fitting within `max_w` (measured by `width_of`),
+/// splitting oversized unbroken tokens cleanly across UTF-8 character boundaries onto subsequent
+/// lines and applying `fit_text` ellipsis only when the final available line overflows [design].
+pub fn wrap_lines_to_width(
+    width_of: impl Fn(&str) -> f32 + Copy,
+    text: &str,
+    max_w: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    if text.trim().is_empty() || max_lines == 0 || max_w <= 0.0 {
+        return Vec::new();
+    }
+    let limit = max_w + 0.01;
+    if width_of(text) <= limit {
+        return vec![text.to_owned()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut queue: std::collections::VecDeque<&str> = text.split_whitespace().collect();
+    while !queue.is_empty() && out.len() < max_lines {
+        let is_last = out.len() + 1 == max_lines;
+        if is_last {
+            let rest = queue.make_contiguous().join(" ");
+            out.push(fit_text(width_of, &rest, max_w));
+            break;
+        }
+        let Some(first) = queue.pop_front() else {
+            break;
+        };
+        if width_of(first) > limit {
+            let split = longest_fitting_prefix(width_of, first, limit);
+            if split == 0 {
+                let piece = fit_text(width_of, first, max_w);
+                if !piece.is_empty() {
+                    out.push(piece);
+                }
+                break;
+            }
+            out.push(first[..split].to_owned());
+            let tail = &first[split..];
+            if !tail.is_empty() {
+                queue.push_front(tail);
+            }
+            continue;
+        }
+        let mut line = first.to_owned();
+        while let Some(&next) = queue.front() {
+            let candidate = format!("{line} {next}");
+            if width_of(&candidate) <= limit {
+                line = candidate;
+                queue.pop_front();
+            } else {
+                // If `next` alone exceeds `max_w`, it must be split across lines anyway;
+                // carry as much of its leading UTF-8 prefix as fits on the current line.
+                if width_of(next) > limit {
+                    let prefix_with_space = format!("{line} ");
+                    let split = longest_fitting_prefix(
+                        |part| width_of(&format!("{prefix_with_space}{part}")),
+                        next,
+                        limit,
+                    );
+                    if split > 0 {
+                        queue.pop_front();
+                        line.push(' ');
+                        line.push_str(&next[..split]);
+                        let tail = &next[split..];
+                        if !tail.is_empty() {
+                            queue.push_front(tail);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        out.push(line);
+    }
+    out
+}
 
 /// Maximum rows displayed at once in the mod rail and right-hand option pane [design].
 pub const MAX_VISIBLE_ROWS: usize = 14;
@@ -674,6 +1105,7 @@ pub enum NativeMcmButton {
     OptionRow(usize),
     ListPick(usize),
     SearchBox,
+    LayoutMode,
     Defaults,
     Back,
     ScaleTrack(usize),
@@ -814,6 +1246,13 @@ pub struct NativeMcmState {
     pub cached_config_dir: Option<Option<std::path::PathBuf>>,
     /// Cached read-only `<game>/Data/Config` fallback directory for the active Mods visit [design].
     pub cached_fallback_config_dir: Option<Option<std::path::PathBuf>>,
+    /// Active column layout preference (`Auto` / `TwoColumn` / `OneColumn`), mirrored with
+    /// [`NativeMcmLayoutSetting`] and persisted to `[UI] NativeMCMLayout` [design].
+    pub layout_mode: NativeMcmLayout,
+    /// Whether `NativeMcmLayout::Auto` collapsed the currently selected 2-column page to 1 column [design].
+    pub auto_collapsed: bool,
+    /// Last resolved options-pane width in interface units (`0.0` until measured by overlay/sync) [design].
+    pub last_pane_w: f32,
 }
 
 /// Filter installed code mods down to those that are currently enabled, grant `"config"`,
@@ -855,6 +1294,7 @@ impl NativeMcmState {
         self.last_mod_log.clear();
         self.cached_config_dir = None;
         self.cached_fallback_config_dir = None;
+        self.auto_collapsed = false;
     }
 
     /// Clear transient modal / keybind / INI cache state when leaving `Page::Mods` [design].
@@ -875,6 +1315,7 @@ impl NativeMcmState {
         self.last_mod_log.clear();
         self.cached_config_dir = None;
         self.cached_fallback_config_dir = None;
+        self.auto_collapsed = false;
     }
 
     /// Resolve and cache `<home>/mods/Config` once per Mods visit (zero per-frame disk reads) [design].
@@ -911,8 +1352,8 @@ impl NativeMcmState {
         )
     }
 
-    /// Number of columns for the currently selected mod / submenu (`1` or `2`).
-    pub fn active_columns(&self) -> usize {
+    /// Column count requested by the currently selected mod / submenu (`1` or `2`).
+    pub fn requested_columns(&self) -> usize {
         match self.mods.get(self.selected_mod) {
             Some(ModSource::LegacyMcm { .. }) => usize::from(self.legacy_snapshot.columns.clamp(1, 2)),
             Some(ModSource::McmJson { json_index, .. }) => self
@@ -922,6 +1363,58 @@ impl NativeMcmState {
                 .map_or(1, |(_, sm)| usize::from(sm.columns.clamp(1, 2))),
             _ => 1,
         }
+    }
+
+    /// Effective column count for the currently selected mod / submenu (`1` or `2`), honoring
+    /// [`Self::layout_mode`] and [`Self::auto_collapsed`] [design].
+    pub fn active_columns(&self) -> usize {
+        match self.layout_mode {
+            NativeMcmLayout::OneColumn => 1,
+            NativeMcmLayout::TwoColumn => self.requested_columns(),
+            NativeMcmLayout::Auto => {
+                if self.auto_collapsed {
+                    1
+                } else {
+                    self.requested_columns()
+                }
+            }
+        }
+    }
+
+    /// Resolve effective columns (`1` or `2`) for the active page using the exact resolved
+    /// `textures`, `pane_w`, `json_values`, and 2-column font metrics (`width_of`) [design].
+    pub fn effective_columns_for(
+        &self,
+        pane_w: f32,
+        json_values: &[(usize, f64)],
+        textures: &std::collections::HashMap<String, crate::interface::Picture>,
+        width_of: impl Fn(&str) -> f32 + Copy,
+    ) -> usize {
+        let req = self.requested_columns();
+        if self.layout_mode != NativeMcmLayout::Auto || req <= 1 {
+            return match self.layout_mode {
+                NativeMcmLayout::OneColumn => 1,
+                NativeMcmLayout::TwoColumn | NativeMcmLayout::Auto => req,
+            };
+        }
+        let samples = collect_active_row_samples(self, json_values, textures);
+        resolve_effective_columns(self.layout_mode, req, pane_w, &samples, width_of)
+    }
+
+    /// Recompute [`Self::auto_collapsed`] from the active page's row samples, resolved
+    /// `textures`, `pane_w`, and 2-column font metrics (`width_of`) so navigation/clamping
+    /// and rendering resolve identical effective columns [design].
+    pub fn refresh_auto_collapse(
+        &mut self,
+        pane_w: f32,
+        json_values: &[(usize, f64)],
+        textures: &std::collections::HashMap<String, crate::interface::Picture>,
+        width_of: impl Fn(&str) -> f32 + Copy,
+    ) {
+        self.last_pane_w = pane_w;
+        let req = self.requested_columns();
+        let eff = self.effective_columns_for(pane_w, json_values, textures, width_of);
+        self.auto_collapsed = self.layout_mode == NativeMcmLayout::Auto && eff < req;
     }
 
     /// Visible option row count for the currently active mod (1 row fewer when submenu tabs show,
@@ -2014,6 +2507,129 @@ fn spawn_inline_swatch(r: &mut ChildSpawnerCommands, x: f32, rgb: [u8; 3]) {
     ));
 }
 
+/// Format the display value string for a Legacy MCM option row (shared between layout sampling
+/// and rendering) [design].
+fn format_legacy_option_value(opt: &fnv_game::mcm_driver::McmOptionRow) -> String {
+    match opt.kind {
+        McmOptionType::Header | McmOptionType::Spacer => String::new(),
+        McmOptionType::Toggle => {
+            if opt.value_num != 0.0 {
+                opt.text_on.clone()
+            } else {
+                opt.text_off.clone()
+            }
+        }
+        McmOptionType::Action => {
+            // Legacy MCM `_type == 6` is a custom-label toggle (§2.3).
+            // Numeric `_value` ("0"/"1") renders via `_textOff`/`_textOn`;
+            // explicit non-numeric formatted display text stays verbatim.
+            if !opt.value_text.is_empty() && opt.value_text.trim().parse::<f64>().is_err() {
+                opt.value_text.clone()
+            } else if opt.value_num != 0.0 {
+                opt.text_on.clone()
+            } else {
+                opt.text_off.clone()
+            }
+        }
+        McmOptionType::Checkbox => {
+            if opt.value_num != 0.0 {
+                "[X]".into()
+            } else {
+                "[ ]".into()
+            }
+        }
+        McmOptionType::Keybind => {
+            if !opt.value_text.is_empty() && opt.value_text.trim().parse::<f64>().is_err() {
+                opt.value_text.clone()
+            } else {
+                format_dx_key(opt.value_num.round().max(0.0) as u32)
+            }
+        }
+        McmOptionType::Color => {
+            let rgb = opt.color_values.unwrap_or([0, 0, 0]);
+            format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+        }
+        _ => {
+            let core = if !opt.value_text.is_empty() {
+                opt.value_text.clone()
+            } else {
+                format!("{}", opt.value_num)
+            };
+            format!("{}{}{}", opt.prefix, core, opt.suffix)
+        }
+    }
+}
+
+/// Collect row text/geometry samples for the currently active mod page using the exact
+/// resolved `textures` map so `Auto` layout resolution is identical between navigation,
+/// cursor clamping, and rendering [design].
+fn collect_active_row_samples(
+    state: &NativeMcmState,
+    json_values: &[(usize, f64)],
+    textures: &std::collections::HashMap<String, crate::interface::Picture>,
+) -> Vec<OptionRowSample> {
+    match state.mods.get(state.selected_mod) {
+        Some(ModSource::LegacyMcm { .. }) => state
+            .legacy_snapshot
+            .options
+            .iter()
+            .map(|opt| {
+                let has_img = opt
+                    .image
+                    .as_deref()
+                    .is_some_and(|raw| textures.contains_key(&normalize_interface_picture_path(raw)));
+                OptionRowSample {
+                    title: opt.title.clone(),
+                    value: format_legacy_option_value(opt),
+                    indent: f32::from(opt.indent) * 14.0,
+                    img_shift: if has_img { 30.0 } else { 0.0 },
+                    has_swatch: opt.kind == McmOptionType::Color,
+                }
+            })
+            .collect(),
+        Some(ModSource::McmJson { json_index, .. }) => state
+            .json_mods
+            .get(*json_index)
+            .and_then(|jm| active_json_submenu(jm, state.selected_submenu))
+            .map(|(_, sm)| {
+                visible_json_options(sm)
+                    .into_iter()
+                    .map(|(raw_idx, opt)| {
+                        let val = json_values.iter().find(|(k, _)| *k == raw_idx).map_or(0.0, |(_, v)| *v);
+                        let multi = state
+                            .active_json_multi
+                            .iter()
+                            .find(|(k, _)| *k == raw_idx)
+                            .map(|(_, v)| *v);
+                        let has_img = opt.image.as_ref().is_some_and(|img| {
+                            textures.contains_key(&normalize_interface_picture_path(&img.filename))
+                        });
+                        OptionRowSample {
+                            title: opt.title.clone(),
+                            value: format_json_value(opt, val, multi),
+                            indent: f32::from(opt.indent) * 14.0,
+                            img_shift: if has_img { 30.0 } else { 0.0 },
+                            has_swatch: opt.kind == McmOptionType::Color,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Resolve the current interface viewport width from the primary window (defaulting to 16:9
+/// `VIEW_W` when headless/uncreated) [design].
+fn current_view_w(windows: &Query<&bevy::window::Window, With<bevy::window::PrimaryWindow>>) -> f32 {
+    let aspect = windows
+        .iter()
+        .next()
+        .filter(|w| w.height() > 0.0)
+        .map_or(VIEW_W / 960.0, |w| w.width() / w.height());
+    960.0 * aspect * crate::interface::menu_room()
+}
+
 /// Render the native two-pane Mods page (`Page::Mods`) when `NativeMcmConfig::enabled == true`.
 pub(super) fn draw(
     root: &mut ChildSpawnerCommands,
@@ -2024,26 +2640,34 @@ pub(super) fn draw(
     json_values: &[(usize, f64)],
     textures: &std::collections::HashMap<String, crate::interface::Picture>,
 ) {
-    let rail_w = 290.0_f32.min(lb.width * 0.34);
-    let gap = 18.0;
-    let pane_left = lb.left + rail_w + gap;
-    let pane_w = (lb.width - rail_w - gap).max(200.0);
+    let rail_w = native_mcm_rail_width(lb.width);
+    let pane_left = lb.left + rail_w + PANE_GAP;
+    let pane_w = native_mcm_pane_width(lb.width);
     let top = 72.0;
 
-    // Header bar with title + clickable [Defaults] and [Back] buttons
-    let back_w = (f.small.font.width(tr("Back")) + 24.0).clamp(72.0, 140.0);
-    let def_w = (f.small.font.width(tr("Defaults")) + 24.0).clamp(88.0, 170.0);
+    // Header bar with title + clickable [Layout: ...], [Defaults], and [Back] buttons
+    let back_lbl = tr("Back");
+    let def_lbl = tr("Defaults");
+    let layout_lbl = trf("Layout: {mode}", &[("mode", state.layout_mode.short_label())]);
+    let back_w = (f.small.font.width(back_lbl) + 24.0).clamp(72.0, 140.0);
+    let def_w = (f.small.font.width(def_lbl) + 24.0).clamp(88.0, 170.0);
+    let layout_w = (f.small.font.width(&layout_lbl) + 24.0).clamp(112.0, 220.0);
     let back_x = lb.left + lb.width - back_w;
     let def_x = back_x - def_w - 10.0;
+    let layout_x = if !state.mods.is_empty() {
+        def_x - layout_w - 10.0
+    } else {
+        back_x - layout_w - 10.0
+    };
     let header_banner = matches!(state.mods.get(state.selected_mod), Some(ModSource::LegacyMcm { .. }))
         .then(|| state.legacy_snapshot.banner_image.as_deref())
         .flatten()
         .map(normalize_interface_picture_path)
         .and_then(|k| textures.get(&k).cloned());
     let title_right = if header_banner.is_some() && !state.legacy_snapshot.options.is_empty() {
-        def_x - 46.0
+        layout_x - 46.0
     } else {
-        def_x
+        layout_x
     };
     root.spawn(from_middle(lb.left, 24.0, lb.width, 40.0)).with_children(|r| {
         let count_str = state.mods.len().to_string();
@@ -2053,11 +2677,21 @@ pub(super) fn draw(
     });
     if let Some((banner_tex, banner_rect)) = header_banner.as_ref().filter(|_| !state.legacy_snapshot.options.is_empty()) {
         root.spawn((
-            from_middle(def_x - 44.0, 26.0, 34.0, 34.0),
+            from_middle(layout_x - 44.0, 26.0, 34.0, 34.0),
             ImageNode { image: banner_tex.clone(), rect: *banner_rect, ..default() },
             Pickable::IGNORE,
         ));
     }
+    root.spawn((
+        Button,
+        NativeMcmButton::LayoutMode,
+        boxed(from_middle(layout_x, 26.0, layout_w, 34.0), false),
+    ))
+    .with_children(|r| {
+        let clipped = fit_text(|t| f.small.font.width(t), &layout_lbl, (layout_w - 14.0).max(1.0));
+        let tw = f.small.font.width(&clipped);
+        sm_text(r, &f.small, &clipped, (layout_w - tw) / 2.0, 23.0, color(Shade::Bright));
+    });
     if !state.mods.is_empty() {
         root.spawn((
             Button,
@@ -2065,9 +2699,8 @@ pub(super) fn draw(
             boxed(from_middle(def_x, 26.0, def_w, 34.0), false),
         ))
         .with_children(|r| {
-            let lbl = tr("Defaults");
-            let tw = f.small.font.width(lbl);
-            sm_text(r, &f.small, lbl, (def_w - tw) / 2.0, 23.0, color(Shade::Bright));
+            let tw = f.small.font.width(def_lbl);
+            sm_text(r, &f.small, def_lbl, (def_w - tw) / 2.0, 23.0, color(Shade::Bright));
         });
     }
     root.spawn((
@@ -2076,9 +2709,8 @@ pub(super) fn draw(
         boxed(from_middle(back_x, 26.0, back_w, 34.0), false),
     ))
     .with_children(|r| {
-        let lbl = tr("Back");
-        let tw = f.small.font.width(lbl);
-        sm_text(r, &f.small, lbl, (back_w - tw) / 2.0, 23.0, color(Shade::Bright));
+        let tw = f.small.font.width(back_lbl);
+        sm_text(r, &f.small, back_lbl, (back_w - tw) / 2.0, 23.0, color(Shade::Bright));
     });
 
     // Left rail search bar (click or press `/` to filter mods live)
@@ -2118,19 +2750,28 @@ pub(super) fn draw(
         let y = rail_top + row_idx as f32 * OPTION_ROW;
         let selected = mod_i == state.selected_mod;
         let lit = selected && state.focus == NativeMcmFocus::ModRail;
-        let label = fit_text(|t| f.entry.font.width(t), m.display_name(), rail_w - 86.0);
         let tag = format!("[{}]", m.tag());
+        let tw = f.small.font.width(&tag);
+        let label = fit_text(|t| f.entry.font.width(t), m.display_name(), (rail_w - tw - 24.0).max(40.0));
         root.spawn((Button, NativeMcmButton::ModRow(mod_i), boxed(from_middle(lb.left, y, rail_w, OPTION_ROW), lit)))
             .with_children(|r| {
                 let shade = if selected { Shade::Bright } else { Shade::Dim };
                 sm_text(r, &f.entry, &label, 8.0, BASE, color(shade));
-                let tw = f.small.font.width(&tag);
                 sm_text(r, &f.small, &tag, rail_w - tw - 8.0, BASE, color(Shade::Dim));
             });
     }
 
     // Right pane: options for the currently selected mod (1- or 2-column layout with scrolling)
     let mut info_line = String::new();
+    let mut truncated_readout: Option<String> = None;
+    let readout_idx = if !state.modal_open() {
+        state
+            .last_pointer_hover
+            .or_else(|| (state.focus == NativeMcmFocus::Options).then_some(state.selected_option))
+    } else {
+        None
+    };
+    let cols = state.effective_columns_for(pane_w, json_values, textures, |t| f.small.font.width(t));
     let vis_opt_rows = state.visible_option_rows();
     if let Some(active) = state.mods.get(state.selected_mod) {
         match active {
@@ -2156,9 +2797,13 @@ pub(super) fn draw(
                         ));
                     }
                 }
-                let cols = usize::from(state.legacy_snapshot.columns.clamp(1, 2));
-                let col_gap = 12.0;
-                let col_w = if cols == 2 { (pane_w - col_gap) / 2.0 } else { pane_w };
+                let col_w = if cols == 2 { (pane_w - OPTION_COL_GAP) / 2.0 } else { pane_w };
+                let row_face = if cols == 2 { &f.small } else { &f.entry };
+                let row_base = if cols == 2 {
+                    crate::start_menu::base_in(&f.small, OPTION_ROW)
+                } else {
+                    BASE
+                };
                 let (scroll_row, single_scroll) = if cols == 2 {
                     let total_rows = state
                         .legacy_snapshot
@@ -2185,49 +2830,10 @@ pub(super) fn draw(
                         }
                         (0, i - single_scroll)
                     };
-                    let x = pane_left + col as f32 * (col_w + col_gap);
+                    let x = pane_left + col as f32 * (col_w + OPTION_COL_GAP);
                     let y = opts_top + vis_row as f32 * OPTION_ROW;
                     let selected = state.focus == NativeMcmFocus::Options && i == state.selected_option;
-                    let value = match opt.kind {
-                        McmOptionType::Header | McmOptionType::Spacer => String::new(),
-                        McmOptionType::Toggle => {
-                            if opt.value_num != 0.0 { opt.text_on.clone() } else { opt.text_off.clone() }
-                        }
-                        McmOptionType::Action => {
-                            // Legacy MCM `_type == 6` is a custom-label toggle (§2.3).
-                            // Numeric `_value` ("0"/"1") renders via `_textOff`/`_textOn`;
-                            // explicit non-numeric formatted display text stays verbatim.
-                            if !opt.value_text.is_empty() && opt.value_text.trim().parse::<f64>().is_err() {
-                                opt.value_text.clone()
-                            } else if opt.value_num != 0.0 {
-                                opt.text_on.clone()
-                            } else {
-                                opt.text_off.clone()
-                            }
-                        }
-                        McmOptionType::Checkbox => {
-                            if opt.value_num != 0.0 { "[X]".into() } else { "[ ]".into() }
-                        }
-                        McmOptionType::Keybind => {
-                            if !opt.value_text.is_empty() && opt.value_text.trim().parse::<f64>().is_err() {
-                                opt.value_text.clone()
-                            } else {
-                                format_dx_key(opt.value_num.round().max(0.0) as u32)
-                            }
-                        }
-                        McmOptionType::Color => {
-                            let rgb = opt.color_values.unwrap_or([0, 0, 0]);
-                            format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
-                        }
-                        _ => {
-                            let core = if !opt.value_text.is_empty() {
-                                opt.value_text.clone()
-                            } else {
-                                format!("{}", opt.value_num)
-                            };
-                            format!("{}{}{}", opt.prefix, core, opt.suffix)
-                        }
-                    };
+                    let value = format_legacy_option_value(opt);
                     let swatch_rgb = (opt.kind == McmOptionType::Color)
                         .then(|| opt.color_values.unwrap_or([0, 0, 0]));
                     let opt_tex = opt
@@ -2238,15 +2844,25 @@ pub(super) fn draw(
                     let shade = if opt.enabled && !opt.visible_disabled { Shade::Bright } else { Shade::Dim };
                     let indent = f32::from(opt.indent) * 14.0;
                     let img_shift = if opt_tex.is_some() { 30.0 } else { 0.0 };
-                    let val_reserve = if swatch_rgb.is_some() { 116.0 } else { col_w * 0.28 };
-                    let label = fit_text(|t| f.entry.font.width(t), &opt.title, (col_w - val_reserve - indent - img_shift - 16.0).max(40.0));
+                    let fitted = fit_option_row_text(
+                        col_w,
+                        indent,
+                        img_shift,
+                        swatch_rgb.is_some(),
+                        &opt.title,
+                        &value,
+                        |t| row_face.font.width(t),
+                    );
+                    if readout_idx == Some(i) {
+                        truncated_readout = focused_truncated_readout(&opt.title, &value, &fitted);
+                    }
                     root.spawn((Button, NativeMcmButton::OptionRow(i), boxed(from_middle(x, y, col_w, OPTION_ROW), selected)))
                         .with_children(|r| {
                             if let Some((tex, rect)) = opt_tex {
                                 r.spawn((
                                     Node {
                                         position_type: PositionType::Absolute,
-                                        left: u(10.0 + indent),
+                                        left: u(ROW_PAD_LEFT + indent),
                                         top: u((OPTION_ROW - 24.0) / 2.0),
                                         width: u(24.0),
                                         height: u(24.0),
@@ -2256,14 +2872,14 @@ pub(super) fn draw(
                                     Pickable::IGNORE,
                                 ));
                             }
-                            sm_text(r, &f.entry, &label, 10.0 + indent + img_shift, BASE, color(shade));
-                            if let Some(rgb) = swatch_rgb {
-                                let vw = f.entry.font.width(&value);
-                                spawn_inline_swatch(r, col_w - vw - 40.0, rgb);
+                            if !fitted.label.is_empty() {
+                                sm_text(r, row_face, &fitted.label, fitted.label_left, row_base, color(shade));
                             }
-                            if !value.is_empty() {
-                                let vw = f.entry.font.width(&value);
-                                sm_text(r, &f.entry, &value, col_w - vw - 10.0, BASE, color(shade));
+                            if let (Some(rgb), Some(swatch_x)) = (swatch_rgb, fitted.swatch_left) {
+                                spawn_inline_swatch(r, swatch_x, rgb);
+                            }
+                            if !fitted.value.is_empty() {
+                                sm_text(r, row_face, &fitted.value, fitted.value_left, row_base, color(shade));
                             }
                         });
                 }
@@ -2290,7 +2906,8 @@ pub(super) fn draw(
                     }
                     if let Some((_, sm)) = tabs.get(active_tab) {
                         let vis_opts = visible_json_options(sm);
-                        if let Some(&(_, opt)) = vis_opts.get(state.selected_option) {
+                        let info_idx = state.last_pointer_hover.unwrap_or(state.selected_option);
+                        if let Some(&(_, opt)) = vis_opts.get(info_idx) {
                             info_line = opt.mouse.clone();
                         }
                         // Render a top diagram/banner image when the submenu carries an untitled
@@ -2322,9 +2939,13 @@ pub(super) fn draw(
                                 opts_top = (draw_y + draw_h + 8.0).max(opts_top + draw_h + 8.0);
                             }
                         }
-                        let cols = usize::from(sm.columns.clamp(1, 2));
-                        let col_gap = 12.0;
-                        let col_w = if cols == 2 { (pane_w - col_gap) / 2.0 } else { pane_w };
+                        let col_w = if cols == 2 { (pane_w - OPTION_COL_GAP) / 2.0 } else { pane_w };
+                        let row_face = if cols == 2 { &f.small } else { &f.entry };
+                        let row_base = if cols == 2 {
+                            crate::start_menu::base_in(&f.small, OPTION_ROW)
+                        } else {
+                            BASE
+                        };
                         let effective_vis_rows = vis_opt_rows;
                         let vis_slots = effective_vis_rows * cols;
                         let scroll = if cols == 2 {
@@ -2344,7 +2965,7 @@ pub(super) fn draw(
                         {
                             let col = drawn_idx % cols;
                             let row = drawn_idx / cols;
-                            let x = pane_left + col as f32 * (col_w + col_gap);
+                            let x = pane_left + col as f32 * (col_w + OPTION_COL_GAP);
                             let y = opts_top + row as f32 * OPTION_ROW;
                             let selected = state.focus == NativeMcmFocus::Options && vis_pos == state.selected_option;
                             let val = json_values.iter().find(|(k, _)| *k == raw_idx).map_or(0.0, |(_, v)| *v);
@@ -2360,15 +2981,25 @@ pub(super) fn draw(
                             let shade = if opt.enabled && !opt.visible_disabled { Shade::Bright } else { Shade::Dim };
                             let indent = f32::from(opt.indent) * 14.0;
                             let img_shift = if opt_tex.is_some() { 30.0 } else { 0.0 };
-                            let val_reserve = if swatch_rgb.is_some() { 116.0 } else { col_w * 0.28 };
-                            let label = fit_text(|t| f.entry.font.width(t), &opt.title, (col_w - val_reserve - indent - img_shift - 16.0).max(40.0));
+                            let fitted = fit_option_row_text(
+                                col_w,
+                                indent,
+                                img_shift,
+                                swatch_rgb.is_some(),
+                                &opt.title,
+                                &value,
+                                |t| row_face.font.width(t),
+                            );
+                            if readout_idx == Some(vis_pos) {
+                                truncated_readout = focused_truncated_readout(&opt.title, &value, &fitted);
+                            }
                             root.spawn((Button, NativeMcmButton::OptionRow(vis_pos), boxed(from_middle(x, y, col_w, OPTION_ROW), selected)))
                                 .with_children(|r| {
                                     if let Some((tex, rect)) = opt_tex {
                                         r.spawn((
                                             Node {
                                                 position_type: PositionType::Absolute,
-                                                left: u(10.0 + indent),
+                                                left: u(ROW_PAD_LEFT + indent),
                                                 top: u((OPTION_ROW - 24.0) / 2.0),
                                                 width: u(24.0),
                                                 height: u(24.0),
@@ -2378,14 +3009,14 @@ pub(super) fn draw(
                                             Pickable::IGNORE,
                                         ));
                                     }
-                                    sm_text(r, &f.entry, &label, 10.0 + indent + img_shift, BASE, color(shade));
-                                    if let Some(rgb) = swatch_rgb {
-                                        let vw = f.entry.font.width(&value);
-                                        spawn_inline_swatch(r, col_w - vw - 40.0, rgb);
+                                    if !fitted.label.is_empty() {
+                                        sm_text(r, row_face, &fitted.label, fitted.label_left, row_base, color(shade));
                                     }
-                                    if !value.is_empty() {
-                                        let vw = f.entry.font.width(&value);
-                                        sm_text(r, &f.entry, &value, col_w - vw - 10.0, BASE, color(shade));
+                                    if let (Some(rgb), Some(swatch_x)) = (swatch_rgb, fitted.swatch_left) {
+                                        spawn_inline_swatch(r, swatch_x, rgb);
+                                    }
+                                    if !fitted.value.is_empty() {
+                                        sm_text(r, row_face, &fitted.value, fitted.value_left, row_base, color(shade));
                                     }
                                 });
                         }
@@ -2408,7 +3039,7 @@ pub(super) fn draw(
                         {
                             let y = top + vis_idx as f32 * OPTION_ROW;
                             let selected = state.focus == NativeMcmFocus::Options && i == state.selected_option;
-                            if selected {
+                            if readout_idx == Some(i) {
                                 info_line = setting.description.clone().unwrap_or_default();
                                 if setting.restart_required {
                                     if !info_line.is_empty() {
@@ -2439,12 +3070,26 @@ pub(super) fn draw(
                                 }
                                 _ => raw_val,
                             };
-                            let label = fit_text(|t| f.entry.font.width(t), label_text, pane_w * 0.78);
+                            let fitted = fit_option_row_text(
+                                pane_w,
+                                0.0,
+                                0.0,
+                                false,
+                                label_text,
+                                &display_val,
+                                |t| f.entry.font.width(t),
+                            );
+                            if readout_idx == Some(i) {
+                                truncated_readout = focused_truncated_readout(label_text, &display_val, &fitted);
+                            }
                             root.spawn((Button, NativeMcmButton::OptionRow(i), boxed(from_middle(pane_left, y, pane_w, OPTION_ROW), selected)))
                                 .with_children(|r| {
-                                    sm_text(r, &f.entry, &label, 10.0, BASE, color(Shade::Bright));
-                                    let vw = f.entry.font.width(&display_val);
-                                    sm_text(r, &f.entry, &display_val, pane_w - vw - 10.0, BASE, color(Shade::Bright));
+                                    if !fitted.label.is_empty() {
+                                        sm_text(r, &f.entry, &fitted.label, fitted.label_left, BASE, color(Shade::Bright));
+                                    }
+                                    if !fitted.value.is_empty() {
+                                        sm_text(r, &f.entry, &fitted.value, fitted.value_left, BASE, color(Shade::Bright));
+                                    }
                                 });
                         }
                     }
@@ -2453,13 +3098,40 @@ pub(super) fn draw(
         }
     }
 
-    // Bottom info / diagnostic status bar
+    // Bottom info / diagnostic status bar (with full untruncated readout whenever the
+    // focused or hovered option row had its title or value clipped) [design].
     let footer_text = state.status_message.as_deref().unwrap_or(info_line.as_str());
-    if !footer_text.is_empty() {
+    let has_readout = truncated_readout.is_some();
+    if has_readout || !footer_text.is_empty() {
         let info_y = top + (MAX_VISIBLE_ROWS as f32 + 0.5) * OPTION_ROW;
-        let clipped = fit_text(|t| f.small.font.width(t), footer_text, lb.width - 16.0);
-        root.spawn(from_middle(lb.left, info_y, lb.width, 36.0)).with_children(|r| {
-            sm_text(r, &f.small, &clipped, 8.0, 24.0, color(Shade::Bright));
+        let max_w = (lb.width - 16.0).max(80.0);
+        let readout_lines = truncated_readout
+            .as_deref()
+            .map(|r| wrap_lines_to_width(|t| f.small.font.width(t), r, max_w, 2))
+            .unwrap_or_default();
+        let footer_lines = if !footer_text.is_empty() {
+            wrap_lines_to_width(|t| f.small.font.width(t), footer_text, max_w, 2)
+        } else {
+            Vec::new()
+        };
+        let line_step = 24.0;
+        let total_lines = (readout_lines.len() + footer_lines.len()).max(1);
+        let box_h = (total_lines as f32 * line_step + 12.0).max(36.0);
+        let footer_shade = if has_readout && state.status_message.is_none() {
+            Shade::Dim
+        } else {
+            Shade::Bright
+        };
+        root.spawn(from_middle(lb.left, info_y, lb.width, box_h)).with_children(|r| {
+            let mut row_i = 0usize;
+            for line in &readout_lines {
+                sm_text(r, &f.small, line, 8.0, 24.0 + row_i as f32 * line_step, color(Shade::Bright));
+                row_i += 1;
+            }
+            for line in &footer_lines {
+                sm_text(r, &f.small, line, 8.0, 24.0 + row_i as f32 * line_step, color(footer_shade));
+                row_i += 1;
+            }
         });
     }
 
@@ -3101,9 +3773,17 @@ pub(super) fn sync_native_mcm(
     launch: Option<Res<Launch>>,
     mut script: Option<ResMut<crate::script::ScriptState>>,
     mut sim: Option<ResMut<crate::sim::SimState>>,
+    layout_setting: Option<Res<NativeMcmLayoutSetting>>,
+    look: Option<Res<PauseLook>>,
+    mut tex_in: TextureInputs,
+    windows: Query<&bevy::window::Window, With<bevy::window::PrimaryWindow>>,
 ) {
     if !cfg.enabled {
         return;
+    }
+
+    if let Some(pref) = layout_setting.as_deref() {
+        state.layout_mode = pref.0;
     }
 
     // 1. Detect runtime replacement, save-load, or teardown -> full state reset.
@@ -3165,12 +3845,12 @@ pub(super) fn sync_native_mcm(
 
     // 4. Active Page::Mods path: borrow the played world once for driver snapshot, JSON refresh,
     //    and legacy modal synchronization.
+    let pane_w = native_mcm_pane_width(native_mcm_list_box(current_view_w(&windows)).width);
     with_live_game(script.as_deref_mut(), sim.as_deref_mut(), |mut game| {
         if let Some(g) = game.as_deref() {
             state.legacy_snapshot = McmDriver::snapshot(g);
         }
         state.rebuild_mod_list(launch.as_deref());
-        state.clamp_option_cursor(launch.as_deref());
 
         if just_opened {
             if let Some(ModSource::LegacyMcm { mod_index, mod_index2, .. }) = state.mods.get(state.selected_mod) {
@@ -3221,6 +3901,18 @@ pub(super) fn sync_native_mcm(
                 }
             }
         }
+
+        // Resolve Auto column collapse against the exact options pane width, resolved textures,
+        // and active page rows before clamping cursor/scroll so input navigation matches
+        // rendered columns identically [design].
+        let textures = tex_in.resolve(&state);
+        let json_vals = state.active_json_values.clone();
+        if let Some(look) = look.as_deref() {
+            state.refresh_auto_collapse(pane_w, &json_vals, &textures, |t| look.faces.small.font.width(t));
+        } else {
+            state.refresh_auto_collapse(pane_w, &json_vals, &textures, |t| t.chars().count() as f32 * 11.0);
+        }
+        state.clamp_option_cursor(launch.as_deref());
 
         // Under `NVF_PLAY_TEST_MOD_LOG=1`, log the active mod's visible option values whenever
         // they change so live smoke runs can assert before/after/reloaded values [design].
@@ -3656,6 +4348,13 @@ pub(super) fn handle_input(
         return false;
     }
 
+    // 5c. Press `F2` (matching Settings' View toggle) to cycle layout mode live [design].
+    if keys.just_pressed(KeyCode::F2) {
+        state.layout_mode = state.layout_mode.next();
+        state.auto_collapsed = false;
+        return false;
+    }
+
     // 6. Switch between ModRail and Options
     if keys.just_pressed(KeyCode::Tab) {
         state.focus = match state.focus {
@@ -3851,6 +4550,142 @@ fn legacy_hover_id(state: &NativeMcmState, idx: usize) -> u8 {
 #[derive(Component)]
 pub struct NativeModsRoot;
 
+/// Grouped pointer/scroll/typed inputs so [`native_mods_input_system`] stays comfortably
+/// below Bevy's 16-parameter system limit [design].
+#[derive(SystemParam)]
+pub(super) struct PointerInputs<'w> {
+    mouse: Option<Res<'w, ButtonInput<MouseButton>>>,
+    scroll: Option<Res<'w, AccumulatedMouseScroll>>,
+    search_keys: Option<Res<'w, SearchKeys>>,
+}
+
+/// Grouped layout preference resources for live `[Layout: ...]` / `F2` persistence [design].
+#[derive(SystemParam)]
+pub(super) struct LayoutInputs<'w> {
+    setting: Option<ResMut<'w, NativeMcmLayoutSetting>>,
+    file: Option<Res<'w, SettingsFile>>,
+    look: Option<Res<'w, PauseLook>>,
+}
+
+/// Shared interface picture cache for Native MCM so `sync_native_mcm`, live layout toggles,
+/// and `draw_native_mods_overlay` resolve identical option/banner textures without duplicate
+/// decoding [design].
+#[derive(Resource, Default)]
+pub(super) struct NativeMcmPictureCache {
+    session: Option<(u64, u64)>,
+    loaded: bool,
+    pictures: crate::interface::Pictures,
+}
+
+/// Grouped texture assets & cache so all Native MCM systems stay well below Bevy's 16-param
+/// `SystemParam` limit while resolving identical option textures [design].
+#[derive(SystemParam)]
+pub(super) struct TextureInputs<'w> {
+    data: Option<Res<'w, nvf_assets::GameData>>,
+    images: Option<ResMut<'w, Assets<Image>>>,
+    bc: Option<Res<'w, bevy::image::CompressedImageFormatSupport>>,
+    cache: Option<ResMut<'w, NativeMcmPictureCache>>,
+}
+
+fn resolve_active_textures(
+    state: &NativeMcmState,
+    pics: &mut NativeMcmPictureCache,
+    data: Option<&nvf_assets::GameData>,
+    images: Option<&mut Assets<Image>>,
+    bc: Option<&bevy::image::CompressedImageFormatSupport>,
+) -> std::collections::HashMap<String, crate::interface::Picture> {
+    let mut textures = std::collections::HashMap::new();
+    let Some(imgs) = images else {
+        return textures;
+    };
+    if !pics.loaded || pics.session != state.last_session {
+        pics.session = state.last_session;
+        pics.loaded = true;
+        pics.pictures = crate::interface::Pictures::load(data);
+    }
+    let bc_ok = crate::interface::bc_supported(bc);
+    let mut resolve_tex = |raw_path: &str| {
+        let norm = normalize_interface_picture_path(raw_path);
+        if textures.contains_key(&norm) {
+            return;
+        }
+        if let Some(pic) = pics.pictures.picture(&norm, data, imgs, bc_ok) {
+            textures.insert(norm, pic);
+        }
+    };
+    if let Some(banner) = state.legacy_snapshot.banner_image.as_deref() {
+        resolve_tex(banner);
+    }
+    for opt in &state.legacy_snapshot.options {
+        if let Some(img) = opt.image.as_deref() {
+            resolve_tex(img);
+        }
+    }
+    if let Some(ModSource::McmJson { json_index, .. }) = state.mods.get(state.selected_mod) {
+        if let Some(jm) = state.json_mods.get(*json_index) {
+            if let Some((_, sm)) = active_json_submenu(jm, state.selected_submenu) {
+                for opt in &sm.options {
+                    if let Some(img) = &opt.image {
+                        resolve_tex(&img.filename);
+                    }
+                }
+            }
+        }
+    }
+    textures
+}
+
+impl TextureInputs<'_> {
+    fn resolve(&mut self, state: &NativeMcmState) -> std::collections::HashMap<String, crate::interface::Picture> {
+        if let Some(pics) = self.cache.as_deref_mut() {
+            resolve_active_textures(
+                state,
+                pics,
+                self.data.as_deref(),
+                self.images.as_deref_mut(),
+                self.bc.as_deref(),
+            )
+        } else {
+            let mut fallback = NativeMcmPictureCache::default();
+            resolve_active_textures(
+                state,
+                &mut fallback,
+                self.data.as_deref(),
+                self.images.as_deref_mut(),
+                self.bc.as_deref(),
+            )
+        }
+    }
+}
+
+/// Apply a live layout-mode transition, recompute auto-collapse & viewport scroll while
+/// preserving `state.selected_option`, sync [`NativeMcmLayoutSetting`], and persist
+/// `[UI] NativeMCMLayout` to `NVForever.ini` [design].
+fn apply_live_layout_change(
+    state: &mut NativeMcmState,
+    launch: Option<&Launch>,
+    layout_in: &mut LayoutInputs<'_>,
+    tex_in: &mut TextureInputs<'_>,
+) {
+    let pane_w = if state.last_pane_w > 0.0 {
+        state.last_pane_w
+    } else {
+        native_mcm_pane_width(native_mcm_list_box(VIEW_W).width)
+    };
+    let textures = tex_in.resolve(state);
+    let json_vals = state.active_json_values.clone();
+    if let Some(look) = layout_in.look.as_deref() {
+        state.refresh_auto_collapse(pane_w, &json_vals, &textures, |t| look.faces.small.font.width(t));
+    } else {
+        state.refresh_auto_collapse(pane_w, &json_vals, &textures, |t| t.chars().count() as f32 * 11.0);
+    }
+    state.clamp_option_cursor(launch);
+    if let Some(setting) = layout_in.setting.as_deref_mut() {
+        setting.0 = state.layout_mode;
+    }
+    persist_layout(layout_in.file.as_deref(), state.layout_mode);
+}
+
 /// Dedicated Bevy input system for Native MCM while `Page::Mods` is open.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn native_mods_input_system(
@@ -3858,9 +4693,9 @@ pub(super) fn native_mods_input_system(
     paused: Res<Paused>,
     mut page: ResMut<Page>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
-    mouse: Option<Res<ButtonInput<MouseButton>>>,
-    scroll: Option<Res<AccumulatedMouseScroll>>,
-    search_keys: Option<Res<SearchKeys>>,
+    pointer_in: PointerInputs,
+    mut layout_in: LayoutInputs,
+    mut tex_in: TextureInputs,
     mut state: ResMut<NativeMcmState>,
     launch: Option<Res<Launch>>,
     mut script: Option<ResMut<crate::script::ScriptState>>,
@@ -3949,6 +4784,13 @@ pub(super) fn native_mods_input_system(
                         continue;
                     }
                     state.focus = NativeMcmFocus::Search;
+                }
+                NativeMcmButton::LayoutMode => {
+                    if state.modal_open() {
+                        continue;
+                    }
+                    state.layout_mode = state.layout_mode.next();
+                    apply_live_layout_change(&mut state, launch.as_deref(), &mut layout_in, &mut tex_in);
                 }
                 NativeMcmButton::Defaults => {
                     if state.modal_open() {
@@ -4111,7 +4953,7 @@ pub(super) fn native_mods_input_system(
 
         // Continuous mouse drag on graphical slider tracks (ScaleModal & ColorModal)
         if let Some(ch) = state.dragging_slider {
-            let held = mouse.as_deref().is_some_and(|m| m.pressed(MouseButton::Left));
+            let held = pointer_in.mouse.as_deref().is_some_and(|m| m.pressed(MouseButton::Left));
             if !held {
                 state.dragging_slider = None;
             } else if state.focus == NativeMcmFocus::ScaleModal {
@@ -4158,7 +5000,7 @@ pub(super) fn native_mods_input_system(
         // Capture mouse button (256..=260) and wheel (264/265) scancodes while KeybindModal is open
         if !click_handled && state.focus == NativeMcmFocus::KeybindModal {
             let mut captured_dx = None;
-            if let Some(m) = mouse.as_deref() {
+            if let Some(m) = pointer_in.mouse.as_deref() {
                 for &mb in m.get_just_pressed() {
                     if let Some(dx) = mouse_button_to_dx_scancode(mb) {
                         captured_dx = Some(dx);
@@ -4167,7 +5009,7 @@ pub(super) fn native_mods_input_system(
                 }
             }
             if captured_dx.is_none() {
-                if let Some(sc) = scroll.as_deref() {
+                if let Some(sc) = pointer_in.scroll.as_deref() {
                     if sc.delta.y > 0.0 {
                         captured_dx = Some(264);
                     } else if sc.delta.y < 0.0 {
@@ -4189,8 +5031,9 @@ pub(super) fn native_mods_input_system(
             return;
         }
 
-        let typed: &[SearchKey] = search_keys.as_deref().map_or(&[], |k| k.0.as_slice());
+        let typed: &[SearchKey] = pointer_in.search_keys.as_deref().map_or(&[], |k| k.0.as_slice());
         let was_modal_or_opts = state.modal_open() || matches!(state.focus, NativeMcmFocus::Options | NativeMcmFocus::Search);
+        let pre_key_layout = state.layout_mode;
         if handle_input(
             &cfg,
             &keys,
@@ -4204,37 +5047,33 @@ pub(super) fn native_mods_input_system(
             *page = Page::Main;
             keys.clear_just_pressed(KeyCode::Escape);
             keys.clear_just_pressed(KeyCode::Backspace);
-        } else if was_modal_or_opts {
-            keys.clear_just_pressed(KeyCode::Escape);
-            keys.clear_just_pressed(KeyCode::Backspace);
+        } else {
+            if state.layout_mode != pre_key_layout {
+                apply_live_layout_change(&mut state, launch.as_deref(), &mut layout_in, &mut tex_in);
+            }
+            if was_modal_or_opts {
+                keys.clear_just_pressed(KeyCode::Escape);
+                keys.clear_just_pressed(KeyCode::Backspace);
+            }
         }
     });
 }
 
 /// Dedicated Bevy UI draw system for Native MCM while `Page::Mods` is open.
-/// Reads `state.active_json_values` populated by `sync_native_mcm` (zero per-frame INI disk I/O)
-/// and resolves legacy MCM option/banner textures through [`crate::interface::Pictures`]
-/// (supporting `textures\`-relative paths and texture atlases), invalidating the cache on
-/// runtime/session replacement [design].
-#[derive(Default)]
-pub(super) struct NativeMcmPictureCache {
-    session: Option<(u64, u64)>,
-    loaded: bool,
-    pictures: crate::interface::Pictures,
-}
-
+/// Reads `state.active_json_values` populated by `sync_native_mcm` (zero per-frame INI disk I/O),
+/// resolves option/banner textures through the shared [`NativeMcmPictureCache`], synchronizes
+/// `state.auto_collapsed` + cursor clamping against those exact textures, and renders the overlay
+/// [design].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_native_mods_overlay(
     cfg: Res<NativeMcmConfig>,
     paused: Res<Paused>,
     page: Res<Page>,
-    state: Res<NativeMcmState>,
+    mut state: ResMut<NativeMcmState>,
     launch: Option<Res<Launch>>,
     look: Option<Res<PauseLook>>,
-    data: Option<Res<nvf_assets::GameData>>,
-    mut images: Option<ResMut<Assets<Image>>>,
-    bc: Option<Res<bevy::image::CompressedImageFormatSupport>>,
-    mut pics: Local<NativeMcmPictureCache>,
+    mut tex_in: TextureInputs,
+    windows: Query<&bevy::window::Window, With<bevy::window::PrimaryWindow>>,
     existing: Query<Entity, With<NativeModsRoot>>,
     mut commands: Commands,
 ) {
@@ -4247,50 +5086,19 @@ pub(super) fn draw_native_mods_overlay(
     let Some(look) = look.as_deref() else {
         return;
     };
-    if !pics.loaded || pics.session != state.last_session {
-        pics.session = state.last_session;
-        pics.loaded = true;
-        pics.pictures = crate::interface::Pictures::load(data.as_deref());
-    }
-    let mut textures = std::collections::HashMap::new();
-    let bc_ok = crate::interface::bc_supported(bc.as_deref());
-    if let Some(imgs) = images.as_deref_mut() {
-        let mut resolve_tex = |raw_path: &str| {
-            let norm = normalize_interface_picture_path(raw_path);
-            if textures.contains_key(&norm) {
-                return;
-            }
-            if let Some(pic) = pics.pictures.picture(&norm, data.as_deref(), imgs, bc_ok) {
-                textures.insert(norm, pic);
-            }
-        };
-        if let Some(banner) = state.legacy_snapshot.banner_image.as_deref() {
-            resolve_tex(banner);
-        }
-        for opt in &state.legacy_snapshot.options {
-            if let Some(img) = opt.image.as_deref() {
-                resolve_tex(img);
-            }
-        }
-        if let Some(ModSource::McmJson { json_index, .. }) = state.mods.get(state.selected_mod) {
-            if let Some(jm) = state.json_mods.get(*json_index) {
-                if let Some((_, sm)) = active_json_submenu(jm, state.selected_submenu) {
-                    for opt in &sm.options {
-                        if let Some(img) = &opt.image {
-                            resolve_tex(&img.filename);
-                        }
-                    }
-                }
-            }
-        }
-    }
     let f = &look.faces;
-    let lb = ListBox { left: -560.0, width: 920.0 };
+    let lb = native_mcm_list_box(current_view_w(&windows));
+    let pane_w = native_mcm_pane_width(lb.width);
+    let textures = tex_in.resolve(&state);
+    let json_vals = state.active_json_values.clone();
+    state.refresh_auto_collapse(pane_w, &json_vals, &textures, |t| f.small.font.width(t));
+    state.clamp_option_cursor(launch.as_deref());
     commands
         .spawn((
             NativeModsRoot,
             crate::interface::over_spread_view(full(), crate::interface::MIDDLE, true),
             BackgroundColor(Color::BLACK.with_alpha(0.72)),
+            bevy::ui::FocusPolicy::Block,
             GlobalZIndex(113),
         ))
         .with_children(|root| {
@@ -7709,5 +8517,660 @@ mod tests {
         assert!(!NativeMcmConfig::from_run(None, &SettingsFile(Some(ini_path))).enabled);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn option_row_text_fitting_guarantees_zero_overlap_and_reclaims_short_value_width() {
+        let faces = Faces::plain();
+        let cases: &[(&str, &str, f32, f32, bool)] = &[
+            ("Hide Backpack", "PA Only", 0.0, 0.0, false),
+            ("Pip-Boy Mode", "Auto-Detect", 0.0, 0.0, false),
+            ("Minigun Aim", "Auto. (Comp)", 0.0, 0.0, false),
+            ("Minigun Sound", "Default", 0.0, 0.0, false),
+            ("Footstep Shake", "Enabled", 0.0, 0.0, false),
+            ("Blue Brotherhood", "Off", 0.0, 0.0, false),
+            ("Dual Pauldrons", "Off", 0.0, 0.0, false),
+            ("Model Variants", "", 0.0, 0.0, false),
+            ("HUD Accent Color", "#FFB642", 0.0, 0.0, true),
+            ("Indented Icon Option", "Auto. (Comp)", 28.0, 30.0, false),
+            (
+                "Super Extraordinarily Long Mod Configuration Option Name For Overlap Testing",
+                "Extremely Verbose Multi-Word Choice Value String",
+                14.0,
+                30.0,
+                false,
+            ),
+            ("Short", "Extremely Long Choice Label That Should Use Free Label Room", 0.0, 0.0, false),
+        ];
+
+        for face in [&faces.small, &faces.entry] {
+            let width_of = |t: &str| face.font.width(t);
+            for col_w in [160.0_f32, 240.0, 300.0, 439.0, 615.0, 1242.0] {
+                for &(title, value, indent, img_shift, has_swatch) in cases {
+                    let fitted = fit_option_row_text(
+                        col_w,
+                        indent,
+                        img_shift,
+                        has_swatch,
+                        title,
+                        value,
+                        width_of,
+                    );
+                    let right_edge = (col_w - ROW_PAD_RIGHT).max(fitted.label_left);
+                    assert!(
+                        fitted.value_left + width_of(&fitted.value) <= right_edge + 1e-3,
+                        "value overflowed right edge: col_w={col_w}, title={title:?}, fitted={fitted:?}"
+                    );
+                    if let Some(sx) = fitted.swatch_left {
+                        assert!(
+                            sx + ROW_SWATCH_W + ROW_SWATCH_GAP <= fitted.value_left + 1e-3,
+                            "swatch collided with value: col_w={col_w}, title={title:?}, fitted={fitted:?}"
+                        );
+                    }
+                    if !fitted.label.is_empty() && (!fitted.value.is_empty() || fitted.swatch_left.is_some()) {
+                        let barrier = fitted.swatch_left.unwrap_or(fitted.value_left);
+                        assert!(
+                            fitted.label_left + width_of(&fitted.label) + ROW_MIN_GAP <= barrier + 1e-3,
+                            "label collided with value/swatch: col_w={col_w}, title={title:?}, value={value:?}, fitted={fitted:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // On the reclaimed 16:9 2-column width (615 units) with compact `f.small`, every single
+        // screenshot row fits completely untruncated.
+        let wide_lb = native_mcm_list_box(VIEW_W);
+        let wide_col_w = (native_mcm_pane_width(wide_lb.width) - OPTION_COL_GAP) / 2.0;
+        assert!(wide_col_w >= 600.0, "expected wide reclaimed 2-col width, got {wide_col_w}");
+        for &(title, value, indent, img_shift, has_swatch) in &cases[..8] {
+            let fitted = fit_option_row_text(
+                wide_col_w,
+                indent,
+                img_shift,
+                has_swatch,
+                title,
+                value,
+                |t| faces.small.font.width(t),
+            );
+            assert!(
+                !fitted.any_truncated(),
+                "expected untruncated row in wide 2-col pane: {title:?} = {value:?} -> {fitted:?}"
+            );
+        }
+
+        // Short value ("Off") reclaims label width instead of reserving a blind 28%:
+        // in a 260-unit column, "Blue Brotherhood" (176u in plain small) + 16u gap + "Off" (33u) = 225u <= 240u!
+        let short_val = fit_option_row_text(
+            260.0,
+            0.0,
+            0.0,
+            false,
+            "Blue Brotherhood",
+            "Off",
+            |t| faces.small.font.width(t),
+        );
+        assert_eq!(short_val.label, "Blue Brotherhood");
+        assert_eq!(short_val.value, "Off");
+        assert!(!short_val.any_truncated());
+
+        // Section header with empty value uses the entire available width (286u in 300u available;
+        // the old fixed 28% reserve would have truncated it at ~214u).
+        let header = fit_option_row_text(
+            320.0,
+            0.0,
+            0.0,
+            false,
+            "Power Armor Model Variants",
+            "",
+            |t| faces.small.font.width(t),
+        );
+        assert!(!header.label_truncated, "header should use full column width: {header:?}");
+        assert!(header.value.is_empty());
+    }
+
+    #[test]
+    fn effective_column_resolution_and_auto_collapse_behavior() {
+        let faces = Faces::plain();
+        let w = |t: &str| faces.small.font.width(t);
+
+        let normal_samples: Vec<OptionRowSample> = [
+            ("Hide Backpack", "PA Only"),
+            ("Pip-Boy Mode", "Auto-Detect"),
+            ("Minigun Aim", "Auto. (Comp)"),
+            ("Footstep Shake", "Enabled"),
+            ("Blue Brotherhood", "Off"),
+            ("Dual Pauldrons", "Off"),
+        ]
+        .into_iter()
+        .map(|(t, v)| OptionRowSample {
+            title: t.into(),
+            value: v.into(),
+            indent: 0.0,
+            img_shift: 0.0,
+            has_swatch: false,
+        })
+        .collect();
+
+        // Standard 16:9, 16:10, and 4:3 reclaimed panes keep 2 columns under Auto.
+        for vw in [VIEW_W, 960.0 * 1.6, 960.0 * 4.0 / 3.0] {
+            let pane_w = native_mcm_pane_width(native_mcm_list_box(vw).width);
+            assert_eq!(
+                resolve_effective_columns(NativeMcmLayout::Auto, 2, pane_w, &normal_samples, w),
+                2,
+                "Auto must keep 2 columns on view_w={vw} (pane_w={pane_w})"
+            );
+        }
+
+        // OneColumn always forces 1 column; TwoColumn always honors 2-col mods (and keeps 1-col mods at 1).
+        let wide_pane = native_mcm_pane_width(native_mcm_list_box(VIEW_W).width);
+        assert_eq!(resolve_effective_columns(NativeMcmLayout::OneColumn, 2, wide_pane, &normal_samples, w), 1);
+        assert_eq!(resolve_effective_columns(NativeMcmLayout::TwoColumn, 2, 480.0, &normal_samples, w), 2);
+        assert_eq!(resolve_effective_columns(NativeMcmLayout::TwoColumn, 1, wide_pane, &normal_samples, w), 1);
+
+        // Auto collapses to 1 column when pane is too narrow (`col_w < AUTO_TWO_COL_MIN_COL_W`).
+        assert_eq!(resolve_effective_columns(NativeMcmLayout::Auto, 2, 520.0, &normal_samples, w), 1);
+
+        // Auto collapses to 1 column when >= 50% of rows still truncate heavily even on a wider pane.
+        let overflowing_samples: Vec<OptionRowSample> = (0..4)
+            .map(|i| OptionRowSample {
+                title: format!("Extremely Long Verbose Mod Option Configuration Heading Number {i}"),
+                value: "Long Choice Description".into(),
+                indent: 0.0,
+                img_shift: 0.0,
+                has_swatch: false,
+            })
+            .collect();
+        assert_eq!(resolve_effective_columns(NativeMcmLayout::Auto, 2, 700.0, &overflowing_samples, w), 1);
+        // TwoColumn explicitly overrides overflow auto-collapse.
+        assert_eq!(resolve_effective_columns(NativeMcmLayout::TwoColumn, 2, 700.0, &overflowing_samples, w), 2);
+    }
+
+    #[test]
+    fn header_layout_toggle_f2_scroll_preservation_and_ini_round_trip() {
+        let dir = std::env::temp_dir().join(format!("nvf-native-mcm-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini_path = dir.join("NVForever.ini");
+
+        let opts: Vec<McmJsonOption> = (1..=24)
+            .map(|id| McmJsonOption {
+                id,
+                title: format!("Option {id}"),
+                mouse: String::new(),
+                kind: McmOptionType::Toggle,
+                enabled: true,
+                visible_disabled: false,
+                indent: 0,
+                suffix: String::new(),
+                scale: None,
+                scales: vec![],
+                strings: vec![],
+                static_string: None,
+                image: None,
+                vars: vec![],
+                call: None,
+            })
+            .collect();
+        let mut st = NativeMcmState::default();
+        st.json_mods.push(McmJsonMod {
+            mod_name: "ToggleTest".into(),
+            display_name: "Toggle Test".into(),
+            description: String::new(),
+            save_file: None,
+            requirements: vec![],
+            submenus: vec![fnv_game::mcm_json::McmJsonSubmenu {
+                id: 0,
+                list_title: "Main".into(),
+                page_title: "Main".into(),
+                columns: 2,
+                enabled: true,
+                active: false,
+                options: opts,
+            }],
+        });
+        st.rebuild_mod_list(None);
+        st.focus = NativeMcmFocus::Options;
+        st.selected_option = 20;
+        st.clamp_option_cursor(None);
+        assert_eq!(st.active_columns(), 2);
+        assert_eq!(st.option_scroll, 0);
+
+        let mut app = App::new();
+        app.insert_resource(NativeMcmConfig {
+            enabled: true,
+            data_dir: None,
+            config_dir: None,
+            allow_home_writes: false,
+        })
+        .insert_resource(SettingsFile(Some(ini_path.clone())))
+        .init_resource::<NativeMcmLayoutSetting>()
+        .insert_resource(Paused(true))
+        .insert_resource(Page::Mods)
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<SearchKeys>()
+        .insert_resource(st);
+
+        // 1. Clicking header [Layout: Auto] button cycles Auto -> TwoColumn and writes [UI] NativeMCMLayout.
+        let btn = app
+            .world_mut()
+            .spawn((Button, NativeMcmButton::LayoutMode, PointerState::Pressed))
+            .id();
+        app.world_mut().run_system_once(native_mods_input_system).unwrap();
+        app.world_mut().despawn(btn);
+        assert_eq!(app.world().resource::<NativeMcmState>().layout_mode, NativeMcmLayout::TwoColumn);
+        assert_eq!(app.world().resource::<NativeMcmLayoutSetting>().0, NativeMcmLayout::TwoColumn);
+        let ini1 = std::fs::read_to_string(&ini_path).unwrap();
+        assert_eq!(fnv_install::ini_get(&ini1, INI_SECTION, LAYOUT_INI_KEY).as_deref(), Some("2 Columns"));
+        assert_eq!(fnv_install::ini_get(&ini1, crate::settings::SECTION, LAYOUT_SETTING_KEY), None);
+
+        // 2. Pressing F2 cycles TwoColumn -> OneColumn, preserves selected_option=20, and re-clamps option_scroll!
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F2);
+        app.world_mut().run_system_once(native_mods_input_system).unwrap();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        {
+            let cur = app.world().resource::<NativeMcmState>();
+            assert_eq!(cur.layout_mode, NativeMcmLayout::OneColumn);
+            assert_eq!(cur.active_columns(), 1);
+            assert_eq!(cur.selected_option, 20, "layout toggle must preserve selected_option");
+            let vis = cur.visible_option_rows();
+            assert!(
+                cur.selected_option >= cur.option_scroll && cur.selected_option < cur.option_scroll + vis,
+                "selected_option {} must remain visible in {}..{}",
+                cur.selected_option,
+                cur.option_scroll,
+                cur.option_scroll + vis,
+            );
+        }
+        assert_eq!(app.world().resource::<NativeMcmLayoutSetting>().0, NativeMcmLayout::OneColumn);
+        let ini2 = std::fs::read_to_string(&ini_path).unwrap();
+        assert_eq!(fnv_install::ini_get(&ini2, INI_SECTION, LAYOUT_INI_KEY).as_deref(), Some("1 Column"));
+
+        // 3. Pressing F2 while typing in Search does NOT toggle layout mode.
+        app.world_mut().resource_mut::<NativeMcmState>().focus = NativeMcmFocus::Search;
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F2);
+        app.world_mut().run_system_once(native_mods_input_system).unwrap();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        assert_eq!(app.world().resource::<NativeMcmState>().layout_mode, NativeMcmLayout::OneColumn);
+
+        // 4. Reloading in a fresh app restores NativeMcmLayoutSetting from [UI] NativeMCMLayout via apply_stored.
+        let mut reloaded = App::new();
+        reloaded
+            .insert_resource(SettingsFile(Some(ini_path)))
+            .init_resource::<NativeMcmLayoutSetting>()
+            .init_resource::<NativeMcmState>();
+        crate::settings::add_choice_list(
+            &mut reloaded,
+            crate::settings::Setting {
+                key: LAYOUT_SETTING_KEY,
+                group: super::GROUP_MENUS,
+                label: "Native MCM layout",
+                note: LAYOUT_SETTING_NOTE,
+                switches: "",
+                get: |_| false,
+                set: |_, _| {},
+                slider: None,
+            },
+            crate::settings::ChoiceList {
+                names: |_| LAYOUT_CHOICES.iter().map(|n| (*n).to_string()).collect(),
+                chosen: layout_chosen,
+                pick: take_layout,
+                save: layout_chosen,
+                load: take_layout,
+                ask_keep: false,
+            },
+        );
+        crate::settings::apply_stored(reloaded.world_mut());
+        assert_eq!(reloaded.world().resource::<NativeMcmLayoutSetting>().0, NativeMcmLayout::OneColumn);
+        assert_eq!(reloaded.world().resource::<NativeMcmState>().layout_mode, NativeMcmLayout::OneColumn);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_focused_row_displays_full_readout_and_preserves_untruncated_info_passthrough() {
+        let look = PauseLook::plain();
+        let lb = ListBox { left: -460.0, width: 920.0 };
+
+        // 1. Truncated focused row in forced 2-col mode shows full untruncated "{title}: {value}" in footer.
+        let long_title = "Extraordinarily Long Power Armor Backpack Visibility Setting Name";
+        let long_val = "Power Armor Only (Auto)";
+        let mut st = NativeMcmState::default();
+        st.layout_mode = NativeMcmLayout::TwoColumn;
+        st.legacy_snapshot.columns = 2;
+        st.legacy_snapshot.info_text = "Mod footer description.".into();
+        st.legacy_snapshot.mods.push(LegacyMcmMod {
+            form: FormId(0x0100_0A00),
+            name: "Readout Mod".into(),
+            mod_index: 1,
+            mod_index2: 0,
+        });
+        st.legacy_snapshot.options.push(fnv_game::mcm_driver::McmOptionRow {
+            id: 1,
+            title: long_title.into(),
+            kind: McmOptionType::ChoiceList,
+            enabled: true,
+            visible_disabled: false,
+            value_text: long_val.into(),
+            value_num: 0.0,
+            indent: 0,
+            highlight: false,
+            prefix: String::new(),
+            text_on: String::new(),
+            text_off: String::new(),
+            suffix: String::new(),
+            rgb: None,
+            color_values: None,
+            image: None,
+        });
+        st.rebuild_mod_list(None);
+        st.focus = NativeMcmFocus::Options;
+        st.selected_option = 0;
+
+        let mut world = World::new();
+        let mut q = bevy::ecs::world::CommandQueue::default();
+        {
+            let mut cmds = Commands::new(&mut q, &world);
+            cmds.spawn(Node::default()).with_children(|root| {
+                draw(root, &look.faces, lb, &st, None, &[], &std::collections::HashMap::new());
+            });
+        }
+        q.apply(&mut world);
+        let texts: Vec<String> = world.query::<&Text>().iter(&world).map(|t| t.0.clone()).collect();
+        let joined = texts.join(" ");
+        assert!(
+            joined.contains(long_title) && joined.contains(long_val),
+            "footer must contain full untruncated title & value for clipped focused row; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Mod footer description."),
+            "footer must preserve mod info_text below full readout; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("Layout:")),
+            "header must render clickable Layout mode button; got {texts:?}"
+        );
+
+        // 2. Untruncated focused row passes info_text through cleanly without duplicating "{title}: {value}".
+        st.legacy_snapshot.options[0].title = "Short Opt".into();
+        st.legacy_snapshot.options[0].value_text = "On".into();
+        let mut world2 = World::new();
+        let mut q2 = bevy::ecs::world::CommandQueue::default();
+        {
+            let mut cmds = Commands::new(&mut q2, &world2);
+            cmds.spawn(Node::default()).with_children(|root| {
+                draw(root, &look.faces, lb, &st, None, &[], &std::collections::HashMap::new());
+            });
+        }
+        q2.apply(&mut world2);
+        let texts2: Vec<String> = world2.query::<&Text>().iter(&world2).map(|t| t.0.clone()).collect();
+        assert!(
+            texts2.iter().any(|t| t == "Mod footer description."),
+            "untruncated row must still render info_text; got {texts2:?}"
+        );
+        assert!(
+            !texts2.iter().any(|t| t.contains("Short Opt: On")),
+            "untruncated row must not add redundant readout header; got {texts2:?}"
+        );
+    }
+
+    #[test]
+    fn native_mcm_hides_pause_column_and_back_button_to_reclaim_full_width() {
+        let mut app = App::new();
+        app.insert_resource(NativeMcmConfig {
+            enabled: true,
+            data_dir: None,
+            config_dir: None,
+            allow_home_writes: false,
+        })
+        .insert_resource(Paused(true))
+        .insert_resource(Page::Mods)
+        .init_resource::<Settings>()
+        .insert_resource(PauseView::default())
+        .init_resource::<LoadList>()
+        .init_resource::<PauseStatus>()
+        .init_resource::<crate::pad::PadGlyphs>()
+        .insert_resource(PauseLook::plain())
+        .add_systems(Update, super::super::draw);
+        app.update();
+
+        let col_btns = app
+            .world_mut()
+            .query::<&PauseButton>()
+            .iter(app.world())
+            .filter(|b| matches!(b, PauseButton::Column(_) | PauseButton::Back))
+            .count();
+        assert_eq!(
+            col_btns, 0,
+            "Native MCM Page::Mods must hide right-hand pause column and duplicate Back button"
+        );
+    }
+
+    #[test]
+    fn auto_layout_navigation_and_rendering_agree_on_missing_and_present_images() {
+        let vfs_tmp = tempfile::tempdir().unwrap();
+        let art_dir = vfs_tmp.path().join("textures").join("interface").join("art");
+        std::fs::create_dir_all(&art_dir).unwrap();
+        // Valid 1x1 uncompressed 32-bit TGA for the present-image control; `missing_icon.dds`
+        // is intentionally absent so texture resolution fails and `img_shift` stays 0.0.
+        let tga_1x1: [u8; 22] = [
+            0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 32, 0x20, 255, 182, 66, 255,
+        ];
+        std::fs::write(art_dir.join("present_icon.dds"), tga_1x1).unwrap();
+        let schema_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif");
+        let game_data = nvf_assets::GameData::open(vfs_tmp.path(), &schema_dir).expect("synthetic VFS GameData");
+
+        // 48-char title + "[ ]" (33u) = 561u in plain small font (11u/char).
+        // On the 615u 2-col column: text_budget is 579u without image (fits -> 2 cols)
+        // and 549u with a 30u image shift (truncates 4/4 >= 50% -> Auto collapses to 1 col).
+        let make_state = |img_path: &str| {
+            let opts: Vec<McmJsonOption> = (1..=4)
+                .map(|id| McmJsonOption {
+                    id,
+                    title: format!("OptionRowTitleAtMissingImageAutoThresholdCheck_{id}"),
+                    mouse: String::new(),
+                    kind: McmOptionType::Checkbox,
+                    enabled: true,
+                    visible_disabled: false,
+                    indent: 0,
+                    suffix: String::new(),
+                    scale: None,
+                    scales: vec![],
+                    strings: vec![],
+                    static_string: None,
+                    image: Some(fnv_game::mcm_json::McmJsonImage {
+                        filename: img_path.into(),
+                        width: 24.0,
+                        height: 24.0,
+                        offset_x: 0.0,
+                        offset_y: 0.0,
+                    }),
+                    vars: vec![],
+                    call: None,
+                })
+                .collect();
+            let mut st = NativeMcmState {
+                json_loaded: true,
+                layout_mode: NativeMcmLayout::Auto,
+                ..Default::default()
+            };
+            st.json_mods.push(McmJsonMod {
+                mod_name: "ImgThreshold".into(),
+                display_name: "Image Threshold".into(),
+                description: String::new(),
+                save_file: None,
+                requirements: vec![],
+                submenus: vec![fnv_game::mcm_json::McmJsonSubmenu {
+                    id: 0,
+                    list_title: "Main".into(),
+                    page_title: "Main".into(),
+                    columns: 2,
+                    enabled: true,
+                    active: false,
+                    options: opts,
+                }],
+            });
+            st.rebuild_mod_list(None);
+            st.focus = NativeMcmFocus::Options;
+            st.selected_option = 0;
+            st
+        };
+
+        let mut app = App::new();
+        app.insert_resource(NativeMcmConfig {
+            enabled: true,
+            data_dir: None,
+            config_dir: None,
+            allow_home_writes: false,
+        })
+        .insert_resource(Paused(true))
+        .insert_resource(Page::Mods)
+        .init_resource::<ModsEntry>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<SearchKeys>()
+        .insert_resource(PauseLook::plain())
+        .insert_resource(game_data)
+        .init_resource::<Assets<Image>>()
+        .init_resource::<NativeMcmPictureCache>()
+        .insert_resource(make_state(r"interface\art\missing_icon.dds"));
+
+        // 1. Missing image: sync/navigation/clamping AND rendering must both resolve 2 columns.
+        app.world_mut().run_system_once(sync_native_mcm).unwrap();
+        assert_eq!(app.world().resource::<NativeMcmState>().active_columns(), 2);
+        assert!(!app.world().resource::<NativeMcmState>().auto_collapsed);
+
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ArrowRight);
+        app.world_mut().run_system_once(native_mods_input_system).unwrap();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        assert_eq!(
+            app.world().resource::<NativeMcmState>().selected_option,
+            1,
+            "2-column navigation must move right from option 0 to option 1 when images are missing"
+        );
+
+        app.world_mut().run_system_once(draw_native_mods_overlay).unwrap();
+        assert_eq!(app.world().resource::<NativeMcmState>().active_columns(), 2);
+        let missing_rows: Vec<(usize, Val, Val)> = app
+            .world_mut()
+            .query::<(&NativeMcmButton, &Node)>()
+            .iter(app.world())
+            .filter_map(|(btn, node)| match *btn {
+                NativeMcmButton::OptionRow(i) => Some((i, node.margin.left, node.top)),
+                _ => None,
+            })
+            .collect();
+        let (_, r0_x, r0_y) = missing_rows.iter().find(|(i, _, _)| *i == 0).copied().unwrap();
+        let (_, r1_x, r1_y) = missing_rows.iter().find(|(i, _, _)| *i == 1).copied().unwrap();
+        assert_ne!(r0_x, r1_x, "rendered 2-column rows must sit in distinct columns");
+        assert_eq!(r0_y, r1_y, "rendered 2-column row 0 and row 1 must share the same y");
+
+        // Cycling F2 all the way back to Auto must also preserve 2 columns with missing images.
+        for _ in 0..3 {
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F2);
+            app.world_mut().run_system_once(native_mods_input_system).unwrap();
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        }
+        assert_eq!(app.world().resource::<NativeMcmState>().layout_mode, NativeMcmLayout::Auto);
+        assert_eq!(app.world().resource::<NativeMcmState>().active_columns(), 2);
+
+        // 2. Present image control: exact same rows with a resolved icon push truncation >= 50%,
+        // so sync/navigation/clamping AND rendering must both collapse to 1 column.
+        app.insert_resource(make_state(r"interface\art\present_icon.dds"));
+        app.world_mut().run_system_once(sync_native_mcm).unwrap();
+        assert_eq!(app.world().resource::<NativeMcmState>().active_columns(), 1);
+        assert!(app.world().resource::<NativeMcmState>().auto_collapsed);
+
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ArrowRight);
+        app.world_mut().run_system_once(native_mods_input_system).unwrap();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        assert_eq!(
+            app.world().resource::<NativeMcmState>().selected_option,
+            0,
+            "1-column navigation must not move right when resolved icons trigger Auto collapse"
+        );
+
+        app.world_mut().run_system_once(draw_native_mods_overlay).unwrap();
+        assert_eq!(app.world().resource::<NativeMcmState>().active_columns(), 1);
+        let present_rows: Vec<(usize, Val, Val)> = app
+            .world_mut()
+            .query::<(&NativeMcmButton, &Node)>()
+            .iter(app.world())
+            .filter_map(|(btn, node)| match *btn {
+                NativeMcmButton::OptionRow(i) => Some((i, node.margin.left, node.top)),
+                _ => None,
+            })
+            .collect();
+        let (_, p0_x, p0_y) = present_rows.iter().find(|(i, _, _)| *i == 0).copied().unwrap();
+        let (_, p1_x, p1_y) = present_rows.iter().find(|(i, _, _)| *i == 1).copied().unwrap();
+        assert_eq!(p0_x, p1_x, "collapsed 1-column rows must share the same column x");
+        assert_ne!(p0_y, p1_y, "collapsed 1-column rows must stack vertically");
+    }
+
+    #[test]
+    fn wrap_lines_to_width_carries_unbroken_ascii_and_cjk_tokens_across_lines() {
+        let w = |s: &str| s.chars().count() as f32 * 10.0;
+
+        // 1. Long unbroken ASCII identifier fitting across 2 lines: zero lost chars, no ellipsis.
+        let ascii = "SuperLongUnbrokenModConfigIdentifier_AlphaBeta";
+        let ascii_lines = wrap_lines_to_width(w, ascii, 250.0, 2);
+        assert_eq!(ascii_lines.len(), 2, "expected 2 wrapped lines, got {ascii_lines:?}");
+        assert_eq!(ascii_lines.concat(), ascii, "all ASCII characters must carry across lines");
+        assert!(!ascii_lines[0].ends_with("..."), "line 1 must not add ellipsis: {ascii_lines:?}");
+        assert!(!ascii_lines[1].ends_with("..."), "line 2 must not add ellipsis when fitting: {ascii_lines:?}");
+        for line in &ascii_lines {
+            assert!(w(line) <= 250.01, "line overflowed max_w: {line:?}");
+        }
+
+        // 2. Long unbroken ASCII identifier exceeding max_lines: line 1 stays unclipped,
+        // line 2 carries the continuation and applies ellipsis only when max_lines is exhausted.
+        let ascii_clipped = wrap_lines_to_width(w, ascii, 150.0, 2);
+        assert_eq!(ascii_clipped.len(), 2, "expected 2 lines, got {ascii_clipped:?}");
+        assert_eq!(ascii_clipped[0], &ascii[..15]);
+        assert!(!ascii_clipped[0].ends_with("..."));
+        assert!(
+            ascii_clipped[1].starts_with(&ascii[15..25]) && ascii_clipped[1].ends_with("..."),
+            "final line must carry tail and apply ellipsis only on overflow: {ascii_clipped:?}"
+        );
+        for line in &ascii_clipped {
+            assert!(w(line) <= 150.01, "clipped line overflowed max_w: {line:?}");
+        }
+
+        // 3. Long multilingual / CJK string with no ASCII spaces fitting across 2 lines.
+        let cjk = "これはスペースのない非常に長い日本語の設定説明テキストです";
+        let cjk_lines = wrap_lines_to_width(w, cjk, 150.0, 2);
+        assert_eq!(cjk_lines.len(), 2, "expected 2 wrapped CJK lines, got {cjk_lines:?}");
+        assert_eq!(cjk_lines.concat(), cjk, "all CJK characters must carry cleanly across UTF-8 boundaries");
+        assert!(!cjk_lines[0].ends_with("..."));
+        assert!(!cjk_lines[1].ends_with("..."));
+        for line in &cjk_lines {
+            assert!(w(line) <= 150.01, "CJK line overflowed max_w: {line:?}");
+        }
+
+        // 4. Long CJK string exceeding max_lines: ellipsis appears ONLY on the final line.
+        let cjk_clipped = wrap_lines_to_width(w, cjk, 100.0, 2);
+        let expected_l1: String = cjk.chars().take(10).collect();
+        let expected_l2_prefix: String = cjk.chars().skip(10).take(7).collect();
+        assert_eq!(cjk_clipped.len(), 2, "expected 2 clipped CJK lines, got {cjk_clipped:?}");
+        assert_eq!(cjk_clipped[0], expected_l1);
+        assert_eq!(cjk_clipped[1], format!("{expected_l2_prefix}..."));
+        for line in &cjk_clipped {
+            assert!(w(line) <= 100.01, "clipped CJK line overflowed max_w: {line:?}");
+        }
+
+        // 5. Readout format "{title}: {oversized_unbroken_value}" preserves all characters across 2 lines.
+        let readout = "ID: VeryLongUnbrokenIdentifierValue";
+        let readout_lines = wrap_lines_to_width(w, readout, 200.0, 2);
+        assert_eq!(readout_lines.len(), 2, "expected 2 readout lines, got {readout_lines:?}");
+        assert_eq!(readout_lines.concat(), readout);
+        assert!(!readout_lines[0].ends_with("...") && !readout_lines[1].ends_with("..."));
+
+        // 6. Real plain small font width & degenerate sub-glyph max_w terminate cleanly.
+        let faces = Faces::plain();
+        let fw = |s: &str| faces.small.font.width(s);
+        let font_lines = wrap_lines_to_width(fw, ascii, 280.0, 2);
+        assert_eq!(font_lines.len(), 2);
+        assert_eq!(font_lines.concat(), ascii);
+        assert!(!font_lines[0].ends_with("...") && !font_lines[1].ends_with("..."));
+        assert!(wrap_lines_to_width(w, ascii, 5.0, 2).is_empty());
     }
 }

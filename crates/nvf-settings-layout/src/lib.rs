@@ -56,6 +56,7 @@ pub struct Section {
 /// Settings rows persisted outside `[Settings]` in `NVForever.ini`, as `(row_key, section, ini_key)`.
 pub const EXTERNAL_INI_KEYS: &[(&str, &str, &str)] = &[
     ("native-mcm", "UI", "NativeMCM"),
+    ("native-mcm-layout", "UI", "NativeMCMLayout"),
 ];
 
 /// The `(section, ini_key)` pair in `NVForever.ini` where settings row `key` is stored.
@@ -232,7 +233,7 @@ pub const SECTIONS: &[Section] = &[
     section("Display", Some("Frame Rate"), &["display-sync", "frame-cap", "physics-rate", "adaptive-quality"]),
     section("Display", Some("Upscaling and Anti-Aliasing"), &["upscaler", "upscaler-quality", "dlss-model", "fsr-library", "anti-aliasing", "sharpen", "pipboy-native-res"]),
     section("Display", Some("Frame Generation and Latency"), &["frame-generation", "frame-generation-frames", "latency-reduction"]),
-    section("Display", Some("Interface"), &["language", "menu-font", "box-background", "dialogue-subtitles", "general-subtitles", "subtitle-position", "dialogue-goodbye-hint", "UsePipBoy", "quantity-select-short-keys", SETTINGS_VIEW_KEY, "restart-prompt", "sneak-gauges", "caravan-tips", "location-load-screens", "native-mcm", "loading-screen-fade", "loading-screen-brightness", "ui-scale", "menu-scale"]),
+    section("Display", Some("Interface"), &["language", "menu-font", "box-background", "dialogue-subtitles", "general-subtitles", "subtitle-position", "dialogue-goodbye-hint", "UsePipBoy", "quantity-select-short-keys", SETTINGS_VIEW_KEY, "restart-prompt", "sneak-gauges", "caravan-tips", "location-load-screens", "native-mcm", "native-mcm-layout", "loading-screen-fade", "loading-screen-brightness", "ui-scale", "menu-scale"]),
     // The crosshair's own category (#6663): the switch first, the style right after it;
     // the look's lists, Own opacity with its Opacity right after it; what shows in each
     // situation; how the spread moves it; then the switches.
@@ -1253,6 +1254,8 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("quick-loot-weight", "quick-loot", "Needs Quick Loot."),
     ("quick-loot-value", "quick-loot", "Needs Quick Loot."),
     ("quick-loot-value-per-weight", "quick-loot", "Needs Quick Loot."),
+    // Native MCM layout applies only when Native MCM is on [design].
+    ("native-mcm-layout", "native-mcm", "Needs Native MCM."),
     // The door transition applies only with Seamless doors on (#8227).
     ("seamless-door-transition", "seamless-doors", "Needs Seamless doors."),
     ("advanced-recoil", "camera-recoil", "Needs Camera Recoil (Gameplay)."),
@@ -1677,6 +1680,7 @@ mod tests {
     #[test]
     fn external_ini_keys_route_native_mcm_to_ui_section() {
         assert_eq!(super::ini_location("native-mcm"), ("UI", "NativeMCM"));
+        assert_eq!(super::ini_location("native-mcm-layout"), ("UI", "NativeMCMLayout"));
         assert_eq!(super::ini_location("grass"), ("Settings", "grass"));
     }
 }

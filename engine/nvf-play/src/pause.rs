@@ -2071,6 +2071,9 @@ struct Drawn {
     /// The Mods page shows a mod's own window with its own Back (MCM's): ours is not
     /// drawn over it (`crate::tiles::mods::ModsPage::mcm_open`) [design].
     mod_window: bool,
+    /// Opt-in Native MCM overlay is active on `Page::Mods`: hide the dimmed pause column
+    /// and bottom-right Back button so Native MCM reclaims the full pause-page width [design].
+    native_mods: bool,
     /// A `StartMenu` mod overlay has taken over Pause on `Page::Main`
     /// (`crate::tiles::mods::pause_overlay_active`): hide the native Pause right
     /// column, report link, and version while the overlay is open [design].
@@ -2482,6 +2485,7 @@ impl Plugin for PausePlugin {
             .init_resource::<ModsEntry>()
             .init_resource::<mods_native::LegacyModsAvailable>()
             .init_resource::<mods_native::NativeMcmState>()
+            .init_resource::<mods_native::NativeMcmPictureCache>()
             .init_resource::<crate::tiles::mods::ModsPage>()
             .add_systems(
                 Update,
@@ -2565,6 +2569,28 @@ impl Plugin for PausePlugin {
             },
         );
         crate::settings::set_applies_at_start(app, mods_native::SETTING_KEY);
+        app.init_resource::<mods_native::NativeMcmLayoutSetting>();
+        add_choice_list(
+            app,
+            Setting {
+                key: mods_native::LAYOUT_SETTING_KEY,
+                group: GROUP_MENUS,
+                label: "Native MCM layout",
+                note: mods_native::LAYOUT_SETTING_NOTE,
+                switches: "",
+                get: |_| false,
+                set: |_, _| {},
+                slider: None,
+            },
+            crate::settings::ChoiceList {
+                names: |_| mods_native::LAYOUT_CHOICES.iter().map(|n| (*n).to_string()).collect(),
+                chosen: mods_native::layout_chosen,
+                pick: mods_native::take_layout,
+                save: mods_native::layout_chosen,
+                load: mods_native::take_layout,
+                ask_keep: false,
+            },
+        );
     }
 }
 
@@ -2798,7 +2824,7 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
             }
             let on_column = d.page == Page::Main && d.confirm.is_none();
             let lit = d.page_entry();
-            if !d.pause_overlay {
+            if !d.pause_overlay && !d.native_mods {
                 for (i, (label, ok)) in d.column.iter().enumerate() {
                     let shade = if (on_column && *ok) || (!on_column && i == lit) { Shade::Bright } else { Shade::Dim };
                     right_entry(root, &f.title, tr_str(label), from_right(RIGHT, top + i as f32 * ITEM, COLUMN - 5.0, ITEM), COLUMN - 5.0, shade, on_column && i == d.main_selected, PauseButton::Column(i), glyphs);
@@ -2856,7 +2882,7 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
                 Page::Mods => {}
             }
             // Back (and Defaults) at the bottom right.
-            if d.page != Page::Main && !d.mod_window {
+            if d.page != Page::Main && !d.mod_window && !d.native_mods {
                 let on = |item| matches!(d.page, Page::Settings { .. }) && d.focus == SettingsFocus::Rail(item);
                 right_entry(root, &f.title, &back_label(), from_right(RIGHT, back_top(), 200.0, ITEM), 200.0, Shade::Bright, on(RailItem::Back), PauseButton::Back, glyphs);
                 if matches!(d.page, Page::Settings { .. }) && d.scope != codemod_settings::SCOPE {
@@ -7627,6 +7653,7 @@ fn drawn_now(world: &mut World) -> Drawn {
         resume: if page == Page::Main && view.confirm.is_none() { resume_line_now(world) } else { None },
         under_main: main.is_some(),
         mod_window: page == Page::Mods && world.get_resource::<crate::tiles::mods::ModsPage>().is_some_and(|m| m.mcm_open),
+        native_mods: page == Page::Mods && world.get_resource::<mods_native::NativeMcmConfig>().is_some_and(|c| c.enabled),
         pause_overlay: page == Page::Main
             && main.is_none()
             && world

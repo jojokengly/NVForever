@@ -431,6 +431,29 @@ for unmodded vanilla or baseline external-XML sessions):
     `pause::collect_search_keys` & `KeyboardCapture` (cleared on session reset), unified
     rail viewport count, native `ImageNode` option/banner previews, and clickable
     `Defaults` / `Back` controls** [design].
+  - **Zero-overlap text fitting, full-width pane reclamation, compact 2-column typography,
+    full truncated-row readout, and configurable layout mode (`[UI] NativeMCMLayout`)** [design]:
+    - Every option row (Legacy MCM, MCM Extender JSON, and Code Mods) budgets label and value
+      widths against the measured value text width (plus inline color swatch width and a
+      mandatory minimum `ROW_MIN_GAP = 16.0` separator) via `fit_option_row_text`, freeing full
+      row width for section headers, reclaiming width beside short values (`On`/`Off`/`No`), and
+      clipping overly long values before fitting the label so label↔value overlap is
+      mathematically prevented.
+    - While Native MCM is open on `Page::Mods`, the dimmed right-hand pause menu column and
+      duplicate bottom-right Back button are hidden so Native MCM reclaims the full centred
+      pause-page width (`native_mcm_list_box`, up to `1520` interface units with a tighter
+      left mod rail `260.0.min(width * 0.28)`). Two-column option rows use the compact
+      `f.small` face (`base_in(&f.small, OPTION_ROW)`), while single-column pages keep the full
+      `f.entry` face.
+    - When the currently selected or hovered option row has a truncated label or value, the
+      bottom info bar displays the full untruncated `"{title}: {value}"` readout (wrapped
+      across up to 2 lines) above the mod's info text.
+    - `NativeMcmLayout` (`Auto` / `TwoColumn` / `OneColumn`, default `Auto`) is persisted under
+      `[UI] NativeMCMLayout`, exposed in Settings (`Display › Interface` → `native-mcm-layout`,
+      greyed via `NEEDS` when `native-mcm` is off), and cycled live via the header `[Layout: ...]`
+      button or `F2` while preserving `selected_option` and re-clamping `option_scroll`. Under
+      `Auto`, 2-column pages automatically collapse to 1 column when per-column width falls below
+      `AUTO_TWO_COL_MIN_COL_W` (`300.0`) or at least half of `>= 3` non-empty rows still truncate.
 - **Custom mod-injected XML tiles in Native MCM (`crates/fnv-ui/src/mcm_virtual.rs`,
   `engine/nvf-play/src/tiles/draw.rs`, `tiles/input.rs`, `tiles/mod.rs`):**
   - `ensure_virtual_mcm` still replaces external `MCM.xml` framework chrome at mount time

@@ -410,6 +410,7 @@ mod shared_table_tests {
         ("child-world-door-handoff", "Gameplay"),
         ("menu-pause", "Gameplay"),
         ("native-mcm", "Gameplay"),
+        ("native-mcm-layout", "Gameplay"),
         ("dialogue-goodbye-hint", "Gameplay"),
         ("reload-slows", "Gameplay"),
         ("localized-dt-dr", "Gameplay"),
@@ -1058,6 +1059,11 @@ mod shared_table_tests {
         assert_eq!(at("localized-dt-dr"), "Gameplay > Rules", "#3843");
         assert_eq!(at("location-load-screens"), "Display > Interface", "#3844");
         assert_eq!(at("native-mcm"), "Display > Interface");
+        assert_eq!(at("native-mcm-layout"), "Display > Interface");
+        assert_eq!(
+            needs("native-mcm-layout"),
+            vec![Rule { parent: "native-mcm", choices: &[], why: "Needs Native MCM." }]
+        );
         assert_eq!(at("npc-weapon-mods"), "Gameplay > Rules", "#3876");
         assert_eq!(at("quantity-select-short-keys"), "Display > Interface", "#3799");
         assert_eq!(at("restart-prompt"), "Display > Interface", "#5091");

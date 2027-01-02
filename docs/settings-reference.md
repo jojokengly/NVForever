@@ -1111,6 +1111,18 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
   Code Mod settings in one pause-menu screen (`docs/spec-notes/mcm.md` §7).
 - Registered in `engine/nvf-play/src/pause.rs`
 
+### `native-mcm-layout`: Native MCM layout
+
+- On the page: Columns in Native MCM. Auto uses the mod's layout and collapses to one column when cramped. 2 Columns keeps two-column pages; 1 Column forces one wide list. F2 toggles live.
+- In full: Default `Auto`. Persisted in `NVForever.ini` under `[UI] NativeMCMLayout` (not
+  `[Settings]`). Greyed out unless `native-mcm` is On. Takes effect immediately and can also be
+  cycled live from the Native MCM header `[Layout: ...]` button or by pressing `F2`.
+  - `Auto`: honors each mod's 1- or 2-column layout and automatically collapses to 1 column when
+    the options pane is narrow or a high fraction of rows still truncate.
+  - `2 Columns`: always honors 2-column mod pages without auto-collapsing.
+  - `1 Column`: forces a single full-width option list for every mod.
+- Registered in `engine/nvf-play/src/pause.rs`
+
 ### `loading-screen-fade`: Loading screen fade-in
 
 - On the page: On: loading screens come up out of black over 0.6 s, easier on the eyes after a dark place (most
@@ -3703,3 +3715,7 @@ INI keys under `[UI]` in `NVForever.ini`:
   (`0`): MCM's own XML files and scripts run as before. Exposed in both the in-game settings menu
   and the launcher as `native-mcm` under **Display › Interface** (persisted here rather than in
   `[Settings]`). The environment variable `NVF_PLAY_NATIVE_MCM` overrides this key for a single run.
+- **`NativeMCMLayout`**: column layout preference for Native MCM (`Auto`, `2 Columns`, or
+  `1 Column`, default `Auto`). Exposed in Settings under **Display › Interface** as
+  `native-mcm-layout` (greyed out when `native-mcm` is Off) and cycled live via the Native MCM
+  header button or `F2`.
