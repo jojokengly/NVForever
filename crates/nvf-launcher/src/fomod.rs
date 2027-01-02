@@ -17,6 +17,7 @@
 //! above says the format is "fuzzy" on priorities.
 
 use eframe::egui::{self, Align2, RichText, ScrollArea};
+use crate::theme;
 pub use crate::mod_archive::clean_name;
 use crate::mod_archive::{
     archive_kind, archive_stem, ci_child, entry_cost, has_game_files, has_top_files, hoist, is_archive, is_game_file, loose_name, place_in, reject_links, rel_path, subdirs,
@@ -1274,18 +1275,18 @@ pub fn draw(ctx: &egui::Context, w: &mut Wizard) -> Option<Decision> {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label("Folder name");
-            ui.add(egui::TextEdit::singleline(&mut w.folder_name).desired_width(220.0));
+            ui.add(theme::text_line(&mut w.folder_name).desired_width(220.0));
         });
         ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
+            if ui.add(theme::button(theme::Kind::Regular, "Cancel")).clicked() {
                 decision = Some(Decision::Cancel);
             }
-            if w.at > 0 && ui.button("Back").clicked() {
+            if w.at > 0 && ui.add(theme::button(theme::Kind::Regular, "Back")).clicked() {
                 w.at -= 1;
                 w.error = None;
             }
             let last = ids.is_empty() || w.at + 1 >= ids.len();
-            if !last && ui.button("Next").clicked() {
+            if !last && ui.add(theme::button(theme::Kind::Regular, "Next")).clicked() {
                 w.normalize();
                 let s = ids[w.at];
                 let eval = w.eval();
@@ -1304,7 +1305,7 @@ pub fn draw(ctx: &egui::Context, w: &mut Wizard) -> Option<Decision> {
                     w.at += 1;
                 }
             }
-            if last && ui.button("Install").clicked() {
+            if last && ui.add(theme::button(theme::Kind::Regular, "Install")).clicked() {
                 if let Some(e) = w.validate_all() {
                     w.error = Some(e);
                 } else {
@@ -1884,10 +1885,10 @@ impl UnpackHooks for FomodHooks {
     }
 }
 
-/// Unpack `src` into `dest`. The built-in zip and tar readers come first, and unpack at most
-/// `limit` bytes. An outside tool (`extract_external`) is used only for a format they do not
-/// read (`.7z`, `.rar`) or a file they cannot read as that format at all; an entry they
-/// refused stays refused.
+/// Unpack `src` into `dest`. The built-in zip, 7z and tar readers come first, and unpack at
+/// most `limit` bytes. An outside tool (`extract_external`) is used only for a format they do
+/// not read (`.rar`), a 7z packed in a way the 7z reader does not decode, or a file they cannot
+/// read as that format at all; an entry they refused stays refused.
 fn extract_archive(src: &Path, dest: &Path, limit: u64) -> Result<(), String> {
     std::fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -1897,9 +1898,21 @@ fn extract_archive(src: &Path, dest: &Path, limit: u64) -> Result<(), String> {
         return match extract_zip(src, dest, limit) {
             Ok(()) => reject_links(dest),
             Err(ReadFail::Refused(e)) => Err(e),
-            Err(ReadFail::Unreadable(e)) => match extract_external(src, dest) {
+            Err(ReadFail::Unreadable(e)) => match extract_external(src, dest, limit) {
                 Ok(()) => reject_links(dest),
                 Err(_) => Err(e),
+            },
+        };
+    }
+    // A .7z by its first bytes or its name: the launcher's own reader first; one packed in a
+    // way it does not decode (or encrypted) goes to an installed 7-Zip (#10482).
+    if kind == Some("7z") || (kind.is_none() && name.ends_with(".7z")) {
+        return match crate::mod_archive::extract_7z_with(src, dest, limit.max(UNPACK_FLOOR), &mut FomodHooks) {
+            Ok(()) => reject_links(dest),
+            Err(ReadFail::Refused(e)) => Err(e),
+            Err(ReadFail::Unreadable(e)) => match extract_external(src, dest, limit) {
+                Ok(()) => reject_links(dest),
+                Err(outside) => Err(format!("{e}. {outside}")),
             },
         };
     }
@@ -1911,7 +1924,7 @@ fn extract_archive(src: &Path, dest: &Path, limit: u64) -> Result<(), String> {
             Err(ReadFail::Unreadable(_)) => {}
         }
     }
-    extract_external(src, dest)?;
+    extract_external(src, dest, limit)?;
     reject_links(dest)
 }
 
@@ -1950,22 +1963,29 @@ fn unix_mode(token: &str) -> Option<char> {
     (rest.len() == 9 && rest.iter().all(|c| "rwxsStT-".contains(*c))).then_some(kind)
 }
 
-/// The entry names in a `7z l -slt -ba` listing, one block of `Key = value` lines an entry,
-/// each starting with `Path = <name>`. Refused before anything is unpacked: an entry whose
-/// `Symbolic Link`, `Hard Link` or `Copy Link` is set; whose Unix mode (in `Attributes`, or
-/// `Mode` for a tar) is not a file's or folder's; or whose Windows attributes have `L`
-/// (a reparse point: a link or junction) or `d` (a device). [observed: 7-Zip 26.06 listings of
-/// .7z, .rar and .tar archives holding a link, made on this machine]
-fn names_7z(listings: &[String]) -> Result<Vec<String>, String> {
-    let mut names = Vec::new();
-    let mut current: Option<String> = None;
+/// One entry parsed from an outside unpacker's listing, with its declared uncompressed
+/// byte size (0 when omitted or a directory) [design].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListedEntry {
+    name: String,
+    size: u64,
+}
+
+/// The entry names and declared sizes in a `7z l -slt -ba` listing, one block of
+/// `Key = value` lines an entry, each starting with `Path = <name>`. Refused before anything
+/// is unpacked: an entry whose `Symbolic Link`, `Hard Link` or `Copy Link` is set; whose
+/// Unix mode (in `Attributes`, or `Mode` for a tar) is not a file's or folder's; or whose
+/// Windows attributes have `L` (a reparse point: a link or junction) or `d` (a device).
+/// [observed: 7-Zip 26.06 listings of .7z, .rar and .tar archives holding a link, made on
+/// this machine]
+fn entries_7z(listings: &[String]) -> Result<Vec<ListedEntry>, String> {
+    let mut entries: Vec<ListedEntry> = Vec::new();
     for line in listings.first().map(String::as_str).unwrap_or("").lines().map(|l| l.trim_end_matches('\r')) {
         if let Some(name) = line.strip_prefix("Path = ") {
-            names.push(name.to_string());
-            current = Some(name.to_string());
+            entries.push(ListedEntry { name: name.to_string(), size: 0 });
             continue;
         }
-        let Some(name) = current.as_deref() else { continue };
+        let Some(entry) = entries.last_mut() else { continue };
         if line.is_empty() {
             continue;
         }
@@ -1976,10 +1996,16 @@ fn names_7z(listings: &[String]) -> Result<Vec<String>, String> {
         // this guards other builds; every key of its .7z, .zip and .tar listings passes]
         let pair = line.split_once(" = ").or_else(|| line.strip_suffix(" =").map(|k| (k, "")));
         let Some((key, value)) = pair.filter(|(k, _)| k.starts_with(|c: char| c.is_ascii_uppercase()) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ')) else {
-            return Err(format!("an entry's name in the archive holds a line break ({name}), so its entries could not be checked"));
+            return Err(format!("an entry's name in the archive holds a line break ({}), so its entries could not be checked", entry.name));
         };
         let value = value.trim();
         let refused = match key {
+            "Size" => {
+                if let Ok(sz) = value.parse::<u64>() {
+                    entry.size = sz;
+                }
+                false
+            }
             "Symbolic Link" | "Hard Link" | "Copy Link" => !value.is_empty(),
             "Mode" => unix_mode(value).is_some_and(|k| k != '-' && k != 'd'),
             "Attributes" => value.split_whitespace().any(|t| match unix_mode(t) {
@@ -1989,17 +2015,23 @@ fn names_7z(listings: &[String]) -> Result<Vec<String>, String> {
             _ => false,
         };
         if refused {
-            return Err(not_file_or_folder(name));
+            return Err(not_file_or_folder(&entry.name));
         }
     }
-    Ok(names)
+    Ok(entries)
 }
 
-/// The entry names in `bsdtar -tf`, checked against `bsdtar -tvf` line by line: each verbose
-/// line starts with the entry's mode, `l` for a link and `h` for a hard link, so only `-` and
-/// `d` pass. Two listings that do not line up are refused. [observed: bsdtar 3.8 on this
-/// machine, tar, .7z and .rar archives holding a link and a hard link]
-fn names_bsdtar(listings: &[String]) -> Result<Vec<String>, String> {
+#[cfg(test)]
+fn names_7z(listings: &[String]) -> Result<Vec<String>, String> {
+    entries_7z(listings).map(|v| v.into_iter().map(|e| e.name).collect())
+}
+
+/// The entry names and declared sizes in `bsdtar -tf`, checked against `bsdtar -tvf` line
+/// by line: each verbose line starts with the entry's mode, `l` for a link and `h` for a
+/// hard link, so only `-` and `d` pass. Two listings that do not line up are refused.
+/// [observed: bsdtar 3.8 on this machine, tar, .7z and .rar archives holding a link and a
+/// hard link]
+fn entries_bsdtar(listings: &[String]) -> Result<Vec<ListedEntry>, String> {
     let lines = |s: Option<&String>| -> Vec<String> {
         s.map(String::as_str).unwrap_or("").lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.is_empty()).map(str::to_string).collect()
     };
@@ -2008,48 +2040,67 @@ fn names_bsdtar(listings: &[String]) -> Result<Vec<String>, String> {
     if names.len() != verbose.len() {
         return Err("the archive's two listings do not match, so its entries could not be checked".into());
     }
-    for (name, line) in names.iter().zip(&verbose) {
+    let mut entries = Vec::with_capacity(names.len());
+    for (name, line) in names.into_iter().zip(&verbose) {
         if !matches!(line.chars().next(), Some('-' | 'd')) {
-            return Err(not_file_or_folder(name));
+            return Err(not_file_or_folder(&name));
         }
+        // `bsdtar -tvf` prints `<mode> <links> <owner> <group> <size> <date...> <name>`.
+        let size = line.split_whitespace().nth(4).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        entries.push(ListedEntry { name, size });
     }
-    Ok(names)
+    Ok(entries)
 }
 
-/// The entry names in an `unrar lt` listing: each entry has a `Name: ` line and a `Type: `
-/// line, and only `File` and `Directory` pass (a link is `Unix symbolic link`, `Windows
-/// symbolic link`, `Junction` or `Hard link`). [observed: UNRAR 7.23 on this machine]
-fn names_unrar(listings: &[String]) -> Result<Vec<String>, String> {
-    let mut names = Vec::new();
+#[cfg(test)]
+fn names_bsdtar(listings: &[String]) -> Result<Vec<String>, String> {
+    entries_bsdtar(listings).map(|v| v.into_iter().map(|e| e.name).collect())
+}
+
+/// The entry names and declared sizes in an `unrar lt` listing: each entry has a `Name: `
+/// line and a `Type: ` line, and only `File` and `Directory` pass (a link is `Unix symbolic
+/// link`, `Windows symbolic link`, `Junction` or `Hard link`). [observed: UNRAR 7.23 on this
+/// machine]
+fn entries_unrar(listings: &[String]) -> Result<Vec<ListedEntry>, String> {
+    let mut entries: Vec<ListedEntry> = Vec::new();
     let mut typed = 0;
     for line in listings.first().map(String::as_str).unwrap_or("").lines().map(|l| l.trim_end_matches('\r').trim_start()) {
         if let Some(name) = line.strip_prefix("Name: ") {
-            names.push(name.to_string());
+            entries.push(ListedEntry { name: name.to_string(), size: 0 });
         } else if let Some(kind) = line.strip_prefix("Type: ") {
             typed += 1;
-            if names.len() != typed || !matches!(kind.trim(), "File" | "Directory") {
-                return Err(not_file_or_folder(names.last().map_or("", String::as_str)));
+            if entries.len() != typed || !matches!(kind.trim(), "File" | "Directory") {
+                return Err(not_file_or_folder(entries.last().map_or("", |e| e.name.as_str())));
+            }
+        } else if let Some(sz) = line.strip_prefix("Size: ") {
+            if let (Some(entry), Ok(n)) = (entries.last_mut(), sz.trim().parse::<u64>()) {
+                entry.size = n;
             }
         }
     }
-    if names.len() != typed {
+    if entries.len() != typed {
         return Err("the archive's listing gives no type for an entry, so it could not be checked".into());
     }
-    Ok(names)
+    Ok(entries)
 }
 
-/// The entry names in an `lsar -j` listing (JSON, `lsarContents` one object an entry, the
-/// name in `XADFileName`). Refused: an entry with `XADIsLink` or `XADIsHardLink` true, an
-/// `XADLinkDestination`, a Unix type that is not a file's or folder's in
-/// `XADPosixPermissions`, or the reparse-point bit (0x400) in `XADWindowsAttributes`.
-/// [hypothesis: the key names of The Unarchiver's XADArchiveParser; lsar was not installed
-/// on the machine this was written on]
-fn names_lsar(listings: &[String]) -> Result<Vec<String>, String> {
+#[cfg(test)]
+fn names_unrar(listings: &[String]) -> Result<Vec<String>, String> {
+    entries_unrar(listings).map(|v| v.into_iter().map(|e| e.name).collect())
+}
+
+/// The entry names and declared sizes in an `lsar -j` listing (JSON, `lsarContents` one
+/// object an entry, the name in `XADFileName`). Refused: an entry with `XADIsLink` or
+/// `XADIsHardLink` true, an `XADLinkDestination`, a Unix type that is not a file's or
+/// folder's in `XADPosixPermissions`, or the reparse-point bit (0x400) in
+/// `XADWindowsAttributes`. [hypothesis: the key names of The Unarchiver's XADArchiveParser;
+/// lsar was not installed on the machine this was written on]
+fn entries_lsar(listings: &[String]) -> Result<Vec<ListedEntry>, String> {
     let json: serde_json::Value = serde_json::from_str(listings.first().map(String::as_str).unwrap_or(""))
         .map_err(|e| format!("lsar's listing could not be read, so its entries could not be checked: {e}"))?;
-    let entries = json.get("lsarContents").and_then(|c| c.as_array()).ok_or("lsar's listing has no entries, so none could be checked")?;
-    let mut names = Vec::new();
-    for entry in entries {
+    let raw = json.get("lsarContents").and_then(|c| c.as_array()).ok_or("lsar's listing has no entries, so none could be checked")?;
+    let mut entries = Vec::with_capacity(raw.len());
+    for entry in raw {
         let name = entry.get("XADFileName").and_then(|n| n.as_str()).ok_or("lsar listed an entry without a name")?;
         let flag = |key: &str| entry.get(key).is_some_and(|v| v.as_bool() == Some(true) || v.as_i64().is_some_and(|n| n != 0));
         let posix = entry.get("XADPosixPermissions").and_then(|v| v.as_u64()).map(|m| m & 0o170_000);
@@ -2060,91 +2111,170 @@ fn names_lsar(listings: &[String]) -> Result<Vec<String>, String> {
         {
             return Err(not_file_or_folder(name));
         }
-        names.push(name.to_string());
+        let size = entry.get("XADFileSize").and_then(|v| v.as_u64()).unwrap_or(0);
+        entries.push(ListedEntry { name: name.to_string(), size });
     }
-    Ok(names)
+    Ok(entries)
 }
 
+#[cfg(test)]
+fn names_lsar(listings: &[String]) -> Result<Vec<String>, String> {
+    entries_lsar(listings).map(|v| v.into_iter().map(|e| e.name).collect())
+}
+
+/// Check that the declared uncompressed size of `entries` (charging at least `ENTRY_COST`
+/// per entry, matching the built-in readers) stays within `limit` [design].
+fn check_listed_size(entries: &[ListedEntry], limit: u64) -> Result<(), String> {
+    let mut declared: u64 = 0;
+    for entry in entries {
+        declared = declared.saturating_add(crate::mod_archive::entry_cost(entry.size));
+        if declared > limit {
+            return Err(crate::mod_archive::too_big());
+        }
+    }
+    Ok(())
+}
+
+/// True when the non-link files unpacked under `root` exceed `limit` bytes (charging at
+/// least `ENTRY_COST` per file/directory) [design].
+fn unpacked_exceeds_limit(root: &Path, limit: u64) -> bool {
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                total = total.saturating_add(crate::mod_archive::ENTRY_COST);
+                if total > limit {
+                    return true;
+                }
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(crate::mod_archive::entry_cost(meta.len()));
+                if total > limit {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Floor in bytes below which `UNPACK_MAX_RATIO` does not reject a small, highly compressible
+/// `.7z` or `.rar` (blank DDS textures, for example), in the 7z reader and the outside
+/// unpackers alike. 64 MiB [design]: one real mod unpacks from about 190 KB to about 35 MB
+/// [observed: #10524, the coordinator's run of 1,160 mod archives on Windows].
+const UNPACK_FLOOR: u64 = 64 * 1024 * 1024;
+
 /// Unpack with an outside tool, for a format the built-in readers do not read. Each tool first
-/// lists the archive's entries, and every entry must be a file or a folder and every name go
-/// through `rel_path` before anything is unpacked: a link written first could carry a later
-/// entry out of the mod folder before `reject_links` looks. A refused entry, or a listing with
-/// no names, ends the install and no other tool gets the archive. A tool that is not installed,
-/// or cannot open the archive, gives way to the next.
-fn extract_external(src: &Path, dest: &Path) -> Result<(), String> {
+/// lists the archive's entries, and every entry must be a file or a folder, every name go
+/// through `rel_path`, and the declared uncompressed total fit within `limit.max(UNPACK_FLOOR)`
+/// before anything is unpacked: a link written first could carry a later entry out of the mod
+/// folder before `reject_links` looks, and an archive bomb would otherwise bypass
+/// `UNPACK_MAX_RATIO` [design]. A refused entry, an oversized total, or a listing with no
+/// names ends the install and no other tool gets the archive. A tool that is not installed,
+/// or cannot open the archive, gives way to the next. Which tools, where they are looked for
+/// and in what order: `archive_tools` (#10482).
+fn extract_external(src: &Path, dest: &Path, limit: u64) -> Result<(), String> {
+    let limit = limit.max(UNPACK_FLOOR);
     let src_s = src.display().to_string();
     let dest_s = dest.display().to_string();
+    /// How a tool's listing is read.
+    type Reader = fn(&[String]) -> Result<Vec<ListedEntry>, String>;
     /// An outside tool: the program that lists the archive, the arguments of each listing it
     /// makes and how to read them, then the program and arguments that unpack.
     struct Tool {
-        lister: &'static str,
+        lister: std::ffi::OsString,
         listings: Vec<Vec<String>>,
-        names: fn(&[String]) -> Result<Vec<String>, String>,
-        bin: &'static str,
+        entries: Reader,
+        bin: std::ffi::OsString,
         args: Vec<String>,
     }
-    let list_7z = vec![vec!["l".to_string(), "-slt".into(), "-ba".into(), src_s.clone()]];
-    let unpack_7z = vec!["x".to_string(), "-y".into(), format!("-o{dest_s}"), src_s.clone()];
-    let attempts = [
-        Tool { lister: "7z", listings: list_7z.clone(), names: names_7z, bin: "7z", args: unpack_7z.clone() },
-        Tool { lister: "7zz", listings: list_7z, names: names_7z, bin: "7zz", args: unpack_7z },
-        Tool { lister: "bsdtar", listings: vec![vec!["-tf".into(), src_s.clone()], vec!["-tvf".into(), src_s.clone()]], names: names_bsdtar, bin: "bsdtar", args: vec!["-xf".into(), src_s.clone(), "-C".into(), dest_s.clone()] },
-        Tool { lister: "lsar", listings: vec![vec!["-j".into(), src_s.clone()]], names: names_lsar, bin: "unar", args: vec!["-f".into(), "-o".into(), dest_s.clone(), src_s.clone()] },
-        Tool { lister: "unrar", listings: vec![vec!["lt".into(), src_s.clone()]], names: names_unrar, bin: "unrar", args: vec!["x".into(), "-o+".into(), "-y".into(), src_s.clone(), format!("{dest_s}/")] },
-    ];
+    use crate::archive_tools::Syntax;
+    let sys = crate::archive_tools::Here;
+    let attempts: Vec<Tool> = crate::archive_tools::find(&sys, src)
+        .into_iter()
+        .map(|f| {
+            let (listings, entries, args): (Vec<Vec<String>>, Reader, Vec<String>) = match f.syntax {
+                Syntax::SevenZip => (vec![vec!["l".into(), "-slt".into(), "-ba".into(), src_s.clone()]], entries_7z, vec!["x".into(), "-y".into(), format!("-o{dest_s}"), src_s.clone()]),
+                Syntax::Bsdtar => (vec![vec!["-tf".into(), src_s.clone()], vec!["-tvf".into(), src_s.clone()]], entries_bsdtar, vec!["-xf".into(), src_s.clone(), "-C".into(), dest_s.clone()]),
+                Syntax::Unar => (vec![vec!["-j".into(), src_s.clone()]], entries_lsar, vec!["-f".into(), "-o".into(), dest_s.clone(), src_s.clone()]),
+                Syntax::Unrar => (vec![vec!["lt".into(), src_s.clone()]], entries_unrar, vec!["x".into(), "-o+".into(), "-y".into(), src_s.clone(), format!("{dest_s}/")]),
+            };
+            Tool { lister: f.lister, listings, entries, bin: f.unpacker, args }
+        })
+        .collect();
     let mut last = String::new();
     let mut missing = true;
-    'tools: for Tool { lister, listings, names, bin, args } in &attempts {
+    'tools: for Tool { lister, listings, entries, bin, args } in &attempts {
         let mut outputs = Vec::new();
         for list_args in listings {
+            let lister_s = std::path::Path::new(lister).display();
             match Command::new(lister).args(list_args).output() {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue 'tools,
-                Err(e) => return Err(format!("{lister}: {e}")),
+                Err(e) => return Err(format!("{lister_s}: {e}")),
                 Ok(out) if !out.status.success() => {
                     missing = false;
                     let err = String::from_utf8_lossy(&out.stderr);
-                    last = format!("{lister}: {}", err.lines().next().unwrap_or("could not open the archive"));
+                    last = format!("{lister_s}: {}", first_line(&err));
                     continue 'tools;
                 }
                 Ok(out) => outputs.push(String::from_utf8_lossy(&out.stdout).into_owned()),
             }
         }
-        let listed = names(&outputs).map_err(|e| format!("{src_s}: {e}"))?;
+        let listed = entries(&outputs).map_err(|e| format!("{src_s}: {e}"))?;
         if listed.is_empty() {
-            return Err(format!("{src_s}: {lister} listed no entries, so none could be checked"));
+            return Err(format!("{src_s}: {} listed no entries, so none could be checked", std::path::Path::new(lister).display()));
         }
-        for name in &listed {
-            rel_path(name).map_err(|e| format!("{src_s}: entry {name}: {e}"))?;
+        for entry in &listed {
+            rel_path(&entry.name).map_err(|e| format!("{src_s}: entry {}: {e}", entry.name))?;
         }
+        check_listed_size(&listed, limit).map_err(|e| format!("{src_s}: {e}"))?;
         // An outside tool says nothing about how far it is: the bar has no end while it runs.
         progress_unknown();
-        match run_stoppable(bin, args) {
+        match run_stoppable(bin, args, Some((dest, limit))) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) if stopped() => return Err(STOPPED.into()),
-            Err(e) => return Err(format!("{bin}: {e}")),
-            Ok((true, _)) => return Ok(()),
+            Err(e) => return Err(format!("{src_s}: {e}")),
+            Ok((true, _)) => {
+                if unpacked_exceeds_limit(dest, limit) {
+                    return Err(format!("{src_s}: {}", crate::mod_archive::too_big()));
+                }
+                return Ok(());
+            }
             Ok((false, err)) => {
                 missing = false;
-                last = format!("{bin}: {}", err.lines().next().unwrap_or("could not open the archive"));
+                last = format!("{}: {}", std::path::Path::new(bin).display(), first_line(&err));
             }
         }
     }
     if missing {
-        Err("Could not open that archive. Install 7z or unar, then try again.".into())
+        Err(crate::archive_tools::none_found(&sys))
     } else {
         Err(last)
     }
+}
+
+/// The first line of an outside tool's error output that says something: 7-Zip begins with an
+/// empty line [observed: #10497, 7-Zip on Windows 10, a file that is no archive].
+fn first_line(err: &str) -> &str {
+    err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("could not open the archive")
 }
 
 /// The most of an outside tool's error output kept for the message.
 const TOOL_ERR_MAX: usize = 64 * 1024;
 
 /// Run an outside unpacker: whether it succeeded, and the start of what it wrote to stderr.
-/// Unlike `output()` it can be stopped: Stop kills it. Its stdin and stdout are not used (an
-/// unexpected question gets end of input; nothing fills a pipe), and stderr is read by a thread
-/// of its own that is never waited for after a kill, since a program the tool started may keep
-/// that pipe open.
-fn run_stoppable(bin: &str, args: &[String]) -> std::io::Result<(bool, String)> {
+/// Unlike `output()` it can be stopped: Stop kills it. When `size_cap` is set, the unpacked
+/// output folder is checked periodically and the process is killed if it exceeds the byte
+/// limit [design]. Its stdin and stdout are not used (an unexpected question gets end of
+/// input; nothing fills a pipe), and stderr is read by a thread of its own that is never
+/// waited for after a kill, since a program the tool started may keep that pipe open.
+fn run_stoppable(bin: impl AsRef<std::ffi::OsStr>, args: &[String], size_cap: Option<(&Path, u64)>) -> std::io::Result<(bool, String)> {
     use std::io::Read as _;
     use std::process::Stdio;
     let mut child = Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
@@ -2168,15 +2298,24 @@ fn run_stoppable(bin: &str, args: &[String]) -> std::io::Result<(bool, String)> 
     } else {
         ended.store(true, Ordering::Relaxed);
     }
+    let mut ticks = 0u32;
     let status = loop {
         if stopped() {
             let _ = child.kill();
             let _ = child.wait();
             return Err(std::io::Error::other(STOPPED));
         }
+        if let Some((dest, limit)) = size_cap {
+            if ticks.is_multiple_of(5) && unpacked_exceeds_limit(dest, limit) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::other(crate::mod_archive::too_big()));
+            }
+        }
         if let Some(status) = child.try_wait()? {
             break status;
         }
+        ticks = ticks.wrapping_add(1);
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
     // The tool has ended; its last error lines may still be on their way, for a moment.
@@ -3009,6 +3148,69 @@ mod tests {
         assert!(super::names_lsar(&one("Evil.7z: 7-Zip\nMod/a.esp\n")).is_err());
     }
 
+    #[test]
+    fn outside_tools_listings_enforce_declared_size_limits_and_windows_safe_parts() {
+        let one = |s: &str| vec![s.to_string()];
+        // Declared size totals are summed with ENTRY_COST and refused above the limit.
+        let s7z = super::entries_7z(&one("Path = Mod/huge.bin\nSize = 100000\n")).unwrap();
+        assert_eq!(s7z[0].size, 100_000);
+        assert!(super::check_listed_size(&s7z, 50_000).unwrap_err().contains("times the archive's size"));
+        assert!(super::check_listed_size(&s7z, 100_000).is_ok());
+
+        let tf = "Mod/huge.bin\n".to_string();
+        let tvf = "-rw-r--r--  0 a a 100000 Nov 27 14:46 Mod/huge.bin\n".to_string();
+        let sbsdtar = super::entries_bsdtar(&[tf, tvf]).unwrap();
+        assert_eq!(sbsdtar[0].size, 100_000);
+        assert!(super::check_listed_size(&sbsdtar, 50_000).is_err());
+
+        let sunrar = super::entries_unrar(&one("        Name: Mod/huge.bin\n        Type: File\n        Size: 100000\n")).unwrap();
+        assert_eq!(sunrar[0].size, 100_000);
+        assert!(super::check_listed_size(&sunrar, 50_000).is_err());
+
+        let slsar = super::entries_lsar(&one(r#"{"lsarContents":[{"XADFileName":"Mod/huge.bin","XADFileSize":100000}]}"#)).unwrap();
+        assert_eq!(slsar[0].size, 100_000);
+        assert!(super::check_listed_size(&slsar, 50_000).is_err());
+
+        // rel_path trims trailing dots/spaces (matching Windows) and refuses reserved device names
+        // with a dedicated message rather than "would leave the archive".
+        assert_eq!(super::rel_path("Mod v1./Textures /a.esp").unwrap(), PathBuf::from("Mod v1/Textures/a.esp"));
+        for reserved in ["Mod/CON", "Mod/nul.txt", "Mod/COM1.esp", "Mod/LPT9", "Mod/CON."] {
+            let err = super::rel_path(reserved).unwrap_err();
+            assert!(err.contains("reserves for a device"), "expected reserved-name message for {reserved}, got {err}");
+        }
+        assert!(super::rel_path("Mod/.. /a.esp").unwrap_err().contains("leave the archive"));
+        assert!(super::rel_path("Mod/.../a.esp").unwrap_err().contains("only of dots or spaces"));
+        assert!(super::rel_path("Mod/Plugin.esp").is_ok());
+        assert!(super::rel_path("Mod/connect.txt").is_ok());
+
+        // External unpackers apply UNPACK_FLOOR so tiny .7z/.rar archives of blank
+        // textures are not tripped by the 100x ratio below 64 MiB.
+        assert_eq!(1024u64.max(super::UNPACK_FLOOR), super::UNPACK_FLOOR);
+        assert!(super::check_listed_size(&s7z, 1024u64.max(super::UNPACK_FLOOR)).is_ok());
+    }
+
+    #[test]
+    fn size_cap_kills_an_outside_tool_that_exceeds_its_limit() {
+        let dir = super::make_temp().unwrap();
+        let out_file = dir.join("bomb.bin");
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            std::fs::write(&out_file, b"payload").unwrap();
+        });
+        let started = std::time::Instant::now();
+        #[cfg(windows)]
+        let (bin, args) = ("ping", vec!["-n".into(), "20".into(), "127.0.0.1".into()]);
+        #[cfg(not(windows))]
+        let (bin, args) = ("sleep", vec!["20".into()]);
+        // Once `bomb.bin` appears (counting at least ENTRY_COST = 4096 bytes > cap 100),
+        // `run_stoppable` must kill the running tool promptly rather than waiting 20 s.
+        let err = super::run_stoppable(bin, &args, Some((&dir, 100))).unwrap_err();
+        writer.join().unwrap();
+        assert!(err.to_string().contains(&crate::mod_archive::too_big()), "unexpected err: {err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "tool was not killed promptly: {:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A tar written under a .7z name, so no built-in reader takes it and it goes to the
     /// outside tools, holding a link entry and then a file written through that link.
     #[cfg(unix)]
@@ -3079,6 +3281,64 @@ mod tests {
         let e = stage_error(&archive);
         assert!(e.ends_with(&super::not_file_or_folder("Mod/link")), "{e}");
         assert_eq!(std::fs::read_dir(t.join("inside")).unwrap().count(), 1, "only the archive");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// A .7z installs with the launcher's own reader, whatever is installed; a damaged one ends
+    /// the install with a message (#10482).
+    #[test]
+    fn a_7z_mod_installs_without_7_zip_and_a_damaged_one_does_not() {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+        let t = std::env::temp_dir().join(format!("nvf-fomod-7z-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(&t).unwrap();
+        let archive = t.join("Mod.7z");
+        let body: Vec<u8> = (0..60_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let mut w = ArchiveWriter::create(&archive).unwrap();
+        w.push_archive_entry(ArchiveEntry::new_file("Data/Plugin.esp"), Some(&body[..])).unwrap();
+        w.finish().unwrap();
+        let facts = || FactsInput { active: HashSet::new(), present: HashSet::new(), paths: HashSet::new() };
+        let Staged::Tree { from, temp, .. } = stage(&archive, facts()).unwrap() else { panic!("one plugin is not a choice") };
+        assert_eq!(std::fs::read(from.join("Plugin.esp")).unwrap(), body, "{}", from.display());
+        discard(&temp);
+        let mut bytes = std::fs::read(&archive).unwrap();
+        for b in &mut bytes[200..400] {
+            *b ^= 0xA5;
+        }
+        std::fs::write(&archive, &bytes).unwrap();
+        let e = stage_error(&archive);
+        assert!(e.contains("Mod.7z"), "{e}");
+        assert_eq!(std::fs::read_dir(&t).unwrap().count(), 1, "only the archive");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// A small .7z that unpacks to more than 100 times its size installs while it stays under
+    /// `UNPACK_FLOOR`, and one past the floor is still refused (#10524).
+    #[test]
+    fn a_small_compressible_7z_installs_under_the_floor_and_not_past_it() {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+        let t = std::env::temp_dir().join(format!("nvf-fomod-7z-floor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(&t).unwrap();
+        let make = |name: &str, len: u64| {
+            let archive = t.join(name);
+            let mut w = ArchiveWriter::create(&archive).unwrap();
+            let zeros = std::io::Read::take(std::io::repeat(0), len);
+            w.push_archive_entry(ArchiveEntry::new_file("Textures/blank.dds"), Some(zeros)).unwrap();
+            w.finish().unwrap();
+            archive
+        };
+        let under = make("Under.7z", 8 << 20);
+        let limit = unpack_limit(&under);
+        assert!(limit < 8 << 20, "the test archive unpacks to more than {} times its size", crate::mod_archive::UNPACK_MAX_RATIO);
+        let out = t.join("out-under");
+        extract_archive(&under, &out, limit).unwrap();
+        assert_eq!(std::fs::metadata(out.join("Textures/blank.dds")).unwrap().len(), 8 << 20);
+        let over = make("Over.7z", UNPACK_FLOOR + (1 << 20));
+        let out = t.join("out-over");
+        let e = extract_archive(&over, &out, unpack_limit(&over)).unwrap_err();
+        assert!(e.ends_with(&crate::mod_archive::too_big()), "{e}");
+        assert!(!out.join("Textures").exists(), "nothing unpacked");
         let _ = std::fs::remove_dir_all(&t);
     }
 
@@ -4324,10 +4584,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&t);
     }
 
+    #[test]
+    fn a_tools_error_is_its_first_line_that_says_something() {
+        assert_eq!(super::first_line("\r\n  \nERROR: Mod.7z\nCannot open the file as archive\n"), "ERROR: Mod.7z");
+        assert_eq!(super::first_line("one\ntwo"), "one");
+        assert_eq!(super::first_line("\n\n"), "could not open the archive");
+    }
+
     #[cfg(unix)]
     #[test]
     fn stop_kills_an_outside_tool_and_its_errors_are_read() {
-        let (ok, err) = run_stoppable("sh", &["-c".into(), "echo first >&2; echo second >&2; exit 3".into()]).unwrap();
+        let (ok, err) = run_stoppable("sh", &["-c".into(), "echo first >&2; echo second >&2; exit 3".into()], None).unwrap();
         assert!(!ok);
         assert_eq!(err.lines().next(), Some("first"));
         let progress = Progress::default();
@@ -4338,7 +4605,7 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
         });
         // A grandchild (`sleep`) keeps stderr open after the shell is killed: the runner must not wait for it.
-        let result = with_progress(&progress, || run_stoppable("sh", &["-c".into(), "sleep 30 & sleep 30".into()]));
+        let result = with_progress(&progress, || run_stoppable("sh", &["-c".into(), "sleep 30 & sleep 30".into()], None));
         stopper.join().unwrap();
         assert!(result.is_err());
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());

@@ -1,0 +1,72 @@
+== creaturedt-own-1.log
+RUN 1.422 creaturedt guns 6.48 57.3
+JIP bIgnoreDTDRFix 0 bProjImpactDmgFix 0 bLocalizedDTDR 0
+DONE 31.719 1
+
+Player
+  sweep frag grenade
+        feet / radius |   base |   rule |    old
+      0         0.011 | 0.9999 | 0.9999 | 0.9917
+      0         0.178 | 0.9683 | 0.9683 | 0.8664
+      0         0.356 | 0.8735 | 0.8735 | 0.7332
+      0         0.533 | 0.7154 | 0.7154 | 0.5999
+      0         0.711 | 0.4942 | 0.4942 | 0.4666
+      0         0.889 | 0.2098 | 0.2098 | 0.3333
+      0         1.067 |      - | 0.0000 | 0.0000
+  sweep frag mine
+        feet / radius |   base |   rule |    old
+      1         0.052 | 0.9973 | 0.9973 | 0.9609
+      1         0.215 | 0.9539 | 0.9539 | 0.8389
+      1         0.420 | 0.8237 | 0.8237 | 0.6851
+      1         0.627 | 0.6067 | 0.6067 | 0.5296
+      1         0.835 | 0.3028 | 0.3028 | 0.3738
+      1         1.043 |      - | 0.0000 | 0.0000
+  11 hits, 2 misses; largest gap from the rule 0.00000; 0 on the wrong side of the radius
+== creaturedt-own-2.log
+RUN 1.297 creaturedt guns 6.48 57.3
+JIP bIgnoreDTDRFix 0 bProjImpactDmgFix 0 bLocalizedDTDR 0
+DONE 31.843 1
+
+NCR trooper
+  sweep frag grenade
+        feet / radius |   base |   rule |    old
+      0         0.011 | 0.9999 | 0.9999 | 0.9917
+      0         0.178 | 0.9683 | 0.9683 | 0.8664
+      0         0.356 | 0.8735 | 0.8735 | 0.7332
+      0         0.533 | 0.7154 | 0.7154 | 0.5999
+      0         0.711 | 0.4942 | 0.4942 | 0.4666
+      0         0.889 | 0.2098 | 0.2098 | 0.3333
+      0         1.067 |      - | 0.0000 | 0.0000
+  sweep frag mine
+        feet / radius |   base |   rule |    old
+      1         0.052 | 0.9973 | 0.9973 | 0.9609
+      1         0.215 | 0.9539 | 0.9539 | 0.8389
+      1         0.420 | 0.8237 | 0.8237 | 0.6851
+      1         0.627 | 0.6067 | 0.6067 | 0.5296
+      1         0.835 | 0.3028 | 0.3028 | 0.3738
+      1         1.043 |      - | 0.0000 | 0.0000
+  11 hits, 2 misses; largest gap from the rule 0.00000; 0 on the wrong side of the radius
+== creaturedt-own-3.log
+RUN 1.282 creaturedt guns 6.48 57.3
+JIP bIgnoreDTDRFix 0 bProjImpactDmgFix 0 bLocalizedDTDR 0
+DONE 31.844 1
+
+Giant radscorpion
+  sweep frag grenade
+        feet / radius |   base |   rule |    old
+      0         0.011 | 0.9999 | 0.9999 | 0.9914
+      0         0.178 | 0.9684 | 0.9683 | 0.8666
+      0         0.356 | 0.8730 | 0.8730 | 0.7327
+      0         0.531 | 0.7182 | 0.7182 | 0.6019
+      0         0.715 | 0.4885 | 0.4886 | 0.4637
+      0         0.886 | 0.2153 | 0.2153 | 0.3356
+      0         1.072 |      - | 0.0000 | 0.0000
+  sweep frag mine
+        feet / radius |   base |   rule |    old
+      1         0.055 | 0.9969 | 0.9970 | 0.9587
+      1         0.227 | 0.9483 | 0.9483 | 0.8295
+      1         0.406 | 0.8342 | 0.8349 | 0.6953
+      1         0.624 | 0.6110 | 0.6109 | 0.5322
+      1         0.842 | 0.2903 | 0.2917 | 0.3688
+      1         1.022 |      - | 0.0000 | 0.0000
+  11 hits, 2 misses; largest gap from the rule 0.00142; 0 on the wrong side of the radius

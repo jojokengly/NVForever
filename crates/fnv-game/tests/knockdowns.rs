@@ -87,7 +87,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.new_game();
     g.player_entered(Some(FormId(CELL)));
     g
@@ -121,6 +121,36 @@ fn wait(g: &mut Game, seconds: f64) {
 fn opened_container(g: &mut Game, r: FormId) -> bool {
     let v = g.default_activation(FormId::PLAYER_REF, r, true).unwrap();
     v.pointer("/result").and_then(Json::as_str) == Some("opened_container")
+}
+
+/// A co-op host's word to the guests: whoever threw an actor and whether it falls or lies
+/// already, the newest throw of each. Nothing is kept with nobody to tell (single player, a
+/// guest), of the player, of a refused knockdown or of one that throws nobody.
+#[test]
+fn throws_are_kept_for_the_other_players_only_while_there_are_any() {
+    let f = fixture();
+    let mut g = game(&f);
+    push(&mut g, Some(HERO_REF), THUG_REF, 10.0);
+    assert!(g.throws.is_none() && g.take_throws(true).is_empty(), "nobody to tell");
+    // Lying already: thrown again, and the last one counts.
+    push(&mut g, Some(HERO_REF), THUG_REF, 40.0);
+    g.knock_down(THUG_REF, None, [1.0, 2.0, 3.0]);
+    assert!(g.knock_down(HERO_REF, None, [4.0, 5.0, 6.0]));
+    g.knock_down(FormId::PLAYER_REF, None, [7.0; 3]);
+    push(&mut g, Some(HERO_REF), ROCK_REF, 10.0);
+    assert_eq!(g.take_throws(true).into_iter().collect::<Vec<_>>(), [(HERO_REF, [4.0, 5.0, 6.0]), (THUG_REF, [1.0, 2.0, 3.0])]);
+    assert!(g.take_throws(true).is_empty(), "told once");
+    g.knock_down(HERO_REF, None, [0.0; 3]);
+    assert!(g.take_throws(true).is_empty(), "it throws nobody");
+    assert_eq!(g.take_shove(THUG_REF), Some([1.0, 2.0, 3.0]), "the host's own body has its throw still");
+    push(&mut g, Some(HERO_REF), THUG_REF, 10.0);
+    assert!(g.push_actor_away(None, THUG_REF, 0.0));
+    assert_eq!(g.take_shove(THUG_REF), Some([0.0; 3]));
+    assert!(g.take_throws(true).is_empty(), "the final push replaced the launch here too");
+    // The last guest left.
+    g.take_throws(false);
+    push(&mut g, Some(HERO_REF), THUG_REF, 10.0);
+    assert!(g.throws.is_none());
 }
 
 #[test]
@@ -400,4 +430,144 @@ fn own_explosion_spares_player_and_optionally_non_hostiles() {
     // Dead actors are not spared.
     assert!(g.kill(ROCK_REF, None));
     assert!(!g.own_explosion_spares(ROCK_REF));
+}
+
+/// `THUG_REF` fighting the player, as a measured fight leaves it.
+fn thug_fights_player(g: &mut Game) {
+    use fnv_game::awareness::{State, Target};
+    let a = g.awareness.actors.entry(THUG_REF).or_default();
+    a.state = State::Combat;
+    a.fighting = Some(FormId::PLAYER_REF);
+    let target = Target { band: fnv_game::detection::Band::Detected, value: 100.0, at: [0.0; 3], detected: Some(0.0), hidden_since: None };
+    a.targets.insert(FormId::PLAYER_REF, target);
+}
+
+/// An enemy knocked down keeps its red compass mark and name until it is up and after
+/// (#10202), though it can attack no one meanwhile; a neutral one gets none.
+#[test]
+fn an_enemy_knocked_down_still_shows_as_one() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.extra.entry(THUG_REF).or_default().actor_values.insert(fnv_game::actor_values::AGGRESSION, 2.0);
+    assert!(g.would_attack_player_in_view(THUG_REF));
+    push(&mut g, Some(HERO_REF), THUG_REF, 10.0);
+    push(&mut g, Some(THUG_REF), HERO_REF, 10.0);
+    assert!(g.is_out_cold(THUG_REF) && g.is_out_cold(HERO_REF));
+    assert!(!g.would_attack(THUG_REF, FormId::PLAYER_REF), "it cannot fight");
+    assert!(g.would_attack_player_in_view(THUG_REF));
+    assert!(!g.would_attack_player_in_view(HERO_REF), "a neutral one on the ground");
+    // Held down by a script as well, or dead: no enemy.
+    g.extra.get_mut(&THUG_REF).unwrap().unconscious = true;
+    assert!(!g.would_attack_player_in_view(THUG_REF));
+    g.extra.get_mut(&THUG_REF).unwrap().unconscious = false;
+    assert!(g.would_attack_player_in_view(THUG_REF));
+    g.kill(THUG_REF, None);
+    assert!(!g.would_attack_player_in_view(THUG_REF));
+}
+
+/// One out cold shows as an enemy only while its fight with the player goes on; one
+/// knocked down keeps the fight that nothing but the fight itself explains.
+#[test]
+fn an_enemy_out_cold_shows_as_one_only_while_its_fight_lasts() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.extra.entry(THUG_REF).or_default().actor_values.insert(fnv_game::actor_values::AGGRESSION, 2.0);
+    thug_fights_player(&mut g);
+    assert!(g.knock_out(THUG_REF, Cause::Fatigue, None));
+    assert!(g.would_attack_player_in_view(THUG_REF), "still in combat");
+    g.awareness.actors.remove(&THUG_REF);
+    assert!(!g.would_attack_player_in_view(THUG_REF), "out cold, its fight over");
+
+    let mut g = game(&f);
+    g.extra.entry(THUG_REF).or_default().actor_values.insert(fnv_game::actor_values::AGGRESSION, 0.0);
+    thug_fights_player(&mut g);
+    assert!(g.knock_out(THUG_REF, Cause::KnockedDown, None));
+    assert!(g.would_attack_player_in_view(THUG_REF));
+    g.awareness.actors.remove(&THUG_REF);
+    assert!(!g.would_attack_player_in_view(THUG_REF));
+}
+
+/// One round of the engine's detection, `dt` after the last: the thug measured against the
+/// player close by in the open (`measured`, or left out as the engine leaves out a body on
+/// the ground), then awareness settled.
+fn detection_round(g: &mut Game, dt: f64, measured: bool) {
+    use fnv_game::detection::{Settings, Situation};
+    g.time += dt;
+    g.begin_detection_round();
+    if measured {
+        let sit = Situation { distance: 64.0, exterior: true, line_of_sight: true, in_view: true, light: 100.0, ..Default::default() };
+        let settings = Settings::read(g);
+        let (det, _) = g.detect(&settings, THUG_REF, FormId::PLAYER_REF, &sit);
+        g.observe_threat(THUG_REF, FormId::PLAYER_REF, &det, [0.0; 3]);
+    }
+    g.detection.forget_older_than(g.time - 1.0);
+    g.lose_unmeasured(&[THUG_REF, FormId::PLAYER_REF].into());
+    g.settle_awareness();
+    g.end_detection_round();
+}
+
+/// The whole time on the ground, for every cause: an enemy that fought the player keeps its
+/// mark from going down until it is up, and fights on (#10475). The engine may measure it
+/// once more after it went down and before it lies as a body (`measured_down`); an actor
+/// that it goes on measuring keeps the mark as well.
+#[test]
+fn an_enemy_keeps_its_mark_for_the_whole_time_on_the_ground() {
+    for cause in [Cause::KnockedDown, Cause::Pushed, Cause::Fatigue, Cause::Paralyzed] {
+        for measured_down in [0, 1, usize::MAX] {
+            let at = format!("{cause:?}, measured {measured_down} times on the ground");
+            let f = fixture();
+            let mut g = game(&f);
+            g.detection.measures_player = true;
+            // Neutral by its records: only the hit it took sets it on the player.
+            assert!(!g.would_attack_player_in_view(THUG_REF));
+            assert!(g.attacked_by(THUG_REF, FormId::PLAYER_REF));
+            for _ in 0..4 {
+                detection_round(&mut g, 0.25, true);
+            }
+            assert_eq!(g.combat_target_of(THUG_REF), Some(FormId::PLAYER_REF), "{at}: it fights");
+            assert!(g.knock_out(THUG_REF, cause, Some(FormId::PLAYER_REF)));
+            let (down, mut n) = (g.time, 0);
+            while g.knockout(THUG_REF).is_some() {
+                assert!(g.would_attack_player_in_view(THUG_REF), "{at}: {:.2} s after it went down", g.time - down);
+                assert!(!g.would_attack(THUG_REF, FormId::PLAYER_REF), "{at}: it cannot fight");
+                detection_round(&mut g, 0.25, n < measured_down);
+                n += 1;
+                // No effect holds the paralysed one here: up after 10 s.
+                if cause != Cause::Paralyzed {
+                    g.tick_knockouts(0.25);
+                } else if g.time - down >= 10.0 {
+                    g.end_knockout(THUG_REF);
+                }
+                assert!(n < 400, "{at}: never up");
+            }
+            detection_round(&mut g, 0.25, true);
+            assert!(g.would_attack_player_in_view(THUG_REF), "{at}: up again");
+            assert_eq!(g.combat_target_of(THUG_REF), Some(FormId::PLAYER_REF), "{at}: up again, it fights on");
+        }
+    }
+}
+
+/// A neutral one on the ground gets no mark, and one whose fight was over before it went
+/// down none either, at any moment of lying there (#10475).
+#[test]
+fn a_neutral_or_calmed_one_gets_no_mark_on_the_ground() {
+    for fought in [false, true] {
+        for cause in [Cause::KnockedDown, Cause::Pushed, Cause::Fatigue, Cause::Paralyzed] {
+            let f = fixture();
+            let mut g = game(&f);
+            g.detection.measures_player = true;
+            if fought {
+                g.attacked_by(THUG_REF, FormId::PLAYER_REF);
+                detection_round(&mut g, 0.25, true);
+                assert!(g.would_attack_player_in_view(THUG_REF));
+                g.stop_combat(THUG_REF);
+            }
+            detection_round(&mut g, 0.25, true);
+            assert!(g.knock_out(THUG_REF, cause, Some(FormId::PLAYER_REF)));
+            for n in 0..12 {
+                assert!(!g.would_attack_player_in_view(THUG_REF), "{cause:?}, fought {fought}");
+                detection_round(&mut g, 0.25, n < 2);
+            }
+        }
+    }
 }

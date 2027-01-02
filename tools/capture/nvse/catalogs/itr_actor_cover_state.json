@@ -1,0 +1,61 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "itr_actor_cover_state",
+  "description": "Clean-room live FNV 1.4.0.525 + ITR NVSE 2.3.0 black-box probe for GetActorCoverState.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "ITR NVSE": "2.3.0 (20300)"
+  },
+  "batches": [
+    {
+      "id": "itr_actor_cover_state",
+      "title": "ITR GetActorCoverState",
+      "extender": "ITR NVSE 2.3.0",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "itr-nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "itr_actor_cover_state",
+          "bucket": "A",
+          "extender": "ITR NVSE 2.3.0",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "itr-nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-itr.md",
+          "spec_line": 563,
+          "functions_tested": [
+            "GetActorCoverState"
+          ],
+          "claim": "GetActorCoverState returns -1 outside combat cover.",
+          "expected": "cover=-1",
+          "script_lines": [
+            "int rCov = Player.GetActorCoverState",
+            "PrintToConsole \"PROBE|itr_actor_cover_state|cover=%g\" rCov"
+          ]
+        }
+      ]
+    }
+  ]
+}

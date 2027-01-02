@@ -42,8 +42,13 @@ The launcher's own text files, not a format read out of the original game:
 - `loadorder.txt`: every plugin on the page, one per line, the first loaded
   first. A leading `*` is ignored if it is present.
 - `note.txt`: the note on the profile [design].
-- `archives.txt`: archive names stored with the profile, one per line, sorted.
-  The mod list does not show them [design].
+- `archives.txt`: archive names stored with the profile, one per line.
+  `[design]` On non-`--mo2` starts with `--profile <name>`, the engine reads this
+  file in order (skipping blank/`#`/`;` lines, deduplicating case-insensitively)
+  with precedence `NVF_ARCHIVE_ORDER` > non-empty `archives.txt` > `NVForever.ini`
+  `SArchiveList` > shipped default (maintainer decision on #7235, 2026-12-29).
+  *(The current launcher writer still sorts lines; preserving order and passing
+  `--profile` from the launcher follow after `#10610`.)*
 
 A save writes all six (code: `App::write_profile_lists`,
 `App::write_profile_side`). Saving the same name again replaces these six

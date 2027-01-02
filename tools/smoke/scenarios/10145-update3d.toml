@@ -1,0 +1,28 @@
+[[scenario]]
+name = "update3d"
+source = "#10278, docs/spec-notes/update3d.md: refresh a placed skull, Doc Mitchell, a dropped Stimpak and an open inner door without changing its pose"
+note = "The skull and door are the references from grab-skull and save-door-write. The Stimpak is the first reference created in this run."
+areas = ["scripts", "actors", "doors"]
+paths = ["engine/nvf-play/src/script_draw.rs", "engine/nvf-play/src/dropped.rs", "engine/nvforever/src/destroyed.rs", "engine/nvforever/src/world.rs", "engine/nvforever/src/appearance.rs", "engine/nvforever/src/doors.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "10:call:0x00104C10:Update3D,12:call:DocMitchellREF:Update3D,17:call:0xFF000000:Update3D,20:activate:0x001062AC,26:call:0x001062AC:Update3D", NVF_PLAY_TEST_CONSOLE = "14:player.additem Stimpak 1;14.5:player.drop Stimpak 1;15:close;24:001062AC.getopenstate;24.5:close;28:001062AC.getopenstate;30:001062AC.setopenstate 0;30.5:close", NVF_PLAY_TEST_FACE = "19:001062AC", NVF_PLAY_TEST_SHOTS = "25:door_before.png,27:door_after.png,33:door_closed.png" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 35
+order = [[
+  "script: test aid calls Update3D on …",
+  "destroyed: 00104C10 drawn intact again",
+  "script: test aid calls Update3D on DocMitchellREF",
+  "dropped reference 0xFF000000 drawn: …",
+  "script: test aid calls Update3D on …",
+  "dropped reference 0xFF000000 drawn: …",
+  "door 0x001062AC opening",
+  "console: GetOpenState on 0x001062AC >> 1.00",
+  "script: test aid calls Update3D on …",
+  "destroyed: 001062AC drawn intact again",
+  "console: GetOpenState on 0x001062AC >> 1.00",
+  "door 0x001062AC closing",
+]]
+expect = [
+  { text = "script: test aid calls Update3D on ", count = 4, label = "all four calls ran" },
+  { text = "door 0x001062AC opening", count = 1, label = "the new rig does not replay the opening" },
+]
+manual = "Compare door_before.png and door_after.png for the same open pose, then door_closed.png for the shut door."

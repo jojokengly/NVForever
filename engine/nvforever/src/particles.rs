@@ -12,7 +12,7 @@
 //! - **A system** is read by `nvf_assets::particles`; its particles are simulated here:
 //!   born at the emitter's rate in its volume, thrown within its cone about the emitter
 //!   object's +z, then aged, pulled by its gravity modifiers (in the world's axes),
-//!   slowed by its drag modifiers, turned, sized by grow and fade, coloured over their
+//!   slowed by its drag modifiers (along the effect's own axes), turned, sized by grow and fade, coloured over their
 //!   life. A system holds at most its data block's vertex count of particles, and
 //!   serves at most `max_emitters` emitters a frame.
 //! - **Drawn** as one mesh per system, a square facing the camera for each particle,
@@ -34,7 +34,9 @@
 //!   the reference (`world::spawn_emitters`: Gomorrah's roof fires), not while hidden;
 //!   a placed model's own live particles go at once when it is hidden or gone (a taken
 //!   snow globe, #1596; log `particles: <ref> is not drawn any more: its <n> live
-//!   particles go`);
+//!   particles go`); one's particles inside a spherical collider of its own go with it as
+//!   it moves (a snow globe grabbed, thrown or dropped, #9481: [`Live::carry_to`]), which
+//!   is why births come after `PlaySet::Sync` has moved the drawn references;
 //!   a placed model's own systems are that reference's own, and a master system serves
 //!   the add-on nodes nearest the camera first (particles.md §7). References a script
 //!   enables (`nvf_play::script_draw`) emit too.
@@ -54,7 +56,7 @@
 //!   draws, lifetimes and clean-up run every frame for every system as before; only the
 //!   geometry build and the mesh write are left out for a system whose live particles'
 //!   box ([`particle_bounds`]) lies outside every active 3D camera that draws its layers
-//!   (the main camera, the water reflection camera while it is on, a scope's lens camera;
+//!   (the main camera, the water reflection camera while it is on, a code mod's;
 //!   [`FrameViews`]). Its render entity is hidden meanwhile (its emitter is not touched),
 //!   so its old mesh cannot draw. When in doubt it is built and shown: no box (no finite
 //!   particle), an entity without a placement, no active camera, a camera drawing its
@@ -78,8 +80,8 @@
 //!   unchanged [design: Bevy's sorted phases sort by distance only].
 //! - **The world camera** is found by its marker (`FlyCam`, main.rs `setup`), not as the
 //!   only 3D camera other than the reflection's. Before, the draw stopped (every system
-//!   froze where it was, shown or hidden) whenever another 3D camera existed: a 2D scope's,
-//!   a 3D scope's lens camera, a menu view's. Particles now keep animating, and keep being
+//!   froze where it was, shown or hidden) whenever another 3D camera existed: a
+//!   scope's, a menu view's. Particles now keep animating, and keep being
 //!   culled and shown again, while a scope is up [design: an intended change, issue
 //!   #1417 review]. Without the world camera (none spawned) nothing is built, shown or
 //!   hidden.
@@ -87,7 +89,7 @@
 //!   puts them; gravity strength keys from the first sequence only.
 
 use bevy::asset::AssetEventSystems;
-use bevy::camera::primitives::{Aabb, Frustum};
+use bevy::camera::primitives::{Aabb, Frustum, Sphere};
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::ecs::system::SystemParam;
 use bevy::light::NotShadowCaster;
@@ -97,7 +99,7 @@ use bevy::prelude::*;
 use fnv_combat::rng::SplitMix;
 use nvf_assets::anim_play::Playing;
 use nvf_assets::model::ModelCtx;
-use nvf_assets::particles::{particle_mesh, InitialVelocity, ParticleSystemDef, PreparedParticles};
+use nvf_assets::particles::{particle_mesh, Carry, InitialVelocity, ParticleSystemDef, PreparedParticles};
 use nvf_play::script::ScriptState;
 use nvf_play::script_draw::{ScriptDrawnModel, ScriptDrawnRig, ScriptDrawnRoot};
 use nvf_play::sfx::Sfx;
@@ -106,10 +108,10 @@ use std::sync::Arc;
 
 use crate::world::WorldRoot;
 
-/// The steps a second a drag modifier's percentage is taken per [hypothesis: fitted so
-/// the flamer's flame, thrown at 2,700 units a second, ends near its projectile's range
-/// of 640 units; docs/spec-notes/particles.md].
-pub const DRAG_STEPS_PER_SECOND: f32 = 30.0;
+pub use nvf_assets::particles::DRAG_STEPS_PER_SECOND;
+
+/// Colliders one particle bounces off in a frame, at most [design].
+const MOST_BOUNCES: usize = 4;
 
 /// An add-on node in the world: it emits the particles of ADDN `index` while it exists.
 #[derive(Component)]
@@ -118,16 +120,68 @@ pub struct AddonEmitter {
     age: f32,
     /// The placed reference it belongs to (the exit count of placed emitters).
     placed: Option<u32>,
+    /// It is there for this many milliseconds only (an impact's model): its puffs have
+    /// systems of their own, blended as deep as such a puff is ([`Key::lasts`]).
+    lasts: Option<u32>,
+    /// As [`ModelEmitter::effect`].
+    effect: f32,
+    /// As [`ModelEmitter::once`].
+    once: bool,
+}
+
+/// Every emitter at and below `holder`, a model just spawned `size` times its file's size,
+/// gives birth to particles that much bigger, pushed that much further by its bombs and
+/// fading that much earlier towards a surface behind them (#10168).
+/// The holder's own scale already sizes where they start, their speed and their gravity
+/// (particles.md §7.7).
+pub(crate) fn size_emitters(commands: &mut Commands, holder: Entity, size: f32) {
+    commands.queue(move |world: &mut World| {
+        let mut below = vec![holder];
+        while let Some(e) = below.pop() {
+            let Ok(mut e) = world.get_entity_mut(e) else { continue };
+            if let Some(mut m) = e.get_mut::<ModelEmitter>() {
+                m.effect *= size;
+            }
+            if let Some(mut a) = e.get_mut::<AddonEmitter>() {
+                a.effect *= size;
+            }
+            below.extend(e.get::<Children>().into_iter().flatten().copied());
+        }
+    });
+}
+
+/// Every emitter at and below `holder`, a model just spawned, goes through its
+/// controller's keys once and then gives birth to nothing, even where they repeat (a
+/// flamer's flame, particles.md §5.1).
+pub(crate) fn emit_once(commands: &mut Commands, holder: Entity) {
+    commands.queue(move |world: &mut World| {
+        let mut below = vec![holder];
+        while let Some(e) = below.pop() {
+            let Ok(mut e) = world.get_entity_mut(e) else { continue };
+            if let Some(mut m) = e.get_mut::<ModelEmitter>() {
+                m.once = true;
+            }
+            if let Some(mut a) = e.get_mut::<AddonEmitter>() {
+                a.once = true;
+            }
+            below.extend(e.get::<Children>().into_iter().flatten().copied());
+        }
+    });
 }
 
 impl AddonEmitter {
     pub fn new(index: i32) -> AddonEmitter {
-        AddonEmitter { index, age: 0.0, placed: None }
+        AddonEmitter { index, age: 0.0, placed: None, lasts: None, effect: 1.0, once: false }
+    }
+
+    /// One whose model stays `secs` seconds.
+    pub fn puff(index: i32, secs: f32) -> AddonEmitter {
+        AddonEmitter { lasts: Some((secs.max(0.0) * 1000.0).round() as u32), ..AddonEmitter::new(index) }
     }
 
     /// An add-on node of placed reference `r` (a barrel's fire, a vehicle's smoke).
     pub fn placed(index: i32, r: u32) -> AddonEmitter {
-        AddonEmitter { index, age: 0.0, placed: Some(r) }
+        AddonEmitter { placed: Some(r), ..AddonEmitter::new(index) }
     }
 }
 
@@ -154,7 +208,7 @@ pub fn place_addon(commands: &mut Commands, e: Entity, r: u32, nodes: &[nvf_asse
 }
 
 /// Switch staged add-on nodes on and off as their references' damage stages change.
-fn staged_addons(mut commands: Commands, script: Option<Res<ScriptState>>, mut staged: Query<(Entity, &mut StagedAddon)>) {
+pub(crate) fn staged_addons(mut commands: Commands, script: Option<Res<ScriptState>>, mut staged: Query<(Entity, &mut StagedAddon)>) {
     let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     for (e, mut s) in &mut staged {
         let stage = game.map_or(0, |g| g.model_damage_stage(fnv_sim::FormId(s.r)) as i32);
@@ -198,9 +252,18 @@ pub struct ModelEmitter {
     /// one. A system not named does not emit.
     pub driven: Option<HashMap<String, Option<f32>>>,
     /// A factor on the size of the particles it gives birth to from now on (1: as the
-    /// file says). Placed reference scale leaves the size alone (particles.md §7.7).
+    /// file says), on top of the holder's scale where `scale_radius_with_holder`.
     pub size: f32,
-    /// Grass-fire flame holders contribute their scale to the radius factor [design].
+    /// How many times its file's size the whole effect is drawn ([`size_emitters`]; an
+    /// explosion's, #10168): on its particles' radius, its bombs and its soft fade.
+    pub(crate) effect: f32,
+    /// Its emitters go through their controllers' keys once ([`emit_once`]).
+    once: bool,
+    /// The holder's scale sizes the particles it gives birth to: a grass-fire flame's
+    /// growth [design], and a placed reference of a model in
+    /// [`RADIUS_TAKES_REFERENCE_SCALE`] (the Riverboat Landing smoke at 0.03 and 0.11,
+    /// #5841) [design]. Every other placed reference leaves the radius alone, the
+    /// fountain rule (particles.md §7.7, #1547). Off for held, thrown and attached models.
     pub(crate) scale_radius_with_holder: bool,
     /// Owned by a script-attached model (`AttachModel` / camera overlay): kept isolated
     /// from the host reference's placed particle systems (`instance_refs`) [design].
@@ -212,14 +275,49 @@ pub struct ModelEmitter {
     space_root: Option<Entity>,
 }
 
+/// Models whose placed references size their particles by the reference's scale, an
+/// exception to the fountain rule (particles.md §7.7, #1547) until observer check 87 says
+/// which rule the original follows [design, maintainer decision 2026-12-13 on #7791: a
+/// fix for this model alone]. `effects\tests\testsmokepillermesh01.nif` (Point Lookout's
+/// `tSmokePillerMesh01`): its pSmokePuffs' radius of 2,447.5 at references of scale 0.11
+/// and 0.03 hid the steamboat at Riverboat Landing behind one cloud (#5841, #3673)
+/// [observed: `fnvtool nif decode`, `fnvtool world refs`].
+pub(crate) const RADIUS_TAKES_REFERENCE_SCALE: &[&str] = &["effects\\tests\\testsmokepillermesh01.nif"];
+
+/// Whether a placed reference of model `path` sizes its particles by its scale
+/// ([`RADIUS_TAKES_REFERENCE_SCALE`]): any case, either slash, with or without `meshes\`.
+fn radius_takes_reference_scale(path: &str) -> bool {
+    let path = path.to_ascii_lowercase().replace('/', "\\");
+    let path = path.trim_start_matches('\\');
+    let path = path.strip_prefix("meshes\\").unwrap_or(path);
+    RADIUS_TAKES_REFERENCE_SCALE.contains(&path)
+}
+
+/// Whether one particle system gives birth this frame: it is on for part of the frame
+/// (`on` seconds), its rate (keyed or the file's) is above zero, and its master system
+/// has not already served `max_emitters` emitters (0: no limit). This is the exact gate
+/// of the emission pass below, so thermal proxies read real emission, not a guess.
+pub(crate) fn system_emits(on: f32, rate: f32, max_emitters: usize, served: usize) -> bool {
+    on > 0.0 && rate > 0.0 && !(max_emitters > 0 && served >= max_emitters)
+}
+
+impl Particles {
+    /// Whether model emitter `e` gave birth-eligible emission in the last emission pass.
+    pub(crate) fn is_emitting(&self, e: Entity) -> bool {
+        self.emitting.contains(&e)
+    }
+}
+
 impl ModelEmitter {
     pub fn new(path: impl Into<String>) -> ModelEmitter {
-        ModelEmitter { path: path.into(), age: 0.0, placed: None, clock: None, driven: None, size: 1.0, scale_radius_with_holder: false, attached: false, layer: None, space_root: None }
+        ModelEmitter { path: path.into(), age: 0.0, placed: None, clock: None, driven: None, size: 1.0, effect: 1.0, once: false, scale_radius_with_holder: false, attached: false, layer: None, space_root: None }
     }
 
     /// The model of placed reference `r` (a dust cloud, a sconce's flame, a smoke column).
     pub fn placed(path: impl Into<String>, r: u32) -> ModelEmitter {
-        ModelEmitter { path: path.into(), age: 0.0, placed: Some(r), clock: None, driven: None, size: 1.0, scale_radius_with_holder: false, attached: false, layer: None, space_root: None }
+        let path = path.into();
+        let scale_radius_with_holder = radius_takes_reference_scale(&path);
+        ModelEmitter { path, age: 0.0, placed: Some(r), clock: None, driven: None, size: 1.0, effect: 1.0, once: false, scale_radius_with_holder, attached: false, layer: None, space_root: None }
     }
 
     /// The model of placed reference `r` whose drawn rig starts its Idle `start` seconds
@@ -228,14 +326,14 @@ impl ModelEmitter {
     /// the rest, and the mover of those that are not driven (particles.md §6.8), in step
     /// with the rig and its sounds.
     pub fn placed_from(path: impl Into<String>, r: u32, start: f32) -> ModelEmitter {
-        ModelEmitter { path: path.into(), age: start.max(0.0), placed: Some(r), clock: None, driven: None, size: 1.0, scale_radius_with_holder: false, attached: false, layer: None, space_root: None }
+        ModelEmitter { age: start.max(0.0), ..ModelEmitter::placed(path, r) }
     }
 
     /// The model of a weapon in an actor's hand: its systems stay off until the actor's
     /// clips switch them on (the dynamite's fuse sparks while the throw clip lights it,
     /// particles.md §7.6); `driven` is set each frame by whoever plays the clips.
     pub fn held(path: impl Into<String>) -> ModelEmitter {
-        ModelEmitter { path: path.into(), age: 0.0, placed: None, clock: None, driven: Some(HashMap::new()), size: 1.0, scale_radius_with_holder: false, attached: false, layer: None, space_root: None }
+        ModelEmitter { path: path.into(), age: 0.0, placed: None, clock: None, driven: Some(HashMap::new()), size: 1.0, effect: 1.0, once: false, scale_radius_with_holder: false, attached: false, layer: None, space_root: None }
     }
 
     /// An attached NIF model's own particle emitter (`AttachModel` or a camera overlay):
@@ -243,7 +341,7 @@ impl ModelEmitter {
     /// reference's placed particle systems, optionally drawn on `layer` and simulated
     /// under `space_root` instead of `WorldRoot` [design].
     pub fn attached(path: impl Into<String>, r: u32, layer: Option<RenderLayers>, space_root: Option<Entity>) -> ModelEmitter {
-        ModelEmitter { path: path.into(), age: 0.0, placed: Some(r), clock: None, driven: None, size: 1.0, scale_radius_with_holder: false, attached: true, layer, space_root }
+        ModelEmitter { path: path.into(), age: 0.0, placed: Some(r), clock: None, driven: None, size: 1.0, effect: 1.0, once: false, scale_radius_with_holder: false, attached: true, layer, space_root }
     }
 }
 
@@ -297,10 +395,26 @@ impl Source {
 
 /// Live systems: a source's shared ones (`instance` `None`: an ADDN's master systems, a
 /// shot effect model's), or one placed model's own (`instance`: its emitter entity).
+/// Effects drawn at different sizes (`effect`, an f32's bits: [`ModelEmitter::effect`]) do
+/// not share: a system has one material, whose soft fade is as long as they are large.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
     source: Source,
     instance: Option<Entity>,
+    /// Shared by emitters that are there for this many milliseconds only
+    /// ([`AddonEmitter::puff`]): fewer squares lie on one another than where one stays.
+    lasts: Option<u32>,
+    effect: u32,
+}
+
+impl Key {
+    fn new(source: Source, instance: Option<Entity>, effect: f32) -> Key {
+        Key { source, instance, effect: effect.to_bits(), lasts: None }
+    }
+
+    fn effect(&self) -> f32 {
+        f32::from_bits(self.effect)
+    }
 }
 
 struct Particle {
@@ -312,6 +426,9 @@ struct Particle {
     /// The scale of its speed and gravity when it was born: the reference's
     /// ([`frame_scale`]) times the system node's (particles.md §7.7).
     scale: f32,
+    /// How many times its file's size its effect is drawn ([`ModelEmitter::effect`]): how
+    /// much further its bombs push.
+    effect: f32,
     /// Its emitter's time when it was born: the emitter's time now is this plus `age`
     /// (for modifiers switched on and off on the emitter's time).
     born_at: f32,
@@ -337,6 +454,9 @@ struct Live {
     geometry: ParticleGeometry,
     mesh: Handle<Mesh>,
     entity: Entity,
+    /// What `entity` hangs under: the world root it was last served in ([`Live::follow`]),
+    /// or its camera overlay's holder.
+    root: Entity,
     /// Emitters served this frame.
     served: usize,
     /// The part of a particle owed from earlier frames. Kept by the system, not by the
@@ -351,6 +471,55 @@ struct Live {
     /// the point its blended draw is sorted by ([`sort_bounds`]). `None` for shared
     /// systems, sorted by their particles' box.
     sort_at: Option<Vec3>,
+    /// A placed model's own system: its emitter's place when its particles were last
+    /// carried with it ([`Live::carry_to`]).
+    place: Option<Affine3A>,
+}
+
+impl Live {
+    /// An emitter under `root` is about to be served: draw the system there. A seamless
+    /// crossing swaps the two world roots, and a system shared by every emitter of its kind
+    /// (an add-on node's) stayed under the one it was made in: the place left, drawn on
+    /// layers of its own, so the fires of the place entered burnt unseen (#10966). The
+    /// particles it still has are the place left's, and go.
+    fn follow(&mut self, root: Entity, commands: &mut Commands) {
+        if self.root != root {
+            self.root = root;
+            self.particles.clear();
+            commands.entity(self.entity).try_insert((ChildOf(root), crate::place_layers::Retag));
+        }
+    }
+
+    /// The placed model this system is of now stands at `now`: the particles inside a
+    /// spherical collider of its own go with it, place, speed and colliders, as the water
+    /// in a snow globe takes its flakes along [design, #9481; hypothesis for the
+    /// original: observer check 9481-snow-globe-carried]. Before, they stayed where they
+    /// were in the world while the glass was carried off, with no crossing to bounce
+    /// them. Every other particle stays in the world (a carried torch leaves its smoke
+    /// behind).
+    fn carry_to(&mut self, now: Affine3A) {
+        let Some(was) = self.place.replace(now) else { return };
+        if was == now || !self.def.colliders.iter().any(|c| c.sphere.is_some()) {
+            return;
+        }
+        let Some(carry) = Carry::new(was, now) else { return };
+        for q in &mut self.particles {
+            if !self.def.colliders.iter().any(|c| c.holds(&q.frame, q.pos)) {
+                continue;
+            }
+            let (old, from) = (q.frame, q.pos);
+            q.frame = carry.frame(&old);
+            q.pos = carry.point(from);
+            // The planes first: the glass has the last word.
+            for c in self.def.colliders.iter().filter(|c| c.sphere.is_none()).chain(self.def.colliders.iter().filter(|c| c.sphere.is_some())) {
+                q.pos = c.keep_side(&old, &q.frame, from, q.pos);
+            }
+            q.vel = carry.vector(q.vel);
+            for t in &mut q.trail {
+                *t = carry.point(*t);
+            }
+        }
+    }
 }
 
 /// The bounds a system's mesh gives the renderer's sort. Bevy orders blended meshes by the
@@ -423,7 +592,9 @@ impl ParticleGeometry {
         trim(&mut self.indices);
     }
 
-    fn rebuild(&mut self, d: &ParticleSystemDef, particles: &[Particle], right: Vec3, up: Vec3, back: Vec3) {
+    /// `near`: the squares' largest half size per unit of distance from a place
+    /// ([`NearDust`]), and that place.
+    fn rebuild(&mut self, d: &ParticleSystemDef, particles: &[Particle], [right, up, back]: [Vec3; 3], near: Option<(f32, Vec3)>) {
         self.clear();
         let n = particles.len();
         self.positions.reserve(n * 4);
@@ -465,7 +636,7 @@ impl ParticleGeometry {
         }
         for (k, q) in particles.iter().enumerate().filter(|_| d.strip.is_none()) {
             let t = (q.age / q.life).clamp(0.0, 1.0);
-            let half = q.radius * d.scale(q.age, q.life);
+            let half = near_size(q.radius * d.scale(q.age, q.life), q.pos, near);
             let (s, c) = q.angle.sin_cos();
             let (x, y) = ((right * c + up * s) * half, (up * c - right * s) * half);
             for corner in [-x - y, x - y, x + y, -x + y] {
@@ -515,6 +686,40 @@ impl ParticleGeometry {
     }
 }
 
+/// How much of the picture `positions`, squares of four corners each, cover through
+/// `clip_from_game`, each square counted for itself: 1 is one layer over the whole picture.
+/// What the blended pass has to shade for them, but for what stands before them (`profile
+/// particle cover:`).
+fn screens_covered(positions: &[[f32; 3]], clip_from_game: &Mat4) -> f64 {
+    // Inside: left, right, bottom, top and (depth reversed) the near plane.
+    let sides = [Vec4::new(1.0, 0.0, 0.0, 1.0), Vec4::new(-1.0, 0.0, 0.0, 1.0), Vec4::new(0.0, 1.0, 0.0, 1.0), Vec4::new(0.0, -1.0, 0.0, 1.0), Vec4::new(0.0, 0.0, -1.0, 1.0)];
+    let mut sum = 0.0;
+    for square in positions.as_chunks::<4>().0 {
+        let mut shape: Vec<Vec4> = square.iter().map(|p| *clip_from_game * Vec3::from_array(*p).extend(1.0)).collect();
+        for side in sides {
+            let mut cut = Vec::with_capacity(shape.len() + 1);
+            for (i, &a) in shape.iter().enumerate() {
+                let b = shape[(i + 1) % shape.len()];
+                let (da, db) = (a.dot(side), b.dot(side));
+                if da >= 0.0 {
+                    cut.push(a);
+                }
+                if (da >= 0.0) != (db >= 0.0) {
+                    cut.push(a.lerp(b, da / (da - db)));
+                }
+            }
+            shape = cut;
+        }
+        let at = |i: usize| (shape[i % shape.len()].truncate() / shape[i % shape.len()].w).as_dvec3();
+        // The picture is 2 by 2: twice its area is 8.
+        let twice: f64 = (0..shape.len()).map(|i| at(i).x * at(i + 1).y - at(i + 1).x * at(i).y).sum();
+        if twice.is_finite() {
+            sum += twice.abs() / 8.0;
+        }
+    }
+    sum
+}
+
 /// Swap `scratch` with the mesh's `attribute` when `values` finds a vector of its type
 /// there; otherwise insert it (taking its storage) and return false.
 fn swap_attribute<T>(mesh: &mut Mesh, attribute: MeshVertexAttribute, scratch: &mut Vec<T>, values: fn(&mut VertexAttributeValues) -> Option<&mut Vec<T>>) -> bool
@@ -542,6 +747,10 @@ pub struct Particles {
     /// Placed references with an emitter, and those whose emitters gave birth.
     placed_seen: HashSet<u32>,
     placed_emitted: HashSet<u32>,
+    /// Model emitters that gave birth-eligible emission this frame: some system was on,
+    /// keyed above zero rate, and under its served-emitter limit ([`system_emits`]).
+    /// Rebuilt by the model emission pass each frame; read by the thermal proxies.
+    pub(crate) emitting: HashSet<Entity>,
     /// The placed reference of each placed model's emitter, for the log.
     instance_refs: HashMap<Entity, u32>,
     /// The host reference of each attached/overlay model's emitter (kept separate from
@@ -555,6 +764,8 @@ pub struct Particles {
     /// The main camera's right, up and backward in game space taken this frame by
     /// [`take_basis`] for [`draw`] (module notes, "When"); `None`: nothing is drawn.
     basis: Option<[Vec3; 3]>,
+    /// That camera's place in game space, taken with it ([`NearDust`]).
+    eye: Option<Vec3>,
 }
 
 impl Particles {
@@ -590,6 +801,7 @@ impl Default for Particles {
             tally: HashMap::new(),
             placed_seen: HashSet::new(),
             placed_emitted: HashSet::new(),
+            emitting: HashSet::new(),
             instance_refs: HashMap::new(),
             attached_refs: HashMap::new(),
             most_instances: 0,
@@ -597,18 +809,30 @@ impl Default for Particles {
             born: 0,
             most_alive: 0,
             basis: None,
+            eye: None,
         }
     }
+}
+
+/// Populates `out` with the placed reference FormIDs that currently own at least one
+/// live particle system instance (`crate::nif_mirror`), reusing `out`'s allocation
+/// across frames [design, #10864].
+pub(crate) fn placed_ref_set_into(p: &Particles, out: &mut HashSet<u32>) {
+    out.clear();
+    if p.systems.is_empty() || p.instance_refs.is_empty() {
+        return;
+    }
+    out.extend(p.instance_refs.values().copied());
 }
 
 /// The set of placed reference FormIDs that currently own at least one live particle system
 /// instance (`crate::nif_mirror`), built once per frame so watched references without
 /// particles skip scanning `instance_refs` and `systems` [design].
+#[cfg(test)]
 pub(crate) fn placed_ref_set(p: &Particles) -> HashSet<u32> {
-    if p.systems.is_empty() || p.instance_refs.is_empty() {
-        return HashSet::new();
-    }
-    p.instance_refs.values().copied().collect()
+    let mut out = HashSet::new();
+    placed_ref_set_into(p, &mut out);
+    out
 }
 
 /// The live systems of placed reference `r`'s models (each model instance's own,
@@ -654,10 +878,7 @@ pub(crate) fn seed_test_system(
     } else {
         p.instance_refs.insert(owner, reference);
     }
-    let key = Key {
-        source: Source::Model(path.to_string()),
-        instance: Some(owner),
-    };
+    let key = Key::new(Source::Model(path.to_string()), Some(owner), 1.0);
     p.systems.insert(
         key,
         Some(vec![Live {
@@ -666,10 +887,12 @@ pub(crate) fn seed_test_system(
             geometry: ParticleGeometry::default(),
             mesh,
             entity,
+            root: Entity::PLACEHOLDER,
             served: 0,
             owed: 0.0,
             camera_local: false,
             sort_at: None,
+            place: None,
         }]),
     );
 }
@@ -746,11 +969,88 @@ pub(crate) fn set_script_value(d: &mut ParticleSystemDef, id: usize, v: f32) {
 
 pub struct ParticlesPlugin;
 
+/// The `near-dust` row: dust and smoke near the camera drawn smaller (Graphics › Lighting
+/// and Effects) [design: owner 2027-01-01, #9463; not in the original]. What near puffs cost
+/// is the picture they cover, one over another (docs/design/frame-rate-audit.md §16): with
+/// the row below High a puff's half size is at most a share of its distance from the
+/// camera, so it stops growing in the picture as it comes near. By distance alone, so no
+/// puff pops out and turning the view changes nothing. Fire, sparks and the other systems
+/// that add light, opaque debris, ribbons and a code mod's screen overlays stay as they are.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NearDust(usize);
+
+pub const NEAR_DUST_KEY: &str = "near-dust";
+const NEAR_DUST_LABEL: &str = "Dust and smoke near the camera";
+const NEAR_DUST_NOTE: &str = "High: the game's. Medium and Low: dust and smoke close to the camera are drawn smaller, which may help a slow graphics card.";
+/// The row's choices and the largest half size of a puff per unit of distance. In a view 50
+/// degrees high one puff then covers at most about a third (0.35) or a ninth (0.2) of a
+/// 16:10 picture [design].
+const NEAR_DUST: [(&str, Option<f32>); 3] = [("High", None), ("Medium", Some(0.35)), ("Low", Some(0.2))];
+
+impl NearDust {
+    fn reach(self) -> Option<f32> {
+        NEAR_DUST[self.0].1
+    }
+}
+
+fn near_dust_names() -> Vec<String> {
+    NEAR_DUST.iter().map(|(n, _)| n.to_string()).collect()
+}
+
+fn near_dust_chosen(w: &World) -> String {
+    NEAR_DUST[w.get_resource::<NearDust>().map_or(0, |n| n.0)].0.to_string()
+}
+
+fn take_near_dust(w: &mut World, text: &str) -> bool {
+    let Some(i) = NEAR_DUST.iter().position(|(n, _)| n.eq_ignore_ascii_case(text.trim())) else { return false };
+    w.insert_resource(NearDust(i));
+    info!("particles: dust and smoke near the camera: {}", NEAR_DUST[i].0);
+    true
+}
+
+/// Registers the `near-dust` row; `nvf-settings-layout` places it.
+pub fn add_near_dust_row(app: &mut App, group: &'static str) {
+    app.init_resource::<NearDust>();
+    nvf_play::settings::add_choice_list(
+        app,
+        nvf_play::settings::Setting {
+            key: NEAR_DUST_KEY,
+            group,
+            label: NEAR_DUST_LABEL,
+            note: NEAR_DUST_NOTE,
+            switches: "",
+            get: |_| false,
+            set: |_, _| {},
+            slider: None,
+        },
+        nvf_play::settings::ChoiceList {
+            names: |_| near_dust_names(),
+            chosen: near_dust_chosen,
+            pick: take_near_dust,
+            save: near_dust_chosen,
+            load: take_near_dust,
+            ask_keep: false,
+        },
+    );
+}
+
+/// Whether system `d` is of puffs the `near-dust` row makes smaller: blended over what lies
+/// behind (`ParticleSystemDef::soft`) without adding light.
+fn is_puffs(d: &ParticleSystemDef, materials: Option<&Assets<nvf_assets::NifMaterial>>) -> bool {
+    d.soft > 0.0 && materials.and_then(|m| m.get(&d.material)).is_some_and(|m| m.base.alpha_mode != AlphaMode::Add)
+}
+
+/// The half size `half` of a square at `pos`, at most `near`'s share of its distance from
+/// `near`'s place.
+fn near_size(half: f32, pos: Vec3, near: Option<(f32, Vec3)>) -> f32 {
+    near.map_or(half, |(share, eye)| half.min(share * pos.distance(eye)))
+}
+
 impl Plugin for ParticlesPlugin {
     fn build(&self, app: &mut App) {
         configure_draw_set(app);
         app.init_resource::<Particles>()
-            .add_systems(Update, (script_drawn, script_drawn_rig, dropped_addons, staged_addons, emit.after(crate::effect_shaders::sync_player_effects).run_if(nvf_play::photo_mode::view_live), simulate.run_if(nvf_play::photo_mode::view_live), take_basis).chain().after(crate::shot_fx::ShotFxSet))
+            .add_systems(Update, (script_drawn, script_drawn_rig, dropped_addons, staged_addons, emit.after(crate::effect_shaders::sync_player_effects).after(nvf_play::PlaySet::Sync).run_if(nvf_play_photo::photo_mode::view_live), simulate.run_if(nvf_play_photo::photo_mode::view_live), take_basis).chain().after(crate::shot_fx::ShotFxSet))
             .add_systems(PostUpdate, draw.in_set(ParticleDrawSet))
             .add_systems(Last, report);
     }
@@ -837,6 +1137,21 @@ pub(crate) fn under(e: Entity, parents: &Query<&ChildOf>, root: Entity) -> bool 
     false
 }
 
+/// Give a system's puffs of `ms` milliseconds a material of their own, blended as deep as
+/// such a puff is (`ParticleSystemDef::puff_deep`, #10052). Nothing for a system that is not
+/// blended as a stack, nor for one that emits for a life or longer.
+fn blend_as_puff(def: &mut ParticleSystemDef, ms: u32, materials: &mut Assets<nvf_assets::NifMaterial>, what: &str) {
+    let Some(deep) = def.puff_deep(ms as f32 / 1000.0) else { return };
+    let Some(mut material) = materials.get(&def.material).cloned() else { return };
+    let steady = -material.extension.emissive_rule.z;
+    if steady <= 0.0 {
+        return;
+    }
+    nvf_assets::particles::blend_as_stack(&mut material, deep);
+    info!("particles: {what} {}: a puff of {ms} ms is {deep:.1} deep ({steady:.1} when it stays)", def.name);
+    def.material = materials.add(material);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn systems_of<'a>(
     p: &'a mut Particles,
@@ -882,7 +1197,18 @@ fn systems_of<'a>(
             pp.systems
                 .iter()
                 .map(|def| {
+                    let mut def = def.clone();
+                    if key.effect() != 1.0 && def.soft > 0.0 {
+                        if let Some(mut m) = models.materials.get(&def.material).cloned() {
+                            def.soft = def.soft_at(key.effect());
+                            m.extension.soft.x = def.soft;
+                            def.material = models.materials.add(m);
+                        }
+                    }
                     let mesh = models.meshes.add(particle_mesh());
+                    if let Some(ms) = key.lasts {
+                        blend_as_puff(&mut def, ms, &mut models.materials, &what);
+                    }
                     let entity = commands
                         .spawn((Mesh3d(mesh.clone()), MeshMaterial3d(def.material.clone()), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, NoFrustumCulling, crate::fsr::FsrReactive, ChildOf(root)))
                         .id();
@@ -896,11 +1222,10 @@ fn systems_of<'a>(
                             commands.entity(entity).insert((IdleParticleMaterial(owner), player, materials));
                         }
                     }
-                    let mut def = def.clone();
                     if let Some(idle) = idle {
                         def.bind_idle(&idle.clip);
                     }
-                    Live { def, particles: Vec::new(), geometry: ParticleGeometry::default(), mesh, entity, served: 0, owed: 0.0, camera_local, sort_at: None }
+                    Live { def, particles: Vec::new(), geometry: ParticleGeometry::default(), mesh, entity, root, served: 0, owed: 0.0, camera_local, sort_at: None, place: None }
                 })
                 .collect()
         });
@@ -927,6 +1252,18 @@ fn frame_scale(frame: &Affine3A) -> f32 {
     }
 }
 
+/// A direction of the model's file as `frame` turns it: its rotation alone, the scale left
+/// out, so an effect placed unturned keeps the direction to the bit.
+fn turned(frame: &Affine3A, direction: Vec3) -> Vec3 {
+    let m = &frame.matrix3;
+    let k = m.x_axis.x;
+    if k > 0.0 && *m == Mat3A::from_diagonal(Vec3::splat(k)) {
+        return direction;
+    }
+    let turn = Mat3A::from_cols(m.x_axis.normalize_or_zero(), m.y_axis.normalize_or_zero(), m.z_axis.normalize_or_zero());
+    (turn * direction).normalize_or(direction)
+}
+
 fn spread(rng: &mut SplitMix) -> f32 {
     rng.next_f32() * 2.0 - 1.0
 }
@@ -947,9 +1284,10 @@ type ModelEmitterItem = (
 /// An emitter, its systems' key, age, placed reference, the sequence driving its drawn
 /// model, and the clips' word on a held model's systems ([`ModelEmitter::driven`]).
 /// The emitter, its systems' key, its age, its placed reference, its drive, its held
-/// clips' word, the factor on its particles' size ([`ModelEmitter::size`]), optional
+/// clips' word, the factor on its particles' size ([`ModelEmitter::size`]) with whether the holder's scale
+/// counts and whether it runs once ([`ModelEmitter::once`]), optional
 /// render layer, and optional local space root (e.g. a camera overlay holder).
-type EmitSource = (Entity, Key, f32, Option<u32>, Option<Drive>, Option<HashMap<String, Option<f32>>>, (f32, bool), Option<RenderLayers>, Option<Entity>);
+type EmitSource = (Entity, Key, f32, Option<u32>, Option<Drive>, Option<HashMap<String, Option<f32>>>, (f32, bool, bool), Option<RenderLayers>, Option<Entity>);
 
 /// [`emit`]'s per-frame lists, kept across frames so their memory is reused.
 /// Each is cleared before it is filled; none carries anything between frames.
@@ -993,6 +1331,8 @@ fn emit(
     for live in p.systems.values_mut().flatten().flatten() {
         live.served = 0;
     }
+    p.emitting.clear();
+    let mut emitting: Vec<Entity> = Vec::new();
     let EmitScratch { sources, present, hidden_now, places, order } = &mut *scratch;
     sources.clear();
     // Placed model instances whose emitter still exists (hidden or not), and those of
@@ -1016,7 +1356,7 @@ fn emit(
                 p.placed_seen.insert(r);
             }
             if part_seen(part) && !hidden(em.age, v) && !staged(e) {
-                sources.push((e, Key { source: Source::Addon(em.index), instance: None }, em.age, em.placed, None, None, (1.0, false), None, None));
+                sources.push((e, Key { lasts: em.lasts, ..Key::new(Source::Addon(em.index), None, em.effect) }, em.age, em.placed, None, None, (1.0, false, em.once), None, None));
             }
             em.age += dt;
         }
@@ -1062,7 +1402,7 @@ fn emit(
         // A held model whose clips switch nothing on costs nothing.
         let idle = em.driven.as_ref().is_some_and(HashMap::is_empty);
         if part_seen(part) && !hidden(em.age, v) && !idle && !(em.space_root.is_none() && staged(e)) {
-            sources.push((e, Key { source: Source::Model(em.path.clone()), instance }, em.age, em.placed, drive, em.driven.clone(), (em.size.max(0.0), em.scale_radius_with_holder), em.layer.clone(), em.space_root));
+            sources.push((e, Key::new(Source::Model(em.path.clone()), instance, em.effect), em.age, em.placed, drive, em.driven.clone(), (em.size.max(0.0), em.scale_radius_with_holder, em.once), em.layer.clone(), em.space_root));
         }
         em.age += dt;
     }
@@ -1080,20 +1420,31 @@ fn emit(
         order.sort_by(|&a, &b| places[a].translation.distance_squared(eye).total_cmp(&places[b].translation.distance_squared(eye)));
     }
     for &i in order.iter() {
-        let (_, key, age, placed, drive, driven, (size, scale_radius_with_holder), layer, space_root) = &sources[i];
+        let (_, key, age, placed, drive, driven, (size, scale_radius_with_holder, once), layer, space_root) = &sources[i];
         let (age, placed) = (*age, *placed);
         let sr = space_root.or_else(|| world_root.map(|(r, _)| r)).expect("source root");
         let rig = drive.as_ref().and_then(|d| rigs.get(d.rig).ok());
         let mut rng = SplitMix(p.rng.0);
+        let holder = if *scale_radius_with_holder { frame_scale(&places[i]) } else { 1.0 };
+        // Whether this frame's first sizes reach the log below: only the first frame a
+        // scaled placed reference emits, so the other frames build no strings.
+        let log_first = placed.is_some_and(|r| !p.placed_emitted.contains(&r)) && *scale_radius_with_holder && (holder - 1.0).abs() > 1e-3;
         let Some(systems) = systems_of(p, key, sfx.as_deref(), &mut models, &mut commands, sr, key.instance.and_then(|e| idle_rigs.get(e).ok()), layer.as_ref(), space_root.is_some()) else { continue };
         let node = places[i];
+        for live in systems.iter_mut() {
+            live.follow(sr, &mut commands);
+        }
         if key.instance.is_some() {
             for live in systems.iter_mut() {
                 live.sort_at = Some(node.translation.into());
+                live.carry_to(node);
             }
         }
-        let size = *size * if *scale_radius_with_holder { frame_scale(&node) } else { 1.0 };
+        let size = *size * holder * key.effect();
         let mut counts = vec![0u64; systems.len()];
+        // Each system's first particle born this frame: its name, the file's radius and
+        // the radius it is born with (for the log of a scaled placed reference).
+        let mut first_sizes: Vec<String> = Vec::new();
         let mut born = 0;
         if let Some((name, ..)) = drive.as_ref().filter(|d| d.began).and_then(|d| d.playing.as_ref()) {
             let by = systems.iter().filter(|l| l.def.sequence(name).is_some()).count();
@@ -1116,7 +1467,7 @@ fn emit(
                     Some(None) => continue,
                     Some(Some(rate)) => (dt, rate.unwrap_or_else(|| d.rate_at(age + dt * 0.5)), age, None),
                     // A keyed rate at the middle of the frame (particles.md §6.6).
-                    None => (d.on_time(age, age + dt), d.rate_at(age + dt * 0.5), age, None),
+                    None => (if *once { d.on_time_once(age, age + dt) } else { d.on_time(age, age + dt) }, d.rate_at(age + dt * 0.5), age, None),
                 },
             };
             // The emitter's node as a sequence of its file moves it (a dust devil on its
@@ -1127,6 +1478,10 @@ fn emit(
             let node = node * d.moved(t);
             if on <= 0.0 || (d.max_emitters > 0 && live.served >= d.max_emitters) {
                 continue;
+            }
+            // The same gate, plus a keyed rate above zero, decides live emission.
+            if system_emits(on, rate, d.max_emitters, live.served) && emitting.last() != Some(&sources[i].0) {
+                emitting.push(sources[i].0);
             }
             live.served += 1;
             *owed += rate * on;
@@ -1197,12 +1552,14 @@ fn emit(
                     pos: start,
                     vel: axis * dir * speed,
                     scale: spray,
+                    effect: key.effect(),
                     born_at: t,
                     sequence: sequence.map(|s| s.index),
                     age: 0.0,
                     life: (vals.life + vals.life_variation * spread(&mut rng) * 0.5).max(0.02),
                     // The system node sizes the drops. Placed reference scale affects
-                    // the spray but leaves that radius alone (particles.md §3, §7.7).
+                    // the spray but leaves that radius alone, but for the models in
+                    // `RADIUS_TAKES_REFERENCE_SCALE` (`size`, particles.md §3, §7.7).
                     radius: (vals.radius + vals.radius_variation * spread(&mut rng)).max(0.0) * d.system_scale * size,
                     angle: rot.angle + rot.angle_variation * spread(&mut rng),
                     spin,
@@ -1213,6 +1570,10 @@ fn emit(
                 });
                 born += 1;
                 counts[k] += 1;
+                if log_first && counts[k] == 1 {
+                    let q = live.particles.last().expect("just born");
+                    first_sizes.push(format!("{} radius {:.1} born {:.1}, {:.1} at {:.2} of its size", d.name, vals.radius, q.radius, q.radius * d.scale(0.0, q.life), d.scale(0.0, q.life)));
+                }
             }
         }
         p.rng = rng;
@@ -1224,10 +1585,14 @@ fn emit(
                 }
             }
             if let Some(r) = placed {
-                p.placed_emitted.insert(r);
+                // A scaled placed reference sizes its particles by its scale (#5841).
+                if p.placed_emitted.insert(r) && log_first {
+                    info!("particles: {r:08X} {} at scale {holder:.3} sizes its particles by it: {}", key.source.label(), first_sizes.join("; "));
+                }
             }
         }
     }
+    p.emitting.extend(emitting);
     // A placed model's own particles go at once when it is no longer drawn: its emitter
     // hidden (a script disabled it, the item was taken) or gone (its cell unloaded, the
     // reference's model taken down) [design, #1596: a taken snow globe's snow went on
@@ -1278,7 +1643,7 @@ fn simulate(time: Res<Time>, mut p: ResMut<Particles>) {
                 q.vel += pull * g.strength_at(at) * fall * q.scale * dt;
             }
             for b in d.bombs.iter().filter(|b| b.active.on_in(seq, at, period, loops)) {
-                q.vel += b.push(&q.frame, q.pos) * dt;
+                q.vel += b.push_at(&q.frame, q.pos, q.effect) * dt;
             }
             for drag in d.drag.iter().filter(|g| g.active.on_in(seq, at, period, loops)) {
                 // The share of the speed along the axis kept after `dt`.
@@ -1290,16 +1655,29 @@ fn simulate(time: Res<Time>, mut p: ResMut<Particles>) {
                     continue;
                 }
                 let keep = (1.0 - drag.percentage.clamp(0.0, 1.0) * reach).powf(dt * DRAG_STEPS_PER_SECOND);
-                let along = q.vel.dot(drag.axis);
-                q.vel -= drag.axis * along * (1.0 - keep);
+                // The axis is the model's: it turns with the effect (#10168).
+                let axis = turned(&q.frame, drag.axis);
+                let along = q.vel.dot(axis);
+                q.vel -= axis * along * (1.0 - keep);
             }
-            let to = q.pos + q.vel * dt;
-            match d.colliders.iter().find_map(|c| c.hit(&q.frame, q.pos, to, q.vel)) {
-                None => q.pos = to,
-                Some(None) => q.life = q.age,
-                Some(Some((at, vel))) => {
-                    q.pos = at;
-                    q.vel = vel;
+            let mut to = q.pos + q.vel * dt;
+            // Where one collider puts it back may be past another (a snow globe's flake in
+            // the corner of glass and base, #9481): looked at again, a few times at most,
+            // and a particle that finds no place stays where it was this frame.
+            for _ in 0..MOST_BOUNCES {
+                match d.colliders.iter().find_map(|c| c.hit(&q.frame, q.pos, to, q.vel)) {
+                    None => {
+                        q.pos = to;
+                        break;
+                    }
+                    Some(None) => {
+                        q.life = q.age;
+                        break;
+                    }
+                    Some(Some((at, vel))) => {
+                        to = at;
+                        q.vel = vel;
+                    }
                 }
             }
             q.angle += q.spin * dt;
@@ -1346,9 +1724,12 @@ fn take_basis(
     camera: Query<&Transform, WorldCamera>,
     root: Query<&Transform, With<WorldRoot>>,
 ) {
-    p.basis = match (camera.single(), root.single()) {
-        (Ok(cam), Ok(root)) => Some(camera_basis(cam.rotation, &root.compute_affine().inverse())),
-        _ => None,
+    (p.basis, p.eye) = match (camera.single(), root.single()) {
+        (Ok(cam), Ok(root)) => {
+            let to_game = root.compute_affine().inverse();
+            (Some(camera_basis(cam.rotation, &to_game)), Some(to_game.transform_point3(cam.translation)))
+        }
+        _ => (None, None),
     };
 }
 
@@ -1360,8 +1741,13 @@ fn draw(
     mut meshes: ResMut<Assets<Mesh>>,
     mut visibility: Query<&mut Visibility>,
     views: ParticleViews,
+    camera: Query<(&Camera, &GlobalTransform), WorldCamera>,
     mut counts: Option<ResMut<crate::profile::ParticleCull>>,
+    (near_dust, materials): (Option<Res<NearDust>>, Option<Res<Assets<nvf_assets::NifMaterial>>>),
 ) {
+    // Dust and smoke made smaller near the camera (the `near-dust` row), from the place the
+    // basis was taken at; `None` with the row at High.
+    let near = near_dust.and_then(|n| n.reach()).zip(p.eye.take());
     // Taken: a frame whose `take_basis` did not run draws no world systems, as before;
     // camera-local overlay systems use the camera's local game-space basis directly.
     let world_basis = p.basis.take();
@@ -1395,11 +1781,16 @@ fn draw(
         }
         let Some(mut mesh) = meshes.get_mut(&live.mesh) else { continue };
         let before = counts.is_some().then(|| (std::time::Instant::now(), live.geometry.capacity_bytes()));
-        live.geometry.rebuild(&live.def, &live.particles, right, up, back);
+        let near = near.filter(|_| !live.camera_local && is_puffs(&live.def, materials.as_deref()));
+        live.geometry.rebuild(&live.def, &live.particles, [right, up, back], near);
         if let (Some(c), Some((t, cap))) = (counts.as_deref_mut(), before) {
             // Reused buffers: only their growth allocates (#7556).
             let grew = live.geometry.capacity_bytes().saturating_sub(cap);
             c.built(crate::profile::ParticleKind::Regular, live.geometry.squares(), grew, t.elapsed().as_secs_f64(), 0);
+            if let (Ok((cam, view)), Ok((placed, _)), None) = (camera.single(), views.placed.get(live.entity), live.def.strip) {
+                let clip = cam.clip_from_view() * view.to_matrix().inverse() * placed.to_matrix();
+                c.covered(screens_covered(&live.geometry.positions, &clip));
+            }
         }
         let matched = live.geometry.swap_into_mesh(&mut mesh);
         mesh.final_aabb = sort_bounds(live.sort_at);
@@ -1466,8 +1857,8 @@ impl ParticleViews<'_, '_> {
 /// Every active `Camera3d` whose layers meet the particle entity's counts (layer 0 when
 /// it has none, as the particle entities are spawned) [design: main.rs `setup` layers 0,
 /// water, arms, body, decals; reflection.rs `setup_reflection` layers 0, arms, body,
-/// active only while water is reflected; scope_view.rs's lens camera layers 0, water,
-/// decals while a 3D scope is up; the menu views' cameras draw their own layers and are
+/// active only while water is reflected; codemod_render_fx.rs's cameras the world's
+/// layers while a code mod has one on; the menu views' cameras draw their own layers and are
 /// left out by the layer test, which errs toward drawing should one draw layer 0].
 pub struct FrameViews {
     /// The cameras whose frusta are set.
@@ -1505,6 +1896,24 @@ impl FrameViews {
         let Ok((g, layers)) = views.placed.get(e) else { return true };
         let layers = layers.unwrap_or(&self.layer0);
         layers.intersects(&self.unset_layers) || !outside_every_view(&b, &g.affine(), layers, &self.views)
+    }
+
+    /// Whether some camera may see any of `spheres` (centre in game space, radius) under `e`,
+    /// each on its own and against the near plane too. [`FrameViews::may_see`]'s one box round
+    /// them all, wide and close behind a camera, crosses all four of the sides it looks at and
+    /// counts as seen. True when in doubt, as there.
+    pub fn may_see_any(&self, spheres: impl IntoIterator<Item = (Vec3, f32)>, e: Entity, views: &ParticleViews) -> bool {
+        let Ok((g, layers)) = views.placed.get(e) else { return true };
+        let layers = layers.unwrap_or(&self.layer0);
+        if self.unsure || layers.intersects(&self.unset_layers) {
+            return true;
+        }
+        let to_world = g.affine();
+        let scale = frame_scale(&to_world);
+        spheres.into_iter().any(|(at, radius)| {
+            let sphere = Sphere { center: to_world.transform_point3(at).into(), radius: radius * scale };
+            !at.is_finite() || self.views.iter().any(|(f, l)| l.intersects(layers) && f.intersects_sphere(&sphere, false))
+        })
     }
 }
 
@@ -1568,13 +1977,13 @@ pub(crate) fn model_ctx_resources(world: &mut World) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
     use nvf_assets::particles::{Emitter, Strip};
 
-    fn test_def(strip: Option<Strip>) -> ParticleSystemDef {
-        ParticleSystemDef {
+    pub(crate) fn test_def(strip: Option<Strip>) -> ParticleSystemDef {
+        ParticleSystemDef { alpha_twice: false,
             name: "test".into(),
             max: 0,
             material: default(),
@@ -1677,12 +2086,149 @@ mod tests {
         }
     }
 
+    /// #10168: an effect drawn four times its file's size is that much bigger in all of it:
+    /// its particles at birth, where they start and how fast they go; made-up numbers.
+    #[test]
+    fn a_sized_effect_gives_birth_to_bigger_particles() {
+        let born = |size: f32| {
+            let mut s = Scene::emitting(None, Quat::IDENTITY);
+            let emitter = s.world.query_filtered::<Entity, With<ModelEmitter>>().single(&s.world).unwrap();
+            *s.world.get_mut::<Transform>(emitter).unwrap() = Transform::from_translation(AHEAD).with_scale(Vec3::splat(size));
+            let addon = s.world.spawn((AddonEmitter::new(7), ChildOf(emitter))).id();
+            size_emitters(&mut s.world.commands(), emitter, size);
+            s.world.flush();
+            assert_eq!(s.world.get::<AddonEmitter>(addon).unwrap().effect, size, "its add-on nodes too");
+            // The add-on's effect has no record here: only the model's own systems emit.
+            s.world.despawn(addon);
+            {
+                let mut p = s.world.resource_mut::<Particles>();
+                let (key, mut systems) = p.systems.drain().next().unwrap();
+                systems.iter_mut().flatten().next().unwrap().def.emitter.radius_variation = 0.0;
+                // The system an effect of this size has to itself.
+                p.systems.insert(Key::new(key.source, key.instance, size), systems);
+            }
+            s.frame(0.05);
+            let live = s.live();
+            let q = &live.particles[0];
+            (live.particles.len(), q.radius, q.scale, q.effect)
+        };
+        let (n, radius, scale, size) = born(1.0);
+        assert_eq!((scale, size), (1.0, 1.0));
+        let big = born(4.0);
+        assert_eq!(big.0, n, "no more of them");
+        assert!((big.1 - 4.0 * radius).abs() < 1e-3 && (big.2 - 4.0).abs() < 1e-3 && big.3 == 4.0, "{big:?}");
+    }
+
+    /// #10168, made-up numbers: a drag along the file's x brakes a turned effect along where
+    /// its x points, whatever its scale; an unturned one as before, to the bit.
+    #[test]
+    fn a_drag_turns_with_its_effect() {
+        let after = |frame: Affine3A, vel: Vec3| {
+            let q = Particle { frame, vel, ..test_particle(Vec3::ZERO, Vec::new()) };
+            let mut s = Scene::new(vec![q], None, Quat::IDENTITY);
+            {
+                let mut p = s.world.resource_mut::<Particles>();
+                let d = &mut p.systems.values_mut().flatten().flatten().next().unwrap().def;
+                d.drag.push(nvf_assets::particles::Drag { axis: Vec3::X, percentage: 0.2, origin: Vec3::ZERO, range: f32::MAX, range_falloff: f32::MAX, active: default() });
+            }
+            s.world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(0.1));
+            s.world.run_system_once(simulate).unwrap();
+            s.live().particles[0].vel
+        };
+        let dt = std::time::Duration::from_secs_f32(0.1).as_secs_f32();
+        let keep = (1.0f32 - 0.2).powf(dt * DRAG_STEPS_PER_SECOND);
+        let v = Vec3::new(30.0, 70.0, 10.0);
+        let plain = v - Vec3::X * 30.0 * (1.0 - keep);
+        for k in [1.0, 0.3, 4.0] {
+            assert_eq!(after(Affine3A::from_scale(Vec3::splat(k)), v), plain, "unturned at {k}");
+        }
+        // Turned a quarter about the vertical its x is the world's y: y brakes, x and z do not.
+        for k in [1.0, 0.3, 4.0] {
+            let got = after(Affine3A::from_scale_rotation_translation(Vec3::splat(k), Quat::from_rotation_z(std::f32::consts::FRAC_PI_2), Vec3::new(5.0, 6.0, 7.0)), v);
+            assert!((got - Vec3::new(30.0, 70.0 * keep, 10.0)).length() < 1e-3, "at {k}: {got}");
+        }
+    }
+
+    /// Gravity stays the world's (particles.md §2): sparks fall straight down from a lamp
+    /// lying on its side.
+    #[test]
+    fn a_flat_gravity_does_not_turn_with_its_effect() {
+        let q = Particle { frame: Affine3A::from_rotation_x(1.2), vel: Vec3::ZERO, ..test_particle(Vec3::ZERO, Vec::new()) };
+        let mut s = Scene::new(vec![q], None, Quat::IDENTITY);
+        {
+            let mut p = s.world.resource_mut::<Particles>();
+            let d = &mut p.systems.values_mut().flatten().flatten().next().unwrap().def;
+            d.gravity.push(nvf_assets::particles::Gravity { direction: Vec3::NEG_Z, origin: Vec3::ZERO, strength: 100.0, decay: 0.0, strength_keys: None, spherical: false, active: default() });
+        }
+        s.world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(0.1));
+        s.world.run_system_once(simulate).unwrap();
+        let v = s.live().particles[0].vel;
+        assert!(v.x == 0.0 && v.y == 0.0 && (v.z + 10.0).abs() < 1e-3, "{v}");
+    }
+
+    /// #10168: a larger effect's particles fade over a longer way, as wide as they are
+    /// drawn, up to the longest fade any shape has.
+    #[test]
+    fn a_soft_fade_grows_with_its_effect() {
+        let mut d = test_def(None);
+        d.emitter.radius = 20.0;
+        assert_eq!((d.soft_at(1.0), d.soft_at(4.0)), (10.0, 40.0));
+        assert_eq!(d.soft_at(1000.0), nvf_assets::nif_material::SOFT_DISTANCE);
+    }
+
+    /// Only the models listed take a placed reference's scale on the radius (#5841); every
+    /// other placed model keeps the fountain rule (#1547), and so do held models.
+    #[test]
+    fn only_the_listed_models_take_the_reference_scale_on_the_radius() {
+        for path in ["effects\\tests\\testsmokepillermesh01.nif", "meshes\\Effects\\Tests\\TestSmokePillerMesh01.NIF", "Meshes/effects/tests/testsmokepillermesh01.nif"] {
+            assert!(ModelEmitter::placed(path, 1).scale_radius_with_holder, "{path}");
+            assert!(ModelEmitter::placed_from(path, 1, 2.0).scale_radius_with_holder, "{path}");
+        }
+        for path in ["architecture\\strip\\ul_fountainnewfx.nif", "effects\\nvfiregomorrah02.nif", "effects\\dlc03fxdarksmoke.nif", "effects\\tests\\testsmokepillermesh02.nif"] {
+            assert!(!ModelEmitter::placed(path, 1).scale_radius_with_holder, "{path}");
+        }
+        assert!(!ModelEmitter::new("effects\\tests\\testsmokepillermesh01.nif").scale_radius_with_holder);
+        assert_eq!(ModelEmitter::placed_from("effects\\tests\\testsmokepillermesh01.nif", 1, 2.0).age, 2.0);
+    }
+
+    /// A listed model's particles take the reference's scale on their radius, at birth,
+    /// half way through their growth and at the end (#5841, #3673); made-up numbers.
+    #[test]
+    fn riverboat_landing_smoke_takes_its_reference_scale() {
+        let born = |holder_scale: f32| {
+            let mut s = Scene::emitting(None, Quat::IDENTITY);
+            let emitter = s.world.query_filtered::<Entity, With<ModelEmitter>>().single(&s.world).unwrap();
+            *s.world.get_mut::<Transform>(emitter).unwrap() = Transform::from_translation(AHEAD).with_scale(Vec3::splat(holder_scale));
+            // The pillar's own model takes its reference's scale (the test's `test.nif` does not).
+            s.world.get_mut::<ModelEmitter>(emitter).unwrap().scale_radius_with_holder = ModelEmitter::placed("meshes\\Effects\\Tests\\TestSmokePillerMesh01.NIF", 0x0E01_0F85).scale_radius_with_holder;
+            {
+                let mut p = s.world.resource_mut::<Particles>();
+                let live = p.systems.values_mut().flat_map(|v| v.iter_mut()).flatten().next().unwrap();
+                live.def.emitter.radius = 1000.0;
+                live.def.emitter.radius_variation = 0.0;
+                live.def.system_scale = 1.0;
+                (live.def.grow_time, live.def.fade_time, live.def.base_scale) = (10.0, 0.0, 0.1);
+            }
+            s.frame(0.05);
+            let live = s.live();
+            let (def, q) = (&live.def, &live.particles[0]);
+            // Its size at birth, half way through its growth and at the end of its life.
+            [0.0, 5.0, 12.0].map(|age| q.radius * def.scale(age, 12.0))
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.05;
+        let [birth, half, last] = born(0.5);
+        assert!(near(birth, 50.0) && near(half, 275.0) && near(last, 500.0), "{birth} {half} {last}");
+        let [birth, _, last] = born(0.25);
+        assert!(near(birth, 25.0) && near(last, 250.0), "{birth} {last}");
+    }
+
     fn test_particle(pos: Vec3, trail: Vec<Vec3>) -> Particle {
         Particle {
             frame: Affine3A::IDENTITY,
             pos,
             vel: Vec3::ZERO,
             scale: 1.0,
+            effect: 1.0,
             born_at: 0.0,
             sequence: None,
             age: 0.25,
@@ -1770,12 +2316,12 @@ mod tests {
         let particles = vec![test_particle(Vec3::new(1.0, 2.0, 3.0), Vec::new()), test_particle(Vec3::new(-2.0, 1.0, 0.0), Vec::new())];
         let (right, up, back) = (Vec3::X, Vec3::Z, Vec3::Y);
         let mut actual = ParticleGeometry::default();
-        actual.rebuild(&d, &particles, right, up, back);
+        actual.rebuild(&d, &particles, [right, up, back], None);
         assert_geometry_eq(&actual, &reference_geometry(&d, &particles, right, up, back));
         let capacities = (actual.positions.capacity(), actual.normals.capacity(), actual.uvs.capacity(), actual.colors.capacity(), actual.indices.capacity());
 
         let smaller = &particles[..1];
-        actual.rebuild(&d, smaller, right, up, back);
+        actual.rebuild(&d, smaller, [right, up, back], None);
         assert_geometry_eq(&actual, &reference_geometry(&d, smaller, right, up, back));
         assert!(actual.positions.capacity() >= capacities.0 && actual.normals.capacity() >= capacities.1 && actual.uvs.capacity() >= capacities.2 && actual.colors.capacity() >= capacities.3 && actual.indices.capacity() >= capacities.4);
     }
@@ -1786,16 +2332,16 @@ mod tests {
         let (right, up, back) = (Vec3::X, Vec3::Z, Vec3::Y);
         let mut actual = ParticleGeometry::default();
 
-        actual.rebuild(&d, &[], right, up, back);
+        actual.rebuild(&d, &[], [right, up, back], None);
         assert_geometry_eq(&actual, &reference_geometry(&d, &[], right, up, back));
 
         let one_point = [test_particle(Vec3::new(1.0, 0.0, 0.0), Vec::new())];
-        actual.rebuild(&d, &one_point, right, up, back);
+        actual.rebuild(&d, &one_point, [right, up, back], None);
         assert_geometry_eq(&actual, &reference_geometry(&d, &one_point, right, up, back));
         assert!(actual.positions.is_empty() && actual.indices.is_empty());
 
         let trail = [test_particle(Vec3::new(1.0, 0.0, 0.0), vec![Vec3::ZERO])];
-        actual.rebuild(&d, &trail, right, up, back);
+        actual.rebuild(&d, &trail, [right, up, back], None);
         assert_geometry_eq(&actual, &reference_geometry(&d, &trail, right, up, back));
         assert_eq!((actual.positions.len(), actual.indices.len()), (4, 6));
     }
@@ -1843,7 +2389,7 @@ mod tests {
 
     impl ParticleGeometry {
         fn rebuild_and_swap(&mut self, d: &ParticleSystemDef, particles: &[Particle], right: Vec3, up: Vec3, back: Vec3, mesh: &mut Mesh) -> bool {
-            self.rebuild(d, particles, right, up, back);
+            self.rebuild(d, particles, [right, up, back], None);
             self.swap_into_mesh(mesh)
         }
     }
@@ -1858,7 +2404,7 @@ mod tests {
         let mut b = test_particle(Vec3::ZERO, Vec::new());
         b.angle = 0.0;
         let mut g = ParticleGeometry::default();
-        g.rebuild(&d, &[a, b], Vec3::X, Vec3::Z, Vec3::Y);
+        g.rebuild(&d, &[a, b], [Vec3::X, Vec3::Z, Vec3::Y], None);
         assert_eq!(&g.positions[..4], &[[-1.0, 2.0, 1.0], [3.0, 2.0, 1.0], [3.0, 2.0, 5.0], [-1.0, 2.0, 5.0]]);
         assert_eq!(&g.positions[4..], &[[-2.0, 0.0, -2.0], [2.0, 0.0, -2.0], [2.0, 0.0, 2.0], [-2.0, 0.0, 2.0]]);
         assert_eq!(&g.uvs[..4], &[[0.25, 0.875], [0.75, 0.875], [0.75, 0.125], [0.25, 0.125]]);
@@ -1873,7 +2419,7 @@ mod tests {
     fn ribbon_geometry_by_hand() {
         let d = test_def(Some(Strip { max_points: 4, step: 0.1 }));
         let mut g = ParticleGeometry::default();
-        g.rebuild(&d, &[test_particle(Vec3::X, vec![Vec3::ZERO])], Vec3::X, Vec3::Z, Vec3::Y);
+        g.rebuild(&d, &[test_particle(Vec3::X, vec![Vec3::ZERO])], [Vec3::X, Vec3::Z, Vec3::Y], None);
         assert_eq!(g.positions, [[0.0, 0.0, -2.0], [0.0, 0.0, 2.0], [1.0, 0.0, -2.0], [1.0, 0.0, 2.0]]);
         assert_eq!(g.uvs, [[0.25, 0.875], [0.75, 0.875], [0.25, 0.125], [0.75, 0.125]]);
         assert_eq!(g.indices, [0, 1, 3, 0, 3, 2]);
@@ -1923,6 +2469,93 @@ mod tests {
         assert!(positions.capacity() <= 32);
     }
 
+    /// Clip from world of a camera at `at`, near plane 5 units out.
+    fn view_through(fov: f32, aspect_ratio: f32, at: Transform) -> Mat4 {
+        let lens = Projection::Perspective(PerspectiveProjection { fov, aspect_ratio, near: 5.0, ..default() });
+        lens.get_clip_from_view() * at.to_matrix().inverse()
+    }
+
+    /// The share of the picture a square covers, by hand: the middle, half of it past an
+    /// edge, nothing behind the camera, all of it when it stands round the view.
+    #[test]
+    fn squares_cover_the_picture_by_their_projected_area() {
+        // 90 degrees both ways, looking along -z: at 10 units the picture is 20 by 20.
+        let clip = view_through(std::f32::consts::FRAC_PI_2, 1.0, Transform::IDENTITY);
+        let square = |c: Vec3, half: f32| [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]].map(|[x, y]: [f32; 2]| [c.x + x * half, c.y + y * half, c.z]);
+        let covered = |c: Vec3, half: f32| screens_covered(&square(c, half), &clip);
+        let is = |a: f64, b: f64| assert!((a - b).abs() < 1e-5, "{a} for {b}");
+        is(covered(Vec3::new(0.0, 0.0, -10.0), 5.0), 0.25);
+        is(covered(Vec3::new(10.0, 0.0, -10.0), 5.0), 0.125);
+        is(covered(Vec3::new(0.0, 0.0, 10.0), 5.0), 0.0);
+        is(covered(Vec3::new(0.0, 0.0, -10.0), 500.0), 1.0);
+        is(screens_covered(&[square(Vec3::new(0.0, 0.0, -10.0), 5.0), square(Vec3::new(0.0, 0.0, -20.0), 5.0)].concat(), &clip), 0.25 + 0.0625);
+    }
+
+    /// #9463: the `near-dust` row is a list whose default leaves the picture as it was; only
+    /// puffs near the camera get smaller, and light, sparks and debris never do.
+    #[test]
+    fn the_near_dust_row_changes_nothing_until_it_is_picked() {
+        let mut app = App::new();
+        add_near_dust_row(&mut app, "Graphics");
+        let settings = app.world().resource::<nvf_play::settings::Settings>();
+        let i = settings.index(NEAR_DUST_KEY).expect("registered");
+        assert_eq!(nvf_play::settings::note_over_budget(settings.list()[i].note), None);
+        assert_eq!((near_dust_chosen(app.world()).as_str(), app.world().resource::<NearDust>().reach()), ("High", None));
+        assert!(nvf_play::settings::pick(app.world_mut(), i, "Low"));
+        assert_eq!(app.world().resource::<NearDust>().reach(), Some(0.2));
+        assert!(!take_near_dust(app.world_mut(), "none of them"));
+        assert_eq!(near_dust_chosen(app.world()), "Low");
+
+        let at = Vec3::new(0.0, 100.0, 0.0);
+        assert_eq!(near_size(165.0, at, None), 165.0);
+        assert_eq!(near_size(165.0, at, Some((0.2, Vec3::ZERO))), 20.0);
+        assert_eq!(near_size(5.0, at, Some((0.2, Vec3::ZERO))), 5.0);
+
+        let mut materials = Assets::<nvf_assets::NifMaterial>::default();
+        let mut of = |mode: AlphaMode, soft: f32| {
+            let mut m = nvf_assets::NifMaterial::default();
+            m.base.alpha_mode = mode;
+            let material = materials.add(m);
+            (ParticleSystemDef { material, soft, ..test_def(None) }, soft)
+        };
+        let (dust, fire, debris) = (of(AlphaMode::Blend, 20.0).0, of(AlphaMode::Add, 20.0).0, of(AlphaMode::Opaque, 0.0).0);
+        assert_eq!([&dust, &fire, &debris].map(|d| is_puffs(d, Some(&materials))), [true, false, false]);
+    }
+
+    /// The layers a made-up dust devil (19 soft puffs, 165 units in half size, in a column 60
+    /// across and 300 high) lays over the picture from a few distances: what #9463 is about,
+    /// that it is the near one that costs.
+    #[test]
+    fn a_near_dust_devil_covers_the_picture_many_times() {
+        let d = ParticleSystemDef { subtextures: Vec::new(), ..test_def(None) };
+        let mut rng = SplitMix(9463);
+        let puffs: Vec<Particle> = (0..19)
+            .map(|_| {
+                let mut q = test_particle(Vec3::new(spread(&mut rng) * 30.0, spread(&mut rng) * 30.0, spread(&mut rng) * 150.0), Vec::new());
+                (q.radius, q.angle) = (165.0, rng.next_f32() * std::f32::consts::TAU);
+                q
+            })
+            .collect();
+        let mut g = ParticleGeometry::default();
+        g.rebuild(&d, &puffs, [Vec3::X, Vec3::Z, -Vec3::Y], None);
+        let layers = [2000.0f32, 800.0, 300.0, 150.0].map(|away| {
+            let eye = Transform::from_translation(Vec3::new(0.0, -away, 0.0)).looking_at(Vec3::ZERO, Vec3::Z);
+            screens_covered(&g.positions, &view_through(50f32.to_radians(), 1.6, eye))
+        });
+        println!("layers at 2000, 800, 300, 150 units: {layers:.2?}");
+        assert!(layers[0] < 1.0 && layers.is_sorted() && layers[3] > 8.0, "{layers:?}");
+        // The `near-dust` row: far off the picture is the same, near it covers far less.
+        let mut capped = |share: f32| [2000.0f32, 800.0, 300.0, 150.0].map(|away| {
+            let eye = Vec3::new(0.0, -away, 0.0);
+            g.rebuild(&d, &puffs, [Vec3::X, Vec3::Z, -Vec3::Y], Some((share, eye)));
+            screens_covered(&g.positions, &view_through(50f32.to_radians(), 1.6, Transform::from_translation(eye).looking_at(Vec3::ZERO, Vec3::Z)))
+        });
+        let (medium, low) = (capped(0.35), capped(0.2));
+        println!("medium {medium:.2?}, low {low:.2?}");
+        assert_eq!((medium[0], low[0]), (layers[0], layers[0]));
+        assert!(medium[3] < layers[3] / 2.0 && low[3] < layers[3] / 4.0 && low[3] < medium[3], "{layers:?} {medium:?} {low:?}");
+    }
+
     // --- Built only where a camera may see it (issue #1417) ---
 
     /// The game's 75° view with Bevy's reverse-z projection, near plane 5 units out.
@@ -1956,7 +2589,7 @@ mod tests {
                 let rot = Quat::from_euler(EulerRot::YXZ, k as f32 * 0.61, (k as f32 * 0.37).sin() * 1.5, k as f32 * 0.11);
                 let [right, up, back] = camera_basis(rot, &to_game);
                 let mut g = ParticleGeometry::default();
-                g.rebuild(&d, &particles, right, up, back);
+                g.rebuild(&d, &particles, [right, up, back], None);
                 assert!(!g.positions.is_empty());
                 for p in &g.positions {
                     let p = Vec3::from_array(*p);
@@ -2056,6 +2689,40 @@ mod tests {
         Quat::from_rotation_y(std::f32::consts::PI)
     }
 
+    /// #10966: a system every emitter of its kind shares, made outdoors, is drawn in the place
+    /// a seamless crossing enters once a fire burns there, without the particles of the place
+    /// left; crossing back brings it back.
+    #[test]
+    fn a_shared_system_is_drawn_in_the_place_a_crossing_enters() {
+        let mut s = Scene::emitting(None, Quat::IDENTITY);
+        let emitter = s.world.query_filtered::<Entity, With<ModelEmitter>>().single(&s.world).unwrap();
+        s.world.get_mut::<ModelEmitter>(emitter).unwrap().placed = None;
+        {
+            let mut p = s.world.resource_mut::<Particles>();
+            let (mut key, systems) = p.systems.drain().next().unwrap();
+            key.instance = None;
+            p.systems.insert(key, systems);
+        }
+        for _ in 0..5 {
+            s.frame(0.05);
+        }
+        let left = s.live().particles.len();
+        assert!(left > 3, "{left} burn in the place left");
+        let outside = s.world.query_filtered::<Entity, With<WorldRoot>>().single(&s.world).unwrap();
+        let t = crate::world::game_to_bevy();
+        let inside = s.world.spawn((crate::world::StagedRoot, t, GlobalTransform::from(t))).id();
+        s.world.spawn((ModelEmitter::new("test.nif"), Transform::from_translation(AHEAD), ChildOf(inside)));
+        for (from, to) in [(outside, inside), (inside, outside)] {
+            s.world.entity_mut(from).remove::<WorldRoot>().insert(crate::world::StagedRoot);
+            s.world.entity_mut(to).remove::<crate::world::StagedRoot>().insert(WorldRoot);
+            s.frame(0.05);
+            assert_eq!(s.world.get::<ChildOf>(s.system).map(ChildOf::parent), Some(to));
+            assert!(s.world.get::<crate::place_layers::Retag>(s.system).is_some(), "its layers are the place's");
+            let ages: Vec<f32> = s.live().particles.iter().map(|q| q.age).collect();
+            assert!(!ages.is_empty() && ages.iter().all(|a| *a < 0.075), "{ages:?}: this frame's births alone (one frame old, 0.05 s)");
+        }
+    }
+
     fn moving_particles() -> Vec<Particle> {
         (0..6)
             .map(|i| {
@@ -2074,13 +2741,13 @@ mod tests {
             world.init_resource::<Assets<Mesh>>();
             world.insert_resource(Time::<()>::default());
             let root_t = crate::world::game_to_bevy();
-            world.spawn((WorldRoot, root_t, GlobalTransform::from(root_t)));
+            let root = world.spawn((WorldRoot, root_t, GlobalTransform::from(root_t))).id();
             let main = Scene::camera(&mut world, main, true, None, Role::World);
             let mesh = world.resource_mut::<Assets<Mesh>>().add(particle_mesh());
             let system = world.spawn((Visibility::Hidden, Transform::IDENTITY, GlobalTransform::from(root_t))).id();
             let mut p = Particles::default();
-            let live = Live { def: test_def(strip), particles, geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, served: 0, owed: 0.0, camera_local: false, sort_at: None };
-            p.systems.insert(Key { source: Source::Model("test.nif".into()), instance: None }, Some(vec![live]));
+            let live = Live { def: test_def(strip), particles, geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, root, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
+            p.systems.insert(Key::new(Source::Model("test.nif".into()), None, 1.0), Some(vec![live]));
             world.insert_resource(p);
             Scene { world, system, mesh, main, emits: false }
         }
@@ -2108,7 +2775,7 @@ mod tests {
                 d.emitter.radius = 3.0;
                 d.emitter.radius_variation = 1.0;
             }
-            p.systems.insert(Key { source: Source::Model("test.nif".into()), instance: Some(emitter) }, systems);
+            p.systems.insert(Key::new(Source::Model("test.nif".into()), Some(emitter), 1.0), systems);
             s.emits = true;
             s
         }
@@ -2280,8 +2947,8 @@ mod tests {
         assert_eq!(s.mesh_positions(), before, "no world camera: not rebuilt");
     }
 
-    /// A scope raised beside the world camera (a 2D scope's camera on its own layer, a 3D
-    /// scope's lens camera on the world's) no longer stops the draw: a system culled when
+    /// A scope raised beside the world camera (the scope's own camera on its own layer, or a
+    /// code mod's on the world's) no longer stops the draw: a system culled when
     /// the scope comes up is rebuilt and shown in the frame the player turns to it.
     #[test]
     fn a_system_culled_when_a_scope_is_raised_comes_back_when_turned_to() {
@@ -2295,8 +2962,8 @@ mod tests {
             s.frame(0.1);
             assert!(!s.shown(), "scope up, still out of view: culled (lens {lens})");
             assert_eq!(s.mesh_positions(), before);
-            // The player turns to the system with the scope up (the lens camera turns with
-            // the world camera it hangs from).
+            // The player turns to the system with the scope up (a mod's camera turned with
+            // the world camera).
             let main = s.main;
             s.turn(main, Quat::IDENTITY);
             if lens {
@@ -2310,6 +2977,119 @@ mod tests {
             s.frame(0.1);
             assert_ne!(s.mesh_positions(), now, "keeps animating with the scope up (lens {lens})");
         }
+    }
+
+    /// #9455: an emitter that moves (a wound's, on the bone of a falling body) gives birth
+    /// where it is now; what it gave off before stays in the world where it was.
+    #[test]
+    fn a_moving_emitter_leaves_its_particles_behind() {
+        let mut s = Scene::emitting(None, Quat::IDENTITY);
+        let emitter = s.world.query_filtered::<Entity, With<ModelEmitter>>().single(&s.world).unwrap();
+        // On a bone that is away from the world's root and turned.
+        let root = s.world.query_filtered::<Entity, With<WorldRoot>>().single(&s.world).unwrap();
+        let bone = s.world.spawn((Transform::from_translation(AHEAD).with_rotation(Quat::from_rotation_z(0.8)), ChildOf(root))).id();
+        s.world.entity_mut(emitter).insert((Transform::from_xyz(0.0, 0.0, 5.0), ChildOf(bone)));
+        {
+            let mut p = s.world.resource_mut::<Particles>();
+            let d = &mut p.systems.values_mut().flatten().flatten().next().unwrap().def;
+            (d.emitter.speed, d.emitter.speed_variation) = (0.0, 0.0);
+            (d.emitter.life, d.emitter.life_variation) = (10.0, 0.0);
+        }
+        for _ in 0..10 {
+            s.frame(0.02);
+        }
+        let before: Vec<Vec3> = s.live().particles.iter().map(|q| q.pos).collect();
+        assert!(before.len() > 5 && before.iter().all(|p| p.distance(AHEAD) < 20.0));
+        s.world.get_mut::<Transform>(bone).unwrap().translation.z -= 90.0;
+        for _ in 0..10 {
+            s.frame(0.02);
+        }
+        let after: Vec<Vec3> = s.live().particles.iter().map(|q| q.pos).collect();
+        assert_eq!(after[..before.len()], before[..], "left in the world");
+        let new = &after[before.len()..];
+        assert!(new.len() > 5 && new.iter().all(|p| p.distance(AHEAD - Vec3::Z * 85.0) < 20.0), "from the wound as it lies: {new:?}");
+    }
+
+    /// #9481: the Goodsprings snow globe (its glass and base plane, at its place far from
+    /// the origin, as `a_snow_globe_far_from_the_origin_keeps_its_flakes_at_any_tilt`)
+    /// grabbed, carried about and turned, thrown and dropped: every flake stays in the
+    /// glass as it is drawn, on its side of the base, and goes on falling in it.
+    #[test]
+    fn a_snow_globe_carried_thrown_and_dropped_keeps_its_flakes() {
+        use nvf_assets::particles::Collider;
+        const RADIUS: f32 = 8.894;
+        let glass = Collider { origin: Vec3::new(0.0, 0.0, 6.862), x_axis: Vec3::X, y_axis: Vec3::Y, half_width: 0.0, half_height: 0.0, sphere: Some(RADIUS), bounce: 1.0, die: false };
+        let base = Collider { origin: Vec3::new(0.0, 0.0, 4.005), x_axis: Vec3::X, y_axis: Vec3::Y, half_width: 12.0, half_height: 12.0, sphere: None, bounce: 1.0, die: false };
+        let mut s = Scene::emitting(None, Quat::IDENTITY);
+        let emitter = s.world.query_filtered::<Entity, With<ModelEmitter>>().single(&s.world).unwrap();
+        {
+            let mut p = s.world.resource_mut::<Particles>();
+            let d = &mut p.systems.values_mut().flatten().flatten().next().unwrap().def;
+            d.colliders = vec![glass.clone(), base.clone()];
+            d.emitter.frame = Affine3A::from_translation(Vec3::new(0.0, 0.0, 9.0));
+            d.emitter.size = Vec3::splat(4.0);
+            (d.emitter.speed, d.emitter.speed_variation) = (6.0, 4.0);
+            (d.emitter.life, d.emitter.life_variation) = (4.0, 2.0);
+            d.emitter.declination_variation = 3.0;
+        }
+        let mut at = Transform::from_xyz(-62552.79, 13706.03, 10267.87);
+        let mut moved = 0;
+        let mut most = 0;
+        for k in 0..900 {
+            let t = k as f32 / 60.0;
+            // Standing; carried at a run and turned; still in the hand; thrown, tumbling.
+            let (step, spin) = match k {
+                0..120 => (Vec3::ZERO, Vec3::ZERO),
+                120..420 => (Vec3::new(5.0 * t.cos(), 5.0 * t.sin(), (t * 3.0).sin()), Vec3::new(0.05, 0.02, 0.11)),
+                420..480 => (Vec3::ZERO, Vec3::ZERO),
+                480..780 => (Vec3::new(14.0, -3.0, 6.0 - (k - 480) as f32 * 0.04), Vec3::new(0.3, -0.2, 0.1)),
+                _ => (Vec3::ZERO, Vec3::ZERO),
+            };
+            at.translation += step;
+            at.rotation = (Quat::from_scaled_axis(spin) * at.rotation).normalize();
+            moved += usize::from(step != Vec3::ZERO);
+            *s.world.get_mut::<Transform>(emitter).unwrap() = at;
+            s.frame(1.0 / 60.0);
+            let inv = at.rotation.inverse();
+            most = most.max(s.live().particles.len());
+            for q in &s.live().particles {
+                let local = inv * (q.pos - at.translation);
+                assert!(local.distance(glass.origin) <= RADIUS + 0.05, "frame {k}: out of the glass at {local}");
+                assert!(local.z >= 4.005 - 0.05, "frame {k}: through the base at {local}");
+            }
+        }
+        assert!(moved == 600 && most > 60, "{most} flakes at most");
+    }
+
+    /// A flake at the glass carried for minutes: the rounding of each frame's move never
+    /// takes it through.
+    #[test]
+    fn a_flake_at_the_glass_is_not_rounded_through_it() {
+        use nvf_assets::particles::Collider;
+        let glass = Collider { origin: Vec3::ZERO, x_axis: Vec3::X, y_axis: Vec3::Y, half_width: 0.0, half_height: 0.0, sphere: Some(8.0), bounce: 1.0, die: false };
+        let mut live = Live { def: test_def(None), particles: Vec::new(), geometry: ParticleGeometry::default(), mesh: default(), entity: Entity::PLACEHOLDER, root: Entity::PLACEHOLDER, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
+        live.def.colliders = vec![glass];
+        let mut at = Transform::from_xyz(-62552.79, 13706.03, 10267.87);
+        live.carry_to(at.compute_affine());
+        for d in [Vec3::X, Vec3::NEG_Y, Vec3::Z, Vec3::new(0.6, 0.0, -0.8)] {
+            let mut q = test_particle(at.translation + d * 7.95, Vec::new());
+            q.frame = at.compute_affine();
+            live.particles.push(q);
+        }
+        // And one outside it, which stays in the world.
+        let out = at.translation + Vec3::X * 30.0;
+        let mut q = test_particle(out, Vec::new());
+        q.frame = at.compute_affine();
+        live.particles.push(q);
+        for k in 0..20_000 {
+            at.translation += Vec3::new(0.37, 0.11, -0.05) * if k % 400 < 200 { 1.0 } else { -1.0 };
+            at.rotation = (Quat::from_scaled_axis(Vec3::new(0.013, 0.007, -0.021)) * at.rotation).normalize();
+            live.carry_to(at.compute_affine());
+            for q in &live.particles[..4] {
+                assert!(q.pos.distance(at.translation) <= 8.0, "frame {k}: {}", q.pos.distance(at.translation));
+            }
+        }
+        assert_eq!(live.particles[4].pos, out);
     }
 
     /// Culling changes nothing of the simulation: over many frames of an emitter giving
@@ -2431,8 +3211,8 @@ mod tests {
             let mesh = world.resource_mut::<Assets<Mesh>>().add(particle_mesh());
             let system = world.spawn((Mesh3d(mesh.clone()), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, NoFrustumCulling, ChildOf(root))).id();
             let mut p = Particles::default();
-            let live = Live { def: test_def(None), particles: moving_particles(), geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, served: 0, owed: 0.0, camera_local: false, sort_at: None };
-            p.systems.insert(Key { source: Source::Model("test.nif".into()), instance: None }, Some(vec![live]));
+            let live = Live { def: test_def(None), particles: moving_particles(), geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, root: Entity::PLACEHOLDER, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
+            p.systems.insert(Key::new(Source::Model("test.nif".into()), None, 1.0), Some(vec![live]));
             world.insert_resource(p);
             let mut s = Sched { app, system, mesh, main, reflection };
             for _ in 0..3 {

@@ -304,7 +304,7 @@ def load_report(load: dict | None) -> list[str]:
 
 FRAME = re.compile(r"^\s*\d+:\s+(?P<fn>\S.*?)\s*$")
 NOISE = ("std::", "core::", "alloc::", "backtrace::", "rust_begin_unwind", "<alloc::", "<core::", "<std::",
-         "nvforever::crash::", "BaseThreadInitThunk", "RtlUserThreadStart", "__scrt_common_main")
+         "nvforever::crash::", "nvf_platform::crash::", "BaseThreadInitThunk", "RtlUserThreadStart", "__scrt_common_main")
 HASHES = re.compile(r"::h[0-9a-f]{16}$")
 NUMBERS = re.compile(r"0x[0-9a-fA-F]+|\d+")
 
@@ -325,7 +325,7 @@ class Crash:
 
 
 def parse_crash(text: str, path: str = "") -> Crash:
-    """A crash report (engine/nvforever/src/crash.rs report_text)."""
+    """A crash report (engine/nvf-platform/src/crash.rs report_text)."""
     message = location = ""
     frames: list[str] = []
     in_bt = False

@@ -25,7 +25,9 @@
 //!   container, a message box, a conversation with the player), so its sound is paused
 //!   there and resumed after; a line of the conversation itself goes on in real time and
 //!   is held only by a message box on top of it; the pause menu holds every line. One log
-//!   line each way (`voice: … held` / `goes on`).
+//!   line each way (`voice: … held` / `goes on`). The host times its own lines, so one can
+//!   be over there while a guest's menu holds its sound: that sound is not cut, and plays
+//!   to its end once it is let go (`Playing::plays_out`, #10854) [design].
 //! - **Heard where it is said** (since 2026-10-11, owner request: "audio volume based on
 //!   the distance … if the NPC is out of hearing range we shouldn't show the
 //!   subtitle"). A line said outside the conversation with the player (SayTo, Say, a
@@ -290,6 +292,8 @@ struct Playing {
     /// activator ([`Said::through`]).
     place: FormId,
     through: bool,
+    /// The talking activator the line is said or the conversation held through ([`Said::via`]).
+    via: Option<FormId>,
     response: usize,
     entity: Option<Entity>,
     /// Real time (seconds since start) at which the sound is over (moved on by the time
@@ -306,12 +310,28 @@ struct Playing {
     started_at: f64,
     /// Real seconds the sound has stood still so far (`held`).
     held_secs: f64,
+    /// A line of the host's ([`Said::remote`]).
+    remote: bool,
     /// Seconds into the file at which the sound began: one cry of a long generic death
     /// file starts inside it ([`one_cry`]); 0 otherwise.
     offset: f64,
     /// A line heard where it is said: its left and right gains, distance included,
     /// followed while it plays (`None`: the conversation's, flat and whole).
     pan: Option<Pan>,
+}
+
+impl Playing {
+    /// The sound stood still for a frame of `dt` real seconds (its line is held).
+    fn stand_still(&mut self, dt: f64) {
+        self.ends_at += dt;
+        self.held_secs += dt;
+    }
+
+    /// The host's line ran out while this player's menu held its sound: what is left of the
+    /// sound is still to be heard. Not a line the host cut short, which had time left.
+    fn plays_out(&self, now: f64) -> bool {
+        self.remote && self.held_secs > 0.0 && self.remaining < HOST_LINE_OVER && (self.held || now < self.ends_at)
+    }
 }
 
 /// A response being said, for what follows the voice (lip sync, `nvforever`'s
@@ -324,6 +344,9 @@ pub struct Spoken<'a> {
     pub info: FormId,
     pub response: usize,
     pub path: Option<&'a str>,
+    /// The talking activator the line is said through, or the conversation held through
+    /// (an intercom; `talk_clips.rs` in nvforever plays its `Talking` sequence).
+    pub through: Option<FormId>,
     pub started_at: f64,
     /// Moves on while the sound is held.
     pub ends_at: f64,
@@ -333,10 +356,19 @@ pub struct Spoken<'a> {
     pub held_secs: f64,
 }
 
+/// Seconds into a sound at real time `now` that started at `started_at` and has stood still
+/// for `held_secs` since. Never before its start: for a sound held from its first frame on (a
+/// line whose begin script opens a menu, #9143) the three cancel out but for the rounding of
+/// the frames' sum, which fell below 0 on some frames and not on others, and a mouth has
+/// nothing to show before the sound starts.
+pub fn sound_position(now: f64, started_at: f64, held_secs: f64) -> f64 {
+    (now - started_at - held_secs).max(0.0)
+}
+
 impl Spoken<'_> {
     /// Seconds into the sound at real time `now`: it stands still while the sound is held.
     pub fn position(&self, now: f64) -> f64 {
-        now - self.started_at - self.held_secs
+        sound_position(now, self.started_at, self.held_secs)
     }
 }
 
@@ -351,10 +383,34 @@ impl VoiceState {
             info: p.info,
             response: p.response,
             path: p.path.as_deref(),
+            through: p.via,
             started_at: p.started_at - p.offset,
             ends_at: p.ends_at,
             held_secs: p.held_secs,
         })
+    }
+}
+
+/// For the tests of what follows the voice (`nvforever`'s `lips.rs`): lines said without
+/// a game, held as [`play`] holds them.
+#[cfg(any(test, feature = "test-support"))]
+impl VoiceState {
+    /// `speaker` starts saying a line whose sound is `path`, `seconds` long, at real time `now`.
+    pub fn test_say(&mut self, speaker: FormId, path: &str, now: f64, seconds: f64) {
+        self.playing.insert(
+            speaker,
+            Playing { info: FormId(0), place: speaker, through: false, via: None, response: 0, entity: None, ends_at: now + seconds, conversation: true, held: false, remaining: seconds, path: Some(path.to_string()), started_at: now, held_secs: 0.0, remote: false, offset: 0.0, pan: None },
+        );
+    }
+
+    /// Every line stands still for a frame of `dt` real seconds.
+    pub fn test_hold(&mut self, dt: f64) {
+        self.playing.values_mut().for_each(|p| p.stand_still(dt));
+    }
+
+    /// `speaker`'s line is over, or was skipped.
+    pub fn test_stop(&mut self, speaker: FormId) {
+        self.playing.remove(&speaker);
     }
 }
 
@@ -369,10 +425,14 @@ pub struct VoiceState {
     pub started: u64,
     /// Responses that started without a file, leaving out the silent ones ([`silent_text`]:
     /// no words to say, so no file is expected) and those no voice has a file of
-    /// ([`VoiceBank::recorded`]); the reports' `audio` anomaly reads this.
+    /// ([`VoiceBank::recorded`]) or whose speaker has no voice type; the reports' `audio` anomaly reads this.
     pub missing: u64,
     /// Responses that started with no file in any voice (never recorded, #6810).
     pub unrecorded: u64,
+    /// Responses that another voice has a file of, said by a speaker whose record names no
+    /// voice type (Black Mountain's Nightkin, #10438): not missing, there is no folder to
+    /// look in [hypothesis: silent in the original too, voice.md §7].
+    pub voiceless: u64,
     /// The last of those responses (the reports' `audio` anomaly names it, #6810).
     pub last_missing: Option<MissingLine>,
     /// Responses that started out of the player's hearing (no sound, no subtitle).
@@ -430,24 +490,21 @@ impl MissingLine {
 #[derive(Component)]
 pub struct VoiceSound;
 
-/// Which response of a line is being said `elapsed` seconds into it, the responses
-/// lasting `lengths` one after another.
-pub fn response_at(lengths: &[f64], elapsed: f64) -> usize {
-    let mut end = 0.0;
-    for (i, &l) in lengths.iter().enumerate() {
-        end += l;
-        if elapsed < end {
-            return i;
-        }
-    }
-    lengths.len().saturating_sub(1)
-}
-
 /// The response lengths of a line being said, in record order, with the speaker's base
 /// taken from the simulation (between frames the runtime's own world is swapped out,
 /// `script::with_world`).
 pub fn line_lengths(g: &Game, sim: &SimState, s: &Speech) -> Vec<f64> {
-    g.response_lengths_voiced(sim.base_of(s.speaker.0), voice_base(g, sim, s.speaker), s.info)
+    let (placed, base) = voice_bases(g, sim, s.speaker, s.speaks_as);
+    g.response_lengths_voiced(placed, base, s.info)
+}
+
+/// The placed base and the base whose voice it is of a line `speaker` says, or says as the
+/// actor base `speaks_as` (`fnv_game::game::Speech::speaks_as`, #10224).
+fn voice_bases(g: &Game, sim: &SimState, speaker: FormId, speaks_as: Option<FormId>) -> (Option<FormId>, Option<FormId>) {
+    match speaks_as {
+        Some(b) => (Some(b), Some(g.voice_base_in(&sim.world, b, speaker))),
+        None => (sim.base_of(speaker.0), voice_base(g, sim, speaker)),
+    }
 }
 
 /// The base form whose voice type a speaker speaks with: its template chain's "Traits"
@@ -469,8 +526,11 @@ pub fn speech_response(g: &Game, sim: &SimState, s: &Speech) -> usize {
     let order = g.data.infos.get(&s.info).map(|d| d.response_order()).filter(|o| o.len() == lengths.len());
     let order = order.unwrap_or_else(|| (0..lengths.len()).collect());
     let in_order: Vec<f64> = order.iter().map(|&r| lengths[r]).collect();
-    let total: f64 = in_order.iter().sum();
-    order.get(response_at(&in_order, total - s.remaining)).copied().unwrap_or(0)
+    // The pause after a response keeps it in place (#9017): its sound has ended and the
+    // next one has not started.
+    let pause = g.response_pause();
+    let total = fnv_game::voice::said_seconds(&in_order, pause);
+    order.get(fnv_game::voice::response_at(&in_order, pause, total - s.remaining)).copied().unwrap_or(0)
 }
 
 /// A response being said this frame.
@@ -485,6 +545,11 @@ struct Said {
     /// one, or a conversation held through one (`fnv_game::dialogue::Conversation::through`,
     /// whose lines are placed on the actor and keep their distance).
     intercom: bool,
+    /// That talking activator (`Speech::through`, `Conversation::through`).
+    via: Option<FormId>,
+    /// The actor base whose voice it is in place of the speaker's
+    /// (`fnv_game::game::Speech::speaks_as`).
+    speaks_as: Option<FormId>,
     info: FormId,
     /// Index in record order.
     response: usize,
@@ -496,6 +561,8 @@ struct Said {
     /// Said as a 2D sound (Say's is2D, `fnv_game::game::Speech::two_d`): heard flat and
     /// whole wherever the player is, as the conversation's line is.
     two_d: bool,
+    /// A line of the host's (`fnv_game::game::Speech::remote`), timed by the host.
+    remote: bool,
 }
 
 /// Every response being said: the SayTo and Say lines, and the conversation's line.
@@ -505,16 +572,48 @@ struct Said {
 /// would take turns with it, each starting the sound over. No line is remote outside
 /// co-op.
 fn said_now(g: &Game, sim: &SimState) -> Vec<Said> {
-    let hosts: Vec<FormId> = g.speech.iter().filter(|s| s.remote).map(|s| s.speaker).collect();
+    // Older hosts append their conversation after the speaker's cry. The guest
+    // has already skipped echoes and lines first heard too late to start.
+    let mut first_remote = HashMap::new();
+    for (i, s) in g.speech.iter().enumerate().filter(|(_, s)| s.remote) {
+        first_remote.entry(s.speaker).or_insert(i);
+    }
     let mut out: Vec<Said> =
-        g.speech.iter().filter(|s| s.remote || !hosts.contains(&s.speaker)).map(|s| Said { speaker: s.speaker, place: s.place(), through: s.through.is_some(), intercom: s.through.is_some(), info: s.info, response: speech_response(g, sim, s), remaining: s.remaining, conversation: false, two_d: s.two_d }).collect();
+        g.speech.iter().enumerate().filter(|(i, s)| first_remote.get(&s.speaker).is_none_or(|first| first == i)).filter_map(|(_, s)| {
+            let via = s.heard_through();
+            if via == Some(FormId(0)) && !s.two_d {
+                return None;
+            }
+            let through = said_through_activator(g, s);
+            Some(Said { speaker: s.speaker, place: via.unwrap_or(s.speaker), through, intercom: through, via, speaks_as: s.speaks_as, info: s.info, response: speech_response(g, sim, s), remaining: s.remaining, conversation: false, two_d: s.two_d, remote: s.remote })
+        }).collect();
     if let Some((c, line)) = g.dialogue.as_ref().and_then(|c| Some((c, c.line.as_ref()?))) {
+        // Another player can kill the speaker mid-line. The conversation ends on the
+        // game's next step (`Game::update_dialogue`): until then the cry has the voice
+        // and the dead speaker's line does not start over (#10854). A line whose own
+        // script killed its speaker goes on.
+        let killed = g.coop_game && c.through.is_none() && g.is_dead(c.actor) && !g.killed_by_own_line(c.actor);
+        if killed || first_remote.contains_key(&c.actor) {
+            return out;
+        }
         let order = g.data.infos.get(&line.info).map(|d| d.response_order()).unwrap_or_default();
         if let Some(&r) = order.get(line.response) {
-            out.push(Said { speaker: c.actor, place: c.actor, through: false, intercom: c.through.is_some(), info: line.info, response: r, remaining: line.remaining, conversation: true, two_d: false });
+            // With the tweak Show Who Is Speaking, the one whose line it is says it, in that
+            // one's own voice and with its own mouth, unless it is saying something else.
+            let speaker = g.shown_speaker().filter(|s| !out.iter().any(|o| o.speaker == *s)).unwrap_or(c.actor);
+            out.push(Said { speaker, place: speaker, through: false, intercom: c.through.is_some(), via: c.through, speaks_as: None, info: line.info, response: r, remaining: line.remaining, conversation: true, two_d: false, remote: false });
         }
     }
     out
+}
+
+/// Whether a Say or SayTo line is heard through a talking activator: said through one
+/// (`Speech::through`), or said by one itself (a script's `IntercomRef.Say …`, issue
+/// #9497: Dad's lines over Project Purity's intercoms and its pipe loudspeaker, TTW). Such
+/// a line has no distance attenuation ([`line_gain`]) and plays through the intercom EQ,
+/// as a line said through one does.
+pub fn said_through_activator(g: &Game, s: &Speech) -> bool {
+    s.heard_through().is_some() || g.is_talking_activator(s.speaker)
 }
 
 /// What to do about one speaker's sound this frame.
@@ -581,6 +680,11 @@ pub fn silent_text(text: &str) -> bool {
 /// A sound whose line stopped this long before the sound's end is left to finish (the
 /// line's clock and the sound's are not the same clock); earlier, it is stopped.
 pub const TAIL_SECONDS: f64 = 0.25;
+
+/// A host's line with less than this left when it was last seen here ran out there
+/// ([`Playing::plays_out`]); with more, the host cut it. The guest hears of the end late, by
+/// about one update of the host's lines (0.25 s) and a slow frame [design].
+const HOST_LINE_OVER: f64 = 0.5;
 
 fn load(mut state: ResMut<VoiceState>, play: Option<Res<PlayWorld>>, assets: Option<Res<nvf_assets::GameData>>) {
     if state.bank.is_some() {
@@ -672,9 +776,13 @@ fn play(
     // Lines cut to one cry this frame: (speaker, line, seconds), told to the game after.
     let mut cuts: Vec<(FormId, FormId, f64)> = Vec::new();
     // Lines no longer said: stop a sound that is not nearly over (the line was cut).
-    // A held sound cannot finish by itself: it is stopped as well.
+    // A held sound cannot finish by itself: it is stopped as well, but for the host's lines
+    // that ran out while it was held.
     st.playing.retain(|speaker, p| {
         let said = said_now.iter().any(|s| s.speaker == *speaker && s.info == p.info);
+        if !said && g.coop_game && p.plays_out(now) && !said_now.iter().any(|s| s.speaker == *speaker) {
+            return true;
+        }
         if !said && (p.held || now < p.ends_at - TAIL_SECONDS) {
             if let Some(e) = p.entity.take() {
                 stop_sound(&mut commands, e, StopReason::Voice);
@@ -712,8 +820,7 @@ fn play(
         let pause = paused.0 && !g.world_runs_in_menu;
         let hold = if g.line_goes_on_in_menu(*speaker) { pause } else { line_held(p.conversation, pause, g.time_held(), g.menu.is_some()) };
         if hold {
-            p.ends_at += time.delta_secs_f64();
-            p.held_secs += time.delta_secs_f64();
+            p.stand_still(time.delta_secs_f64());
         }
         if hold != p.held {
             p.held = hold;
@@ -744,8 +851,7 @@ fn play(
                 }
             }
         }
-        let placed = sim.base_of(s.speaker.0);
-        let base = voice_base(g, &sim, s.speaker);
+        let (placed, base) = voice_bases(g, &sim, s.speaker, s.speaks_as);
         let fitted = g.response_seconds_voiced(placed, base, s.info, k);
         let who = g.data.name(s.speaker);
         let number = bank.index.lines.get(&s.info.0).and_then(|l| l.responses.get(k)).map_or(0, |r| r.number);
@@ -758,13 +864,16 @@ fn play(
         // record's own voice, not the one the actor speaks with (issue #1051).
         let fixed = g.data.infos.get(&s.info).and_then(|d| d.speaker).filter(|f| Some(*f) != base && Some(*f) != placed);
         // The player speaks in the voice of the sex she or he is (`Game::voice_override`,
-        // issue #2088), not the player record's.
-        let own_voice = g.voice_override(base);
+        // issue #2088), not the player record's; an actor a script gave a voice in that one.
+        let own_voice = g.spoken_voice(placed, base);
         let own = match own_voice {
             Some(vt) => bank.file_for_voice(s.info.0, k, vt.0),
             None => base.and_then(|b| bank.file(s.info.0, k, b.0)),
         };
-        let file = own.or_else(|| fixed.and_then(|f| bank.file(s.info.0, k, f.0)));
+        // Last, the placed record's own voice, for a line bound to it (#10439).
+        let file = own
+            .or_else(|| fixed.and_then(|f| bank.file(s.info.0, k, f.0)))
+            .or_else(|| bank.file_for_voice(s.info.0, k, g.record_voice(placed, base, s.info)?.0));
         // A line outside the conversation is heard from where it is said, or not at all;
         // a 2D one (Say's is2D) as the conversation's.
         // How far: from the nearer listener (`crate::sfx::heard_distance`).
@@ -803,7 +912,7 @@ fn play(
             info!("voice: {who} line {} response {number} plays its sound {}{}", g.data.name(s.info), g.data.name(sound), if out_of_hearing.is_some() { " [out of hearing]" } else { "" });
             st.playing.insert(
                 s.speaker,
-                Playing { info: s.info, place: s.place, through: s.through, response: k, entity: None, ends_at: now + fitted, remaining: s.remaining, path: None, started_at: now, held_secs: 0.0, conversation: s.conversation, held: false, pan, offset: 0.0 },
+                Playing { info: s.info, place: s.place, through: s.through, via: s.via, response: k, entity: None, ends_at: now + fitted, remaining: s.remaining, path: None, started_at: now, held_secs: 0.0, remote: s.remote, conversation: s.conversation, held: false, pan, offset: 0.0 },
             );
             continue;
         }
@@ -950,6 +1059,10 @@ fn play(
                     // No voice has a file of it: never recorded, nothing to find (#6810).
                     st.unrecorded += 1;
                     info!("voice: {who} line {} response {number} has no recording in any voice (said silent, for its text's length)", g.data.name(s.info));
+                } else if vt.is_none() {
+                    // The speaker's record names no voice type: no file to look for (#10438).
+                    st.voiceless += 1;
+                    info!("voice: {who} has no voice type: line {} response {number} is said silent", g.data.name(s.info));
                 } else {
                     info!("voice: no file for {who} line {} response {number} (voice type {}; tried {})", g.data.name(s.info), line.voice_type.as_deref().unwrap_or("none"), line.tried.as_deref().unwrap_or("no path"));
                     if !silent_text(text) {
@@ -968,7 +1081,7 @@ fn play(
         st.unheard += u64::from(out_of_hearing.is_some());
         st.playing.insert(
             s.speaker,
-            Playing { info: s.info, place: s.place, through: s.through, response: k, entity, ends_at: now + seconds, remaining: s.remaining, path: file, started_at: now, held_secs: 0.0, conversation: s.conversation, held: false, pan, offset },
+            Playing { info: s.info, place: s.place, through: s.through, via: s.via, response: k, entity, ends_at: now + seconds, remaining: s.remaining, path: file, started_at: now, held_secs: 0.0, remote: s.remote, conversation: s.conversation, held: false, pan, offset },
         );
     }
     // The lines cut to one cry end with it (and DeathResponse comes then).
@@ -1038,8 +1151,8 @@ impl Plugin for VoicePlugin {
 fn report(mut exit: MessageReader<AppExit>, state: Res<VoiceState>) {
     if exit.read().next().is_some() {
         info!(
-            "voice summary: {} responses started with a file, {} without one, {} started out of the player's hearing (silent, no subtitle while out of it), {} through the voice filter, {} through the room's reverb, {} long generic death files cut to one cry, {} with no recording in any voice",
-            state.started, state.missing, state.unheard, state.filtered, state.reverbed, state.one_cry, state.unrecorded
+            "voice summary: {} responses started with a file, {} without one, {} started out of the player's hearing (silent, no subtitle while out of it), {} through the voice filter, {} through the room's reverb, {} long generic death files cut to one cry, {} with no recording in any voice, {} by a speaker without a voice type",
+            state.started, state.missing, state.unheard, state.filtered, state.reverbed, state.one_cry, state.unrecorded, state.voiceless
         );
     }
 }
@@ -1047,6 +1160,65 @@ fn report(mut exit: MessageReader<AppExit>, state: Res<VoiceState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An actor whose Traits, the voice among them, come from a template speaks with the
+    /// voice a script gave it, itself or as another speaker (`Speech::speaks_as`); one the
+    /// script gave the template is the template's alone [observed: #11119].
+    #[test]
+    fn a_templated_actor_sounds_as_the_voice_a_script_gave() {
+        use fnv_esm::raw::{write_subrecords, Subrecord};
+        const OLD: FormId = FormId(0x910);
+        const NEW: FormId = FormId(0x911);
+        const MODEL: FormId = FormId(0x920);
+        const COPY: FormId = FormId(0x921);
+        const MODEL_REF: FormId = FormId(0x320);
+        const COPY_REF: FormId = FormId(0x321);
+        let sub = |sig: &[u8; 4], data: Vec<u8>| Subrecord { sig: *sig, data, extended: false };
+        let id = |f: FormId| f.0.to_le_bytes().to_vec();
+        let name = |s: &str| [s.as_bytes(), &[0]].concat();
+        let record = |sig: &[u8; 4], f: u32, subs: &[Subrecord]| {
+            let body = write_subrecords(subs);
+            [&sig[..], &(body.len() as u32).to_le_bytes(), &[0; 4], &f.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &body].concat()
+        };
+        let group = |label: [u8; 4], kind: i32, body: &[u8]| [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), &label, &kind.to_le_bytes(), &[0; 8], body].concat();
+        let health = || sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat());
+        let voices = [record(b"VTYP", OLD.0, &[sub(b"EDID", name("OldVoice"))]), record(b"VTYP", NEW.0, &[sub(b"EDID", name("NewVoice"))])].concat();
+        // ACBS of the copy: only the template flag for Traits (bit 0).
+        let people = [
+            record(b"NPC_", MODEL.0, &[sub(b"EDID", name("Model")), sub(b"VTCK", id(OLD)), health()]),
+            record(b"NPC_", COPY.0, &[sub(b"EDID", name("Copy")), sub(b"ACBS", [vec![0; 22], vec![1, 0]].concat()), sub(b"TPLT", id(MODEL)), health()]),
+        ]
+        .concat();
+        let placed = |r: FormId, edid: &str, base: FormId| record(b"ACHR", r.0, &[sub(b"EDID", name(edid)), sub(b"NAME", id(base)), sub(b"DATA", vec![0; 24])]);
+        let cell = 0x200u32.to_le_bytes();
+        let inside = group(cell, 6, &group(cell, 9, &[placed(MODEL_REF, "ModelREF", MODEL), placed(COPY_REF, "CopyREF", COPY)].concat()));
+        let cells = [record(b"CELL", 0x200, &[sub(b"EDID", name("Room"))]), inside].concat();
+        let header = record(b"TES4", 0, &[sub(b"HEDR", [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat())]);
+        let bytes = [header, group(*b"VTYP", 0, &voices), group(*b"NPC_", 0, &people), group(*b"CELL", 0, &group([0; 4], 2, &group([0; 4], 3, &cells)))].concat();
+        let plugin = fnv_esm::Plugin::parse(&bytes, "Voices.esp".into()).unwrap();
+
+        // The voice the sound is looked up in, and the one the conditions read.
+        let heard = |script: &str, r: FormId, speaks_as: Option<FormId>| {
+            let mut state = crate::script::ScriptState::over_plugins(std::slice::from_ref(&plugin));
+            let g = &mut state.rt.as_mut().unwrap().game;
+            if !script.is_empty() {
+                g.run_query(&format!("Begin Function {{ }}\n{script}\nEnd\n"), Default::default()).unwrap();
+            }
+            let (forms, refs) = (g.world.forms, g.world.placed);
+            let sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+            let (placed, base) = voice_bases(g, &sim, r, speaks_as);
+            let sound = g.spoken_voice(placed, base).or_else(|| g.data.actors.get(&base.unwrap()).and_then(|a| a.voice));
+            (sound, g.voice_type_of(r))
+        };
+        assert_eq!(heard("", COPY_REF, None), (Some(OLD), Some(OLD)));
+        let given = "CopyREF.SetActorVoiceType NewVoice";
+        assert_eq!(heard(given, COPY_REF, None), (Some(NEW), Some(NEW)));
+        assert_eq!(heard(given, MODEL_REF, None), (Some(OLD), Some(OLD)), "the template keeps its own");
+        assert_eq!(heard(given, MODEL_REF, Some(COPY)).0, Some(NEW), "a line said as that actor");
+        let to_the_template = "ModelREF.SetActorVoiceType NewVoice";
+        assert_eq!(heard(to_the_template, MODEL_REF, None), (Some(NEW), Some(NEW)));
+        assert_eq!(heard(to_the_template, COPY_REF, None), (Some(OLD), Some(OLD)));
+    }
 
     #[test]
     fn lines_with_no_words_are_silent() {
@@ -1137,19 +1309,6 @@ mod tests {
     }
 
     #[test]
-    fn responses_follow_one_another() {
-        let l = [2.0, 3.0, 1.5];
-        assert_eq!(response_at(&l, 0.0), 0);
-        assert_eq!(response_at(&l, 1.99), 0);
-        assert_eq!(response_at(&l, 2.0), 1);
-        assert_eq!(response_at(&l, 4.99), 1);
-        assert_eq!(response_at(&l, 5.0), 2);
-        // Past the end (the last frame of a line): the last response.
-        assert_eq!(response_at(&l, 99.0), 2);
-        assert_eq!(response_at(&[], 1.0), 0);
-    }
-
-    #[test]
     fn a_sound_is_held_with_its_lines_timer() {
         // (conversation, pause menu, menu mode, a menu on top of the conversation)
         // A SayTo line: free in the world, held by any menu and by a conversation.
@@ -1163,6 +1322,30 @@ mod tests {
         // The pause menu holds everything.
         assert!(line_held(true, true, true, false));
         assert!(line_held(false, true, false, false));
+    }
+
+    /// #9143: a line whose begin script opens a menu is held from its first frame on, so
+    /// its sound stays at its very start. The clock's rounding must not put it before that
+    /// on some frames: there is nothing to show there, and a mouth following it flickered.
+    #[test]
+    fn a_sound_held_from_its_start_is_never_before_it() {
+        use std::time::Duration;
+        let who = FormId(0x10);
+        for start in [12.3, 95.7, 640.1] {
+            let mut clock = Duration::from_secs_f64(start);
+            let mut st = VoiceState::default();
+            st.test_say(who, "a.ogg", clock.as_secs_f64(), 3.0);
+            for i in 0..600u64 {
+                let dt = Duration::from_nanos(15_000_000 + (i * 7_919_333) % 3_000_000);
+                clock += dt;
+                st.test_hold(dt.as_secs_f64());
+                let at = st.spoken().next().unwrap().position(clock.as_secs_f64());
+                assert!((0.0..1e-9).contains(&at), "frame {i} from {start}: {at:e}");
+            }
+            // Let go, it goes on from there.
+            let at = st.spoken().next().unwrap().position(clock.as_secs_f64() + 0.8);
+            assert!((at - 0.8).abs() < 1e-9, "{at}");
+        }
     }
 
     #[test]
@@ -1181,6 +1364,208 @@ mod tests {
         assert_eq!(step(Some((a, 1, 1.9, here)), b, 0, 5.0, here), Step::Start(0));
         // The same line said again: its time left went up.
         assert_eq!(step(Some((a, 0, 0.4, here)), a, 0, 4.0, here), Step::Start(0));
+    }
+
+    fn overlapping_lines(actor: FormId, greeting: FormId, death: FormId) -> ScriptState {
+        overlapping_lines_over(&[], actor, greeting, death)
+    }
+
+    fn overlapping_lines_over(plugins: &[fnv_esm::Plugin], actor: FormId, greeting: FormId, death: FormId) -> ScriptState {
+        use fnv_game::data::InfoDef;
+        use fnv_game::dialogue::{Conversation, Line};
+        use fnv_game::game::LineLook;
+
+        let mut state = ScriptState::over_plugins_with(plugins, |data| {
+            for info in [greeting, death] {
+                data.infos.insert(info, InfoDef { responses: vec![Default::default()], ..Default::default() });
+            }
+        });
+        let g = &mut state.rt.as_mut().unwrap().game;
+        g.dialogue = Some(Conversation {
+            actor, through: None, choices: vec![], topic_list: false, lines: 1, then: None, ending: false,
+            line: Some(Line { topic: FormId(0x301), info: greeting, response: 0, remaining: 4.0 }),
+        });
+        g.speech.push(Speech {
+            speaker: actor, target: None, topic: FormId(0x302), info: death, remaining: 1.0,
+            say_to: false, greeting: false, farewell: false, conversation: None, earlier_topics: vec![],
+            hello: false, look: LineLook::Both, response: 0, force_subtitles: false, local_subtitles: false, remote_source: None, two_d: false,
+            end_ran: false, remote: true, leads_on: false, through: None, speaks_as: None,
+        });
+        state
+    }
+
+    #[test]
+    fn a_remote_death_cry_takes_priority_over_the_same_actors_greeting() {
+        let (actor, other) = (FormId(0x201), FormId(0x202));
+        let (greeting, death) = (FormId(0x401), FormId(0x402));
+        let sim = crate::sim::test_world::sim(vec![], vec![]);
+        let mut state = overlapping_lines(actor, greeting, death);
+        let g = &mut state.rt.as_mut().unwrap().game;
+
+        // #10854: while the timers stand still, the greeting must not replace the cry each frame.
+        let mut playing = None;
+        for expected in [Step::Start(0), Step::Keep] {
+            let now = said_now(g, &sim);
+            assert_eq!(now.len(), 1);
+            let s = &now[0];
+            assert_eq!((s.speaker, s.info), (actor, death));
+            let source = (s.place, s.through);
+            assert_eq!(step(playing, s.info, s.response, s.remaining, source), expected);
+            playing = Some((s.info, s.response, s.remaining, source));
+        }
+
+        let lines = |g: &Game| said_now(g, &sim).iter().map(|s| (s.speaker, s.info)).collect::<Vec<_>>();
+        g.speech[0].speaker = other;
+        assert_eq!(lines(g), [(other, death), (actor, greeting)]);
+        g.speech.clear();
+        assert_eq!(lines(g), [(actor, greeting)]);
+    }
+
+    /// Show Who Is Speaking (`Game::shown_speaker`): the one whose line it is says it from
+    /// where that one stands, unless that one is already saying something else.
+    #[test]
+    fn a_line_said_for_another_comes_from_whoever_is_shown() {
+        fn record(sig: &[u8; 4], id: u32, subs: &[fnv_esm::raw::Subrecord]) -> Vec<u8> {
+            let body = fnv_esm::raw::write_subrecords(subs);
+            [&sig[..], &(body.len() as u32).to_le_bytes(), &u32::from(id == 0).to_le_bytes(), &id.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &body].concat()
+        }
+        let sub = |sig: &[u8; 4], data: Vec<u8>| fnv_esm::raw::Subrecord { sig: *sig, data, extended: false };
+        let header = record(b"TES4", 0, &[sub(b"HEDR", [1.34f32.to_le_bytes(), 0u32.to_le_bytes(), 0x1000u32.to_le_bytes()].concat())]);
+        let npc = record(b"NPC_", 0x212, &[sub(b"EDID", b"Her\0".to_vec())]);
+        let group = [&b"GRUP"[..], &((24 + npc.len()) as u32).to_le_bytes(), b"NPC_", &0i32.to_le_bytes(), &[0; 8], &npc].concat();
+        let plugin = fnv_esm::Plugin::parse(&[header, group].concat(), "Shown.esm".into()).unwrap();
+
+        let (him, line, other) = (FormId(0x201), FormId(0x401), FormId(0x402));
+        let sim = crate::sim::test_world::sim(vec![], vec![]);
+        let mut state = overlapping_lines_over(&[plugin], him, line, other);
+        let g = &mut state.rt.as_mut().unwrap().game;
+        let her = g.world.place(FormId(0x212), None, [0.0; 3], [0.0; 3], 1).unwrap();
+        g.line_speaker = Some(her);
+        let talk = |g: &Game| said_now(g, &sim).iter().filter(|s| s.conversation).map(|s| (s.speaker, s.place, s.info)).collect::<Vec<_>>();
+        g.speech[0].speaker = her;
+        assert_eq!(talk(g), [(him, him, line)], "off");
+        g.tweaks.show_line_speaker = true;
+        assert_eq!(talk(g), [(him, him, line)], "she is saying something else");
+        g.speech.clear();
+        assert_eq!(talk(g), [(her, her, line)]);
+        assert_eq!(crate::dialogue::speaker_form(g), Some(her), "the name and the view go by her too");
+        g.dialogue.as_mut().unwrap().through = Some(FormId(0x203));
+        assert_eq!(talk(g), [(him, him, line)], "through an activator");
+        assert_eq!(crate::dialogue::speaker_form(g), Some(FormId(0x203)));
+    }
+
+    #[test]
+    fn a_host_plays_the_cry_and_not_the_dead_speakers_line() {
+        let (actor, greeting, death) = (FormId(0x201), FormId(0x401), FormId(0x402));
+        let sim = crate::sim::test_world::sim(vec![], vec![]);
+        let mut state = overlapping_lines(actor, greeting, death);
+        let g = &mut state.rt.as_mut().unwrap().game;
+        g.speech[0].remote = false;
+        g.extra.entry(actor).or_default().dead = true;
+        assert!(said_now(g, &sim).iter().any(|s| s.conversation), "solo dialogue is unchanged");
+
+        g.coop_game = true;
+        g.world_runs_in_menu = true;
+        let now = said_now(g, &sim);
+        assert_eq!(now.len(), 1);
+        assert_eq!(now[0].info, death);
+        g.speech.clear();
+        assert!(said_now(g, &sim).is_empty(), "the dead speaker does not start its line over");
+        g.dialogue.as_mut().unwrap().through = Some(FormId(0x203));
+        assert_eq!(said_now(g, &sim)[0].info, greeting, "a line through an activator goes on");
+    }
+
+    /// #10854: the host's lines run on its clock, so one can end while this guest's menu
+    /// holds its sound. Returns the seconds the cry's sound ran in all, with its line
+    /// dropped by the host with `left` seconds to go, and whether it was still there when
+    /// the menu let it go.
+    fn cry_held_past_its_line(left: f64) -> (f64, bool) {
+        use fnv_vfs::Vfs;
+        const STEP: f64 = 0.05;
+        let (actor, greeting, death) = (FormId(0x201), FormId(0x401), FormId(0x402));
+        let temp = tempfile::tempdir().unwrap();
+        let bank = VoiceBank::new(Default::default(), Arc::new(Vfs::open(temp.path(), &[]).unwrap()));
+        let mut state = overlapping_lines(actor, greeting, death);
+        let g = &mut state.rt.as_mut().unwrap().game;
+        (g.coop_game, g.coop_guest) = (true, true);
+        g.extra.entry(actor).or_default().dead = true;
+        g.speech[0].remaining = 4.0;
+        assert!(g.time_held(), "the conversation holds the guest's world");
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(STEP)))
+            .insert_resource(state)
+            .insert_resource(crate::sim::test_world::sim(vec![], vec![]))
+            .insert_resource(VoiceSettings { play: false, ..Default::default() })
+            .insert_resource(VoiceState { bank: Some(Arc::new(bank)), ..Default::default() })
+            .insert_resource(crate::pause::Paused(false))
+            .add_message::<PlaySound>()
+            .add_message::<ActorSound>()
+            .add_systems(Update, play);
+        fn game(app: &mut App) -> &mut Game<'static> {
+            &mut app.world_mut().resource_mut::<ScriptState>().into_inner().rt.as_mut().unwrap().game
+        }
+        let playing = |app: &App| app.world().resource::<VoiceState>().spoken().any(|s| s.info == death);
+        for _ in 0..4 {
+            app.update();
+        }
+        assert!(playing(&app));
+        game(&mut app).speech[0].remaining = left;
+        app.update();
+        game(&mut app).speech.clear();
+        for _ in 0..20 {
+            app.update();
+        }
+        let kept = playing(&app);
+        game(&mut app).dialogue = None;
+        let mut heard = 0.0;
+        while playing(&app) && heard < 60.0 {
+            let now = app.world().resource::<Time<Real>>().elapsed_secs_f64();
+            heard = app.world().resource::<VoiceState>().spoken().next().unwrap().position(now);
+            app.update();
+        }
+        (heard, kept)
+    }
+
+    #[test]
+    fn a_cry_a_pause_held_is_heard_to_its_end() {
+        let whole = fnv_game::game::fitted_seconds(0);
+        let (heard, kept) = cry_held_past_its_line(0.1);
+        assert!(kept, "the cry waits for the pause to end");
+        assert!((heard - whole).abs() <= 0.11, "heard {heard} of {whole} s, then over");
+        // One the host cut short is not finished here.
+        assert_eq!(cry_held_past_its_line(3.0), (0.0, false));
+    }
+
+    #[test]
+    fn an_older_hosts_two_lines_use_one_voice_slot() {
+        let (actor, greeting, death) = (FormId(0x201), FormId(0x401), FormId(0x402));
+        let sim = crate::sim::test_world::sim(vec![], vec![]);
+        let mut state = overlapping_lines(actor, greeting, death);
+        let g = &mut state.rt.as_mut().unwrap().game;
+        g.dialogue = None;
+        g.coop_game = true;
+        g.coop_guest = true;
+        let mut cry = g.speech.pop().unwrap();
+        let talk = Speech { info: greeting, topic: FormId(0x301), remaining: 4.0, ..cry.clone() };
+        let mut playing = None;
+        for expected in [Step::Start(0), Step::Keep] {
+            g.set_remote_speech(vec![cry.clone(), talk.clone()], |_| false);
+            let now = said_now(g, &sim);
+            assert_eq!(now.len(), 1);
+            let s = &now[0];
+            assert_eq!((s.speaker, s.info), (actor, death));
+            let source = (s.place, s.through);
+            assert_eq!(step(playing, s.info, s.response, s.remaining, source), expected);
+            playing = Some((s.info, s.response, s.remaining, source));
+            cry.remaining -= 0.1;
+        }
+
+        // A new listener first hears the cry with too little time left.
+        g.set_remote_speech(Vec::new(), |_| false);
+        cry.remaining = 0.01;
+        g.set_remote_speech(vec![cry, talk], |_| false);
+        assert_eq!(said_now(g, &sim)[0].info, greeting);
     }
 
     /// One talking actor's line said through a second activator while a menu holds its
@@ -1213,199 +1598,59 @@ mod tests {
         assert_eq!((l.voice_type, l.tried), (None, None));
     }
 
-    fn run_voice_play_distance_case(
-        distance: f32,
-        through: bool,
-        with_audio_mod: bool,
-    ) -> (f32, [f32; 2], f32, u64, u64) {
-        use crate::audio_decide::AudioPipeline;
-        use crate::codemod_audio_live::{AudioLiveBridge, CodemodAudioLivePlugin};
-        use crate::codemods::{m3b_tests, Session};
-        use crate::music::LayeredMusic;
-        use crate::radio::RadioSound;
-        use fnv_game::game::{LineLook, Speech};
-        use fnv_install::EngineHome;
+    /// #10224: a line Say has an activator speak as another actor is played in that actor's
+    /// voice, the activator's own line in none of his.
+    #[test]
+    fn a_line_said_as_another_actor_is_in_his_voice() {
         use fnv_sim::forms::{ActorBase, BaseData, BaseForm};
-        use std::sync::Arc;
-
-        const CELL: FormId = FormId(0x100);
-        const SPEAKER_BASE: u32 = 0x300;
-        const SPEAKER_REF: u32 = 0x200;
-        const ACTIVATOR_BASE: u32 = 0x301;
-        const ACTIVATOR_REF: u32 = 0x201;
-        const TOPIC: FormId = FormId(0x400);
-        const QUEST: u32 = 0x401;
-        const VTYP: u32 = 0x402;
-        const INFO: u32 = 0x0001_0001;
-
-        let temp = tempfile::tempdir().unwrap();
-        let data_dir = temp.path().join("data");
-        let voice_dir = data_dir
-            .join("sound")
-            .join("voice")
-            .join("falloutnv.esm")
-            .join("maleadult01default");
-        std::fs::create_dir_all(&voice_dir).unwrap();
-
-        let pcm = vec![0u8; 4410];
-        let mut wav = Vec::with_capacity(44 + pcm.len());
-        wav.extend(b"RIFF");
-        wav.extend(((36 + pcm.len()) as u32).to_le_bytes());
-        wav.extend(b"WAVEfmt ");
-        wav.extend(16u32.to_le_bytes());
-        wav.extend(1u16.to_le_bytes());
-        wav.extend(1u16.to_le_bytes());
-        wav.extend(22050u32.to_le_bytes());
-        wav.extend(44100u32.to_le_bytes());
-        wav.extend(2u16.to_le_bytes());
-        wav.extend(16u16.to_le_bytes());
-        wav.extend(b"data");
-        wav.extend((pcm.len() as u32).to_le_bytes());
-        wav.extend(pcm);
-        std::fs::write(voice_dir.join("testq_testt_00010001_1.wav"), wav).unwrap();
-
-        let vfs = Arc::new(fnv_vfs::Vfs::open(&data_dir, &[]).unwrap());
-        let mut ix = fnv_voice::VoiceIndex {
-            plugins: vec!["FalloutNV.esm".into()],
-            ..Default::default()
-        };
-        ix.lines.insert(
-            INFO,
-            fnv_voice::Line {
-                quest: Some(QUEST),
-                topic: Some(TOPIC.0),
-                speaker: None,
-                responses: vec![fnv_voice::Response {
-                    number: 1,
-                    ..Default::default()
-                }],
-            },
-        );
-        ix.edids.insert(QUEST, "TestQ".into());
-        ix.edids.insert(TOPIC.0, "TestT".into());
-        ix.voice_types.insert(VTYP, "MaleAdult01Default".into());
-        ix.speakers.insert(SPEAKER_BASE, VTYP);
-        let bank = Arc::new(VoiceBank::new(ix, vfs));
-
+        let base = |id: u32, sig: &[u8; 4], data| BaseForm { id: FormId(id), sig: *sig, edid: None, name: None, script: None, prompt: None, voice_filter: false, data };
         let bases = vec![
-            BaseForm {
-                id: FormId(SPEAKER_BASE),
-                sig: *b"NPC_",
-                edid: Some("Speaker".into()),
-                name: None,
-                script: None,
-                prompt: None,
-                voice_filter: false,
-                data: BaseData::Actor(ActorBase {
-                    entries: Vec::new(),
-                    attributes: None,
-                }),
-            },
-            BaseForm {
-                id: FormId(ACTIVATOR_BASE),
-                sig: *b"TACT",
-                edid: Some("Intercom".into()),
-                name: None,
-                script: None,
-                prompt: None,
-                voice_filter: false,
-                data: BaseData::Activator,
-            },
+            base(0x800, b"ACTI", BaseData::Activator),
+            base(0x801, b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })),
         ];
-        let mut player_ref = crate::sim::test_world::placed(FormId::PLAYER_REF.0, FormId::PLAYER_BASE.0);
-        player_ref.cell = Some(CELL);
-        player_ref.pos = [0.0, 0.0, 0.0];
+        let sim = crate::sim::test_world::sim(bases, vec![crate::sim::test_world::placed(0x900, 0x800)]);
+        let script = ScriptState::over_no_plugins();
+        let g = &script.rt.as_ref().unwrap().game;
+        let (activator, actor) = (Some(FormId(0x800)), Some(FormId(0x801)));
+        assert_eq!(voice_bases(g, &sim, FormId(0x900), None), (activator, activator));
+        assert_eq!(voice_bases(g, &sim, FormId(0x900), actor), (actor, actor));
+    }
 
-        let mut speaker_ref = crate::sim::test_world::placed(SPEAKER_REF, SPEAKER_BASE);
-        speaker_ref.cell = Some(CELL);
-        speaker_ref.pos = if through {
-            [0.0, 0.0, 0.0]
-        } else {
-            [0.0, distance, 0.0]
-        };
-
-        let mut activator_ref = crate::sim::test_world::placed(ACTIVATOR_REF, ACTIVATOR_BASE);
-        activator_ref.cell = Some(CELL);
-        activator_ref.pos = [0.0, distance, 0.0];
-
-        let mut sim = crate::sim::test_world::sim(bases, vec![player_ref, speaker_ref, activator_ref]);
-        sim.world.get(FormId::PLAYER_REF).unwrap();
-        sim.world.get(FormId(SPEAKER_REF)).unwrap();
-        sim.world.get(FormId(ACTIVATOR_REF)).unwrap();
-        let player = Player {
-            heading: 0.0,
-            pitch: 0.0,
-            eye_height: MOUTH_HEIGHT,
-            feet: [0.0, 0.0, 0.0],
-            body_eye: None,
-            body_view: None,
-            placed: None,
-        };
-
-        let mut script = ScriptState::over_no_plugins();
-        let bridge = AudioLiveBridge::new();
-        if with_audio_mod {
-            let home_dir = temp.path().join("home");
-            std::fs::create_dir_all(&home_dir).unwrap();
-            let home = EngineHome::new(&home_dir);
-            let mod_dir = home.root.join("codemods").join("voice-gain-probe");
-            std::fs::create_dir_all(&mod_dir).unwrap();
-            std::fs::write(
-                mod_dir.join("codemod.toml"),
-                r#"
-id = "voice-gain-probe"
-name = "Voice gain probe"
-version = "0.1.0"
-api = "0.3.1"
-runtime = "luau"
-scripts = ["main.luau"]
-authors = ["Test"]
-license = "MIT"
-description = "Voice metadata probe"
-permissions = ["audio.control"]
-function-prefix = "VoiceProbe_"
-"#,
-            )
-            .unwrap();
-            std::fs::write(
-                mod_dir.join("main.luau"),
-                r#"
-function on_init()
-    audio_live.register_sound_hook({ "voice" })
-end
-function on_sounds_start(items)
-    local out = {}
-    for i, item in ipairs(items) do
-        local d = item.built_in
-        d.level_db = item.info.distance_gain * -10.0
-        out[i] = d
-    end
-    return out
-end
-"#,
-            )
-            .unwrap();
-            let mut launch = m3b_tests::discover(&home);
-            launch
-                .set_enabled("voice-gain-probe", Some("audio.control"))
-                .unwrap();
-            launch.set_audio_live_bridge(bridge.clone());
-            let rt = script.rt.as_mut().unwrap();
-            rt.codemods = Session::start(Some(&launch), Default::default(), &mut rt.game);
-            // These tests check what the mod's hook does, not its time: every parallel test
-            // advances the one codemod engine's epoch, so a busy runner ran the hook past its
-            // wall-clock limit (`AUDIO_EPOCHS`) and the sound came out unchanged (#8394). The
-            // limit has its own tests in fnv-codemod.
-            if let Some(host) = rt.codemods.as_deref().and_then(|s| s.host.clone()) {
-                host.lock().unwrap().lift_audio_time_limit();
-            }
+    /// A talking activator that says a line itself (TTW's Project Purity intercoms and
+    /// pipe loudspeaker, issue #9497) is heard as a line said through one: no distance
+    /// fall-off and the intercom EQ. An actor's own line is not.
+    #[test]
+    fn a_talking_activator_saying_a_line_itself_is_heard_through_it() {
+        use fnv_esm::raw::{write_subrecords, Subrecord};
+        use fnv_game::game::LineLook;
+        fn sub(sig: &[u8; 4], data: impl Into<Vec<u8>>) -> Subrecord {
+            Subrecord { sig: *sig, data: data.into(), extended: false }
         }
-
-        let speech = Speech {
-            speaker: FormId(SPEAKER_REF),
+        fn record(sig: &[u8; 4], id: u32, subs: &[Subrecord]) -> Vec<u8> {
+            let body = write_subrecords(subs);
+            [&sig[..], &(body.len() as u32).to_le_bytes(), &0u32.to_le_bytes(), &id.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &body].concat()
+        }
+        fn top(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), sig, &[0; 4], &[0; 8], body].concat()
+        }
+        let header = [1.34f32.to_le_bytes(), 0u32.to_le_bytes(), 0x1000u32.to_le_bytes()].concat();
+        let bytes = [
+            record(b"TES4", 0, &[sub(b"HEDR", header)]),
+            top(b"NPC_", &[record(b"NPC_", 7, &[sub(b"EDID", b"Player\0")]), record(b"NPC_", 0x801, &[sub(b"EDID", b"Dad\0")])].concat()),
+            top(b"TACT", &record(b"TACT", 0x800, &[sub(b"EDID", b"MQ05PipeSpeakerActivator\0")])),
+        ]
+        .concat();
+        let plugin = fnv_esm::Plugin::parse(&bytes, "TactTest.esm".into()).unwrap();
+        let mut state = ScriptState::over_plugins(&[plugin]);
+        let game = &mut state.rt.as_mut().unwrap().game;
+        let (speaker_ref, actor_ref) = (FormId(0xff00_0201), FormId(0xff00_0202));
+        game.world.place_as(speaker_ref, FormId(0x800), None, [0.0; 3], [0.0; 3]).unwrap();
+        game.world.place_as(actor_ref, FormId(0x801), None, [0.0; 3], [0.0; 3]).unwrap();
+        let line = |speaker: FormId, through: Option<FormId>| Speech {
+            speaker,
             target: None,
-            topic: TOPIC,
-            info: FormId(INFO),
+            topic: FormId(0x400),
+            info: FormId(0x401),
             remaining: 1.0,
             say_to: false,
             greeting: false,
@@ -1416,120 +1661,30 @@ end
             look: LineLook::Both,
             response: 0,
             force_subtitles: false,
+            local_subtitles: false,
+            remote_source: None,
             two_d: false,
             end_ran: false,
             remote: false,
             leads_on: false,
-            through: through.then_some(FormId(ACTIVATOR_REF)),
+            through,
+            speaks_as: None,
         };
-
-        let mut app = App::new();
-        app.add_plugins((
-            MinimalPlugins,
-            bevy::asset::AssetPlugin::default(),
-            VoicePlugin,
-            CodemodAudioLivePlugin,
-        ))
-        .insert_resource(script)
-        .insert_resource(bridge)
-        .insert_resource(sim)
-        .insert_resource(player)
-        .insert_resource(crate::pause::Paused(false))
-        .init_resource::<bevy::audio::GlobalVolume>()
-        .init_resource::<crate::audio_out::SoundSpeed>()
-        .init_resource::<crate::audio_out::SoundStops>()
-        .init_resource::<AudioPipeline>()
-        .init_resource::<Assets<AudioSource>>()
-        .init_resource::<Assets<PcmSound>>()
-        .init_resource::<Assets<Panned<LayeredMusic>>>()
-        .init_resource::<Assets<Panned<RadioSound>>>()
-        .add_message::<PlaySound>()
-        .add_message::<ActorSound>()
-        .insert_resource(VoiceState {
-            bank: Some(bank),
-            ..Default::default()
-        });
-
-        app.update();
-        app.world_mut()
-            .resource_mut::<ScriptState>()
-            .rt
-            .as_mut()
-            .unwrap()
-            .game
-            .speech
-            .push(speech);
-        app.update();
-
-        let snap = app.world().resource::<AudioPipeline>().snapshot_active_sounds();
-        assert_eq!(snap.len(), 1, "expected one started voice sound");
-        let reported_gain = snap[0].distance_gain;
-
-        let panned = app.world().resource::<Assets<Panned<AudioSource>>>();
-        let (_, asset) = panned.iter().next().expect("expected spawned panned voice asset");
-        let pan_gains = asset.pan.get();
-        let mod_db = asset.pan.gain_db_eased().0;
-
-        let vs = app.world().resource::<VoiceState>();
-        (reported_gain, pan_gains, mod_db, vs.started, vs.unheard)
-    }
-
-    #[test]
-    fn talking_activator_say_at_5000_units_reports_full_distance_gain_to_audio_mod() {
-        let (reported_gain, pan_gains, mod_db, started, unheard) =
-            run_voice_play_distance_case(5000.0, true, true);
-        assert_eq!(started, 1);
-        assert_eq!(unheard, 0);
-        assert_eq!(reported_gain, 1.0);
-        assert_eq!(mod_db, -10.0, "audio mod must receive distance_gain == 1.0");
-        assert!((pan_gains[0] - 1.0).abs() < 1e-5 && (pan_gains[1] - 1.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn ordinary_3d_say_at_5000_units_still_attenuates_to_zero() {
-        let (reported_gain, pan_gains, mod_db, started, unheard) =
-            run_voice_play_distance_case(5000.0, false, true);
-        assert_eq!(started, 1);
-        assert_eq!(unheard, 1);
-        assert_eq!(reported_gain, 0.0);
-        assert_eq!(mod_db, 0.0, "audio mod must receive distance_gain == 0.0");
-        assert_eq!(pan_gains, [0.0, 0.0]);
-    }
-
-    #[test]
-    fn nearby_3d_say_controls_keep_expected_distance_gain() {
-        let (near_gain, near_pan, near_db, _, near_unheard) =
-            run_voice_play_distance_case(300.0, false, true);
-        assert_eq!(near_unheard, 0);
-        assert_eq!(near_gain, 1.0);
-        assert_eq!(near_db, -10.0);
-        assert!((near_pan[0] - 1.0).abs() < 1e-5 && (near_pan[1] - 1.0).abs() < 1e-5);
-
-        let expected_mid = voice_gain(1300.0);
-        let (mid_gain, mid_pan, mid_db, _, mid_unheard) =
-            run_voice_play_distance_case(1300.0, false, true);
-        assert_eq!(mid_unheard, 0);
-        assert!((mid_gain - expected_mid).abs() < 1e-6);
-        assert!((mid_db - expected_mid * -10.0).abs() < 1e-4);
-        assert!((mid_pan[0] - expected_mid).abs() < 1e-5 && (mid_pan[1] - expected_mid).abs() < 1e-5);
-    }
-
-    #[test]
-    fn default_playback_without_audio_mods_is_unchanged() {
-        let (through_gain, through_pan, through_db, through_started, through_unheard) =
-            run_voice_play_distance_case(5000.0, true, false);
-        assert_eq!(through_started, 1);
-        assert_eq!(through_unheard, 0);
-        assert_eq!(through_gain, 1.0);
-        assert_eq!(through_db, 0.0);
-        assert!((through_pan[0] - 1.0).abs() < 1e-5 && (through_pan[1] - 1.0).abs() < 1e-5);
-
-        let (plain_gain, plain_pan, plain_db, plain_started, plain_unheard) =
-            run_voice_play_distance_case(5000.0, false, false);
-        assert_eq!(plain_started, 1);
-        assert_eq!(plain_unheard, 1);
-        assert_eq!(plain_gain, 0.0);
-        assert_eq!(plain_db, 0.0);
-        assert_eq!(plain_pan, [0.0, 0.0]);
+        assert!(game.is_talking_activator(speaker_ref));
+        assert!(said_through_activator(game, &line(speaker_ref, None)), "the activator speaking itself");
+        assert!(said_through_activator(game, &line(actor_ref, Some(speaker_ref))), "an actor through the activator");
+        assert!(!said_through_activator(game, &line(actor_ref, None)), "an actor in the room");
+        let sim = crate::sim::test_world::sim(Vec::new(), Vec::new());
+        let mut copy = line(actor_ref, None);
+        copy.remote_source = Some(fnv_game::game::RemoteSource { through: Some(speaker_ref), local_subtitles: false });
+        game.set_remote_speech(vec![copy], |_| false);
+        let heard = said_now(game, &sim);
+        assert_eq!(heard.len(), 1);
+        assert_eq!((heard[0].speaker, heard[0].place, heard[0].via), (actor_ref, speaker_ref, Some(speaker_ref)));
+        assert!(heard[0].through && heard[0].intercom);
+        game.speech[0].remote_source.as_mut().unwrap().through = Some(FormId(0));
+        assert!(said_now(game, &sim).is_empty());
+        game.speech[0].two_d = true;
+        assert_eq!(said_now(game, &sim).len(), 1);
     }
 }

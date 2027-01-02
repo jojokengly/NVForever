@@ -270,7 +270,7 @@ impl Window {
         let out = self.ctx.run_ui(input, |ui| {
             if self.details_only {
                 // Outside `page`, which would start the install.
-                if let Some(action) = browser.details(ui) {
+                if let Some(action) = browser.details(ui, home) {
                     self.action = Some(action);
                 }
             } else {
@@ -396,7 +396,8 @@ fn only_the_rows_in_view_are_drawn_and_tab_and_enter_open_a_card() {
     browser.catalogs = vec![made_up("Community/CodeMods", 120, |_| {})];
     let mut window = Window::new();
     let names = mod_names(&window.settle(&mut browser, &home));
-    assert!((2..=8).contains(&names.len()), "{names:?}");
+    // At most three rows of three.
+    assert!((2..=9).contains(&names.len()), "{names:?}");
     // Tab walks on past the rows in view, and Enter opens what it reached.
     for _ in 0..40 {
         window.key(&mut browser, &home, egui::Key::Tab);
@@ -859,19 +860,24 @@ fn more_filters_counts_each_permission_and_finds_the_mods_that_have_it() {
 #[test]
 fn the_toolbar_does_not_wrap_inside_a_phrase() {
     let (_temp, home, mut browser) = developer_browser();
+    let mut window = Window::new();
+    let idle = window.settle(&mut browser, &home);
     let (_send, receive) = mpsc::channel();
     browser.refresh = Some(receive);
-    let mut window = Window::new();
     let words = window.settle(&mut browser, &home);
-    let toolbar = words.iter().find(|(w, _)| w == "Manage sources…").unwrap().1.y;
+    let heading = words.iter().find(|(w, _)| w == "Installed").unwrap().1.y;
     let checking = words
         .iter()
         .find(|(w, _)| w == "Checking…")
         .expect("status")
         .1
         .y;
-    assert!((checking - toolbar).abs() < 4.0, "{words:?}");
-    // The card row is where it was.
+    assert!((checking - heading).abs() < 4.0, "{words:?}");
+    // Every control, and so the card row under them, is where it was.
+    for control in ["Search code mods", "More filters", "Manage sources…", "Refresh", "Developer options…"] {
+        let at = |words: &[(String, egui::Pos2)]| words.iter().find(|(w, _)| w == control).unwrap().1;
+        assert_eq!(at(&words), at(&idle), "{control}");
+    }
     assert!(
         words.iter().any(|(w, _)| w == "Checking sources…"),
         "{words:?}"
@@ -1085,34 +1091,87 @@ fn changed_files_under_the_installed_version_offer_neither_install_nor_update() 
 #[test]
 fn the_filter_row_stays_one_row_with_everything_set() {
     let long = format!("{}/{}", "a-very-long-owner".repeat(2), "and-its-repository".repeat(5));
-    for source in [OFFICIAL, long.as_str()] {
-        let (_temp, home, mut browser) = developer_browser();
-        browser.catalogs = vec![made_up(OFFICIAL, 3, |_| {}), made_up(&long, 4, |_| {})];
-        browser.sources = browser.catalogs.iter().map(|(r, _)| r.clone()).collect();
-        // The third party's fourth mod is no copy; its others add the hidden-copies line.
-        installed(&home, "mod-000", OFFICIAL, "1.0.0");
-        installed(&home, "mod-003", &long, "1.0.0");
-        browser.source_filter = Some(Repo::try_from(source.to_owned()).unwrap());
-        browser.state_filter = StatusFilter::UpdateAvailable;
-        browser.sort = SortBy::Source;
-        browser.tier_filter = Some(Tier::Gameplay);
-        browser.permission_filter = Some("config");
+    for built_in in theme::THEMES {
+        for source in [OFFICIAL, long.as_str()] {
+            let (_temp, home, mut browser) = developer_browser();
+            browser.catalogs = vec![made_up(OFFICIAL, 3, |_| {}), made_up(&long, 4, |_| {})];
+            browser.sources = browser.catalogs.iter().map(|(r, _)| r.clone()).collect();
+            let mut official_extras = SourceExtras::default();
+            official_extras.mods.insert(
+                "mod-000".into(),
+                ModExtras {
+                    tags: vec![Tag::Companions, Tag::Visuals, Tag::Interface, Tag::Tools],
+                    ..ModExtras::default()
+                },
+            );
+            let mut long_extras = SourceExtras::default();
+            long_extras.mods.insert(
+                "mod-003".into(),
+                ModExtras {
+                    tags: vec![Tag::Companions],
+                    ..ModExtras::default()
+                },
+            );
+            browser.upsert_extras(repo_of(OFFICIAL), official_extras);
+            browser.upsert_extras(repo_of(&long), long_extras);
+            browser.offline.push((
+                repo_of(&long),
+                Offline {
+                    date: "2026-12-17".into(),
+                    error: "offline".into(),
+                },
+            ));
+            // The third party's fourth mod is no copy; its others add the hidden-copies line.
+            installed(&home, "mod-000", OFFICIAL, "1.0.0");
+            installed(&home, "mod-003", &long, "1.0.0");
+            browser.source_filter = Some(Repo::try_from(source.to_owned()).unwrap());
+            browser.tag_filter = Some(TagFilter::Tag(Tag::Companions));
+            browser.state_filter = StatusFilter::UpdateAvailable;
+            browser.sort = SortBy::Source;
+            browser.tier_filter = Some(Tier::Gameplay);
+            browser.permission_filter = Some("config");
+            browser.show_copies = true;
 
-        // The page's part of the 900x560 window: beside the sidebar, between the bars.
-        let mut window = Window::new();
-        window.size = egui::vec2(658.0, 416.0);
-        let words = window.settle(&mut browser, &home);
-        let row = at(&words, "More filters (2)");
-        for text in [source, "By source", "Clear filters"] {
-            assert!((at(&words, text) - row).abs() < 2.0, "{text}: {words:?}");
+            // Real 900x560 CentralPanel inner size: 658x404 across all 3 built-in themes.
+            let mut window = Window::new();
+            crate::fonts::install(&window.ctx);
+            window.size = egui::vec2(658.0, 404.0);
+            let ctx = window.ctx.clone();
+            let words = theme::scoped(&ctx, built_in.palette, || {
+                window.settle(&mut browser, &home)
+            });
+            let row = at(&words, "More filters (2)");
+            for text in [source, "Companions", "By source", "Clear filters"] {
+                assert!(
+                    (at(&words, text) - row).abs() < 2.0,
+                    "theme={} source={source} text={text}: {words:?}",
+                    built_in.id
+                );
+            }
+            assert_eq!(mod_names(&words).len(), 1, "theme={}: {words:?}", built_in.id);
+            // The card's status, its lowest line, fits unclipped inside the 404px window
+            // even with both source_note and copies_row above the grid.
+            assert!(
+                shows(
+                    &words,
+                    "Some sources could not be read. Manage sources says why."
+                ),
+                "theme={}: {words:?}",
+                built_in.id
+            );
+            let statuses: Vec<f32> = words
+                .iter()
+                .filter(|(w, _)| w == "Update available")
+                .map(|(_, pos)| pos.y)
+                .collect();
+            assert_eq!(statuses.len(), 2, "theme={}: {words:?}", built_in.id);
+            assert!(
+                statuses[1] <= 394.0,
+                "theme={} card status clipped at y={}: {words:?}",
+                built_in.id,
+                statuses[1]
+            );
         }
-        assert_eq!(mod_names(&words).len(), 1, "{words:?}");
-        // The card's status, its lowest line, is inside the window.
-        assert_eq!(
-            words.iter().filter(|(w, _)| w == "Update available").count(),
-            2,
-            "{words:?}"
-        );
     }
 }
 
@@ -1274,10 +1333,42 @@ fn a_missing_need_blocks_and_opens_the_card_a_source_lists() {
     press_on(&mut window, &mut browser, &home);
     let words = window.settle(&mut browser, &home);
     assert!(shows(&words, "Can't turn on top-mod"), "{words:?}");
-    assert!(shows(&words, "top-mod needs mod-000 (^1), which is not installed."));
+    assert!(shows(&words, "top-mod needs mod-000 (any 1.x release), which is not installed."));
     window.click(&mut browser, &home, "Open its card");
     assert!(browser.tab == Tab::Browse);
     assert_eq!(browser.selected.as_ref().map(|(_, id)| id.as_str()), Some("mod-000"));
+}
+
+/// The refusal puts the needed mod's version rule in words, and shows it as written only when it
+/// has no plain form (#8692).
+#[test]
+fn a_refusal_says_which_version_is_needed_in_words() {
+    let (_temp, home, mut browser, mut window) = switch_browser();
+    for (rule, installed, text) in [
+        ("^0.2", None, "top-mod needs dep-mod (any 0.2 release), which is not installed."),
+        ("*", None, "top-mod needs dep-mod, which is not installed."),
+        ("<0.3", None, "top-mod needs dep-mod (<0.3), which is not installed."),
+        ("^0.2", Some("0.3.0"), "top-mod needs dep-mod (any 0.2 release); version 0.3.0 is installed."),
+        (">=1.0", Some("0.9.0"), "top-mod needs dep-mod (1.0 or later); version 0.9.0 is installed."),
+        ("<0.3", Some("0.3.0"), "top-mod needs dep-mod (<0.3); version 0.3.0 is installed."),
+        ("*", Some("1.0.0-beta.1"), "top-mod needs dep-mod (any full release); version 1.0.0-beta.1 is installed."),
+    ] {
+        let dep = home.root.join("codemods/dep-mod");
+        let _ = std::fs::remove_dir_all(&dep);
+        if let Some(version) = installed {
+            hand_mod(&home, "dep-mod", &[], "");
+            let manifest = dep.join("codemod.toml");
+            let written = std::fs::read_to_string(&manifest).unwrap();
+            std::fs::write(&manifest, written.replace("\"1.0.0\"", &format!("{version:?}"))).unwrap();
+        }
+        hand_mod(&home, "top-mod", &[], &format!("[load]\nrequires = [{{id = \"dep-mod\", version = \"{rule}\"}}]"));
+        browser.local = None;
+        browser.prompt = None;
+        window.settle(&mut browser, &home);
+        press_on(&mut window, &mut browser, &home);
+        let words = window.settle(&mut browser, &home);
+        assert!(shows(&words, text), "{text} in {words:?}");
+    }
 }
 
 #[test]
@@ -1337,12 +1428,12 @@ fn uninstalling_a_needed_mod_turns_off_those_that_need_it() {
 
     // Refused while the game runs, both when asked for and on the worker.
     browser.set_running(true);
-    browser.run(home.clone(), egui::Context::default(), "", uninstall());
+    browser.run(home.clone(), egui::Context::default(), "", uninstall(), false);
     assert!(browser.operation.is_none() && switches(&home).contains("top-mod=1"));
-    let refused = apply(&home, "", uninstall(), &|| Err("running".into()));
+    let refused = apply(&home, "", uninstall(), false, None, None, &|| Err("running".into()));
     assert!(refused.is_err() && home.root.join("codemods/dep-mod").exists());
 
-    apply(&home, "", uninstall(), &|| Ok(())).unwrap();
+    apply(&home, "", uninstall(), false, None, None, &|| Ok(())).unwrap();
     assert!(!home.root.join("codemods/dep-mod").exists());
     assert!(switches(&home).contains("top-mod=0"), "{}", switches(&home));
 }
@@ -1366,7 +1457,7 @@ fn a_refused_install_leaves_the_copy_that_is_on_alone() {
         pin: false,
     };
     drop(browser);
-    let result = apply(&home, "", action, &|| Ok(()));
+    let result = apply(&home, "", action, false, None, None, &|| Ok(()));
     assert!(result.is_err());
     assert_eq!(switches(&home), written);
 }
@@ -1533,7 +1624,7 @@ mod local_update {
         let (_source, catalog) = source(&["config"]);
         let (_temp, home, _browser, _window, receipt) = both_on();
         let written = switches(&home);
-        let result = apply(&home, "", update(&catalog, receipt), &|| Err(toggle::RUNNING.into()));
+        let result = apply(&home, "", update(&catalog, receipt), false, None, None, &|| Err(toggle::RUNNING.into()));
         assert_eq!(result.err().as_deref(), Some(toggle::RUNNING));
         assert_eq!(version(&home), "1.0.0");
         assert_eq!(switches(&home), written);
@@ -1543,7 +1634,7 @@ mod local_update {
     fn an_update_keeps_a_mod_and_what_needs_it_on() {
         let (_source, catalog) = source(&["config"]);
         let (_temp, home, _browser, _window, receipt) = both_on();
-        let done = apply(&home, "", update(&catalog, receipt), &|| Ok(())).unwrap();
+        let done = apply(&home, "", update(&catalog, receipt), false, None, None, &|| Ok(())).unwrap();
         assert_eq!(done.note, "Installed Made-up mod 000 2.0.0.");
         assert_eq!(done.review, None);
         assert_eq!(version(&home), "2.0.0");
@@ -1555,7 +1646,7 @@ mod local_update {
     fn an_update_asking_more_offers_to_review_and_turn_on() {
         let (_source, catalog) = source(&["config", "save"]);
         let (_temp, home, mut browser, mut window, receipt) = both_on();
-        browser.run(home.clone(), egui::Context::default(), "", update(&catalog, receipt));
+        browser.run(home.clone(), egui::Context::default(), "", update(&catalog, receipt), false);
         while browser.operation.is_some() {
             std::thread::sleep(std::time::Duration::from_millis(10));
             window.frame(&mut browser, &home, Vec::new());
@@ -1775,6 +1866,8 @@ fn add_saves_only_what_was_checked_and_only_for_the_same_text() {
         repo: repo.clone(),
         catalog: Catalog::parse(&bytes, &repo).unwrap(),
         index: bytes.clone(),
+        extras: SourceExtras::default(),
+        extras_bytes: None,
     };
     browser.panel = Some(Panel {
         input: "New/Source".into(),
@@ -1817,6 +1910,8 @@ fn a_failed_add_says_why_and_saves_nothing() {
                 catalog: Catalog::parse(&bytes, &repo).unwrap(),
                 repo,
                 index: bytes,
+                extras: SourceExtras::default(),
+                extras_bytes: None,
             }),
         )),
         ..Panel::default()
@@ -1874,7 +1969,7 @@ fn keep_mods_removes_only_the_source() {
         remove_mods: false,
         dependents: Vec::new(),
     };
-    let done = apply(&home, "", action, &|| Ok(())).unwrap();
+    let done = apply(&home, "", action, false, None, None, &|| Ok(())).unwrap();
     assert!(done.sources_changed);
     assert_eq!(install::sources(&home).unwrap().len(), 1);
     assert!(home.root.join("codemods/dep-mod").exists());
@@ -1896,13 +1991,13 @@ fn remove_mods_too_removes_them_and_turns_off_what_needed_them() {
         dependents,
     };
     // The mods changed since the list was shown: nothing is removed.
-    assert!(apply(&home, "", action(Vec::new()), &|| Ok(())).is_err());
+    assert!(apply(&home, "", action(Vec::new()), false, None, None, &|| Ok(())).is_err());
     assert!(home.root.join("codemods/dep-mod").exists() && install::sources(&home).unwrap().len() == 2);
     // A game runs: nothing is removed.
-    assert!(apply(&home, "", action(dependents.clone()), &|| Err("running".into())).is_err());
+    assert!(apply(&home, "", action(dependents.clone()), false, None, None, &|| Err("running".into())).is_err());
     assert!(home.root.join("codemods/dep-mod").exists());
 
-    apply(&home, "", action(dependents), &|| Ok(())).unwrap();
+    apply(&home, "", action(dependents), false, None, None, &|| Ok(())).unwrap();
     assert!(!home.root.join("codemods/dep-mod").exists());
     assert!(home.root.join("codemods/top-mod").exists(), "the other source's mod stays");
     assert!(switches(&home).contains("top-mod=0"), "{}", switches(&home));
@@ -1931,15 +2026,15 @@ fn a_failing_source_shows_its_saved_catalog_and_one_failure_spares_the_others() 
     let c = repo_of("Never/Saved");
     install::save_catalog(&home, &b, &b_bytes, "2026-12-01").unwrap();
     let results = [
-        fetched(&home, a.clone(), Ok((Catalog::parse(&a_bytes, &a).unwrap(), a_bytes))),
-        fetched(&home, b.clone(), Err("Could not download codemods-index.json from Saved/One.".into())),
-        fetched(&home, c.clone(), Err("GitHub returned HTTP 404 for Never/Saved (codemods-index.json).".into())),
+        fetched(&home, a.clone(), Ok((Catalog::parse(&a_bytes, &a).unwrap(), a_bytes)), Ok(None)),
+        fetched(&home, b.clone(), Err("Could not download codemods-index.json from Saved/One.".into()), Ok(None)),
+        fetched(&home, c.clone(), Err("GitHub returned HTTP 404 for Never/Saved (codemods-index.json).".into()), Ok(None)),
     ];
-    assert!(results[0].1.is_ok() && results[0].2.is_none());
-    let offline = results[1].2.as_ref().unwrap();
+    assert!(results[0].catalog.is_ok() && results[0].offline.is_none());
+    let offline = results[1].offline.as_ref().unwrap();
     assert_eq!(offline.date, "2026-12-01");
-    assert_eq!(results[1].1.as_ref().unwrap().mods.len(), 2);
-    assert!(results[2].1.is_err() && results[2].2.is_none(), "no copy: the error stands");
+    assert_eq!(results[1].catalog.as_ref().unwrap().mods.len(), 2);
+    assert!(results[2].catalog.is_err() && results[2].offline.is_none(), "no copy: the error stands");
     // The good one's catalog was kept for next time.
     assert!(install::read_saved(&home, &a).unwrap().is_some());
 
@@ -2032,9 +2127,9 @@ fn a_switch_waits_for_a_load_and_a_result_for_a_source_switched_off_is_dropped()
     browser.off.push(other.clone());
     browser.catalogs.clear();
     let (repo, catalog) = made_up("Community/CodeMods", 3, |_| {});
-    send.send((repo, catalog, None, None)).unwrap();
+    send.send(Fetched { repo, catalog, offline: None, kept: None, extras: SourceExtras::default() }).unwrap();
     let (repo, catalog) = made_up("Good/One", 1, |_| {});
-    send.send((repo, catalog, None, None)).unwrap();
+    send.send(Fetched { repo, catalog, offline: None, kept: None, extras: SourceExtras::default() }).unwrap();
     let mut ui_window = Window::new();
     ui_window.settle(&mut browser, &home);
     assert!(!browser.catalogs.iter().any(|(r, _)| r.matches(&other)));
@@ -2093,8 +2188,8 @@ fn a_catalog_that_could_not_be_kept_is_reported_not_dropped() {
     let (a, bytes) = made_up_bytes("Good/One", 1, |_| {});
     // A folder where the saved file belongs makes the write fail.
     std::fs::create_dir_all(home.root.join(".codemod-browser/catalogs/good~one.json")).unwrap();
-    let result = fetched(&home, a.clone(), Ok((Catalog::parse(&bytes, &a).unwrap(), bytes)));
-    assert!(result.1.is_ok() && result.3.as_ref().is_some_and(|e| e.contains("Good/One")), "{:?}", result.3);
+    let result = fetched(&home, a.clone(), Ok((Catalog::parse(&bytes, &a).unwrap(), bytes)), Ok(None));
+    assert!(result.catalog.is_ok() && result.kept.as_ref().is_some_and(|e| e.contains("Good/One")), "{:?}", result.kept);
 }
 
 #[test]
@@ -2110,6 +2205,8 @@ fn add_checked_reports_when_the_catalog_could_not_be_kept() {
                 catalog: Catalog::parse(&bytes, &repo).unwrap(),
                 repo: repo.clone(),
                 index: bytes,
+                extras: SourceExtras::default(),
+                extras_bytes: None,
             }),
         )),
         ..Panel::default()
@@ -2133,4 +2230,252 @@ fn a_switch_press_rewrites_an_unreadable_off_list() {
     browser.switch_source(&home, &ctx, &repo_of("Community/CodeMods"), false);
     assert!(browser.is_off(&repo_of("Community/CodeMods")) && browser.is_off(&repo_of("Off/One")));
     assert_eq!(install::sources_off(&home).unwrap().len(), 2);
+}
+
+// ---- Extras: pictures, tags and permission reasons (#8189) ----
+
+fn test_png_bytes(w: u32, h: u32) -> Vec<u8> {
+    use image::ImageEncoder;
+    let img = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([x as u8, y as u8, 200, 255]));
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    out
+}
+
+#[test]
+fn tag_filter_handles_listed_unreadable_orphan_local_and_all_unknown() {
+    let (_temp, home, mut browser) = developer_browser();
+    let repo = repo_of("Community/CodeMods");
+    let (r, mut cat) = made_up("Community/CodeMods", 3, |_| {});
+    cat.as_mut().unwrap().unreadable.push("future-mod".into());
+    browser.catalogs = vec![(r, cat)];
+    browser.sources = vec![repo.clone()];
+    let mut extras = SourceExtras::default();
+    extras.mods.insert(
+        "mod-000".into(),
+        ModExtras {
+            tags: vec![Tag::Visuals, Tag::Interface],
+            ..ModExtras::default()
+        },
+    );
+    // All-unknown tags: `tags` is empty so it matches Untagged.
+    extras.mods.insert(
+        "mod-001".into(),
+        ModExtras {
+            unrecognized_tags: 2,
+            ..ModExtras::default()
+        },
+    );
+    browser.upsert_extras(repo.clone(), extras);
+
+    // Browse tab: Tag(Visuals) shows only mod-000 (excludes unreadable too).
+    browser.tag_filter = Some(TagFilter::Tag(Tag::Visuals));
+    let ids: Vec<&str> = browser.shown().0.iter().map(|i| i.key().1).collect();
+    assert_eq!(ids, vec!["mod-000"]);
+
+    // Browse tab: Untagged shows mod-001, mod-002, and future-mod (unreadable).
+    browser.tag_filter = Some(TagFilter::Untagged);
+    let ids: Vec<&str> = browser.shown().0.iter().map(|i| i.key().1).collect();
+    assert!(ids.contains(&"mod-001") && ids.contains(&"mod-002") && ids.contains(&"future-mod"), "{ids:?}");
+    assert!(!ids.contains(&"mod-000"));
+
+    // Installed tab: Orphan and Local are excluded under Tag(_) and included under Untagged.
+    installed(&home, "mod-000", "Community/CodeMods", "1.0.0");
+    installed(&home, "orphan-mod", "Other/Repo", "1.0.0");
+    let hand = home.root.join("codemods/hand-mod");
+    std::fs::create_dir_all(&hand).unwrap();
+    std::fs::write(
+        hand.join("codemod.toml"),
+        "id = \"hand-mod\"\nname = \"Hand Mod\"\nversion = \"1.0.0\"\napi = \"0.1\"\ncomponent = \"mod.wasm\"\nfunction-prefix = \"Hand_\"\ndescription = \"Local\"\nauthors = [\"Me\"]\nlicense = \"MIT\"\n",
+    )
+    .unwrap();
+    browser.local = Some(Local::read(&home, BTreeSet::new(), None).unwrap());
+    browser.tab = Tab::Installed;
+
+    browser.tag_filter = Some(TagFilter::Tag(Tag::Visuals));
+    let ids: Vec<&str> = browser.shown().0.iter().map(|i| i.key().1).collect();
+    assert_eq!(ids, vec!["mod-000"]);
+
+    browser.tag_filter = Some(TagFilter::Untagged);
+    let ids: Vec<&str> = browser.shown().0.iter().map(|i| i.key().1).collect();
+    assert!(ids.contains(&"orphan-mod") && ids.contains(&"hand-mod"), "{ids:?}");
+    assert!(!ids.contains(&"mod-000"));
+}
+
+#[test]
+fn add_checked_commits_extras_and_saves_offline_copy() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.sources = vec![repo_of(OFFICIAL)];
+    let (repo, bytes) = made_up_bytes("New/Source", 1, |_| {});
+    let extras_raw = br#"{"schema_version":1,"repo":"New/Source","mods":{"mod-000":{"tags":["Visuals"]}}}"#;
+    let extras = SourceExtras::parse(extras_raw, &repo).unwrap();
+    browser.panel = Some(Panel {
+        input: "New/Source".into(),
+        checked: Some((
+            "New/Source".into(),
+            Ok(Checked {
+                catalog: Catalog::parse(&bytes, &repo).unwrap(),
+                repo: repo.clone(),
+                index: bytes,
+                extras,
+                extras_bytes: Some(extras_raw.to_vec()),
+            }),
+        )),
+        ..Panel::default()
+    });
+    browser.add_checked(&home);
+    assert_eq!(
+        browser.mod_extras(&repo, "mod-000").unwrap().tags,
+        vec![Tag::Visuals]
+    );
+    assert_eq!(
+        install::read_saved_extras(&home, &repo).as_deref(),
+        Some(extras_raw.as_slice())
+    );
+}
+
+#[test]
+fn offline_source_reads_saved_extras_and_records_offline_miss_without_looping() {
+    let (_temp, home, mut browser) = developer_browser();
+    let (repo, bytes) = made_up_bytes("Offline/Source", 1, |_| {});
+    let png = test_png_bytes(16, 16);
+    let sha = sha256_hex(&png);
+    let extras_raw = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "repo": "Offline/Source",
+        "mods": {
+            "mod-000": {
+                "picture": {
+                    "tag": "v1.0.0",
+                    "url": "https://github.com/Offline/Source/releases/download/v1.0.0/mod-000-1.0.0.png",
+                    "sha256": sha,
+                    "size_bytes": png.len()
+                },
+                "tags": ["Quests"]
+            }
+        }
+    }))
+    .unwrap();
+    install::save_catalog(&home, &repo, &bytes, "2026-12-17").unwrap();
+    install::save_extras(&home, &repo, &extras_raw).unwrap();
+
+    // Offline fetch loads saved catalog and saved extras.
+    let res = fetched(&home, repo.clone(), Err("network down".into()), Ok(None));
+    assert!(res.offline.is_some());
+    assert_eq!(res.extras.mods["mod-000"].tags, vec![Tag::Quests]);
+
+    browser.sources = vec![repo.clone()];
+    browser.catalogs = vec![(repo.clone(), res.catalog)];
+    browser.offline = vec![(repo.clone(), res.offline.unwrap())];
+    browser.upsert_extras(repo.clone(), res.extras);
+
+    // Draw frames: worker sees offline miss (disk cache empty), never fetches remotely, and
+    // records OfflineMiss in `failed` so subsequent frames do not re-queue.
+    let mut window = Window::new();
+    window.settle(&mut browser, &home);
+    for _ in 0..40 {
+        if browser.pictures.is_failed(&repo, &sha) && !browser.loading() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        window.settle(&mut browser, &home);
+    }
+    assert!(browser.pictures.is_failed(&repo, &sha), "offline miss must be recorded");
+    assert!(!browser.loading(), "offline miss must not re-queue in a loop");
+
+    // Clearing failed entries (as reload / switch_source(true) do) allows a later retry.
+    browser.pictures.clear_failed_for(&repo);
+    assert!(!browser.pictures.is_failed(&repo, &sha));
+}
+
+#[test]
+fn details_and_turn_on_show_tags_unrecognized_count_and_author_reasons() {
+    let (_temp, home, mut browser) = developer_browser();
+    let repo = repo_of("Community/CodeMods");
+    let png = test_png_bytes(64, 36);
+    let sha = sha256_hex(&png);
+    install::write_cached_picture(&home, &sha, &png);
+
+    let (r, cat) = made_up("Community/CodeMods", 1, |i| {
+        i["mods"][0]["permissions"] = serde_json::json!(["config", "ui"]);
+    });
+    browser.catalogs = vec![(r, cat)];
+    browser.sources = vec![repo.clone()];
+    let mut reasons = BTreeMap::new();
+    reasons.insert("config".into(), "Stores HUD offsets.".into());
+    let mut extras = SourceExtras::default();
+    extras.mods.insert(
+        "mod-000".into(),
+        ModExtras {
+            picture: Some(PictureInfo {
+                tag: "v1.0.0".into(),
+                asset: "mod-000-1.0.0.png".into(),
+                url: "https://github.com/Community/CodeMods/releases/download/v1.0.0/mod-000-1.0.0.png".into(),
+                sha256: sha.clone(),
+                size_bytes: png.len() as u64,
+            }),
+            tags: vec![Tag::Visuals, Tag::Interface],
+            unrecognized_tags: 1,
+            permission_reasons: reasons,
+        },
+    );
+    browser.upsert_extras(repo.clone(), extras);
+
+    // Details via aid("details:mod-000") directly enqueues picture and renders tags + reason.
+    browser.aid("details:mod-000");
+    let mut window = Window::new();
+    let mut words = window.settle(&mut browser, &home);
+    for _ in 0..40 {
+        if !browser.loading() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        words = window.settle(&mut browser, &home);
+    }
+    assert!(has(&words, "Tags: Visuals · Interface"), "{words:?}");
+    assert!(has(&words, "1 tag not recognised"), "{words:?}");
+    assert!(has(&words, "Author says: Stores HUD offsets."), "{words:?}");
+
+    // Turn-on prompt shows "Author says: ..." for Origin::Browser mod...
+    installed(&home, "mod-000", "Community/CodeMods", "1.0.0");
+    manifest(&home, "mod-000", "1.0.0", &["config", "ui"]);
+    browser.local = Some(Local::read(&home, BTreeSet::new(), None).unwrap());
+    browser.selected = None;
+    browser.aid("on:mod-000");
+    let words = window.settle(&mut browser, &home);
+    assert!(has(&words, "Author says: Stores HUD offsets."), "{words:?}");
+
+    // ...and omits author reasons for a by-hand (non-Browser) mod even if an extras entry matches its ID.
+    let hand = home.root.join("codemods/mod-000");
+    let _ = std::fs::remove_file(hand.join(".nvforever-source.json"));
+    browser.local = Some(Local::read(&home, BTreeSet::new(), None).unwrap());
+    browser.prompt = None;
+    browser.aid("on:mod-000");
+    let words = window.settle(&mut browser, &home);
+    assert!(has(&words, "Has settings"), "{words:?}");
+    assert!(!has(&words, "Author says:"), "{words:?}");
+}
+
+#[test]
+fn stopping_waits_for_the_worker_even_when_the_store_is_closed() {
+    let (send, receive) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut browser = Browser {
+        operation: Some(receive),
+        install_progress: Some(Arc::new(install::InstallProgress::new(2))),
+        install_cancel: Some(Arc::clone(&cancel)),
+        ..Browser::default()
+    };
+    assert!(browser.install_running());
+    assert!(browser.install_summary().is_some());
+    browser.stop_install();
+    assert!(cancel.load(Ordering::Relaxed));
+    assert!(!browser.poll_background());
+    assert!(browser.install_running());
+    send.send(Err("Cancelled".into())).unwrap();
+    assert!(browser.poll_background());
+    assert!(!browser.install_running());
+    assert!(browser.install_summary().is_none());
 }

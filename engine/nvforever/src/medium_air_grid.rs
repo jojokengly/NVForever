@@ -54,10 +54,11 @@ use crate::fly::FlyCam;
 use crate::medium_air::{self, AirFog, AirGrid, AirTune, AirView, AirWalkAid, NormedPhase};
 use crate::medium_air_demand::{AirDemandPlugin, AirWanted};
 use crate::sun_visibility::{CloudSourceInUse, CloudVolumeFrame, SunVisibilityUniform, MASK_CLOUD_VOLUME, MASK_CLOUD_VOLUME_ONLY};
+#[cfg(test)]
 use crate::volumetric_clouds_lightvol::LightVolumeWindow;
 use bevy::camera::MainPassResolutionOverride;
 use bevy::core_pipeline::{Core3d, Core3dSystems};
-use bevy::pbr::{DistanceFog, FogFalloff, GpuLights, LightMeta, ShadowSamplers, ViewLightsUniformOffset, ViewShadowBindings};
+use bevy::pbr::{DistanceFog, GpuLights, LightMeta, ShadowSamplers, ViewLightsUniformOffset, ViewShadowBindings};
 use bevy::prelude::*;
 use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::render_asset::RenderAssets;
@@ -262,18 +263,10 @@ pub struct AirCamera {
 /// The camera's effective fog as the world shaders get it (fog.rs `falloff`): the game's curve
 /// (`Atmospheric`: extinction near, far, power; inscattering x the display-value blend), Bevy's
 /// linear fallback (power 1, linear blend), anything else a fog of strength 0 (not usable).
-/// Strength from the colour's alpha, the colour's linear rgb [verified: fog.rs, sky.rs].
+/// Strength from the colour's alpha, the colour's linear rgb [verified: fog.rs, sky.rs]. No fog:
+/// none, black. The decode is fog.rs `FogCurve::from_distance_fog` (#6469, slice D1).
 pub fn camera_air_fog(fog: Option<&DistanceFog>) -> (AirFog, Vec3, bool) {
-    let none = AirFog { near: 0.0, far: 0.0, power: 1.0, strength: 0.0 };
-    let Some(fog) = fog else { return (none, Vec3::ZERO, false) };
-    let colour = fog.color.to_linear();
-    let rgb = Vec3::new(colour.red, colour.green, colour.blue);
-    let strength = colour.alpha;
-    match fog.falloff {
-        FogFalloff::Atmospheric { extinction, inscattering } => (AirFog { near: extinction.x, far: extinction.y, power: extinction.z, strength }, rgb, inscattering.x > 0.5),
-        FogFalloff::Linear { start, end } => (AirFog { near: start, far: end, power: 1.0, strength }, rgb, false),
-        _ => (none, rgb, false),
-    }
+    fog.map_or((AirFog::NONE, Vec3::ZERO, false), AirFog::from_distance_fog)
 }
 
 /// The uniform both passes read, medium_air_grid.wesl's and medium_air_compose.wesl's
@@ -545,14 +538,7 @@ const CLOUD_MEAN_BYTES: u64 = 16;
 /// its x, which the grid reads.
 pub const CLOUD_MEAN_COPY: u64 = 8;
 
-/// medium_air_grid.wesl `AirLightVolume` (binding 8), field for field.
-#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
-pub struct AirLightVolume {
-    /// x the strength, y and z the low-sun band, w 1 for the volume alone.
-    pub cloud: Vec4,
-    /// The surfaces' window.
-    pub window: LightVolumeWindow,
-}
+pub use nvf_shader_types::AirLightVolume;
 
 /// The light volume as the surfaces' uniform has it this frame (the same strength, band, window and
 /// presences), or none while they read the weather's layers. Their debug views (the reader's share
@@ -652,7 +638,7 @@ impl Plugin for MediumAirPlugin {
 /// render world.
 fn add_main_world(app: &mut App) -> AirGate {
     let gate = AirGate::default();
-    app.add_plugins(AirDemandPlugin).insert_resource(gate.clone()).init_resource::<AirCloudMean>().init_resource::<crate::medium_air_local::AirLocalLights>().add_systems(
+    app.add_plugins(AirDemandPlugin).insert_resource(gate.clone()).init_resource::<AirCloudMean>().init_resource::<crate::medium_air_local::AirLocalLights>().init_resource::<crate::light_shadow_detail::KnownLamps>().add_systems(
         PostUpdate,
         (
             // After underwater.rs too: this frame's fog and whether the camera is under water.
@@ -663,7 +649,9 @@ fn add_main_world(app: &mut App) -> AirGate {
                 .after(crate::underwater::underwater_fog),
             crate::medium_air_local::collect_air_local_lights
                 .run_if(air_in_use)
-                .after(follow_air),
+                .after(follow_air)
+                // It reads which lights are seen, and their layers (place_layers.rs).
+                .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
             follow_cloud_mean.run_if(|w: Option<Res<AirWanted>>| w.is_some_and(|w| w.0)).run_if(resource_exists::<Assets<Image>>),
             forget_cloud_mean.run_if(|w: Option<Res<AirWanted>>, images: Option<Res<Assets<Image>>>| !(w.is_some_and(|w| w.0) && images.is_some())),
         ),
@@ -1929,6 +1917,7 @@ pub(crate) fn air_filter_pass(view: ViewQuery<&AirViewGpu>, mut state: ResMut<Ai
 pub(crate) mod tests {
     use super::*;
     use crate::medium_air::AirOccluders;
+    use bevy::pbr::FogFalloff;
 
     const GRID: &str = include_str!("medium_air_grid.wesl");
     const COMPOSE: &str = include_str!("medium_air_compose.wesl");

@@ -2,7 +2,7 @@
 name = "visual-preset-periods"
 source = "#7524 slice 2 (docs/design/tonemapping-presets.md): a user preset with per-period and interior overrides for [tonemapping] exposure, [bloom], [adaptation], [atmosphere] and [lighting] point_lights loads cleanly in an interior with placed lamps, applies live, and toggles cleanly against Default"
 areas = ["graphics", "ui"]
-paths = ["engine/nvforever/src/tone_presets.rs", "engine/nvforever/src/lights.rs", "engine/nvforever/src/post.rs", "engine/nvforever/src/eye_adapt.rs", "engine/nvforever/src/sky.rs"]
+paths = ["engine/nvforever/src/tone_presets.rs", "engine/nvf-platform/src/tone_presets.rs", "engine/nvforever/src/lights.rs", "engine/nvforever/src/post.rs", "engine/nvforever/src/eye_adapt.rs", "engine/nvforever/src/sky.rs"]
 note = "NVF_PLAY_TEST_TONE_PRESET=5 writes smoke-stage4-s2.toml into the scenario's own home. Picks Default first in case the home kept an earlier pick, then Smoke Stage 4 Periods inside Prospector Saloon (placed lamps + interior adaptation/bloom/fog), then toggles A/B bypass off and back."
 env = { NVFOREVER_HOME = "visual-preset-periods-home", NVF_PLAY_TEST_TONE_PRESET = "5", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "8:12", NVF_PLAY_TEST_SETTINGS = "9:page,10:tonemap-preset=Default,11:tonemap-preset=Smoke Stage 4 Periods,11.5:bind:Toggle Visual Preset=F11", NVF_PLAY_TEST_KEYS = "14:f11,16:f11" }
 args = ["--cell", "GSProspectorSaloonInterior", "--play", "--size", "1280x720", "--graphics-only", "physical-pbr,glow,bloom,eye-adaptation", "--no-voice", "--no-lodgen", "--no-messages"]

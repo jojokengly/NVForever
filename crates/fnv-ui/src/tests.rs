@@ -444,6 +444,51 @@ fn templates_make_tiles() {
 }
 
 #[test]
+fn compiled_templates_make_the_same_tiles_and_traits() {
+    let src = MemSource::default().with(
+        "m.xml",
+        r#"<menu name="M"><rect name="Panel">
+          <template name="row"><rect name="Row">
+            <x>4</x>
+            <y><copy src="me()" trait="x"/><add>3</add></y>
+            <text name="Label"><string>row</string></text>
+            <rect name="Inner"><width>9</width></rect>
+          </rect></template>
+        </rect></menu>"#,
+    );
+    let mut direct = Ui::new();
+    direct.load_menu(&src, "m.xml").unwrap();
+    let parent = direct.find_tile("M/Panel").unwrap();
+    let made = direct.add_code_tile_from_template_under(&src, parent, "row", Some("R0")).unwrap();
+    assert_eq!(direct.path_of(made), "M/Panel/R0");
+    direct.update();
+
+    let mut compiled = Ui::new();
+    compiled.load_menu(&src, "m.xml").unwrap();
+    let parent = compiled.find_tile("M/Panel").unwrap();
+    let template = compiled.compile_template_under(&src, parent, "row").unwrap();
+    let first = compiled.add_compiled_template_under(parent, &template, Some("R0"), Origin::Code).unwrap();
+    let second = compiled.add_compiled_template_under(parent, &template, Some("R1"), Origin::Code).unwrap();
+    assert_eq!(compiled.path_of(first), "M/Panel/R0");
+    assert_eq!(compiled.path_of(second), "M/Panel/R1");
+    compiled.update();
+
+    for path in ["x", "y", "Inner/width"] {
+        assert_eq!(
+            compiled.get_float(&format!("M/Panel/R0/{path}")),
+            direct.get_float(&format!("M/Panel/R0/{path}")),
+            "{path} value parity"
+        );
+    }
+    assert_eq!(compiled.get_float("M/Panel/R0/y"), Some(7.0));
+    assert_eq!(compiled.get_float("M/Panel/R1/y"), Some(7.0));
+    assert_eq!(compiled.get_string("M/Panel/R0/Label/string"), direct.get_string("M/Panel/R0/Label/string"));
+    assert_eq!(compiled.get_string("M/Panel/R1/Label/string").as_deref(), Some("row"));
+    assert_eq!(compiled.tile(compiled.find_tile("M/Panel/R1/Inner").unwrap()).origin, Origin::Code);
+    assert!(compiled.compile_template_under(&src, parent, "missing").is_none());
+}
+
+#[test]
 fn reloading_a_menu_replaces_it_and_unloading_removes_it() {
     let src = files();
     let mut ui = loaded();
@@ -808,6 +853,38 @@ fn unprefixed_and_prefixed_rads_per_second_resolve_and_allow_plugin_override() {
     overridden.update();
     assert_eq!(overridden.get_string("HUDMainMenu/RadsUnprefixed/string").as_deref(), Some("RAD/S"));
     assert_eq!(overridden.get_string("HUDMainMenu/RadsPrefixed/string").as_deref(), Some("RAD/S"));
+}
+
+/// Two unprefixed names side by side in a trait of the mod's own, copied into `<string>`,
+/// with the value placed from the label's width (the shape of the Wait menu's needs row in
+/// Sleep Wait Hardcore Needs, Nexus #85148).
+#[test]
+fn a_word_and_its_colon_read_as_a_short_label_and_a_plugin_still_wins() {
+    struct Files {
+        mem: MemSource,
+        strings: crate::GameStrings,
+    }
+    impl Source for Files {
+        fn read(&self, path: &str) -> Option<Vec<u8>> {
+            self.mem.read(path)
+        }
+        fn game_string(&self, name: &str) -> Option<String> {
+            self.strings.get(name)
+        }
+    }
+    let label = |settings: Vec<(&str, &str)>| {
+        let mem = MemSource::default().with(
+            "menus/needs.xml",
+            r#"<menu name="N"><rect name="Need"><_label> &SStatsH20Abbrev;&sKBColon; </_label>
+  <text name="Label"> <string> <copy src="parent()" trait="_label" /> </string> </text></rect></menu>"#,
+        );
+        let mut ui = Ui::new();
+        ui.load_menu(&Files { mem, strings: crate::GameStrings::from_settings(settings) }, "menus/needs.xml").unwrap();
+        ui.update();
+        ui.get_string("N/Need/Label/string")
+    };
+    assert_eq!(label(vec![]).as_deref(), Some("H2O:"));
+    assert_eq!(label(vec![("SKBCOLON", " -")]).as_deref(), Some("H2O -"));
 }
 
 #[test]
@@ -1309,6 +1386,120 @@ fn a_trait_name_ending_in_an_underscore_after_a_constant_reads_its_number() {
     // A constant without a known number names no suffix: `_pic_` itself is read, and it
     // is absent, so the copy reads the default value (0, as a string "0").
     assert_eq!(ui.get_string("Flags/Unknown/filename").as_deref(), Some("0"));
+}
+
+#[test]
+fn a_trait_name_ending_in_an_underscore_after_a_direction_reads_its_number() {
+    // [design] Made-up names in the shape a mod's bars have (menu-xml.md §4.4): a side
+    // copied from a direction constant picks a place and a picture among the parent's
+    // `_side_x_<n>` and `_side_pic_<n>`, and `eq 1` knows the left one (a failed `onlyif`
+    // leaves 0 for the `add`).
+    let bar = |name: &str, side: &str| {
+        format!(
+            r#"<image name="{name}"> <_side> {side} </_side>
+    <x> <copy src="me()" trait="_side"/> <copy src="parent()" trait="_side_x_"/> </x>
+    <filename> <copy src="me()" trait="_side"/> <copy src="parent()" trait="_side_pic_"/> </filename>
+    <_inset> <copy> 3 </copy> <onlyif> <copy src="me()" trait="_side"/> <eq> 1 </eq> </onlyif> <add> 10 </add> </_inset> </image>"#
+        )
+    };
+    let xml = format!(
+        r#"<menu name="Bars"> <_side_x_1> -10 </_side_x_1> <_side_x_2> -20 </_side_x_2> <_side_x_4> -40 </_side_x_4>
+  <_side_pic_1> west.dds </_side_pic_1> <_side_pic_2> mid.dds </_side_pic_2> <_side_pic_4> east.dds </_side_pic_4>
+  {} {} {} {} </menu>"#,
+        bar("West", "&left;"),
+        bar("Mid", "&center;"),
+        bar("East", "&right;"),
+        bar("Other", "&scale;")
+    );
+    let src = MemSource::default().with("menus/bars.xml", &xml);
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "menus/bars.xml").unwrap();
+    ui.update();
+    let read = |ui: &Ui, name: &str| (ui.get_float(&format!("Bars/{name}/x")), ui.get_string(&format!("Bars/{name}/filename")), ui.get_float(&format!("Bars/{name}/_inset")));
+    assert_eq!(read(&ui, "West"), (Some(-10.0), Some("west.dds".into()), Some(13.0)));
+    assert_eq!(read(&ui, "Mid"), (Some(-20.0), Some("mid.dds".into()), Some(10.0)));
+    assert_eq!(read(&ui, "East"), (Some(-40.0), Some("east.dds".into()), Some(10.0)));
+    // Another constant names no ending, as before: the plain name is read, and it is absent.
+    assert_eq!(read(&ui, "Other"), (Some(0.0), Some("0".into()), Some(10.0)));
+    // A direction a script writes as text is the same constant [design: `Value::sym_name`].
+    let west = ui.find_tile("Bars/West").unwrap();
+    ui.set_trait(west, "_side", Value::Str("&right".into()));
+    ui.update();
+    assert_eq!((ui.get_float("Bars/West/x"), ui.get_string("Bars/West/filename")), (Some(-40.0), Some("east.dds".into())));
+    // Against a number that text is 0, as before: `&left` a script writes does not meet `eq 1`.
+    ui.set_trait(west, "_side", Value::Str("&left".into()));
+    ui.update();
+    assert_eq!(read(&ui, "West"), (Some(-10.0), Some("west.dds".into()), Some(10.0)));
+}
+
+#[test]
+fn a_direction_against_zero_or_a_trait_the_tile_lacks_compares_as_before() {
+    // `eq` and `neq` between a direction and 0, a trait the tile lacks (it reads 0) or an
+    // absent `justify`, in names of this test's own: equal, as before the directions named
+    // a number. Only a number other than 0 meets the direction's own.
+    let ask = |name: &str, read: &str, op: &str, with: &str| format!(r#"<{name}> <copy src="me()" trait="{read}"/> <{op}> {with} </{op}> </{name}>"#);
+    let asked = [
+        ("_eq0", "_side", "eq", "0", 1.0),
+        ("_neq0", "_side", "neq", "0", 0.0),
+        ("_eq1", "_side", "eq", "1", 1.0),
+        ("_neq1", "_side", "neq", "1", 0.0),
+        ("_eq2", "_side", "eq", "2", 0.0),
+        ("_neq2", "_side", "neq", "2", 1.0),
+        ("_none_eq", "_none", "eq", "&left;", 1.0),
+        ("_none_neq", "_none", "neq", "&left;", 0.0),
+        ("_none_eq_right", "_none", "eq", "&right;", 1.0),
+        ("_justify_eq_left", "justify", "eq", "&left;", 1.0),
+        ("_justify_eq_center", "justify", "eq", "&center;", 1.0),
+        ("_justify_neq_center", "justify", "neq", "&center;", 0.0),
+    ];
+    // A text with no `justify` placed by it, in the shape a mod's message box has: both
+    // `onlyif` hold, so both parts are added.
+    let xml = format!(
+        r#"<menu name="Z"> <text name="T"> <_side> &left; </_side> {}
+    <_side_eq_none> <copy src="me()" trait="_side"/> <eq src="me()" trait="_none"/> </_side_eq_none>
+    <x> <copy> 40 </copy> <onlyif> <copy src="me()" trait="justify"/> <eq> &left; </eq> </onlyif>
+        <add> <copy> 300 </copy> <onlyif> <copy src="me()" trait="justify"/> <eq> &center; </eq> </onlyif> </add> </x> </text> </menu>"#,
+        asked.iter().map(|(name, read, op, with, _)| ask(name, read, op, with)).collect::<String>()
+    );
+    let src = MemSource::default().with("menus/z.xml", &xml);
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "menus/z.xml").unwrap();
+    ui.update();
+    for (name, _, _, _, want) in asked {
+        assert_eq!(ui.get_float(&format!("Z/T/{name}")), Some(want), "{name}");
+    }
+    assert_eq!(ui.get("Z/T/justify"), None);
+    assert_eq!((ui.get_float("Z/T/_side_eq_none"), ui.get_float("Z/T/x")), (Some(1.0), Some(340.0)));
+}
+
+#[test]
+fn justify_reads_the_directions_as_before_they_named_a_number() {
+    // The three as `justify` and where a file reads a `justify` back: the constant itself,
+    // 0 as a number and in a sum, not true, equal by name; the box anchored by the name.
+    let text = |name: &str, side: &str| {
+        format!(
+            r#"<text name="{name}"> <target> 1 </target> <x> 100 </x> <justify> {side} </justify> <string> abc </string>
+    <_same> <copy src="me()" trait="justify"/> <eq> {side} </eq> </_same>
+    <_centred> <copy src="me()" trait="justify"/> <eq> &center; </eq> </_centred>
+    <_sum> <copy src="me()" trait="justify"/> <add> 5 </add> </_sum>
+    <_on> <copy> 7 </copy> <onlyif src="me()" trait="justify"/> </_on> </text>"#
+        )
+    };
+    let xml = format!(r#"<menu name="J"> {} {} {} </menu>"#, text("L", "&left;"), text("C", "&center;"), text("R", "&right;"));
+    let src = MemSource::default().with("menus/j.xml", &xml);
+    let mut ui = Ui::new();
+    let menu = ui.load_menu(&src, "menus/j.xml").unwrap();
+    ui.update();
+    let measure = |_: f64, s: &str, _: Option<f64>| (10.0 * s.len() as f64, 20.0);
+    // 30 wide at x 100: the box's left edge, by the name.
+    for (name, side, left, centred) in [("L", "left", 100.0, 0.0), ("C", "center", 85.0, 1.0), ("R", "right", 70.0, 0.0)] {
+        let get = |t: &str| ui.get_float(&format!("J/{name}/{t}"));
+        assert_eq!(ui.get(&format!("J/{name}/justify")), Some(&Value::Sym(side.into())));
+        assert_eq!((get("justify"), get("_same"), get("_centred"), get("_sum"), get("_on")), (Some(0.0), Some(1.0), Some(centred), Some(5.0), Some(0.0)), "{name}");
+        let tile = ui.find_tile(&format!("J/{name}")).unwrap();
+        let area = crate::input::hit_candidates(&ui, menu, &measure).into_iter().find(|c| c.under == tile).unwrap().area;
+        assert_eq!((area.left, area.width), (left, 30.0), "{name}");
+    }
 }
 
 #[test]
@@ -2877,4 +3068,76 @@ fn missing_builtin_string_trait_target_matches_standard_omitted_string_traits_on
         assert_eq!(ui.missing_builtin_string_trait_target("SampleMenu/ContentRect/LabelText/bogus", count), None);
         assert_eq!(ui.missing_builtin_string_trait_target("globals()/string", count), None);
     }
+}
+
+#[test]
+fn a_feed_rows_trait_inside_a_tile_level_add_is_kept_on_the_row() {
+    // Synthetic, shaped like Kill Feed (ESPless)'s `combatlog.xml` rows (#9042): the row's
+    // `<_KF_Attacker>` is written inside an `<add>` that stands in the tile, in no trait.
+    let src = MemSource::default().with("feed.xml", r#"<menu name="Feed">
+      <rect name="Row1">
+        <add>
+          <_KF_Attacker>Raider</_KF_Attacker>
+        </add>
+        <text name="Attacker"><string><copy src="parent()" trait="_KF_Attacker"/></string></text>
+      </rect>
+    </menu>"#);
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "feed.xml").unwrap();
+    ui.update();
+    assert_eq!(ui.get_string("Feed/Row1/_KF_Attacker").as_deref(), Some("Raider"));
+    assert_eq!(ui.get_string("Feed/Row1/Attacker/string").as_deref(), Some("Raider"));
+    assert!(!ui.warnings.iter().any(|w| w.contains("is no operator")), "{:?}", ui.warnings);
+    assert!(ui.warnings.iter().any(|w| w.contains("<_KF_Attacker> inside <add>")), "{:?}", ui.warnings);
+}
+
+#[test]
+fn a_texts_zoom_scales_it_only_with_uio() {
+    let menu = r#"<menu name="M"><text name="Own"><zoom>75</zoom></text><text name="Shrunk"/><text name="Zero"><zoom>0</zoom></text><text name="Minus"><zoom>-1</zoom></text><text name="Plain"/><rect name="Card"/></menu>"#;
+    let without = MemSource::default().with("menus/m.xml", menu);
+    let with = MemSource::default()
+        .with("menus/m.xml", menu)
+        .with_loose("menus/prefabs/mod/zoom.xml", "<zoom>0.1</zoom>")
+        .with_loose("menus/prefabs/mod/card.xml", r#"<text name="Small"><zoom>60</zoom></text>"#)
+        .with("uio/public/mod.txt", "mod\\zoom.xml::M::Shrunk\ntrue\nmod\\card.xml::M::Card\ntrue\n");
+    let load = |src: &MemSource| {
+        let mut ui = Ui::new();
+        ui.configure_uio(src, |_| false);
+        ui.load_menu(src, "menus/m.xml").unwrap();
+        ui.update();
+        ui
+    };
+    let scale = |ui: &Ui, name: &str| ui.text_zoom_scale(ui.find_tile(&format!("M/{name}")).unwrap());
+    let ui = load(&with);
+    assert_eq!((scale(&ui, "Own"), scale(&ui, "Shrunk"), scale(&ui, "Card/Small")), (0.75, 0.001, 0.6));
+    assert_eq!((scale(&ui, "Zero"), scale(&ui, "Minus"), scale(&ui, "Plain")), (1.0, 1.0, 1.0));
+    assert_eq!(scale(&load(&without), "Own"), 1.0);
+    // UIO alone, before any mod uses it: its own list is enough.
+    assert_eq!(scale(&load(&without.with("uio/supported.txt", "")), "Own"), 0.75);
+}
+
+#[test]
+fn alpha_and_brightness_operators_without_a_copy_start_from_the_default() {
+    let src = MemSource::default().with(
+        "start.xml",
+        r#"<menu name="M">
+  <text name="Dim"><brightness><mul>0.8</mul></brightness><alpha><mul>0.5</mul></alpha></text>
+  <image name="Pic"><Brightness><sub>55</sub></Brightness></image>
+  <text name="Copied"><brightness><copy>100</copy><mul>0.5</mul></brightness></text>
+  <text name="Nested"><brightness><copy>10</copy><add><add>5</add></add></brightness></text>
+  <rect name="Box"><alpha><add>40</add></alpha></rect>
+  <text name="Placed"><x><add>15</add></x><_brightness><mul>2</mul></_brightness></text>
+</menu>"#,
+    );
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "start.xml").unwrap();
+    ui.update();
+    let f = |path: &str| ui.get_float(&format!("M/{path}")).unwrap();
+    assert_eq!((f("Dim/brightness"), f("Dim/alpha")), (204.0, 127.5));
+    assert_eq!(f("Pic/brightness"), 200.0);
+    // A `<copy>` first, a nested list, a kind without the default and other traits: as before.
+    assert_eq!(f("Copied/brightness"), 50.0);
+    assert_eq!(f("Nested/brightness"), 15.0);
+    assert_eq!(f("Box/alpha"), 40.0);
+    assert_eq!((f("Placed/x"), f("Placed/_brightness")), (15.0, 0.0));
 }

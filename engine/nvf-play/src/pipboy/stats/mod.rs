@@ -25,10 +25,14 @@
 //! - **Keys** [design]: Up/Down (W/S) select in a list, the arrows choose CND, RAD, EFF
 //!   (S is the Stimpak's key there, E the Doctor's Bag's; 1-6 choose the head, torso,
 //!   left arm, right arm, left leg or right leg for the Stimpak, the same key again the
-//!   whole body; X cycles through the limbs and body; the pointer on a limb's bar
-//!   chooses it while there), Page Up/Down
+//!   whole body; the pointer on a limb's bar
+//!   chooses it while there; with a controller, and only then (#11160), X goes into the limbs, where the left
+//!   stick moves from part to part and B goes back to the body, [`StatsView::limb_mode`],
+//!   #10068), Page Up/Down
 //!   scroll the description, the wheel
-//!   scrolls the list or, over it, the description; R switches General's lists. The
+//!   scrolls the list or, over it, the description (on EFF the list of effects); on a
+//!   controller the right stick scrolls the description, or on EFF the list (#9475);
+//!   R switches General's lists. The
 //!   pointer selects the row it moves onto (as the list boxes do), clicks the buttons and
 //!   the scroll arrows.
 //!
@@ -43,8 +47,9 @@ pub mod read;
 #[cfg(test)]
 mod input_tests;
 
+use fnv_extender::traits::*;
 use super::frame::{self, Align, Card, Ctx, Kit, DIMMED, FADE, FILL, LINE, THICK};
-use super::labels::{built_in_label, label};
+use super::labels::{built_in_label, label, word};
 use super::{Page, PageBody, PipBoy, PipBoyScreen};
 use crate::interface::{pipboy_amber as amber, at};
 use bevy::ecs::system::SystemParam;
@@ -52,6 +57,7 @@ use bevy::image::CompressedImageFormatSupport;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use fnv_sim::FormId;
+use fnv_util::words::tr;
 use model::{Row, Snapshot};
 use nvf_assets::GameData;
 
@@ -85,6 +91,40 @@ const HINT_KEYS: [&str; 4] = ["S)", "E)", "A)", "X)"];
 /// (`crate::pad::menu_buttons`: A, X, Y on CND; A, X on RAD) [design: #1662, #1898].
 pub(crate) const HINT_KEY_CODES: [KeyCode; 5] = [KeyCode::KeyS, KeyCode::KeyE, KeyCode::KeyA, KeyCode::KeyX, KeyCode::KeyX];
 const SWITCH_LIMBS: usize = 4;
+
+/// Where the left stick goes from each body part in the limb mode, in `model::LIMB_NAMES`' order:
+/// up, down, left, right, by where the parts stand on the screen (his left arm at the right)
+/// [observed: #10068, the reporter's video of the original, the stick moves the choice round the
+/// body; hypothesis: which part each push goes to, observer check 10068-limbs-on-a-controller].
+const LIMB_STEPS: [[usize; 4]; 6] = [[0, 1, 3, 2], [0, 4, 3, 2], [0, 4, 1, 2], [0, 5, 3, 1], [2, 4, 5, 4], [3, 5, 5, 4]];
+/// The chosen part and its bar fade out and in again in this many seconds [observed: #10068, that
+/// they fade; design: the time], in this many steps from full to none.
+const LIMB_FADE_SECS: f32 = 1.0;
+const LIMB_FADE_STEPS: u8 = 12;
+
+/// Whether the hints name a controller's buttons: the limb mode is the controller's.
+fn on_controller() -> bool {
+    crate::pad::labels() != crate::pad::Labels::Keys
+}
+
+/// The limb hint's words: "Limbs" and in the mode "Body" on a controller [observed: #10068, the
+/// reporter's video of the original], a load order's own `sSwitchLimbs` before the first. The
+/// keyboard's hint is not shown (#11160); a menu file that shows it has that setting or our label.
+pub(crate) fn limb_word(switch_limbs: &str, mode: bool, controller: bool) -> String {
+    if mode {
+        return tr("Body").to_string();
+    }
+    if controller && fnv_ui::strings::shown("sSwitchLimbs").is_some_and(|own| own == switch_limbs) {
+        return tr("Limbs").to_string();
+    }
+    switch_limbs.to_string()
+}
+
+/// The limb hint's key: X, and in the mode the controller's B.
+pub(crate) fn limb_key(mode: bool) -> String {
+    let at = crate::pad::MenuAt { code: Some(fnv_game::game::menus::STATS), tab: 0 };
+    crate::pad::hint(&[if mode { KeyCode::Escape } else { KeyCode::KeyX }], at)
+}
 
 /// The status tab's hint `i` for the device in use.
 fn hint_key(v: &StatsView, i: usize) -> String {
@@ -172,6 +212,12 @@ const SEPARATOR: (f32, f32) = (22.0, 319.0);
 const DESC_Y: f32 = 333.0;
 const DESC_HEIGHT: f32 = 175.0;
 pub(crate) const DESC_STEP: f32 = 20.0;
+/// The controller's right stick scrolls a list tab's description and the EFF list this fast at
+/// a full push, canvas units a second [design: as the DATA page's right pane
+/// (`super::data`'s `PANE_STICK_SPEED`, one note window of 385 a second); that the original
+/// scrolls such text panes with the right stick is observed on DATA (#1667), on STATS a
+/// player's report (#9475)].
+const STICK_SPEED: f32 = 385.0;
 const DESC_TOP: f32 = 5.0;
 const DESC_BAR: (f32, f32) = (35.0, 130.0);
 /// Lines of a paragraph are 35 apart [observed: message-menu.md §3, font 2].
@@ -226,6 +272,12 @@ pub struct StatsView {
     /// The limb chosen by keyboard or controller on CND for the Stimpak (`model::LIMB_NAMES`); `None` the
     /// whole body.
     pub limb: Option<usize>,
+    /// A controller is choosing among the limbs on CND (#10068): the left stick moves `limb`, B
+    /// goes back to the body, and the tabs, the pages and CND, RAD and EFF wait
+    /// ([`StatsView::choosing_limb`]).
+    limb_mode: bool,
+    /// How far the chosen part has faded, of [`LIMB_FADE_STEPS`].
+    limb_fade: u8,
     /// The selected row is boxed: after a key moved the selection or while the pointer
     /// is on a row [observed: no box on the owner's S.P.E.C.I.A.L. and Skills
     /// screenshots, the pointer on the tab line or off the screen, the selected row's
@@ -234,9 +286,9 @@ pub struct StatsView {
     /// The pointer when the page was drawn: a row under a pointer that has not moved
     /// since does not take the selection.
     drawn_at: Option<Vec2>,
-    /// X changed `limb` since the last draw; the next draw turns it into `keep_limb`.
+    /// A key changed `limb` under the pointer since the last draw; the next draw turns it into `keep_limb`.
     cycled: bool,
-    /// [design] This draw followed X changing `limb`: a limb's bar drawn under the
+    /// [design] This draw followed a key changing `limb`: a limb's bar drawn under the
     /// unmoved pointer does not take the choice back (#1898). Other draws leave limb
     /// bars hovered under an unmoved pointer, as before.
     keep_limb: bool,
@@ -257,7 +309,7 @@ pub struct StatsView {
 
 impl Default for StatsView {
     fn default() -> StatsView {
-        StatsView { status: 0, selected: [0; 5], top: [0; 5], desc: 0, reputation: true, hover: None, limb: None, highlight: false, drawn_at: None, cycled: false, keep_limb: false, lens: [0; 5], desc_max: 0, rows_shown: [VISIBLE; 5], scroll_most: [None; 5], status_pages: 3 }
+        StatsView { status: 0, selected: [0; 5], top: [0; 5], desc: 0, reputation: true, hover: None, limb: None, limb_mode: false, limb_fade: 0, highlight: false, drawn_at: None, cycled: false, keep_limb: false, lens: [0; 5], desc_max: 0, rows_shown: [VISIBLE; 5], scroll_most: [None; 5], status_pages: 3 }
     }
 }
 
@@ -307,6 +359,18 @@ impl StatsView {
         self.top[tab] = self.top[tab].min(self.list_most(tab));
     }
 
+    /// Scroll the EFF list by `by` rows: Status's list (`top[0]`, as long as the effects,
+    /// [`StatsView::set_effects`]) within the rows the view that draws it shows (#9475).
+    pub fn scroll_effects(&mut self, by: i32) {
+        self.scroll(0, by);
+    }
+
+    /// How many EFF lines there are, for [`StatsView::scroll_effects`].
+    pub fn set_effects(&mut self, len: usize) {
+        self.lens[0] = len;
+        self.top[0] = self.top[0].min(self.list_most(0));
+    }
+
     pub fn scroll_desc(&mut self, by: i32) {
         self.desc = (self.desc as i32 + by).clamp(0, self.desc_max as i32) as usize;
     }
@@ -332,6 +396,7 @@ impl StatsView {
     /// The limb a Stimpak goes on: the one under the pointer, else the one chosen by key.
     pub fn aimed(&self) -> Option<usize> {
         match self.hover {
+            _ if self.choosing_limb() => self.limb,
             Some(Spot::Limb(i)) => Some(i),
             _ => self.limb,
         }
@@ -353,15 +418,49 @@ impl StatsView {
         self.status = self.status.min(self.status_pages - 1);
     }
 
-    /// [design] Body, then the six limbs in model order, then body again.
-    pub fn cycle_limb(&mut self) {
-        self.limb = match self.aimed() {
-            None => Some(0),
-            Some(i) if i + 1 < model::LIMB_NAMES.len() => Some(i + 1),
-            _ => None,
-        };
-        self.hover = None;
-        self.cycled = true;
+    /// Whether the controller's limb mode is on (#10068).
+    pub fn choosing_limb(&self) -> bool {
+        self.limb_mode && self.status == 0
+    }
+
+    /// X: into the limb mode on a controller, from the head on if none is chosen [hypothesis:
+    /// where the original begins]. Nothing with the keyboard and mouse, as in the original (#11160).
+    fn press_limbs(&mut self, controller: bool) {
+        if controller && !self.choosing_limb() {
+            self.limb = Some(self.aimed().unwrap_or(0));
+            self.hover = None;
+            self.limb_mode = true;
+            self.limb_fade = 0;
+        }
+    }
+
+    /// A click on the limb hint: X, or in the mode the B it names.
+    pub(crate) fn click_limbs(&mut self) {
+        if self.choosing_limb() {
+            self.leave_limbs();
+        } else {
+            self.press_limbs(on_controller());
+        }
+    }
+
+    /// Back to the body; nothing outside the limb mode.
+    fn leave_limbs(&mut self) {
+        if self.limb_mode {
+            self.limb_mode = false;
+            self.limb = None;
+            self.limb_fade = 0;
+        }
+    }
+
+    /// The chosen part's strength in the limb mode, 0 to 1: `None` outside it.
+    pub(crate) fn limb_ink(&self) -> Option<f32> {
+        self.choosing_limb().then(|| 1.0 - f32::from(self.limb_fade) / f32::from(LIMB_FADE_STEPS))
+    }
+
+    /// The limb mode on a part, faded by `share` (0 to 1), for the views' tests.
+    #[cfg(test)]
+    pub(crate) fn choosing(limb: usize, share: f32) -> StatsView {
+        StatsView { limb: Some(limb), limb_mode: true, limb_fade: (share * f32::from(LIMB_FADE_STEPS)) as u8, ..StatsView::default() }
     }
 
     /// Switch General between its two lists.
@@ -370,6 +469,13 @@ impl StatsView {
         self.selected[4] = 0;
         self.top[4] = 0;
     }
+}
+
+/// How far the chosen part has faded `secs` into the limb mode, or since the choice moved: a part
+/// just chosen is seen first.
+fn fade_step(secs: f32) -> u8 {
+    let out = 0.5 - 0.5 * (std::f32::consts::TAU * secs / LIMB_FADE_SECS).cos();
+    (out * f32::from(LIMB_FADE_STEPS)).round() as u8
 }
 
 /// Change the view through `f`, marking it changed only when it did.
@@ -395,7 +501,7 @@ pub struct Sources<'w> {
     sim: ResMut<'w, crate::sim::SimState>,
     script: Option<ResMut<'w, crate::script::ScriptState>>,
     play: Option<Res<'w, crate::PlayWorld>>,
-    p2c1: Option<Res<'w, crate::codemod_p2c1::Phase2c1Bridge>>,
+    p2c1: Option<Res<'w, crate::codemod_hooks::CodemodWorldHooks>>,
 }
 
 #[derive(SystemParam)]
@@ -408,6 +514,9 @@ pub struct Input<'w, 's> {
     asks: MessageWriter<'w, UseHint>,
     tiles: Option<Res<'w, crate::tiles::stats_menu::StatsTiles>>,
     taken: Option<Res<'w, super::KeysTaken>>,
+    pads: crate::pad::ActionPads<'w, 's>,
+    bindings: Option<Res<'w, crate::bindings::Bindings>>,
+    menu_keys: Option<Res<'w, crate::pad::MenuKeys>>,
 }
 
 /// Keep a cached [`read::Forms`] aligned with the active [`crate::PlayWorld`]'s load
@@ -429,8 +538,13 @@ pub struct StateMemory {
     forms: Option<read::Forms>,
     last: Option<Snapshot>,
     wheel: f32,
+    /// The right stick's scroll short of a whole step, and whether it scrolled last frame.
+    stick: f32,
+    sticking: bool,
     aid: Option<Vec<(f32, AidStep)>>,
     logged: String,
+    /// The part the limb mode has chosen and the seconds since, for its fading.
+    limb: (Option<usize>, f32),
     /// The tab and frame the page last showed, while it shows.
     page: Option<(usize, super::Frame)>,
     /// The test aid's `longdesc`.
@@ -478,6 +592,8 @@ pub fn prepare(
     };
     if !pip.shown() || pip.page != Page::Stats {
         input.wheel.clear();
+        // The limb mode ends with the page: nothing elsewhere waits for it.
+        change(&mut view, StatsView::leave_limbs);
         mem.page = None;
         prepared.snap = None;
         prepared.new = false;
@@ -492,7 +608,9 @@ pub fn prepare(
         change(&mut view, |v| {
             v.highlight = false;
             v.hover = None;
+            v.leave_limbs();
             v.limb = None;
+            v.top[0] = 0;
         });
     }
     // Test aid and keys.
@@ -528,6 +646,11 @@ pub fn prepare(
         // keyboard's A stepping from S.P.E.C.I.A.L. to a Status left on RAD uses no
         // RadAway (#1899).
         if !new {
+            // A controller's B; Start, which presses the same key, opens the pause menu.
+            let back = input.menu_keys.as_ref().is_some_and(|p| p.esc_is_back()) && input.keys.snapshot().just_pressed(KeyCode::Escape);
+            if view.limb_mode && (back || view.status != 0 || !on_controller()) {
+                change(&mut view, StatsView::leave_limbs);
+            }
             let hardcore = src.script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.hardcore());
             change(&mut view, |v| ask = keys(&input.keys.snapshot(), v, tab, hardcore));
         }
@@ -554,10 +677,34 @@ pub fn prepare(
                 change(&mut view, |v| v.scroll_desc(-whole as i32));
             } else if tab > 0 {
                 change(&mut view, |v| v.scroll(tab, -whole as i32));
+            } else if view.status == 2 {
+                change(&mut view, |v| v.scroll_effects(-whole as i32));
             }
         }
+        // On a controller the right stick's up and down scrolls the EFF list on Status and the
+        // description on S.P.E.C.I.A.L., Skills and Perks while held (#9475; [`STICK_SPEED`]).
+        let controller = input.bindings.as_ref().is_some_and(|b| b.device == crate::bindings::InputDevice::Controller);
+        let eff = tab == 0 && view.status == 2;
+        let push = if controller && (eff || (1..=3).contains(&tab)) { crate::pad::stick(&input.pads, false).y } else { 0.0 };
+        let step = if eff { EFF_ROW } else { DESC_STEP };
+        let by = stick_steps(&mut mem.stick, push, input.time.delta_secs_f64() as f32, step);
+        if by != 0 {
+            change(&mut view, |v| if eff { v.scroll_effects(by) } else { v.scroll_desc(by) });
+        }
+        if mem.sticking && push == 0.0 {
+            let (what, at, most) = if eff { ("EFF list", view.top[0], view.list_most(0)) } else { ("description", view.desc, view.desc_bound()) };
+            info!("pipboy stats: {what} scrolled by the right stick to {at} of {most}");
+        }
+        mem.sticking = push != 0.0;
     } else {
         input.wheel.clear();
+    }
+    if view.choosing_limb() {
+        let secs = if mem.limb.0 == view.limb { mem.limb.1 + input.time.delta_secs_f64() as f32 } else { 0.0 };
+        mem.limb = (view.limb, secs % LIMB_FADE_SECS);
+        change(&mut view, |v| v.limb_fade = fade_step(secs));
+    } else {
+        mem.limb = (None, 0.0);
     }
     // What is shown.
     let Some(forms) = sync_forms(&mut mem.forms, src.play.as_deref()) else {
@@ -567,7 +714,7 @@ pub fn prepare(
     let script = src.script.as_mut().map(|s| s.bypass_change_detection());
     let mut snap = read::snapshot(forms, src.sim.bypass_change_detection(), script);
     if let Some(p2c1) = src.p2c1.as_deref() {
-        for eff in p2c1.player_effect_lines() {
+        for eff in p2c1.0.player_effect_lines() {
             let changes: Vec<model::Change> = eff
                 .modifiers
                 .iter()
@@ -598,10 +745,10 @@ pub fn prepare(
                 .collect();
             let mods_text = model::changes_text(&changes);
             let cat = match eff.category {
-                fnv_codemod::phase2c1::EffectCategory::Buff => "Buff",
-                fnv_codemod::phase2c1::EffectCategory::Debuff => "Debuff",
-                fnv_codemod::phase2c1::EffectCategory::Chem => "Chem",
-                fnv_codemod::phase2c1::EffectCategory::Disease => "Disease",
+                crate::codemod_hooks::EffectCategoryView::Buff => tr("Buff"),
+                crate::codemod_hooks::EffectCategoryView::Debuff => tr("Debuff"),
+                crate::codemod_hooks::EffectCategoryView::Chem => tr("Chem"),
+                crate::codemod_hooks::EffectCategoryView::Disease => tr("Disease"),
             };
             let secs = eff.remaining_secs.max(0.0);
             let name = eff.name.clone();
@@ -619,7 +766,10 @@ pub fn prepare(
         }
     }
     // Keep the selection within the lists.
-    let lens = [0, snap.special.len(), snap.skills.len(), snap.perks.len(), snap.rows(4, view.reputation).len()];
+    if view.lens[0] != snap.effects.len() {
+        change(&mut view, |v| v.set_effects(snap.effects.len()));
+    }
+    let lens = [snap.effects.len(), snap.special.len(), snap.skills.len(), snap.perks.len(), snap.rows(4, view.reputation).len()];
     if view.lens != lens {
         change(&mut view, |v| {
             v.lens = lens;
@@ -677,14 +827,16 @@ pub fn draw(
     screen: Option<Res<PipBoyScreen>>,
     prepared: Res<Prepared>,
     mut d: Drawing,
-    mut last: Local<Option<Snapshot>>,
+    mut last: Local<Option<(Snapshot, crate::pad::Labels)>>,
 ) {
     let Some(mut view) = view else { return };
     let Some((body, b)) = bodies.iter().find(|(_, b)| b.page == Page::Stats) else { return };
     let Some(snap) = prepared.snap.as_ref() else { return };
     let tab = b.tab;
     let new = added.get(body).is_ok();
-    if !new && !view.is_changed() && last.as_ref() == Some(snap) {
+    // The hints name the device's keys, and the limbs' is only a controller's.
+    let labels = crate::pad::labels();
+    if !new && !view.is_changed() && last.as_ref().is_some_and(|(s, l)| s == snap && *l == labels) {
         return;
     }
     let mut c = Ctx::new(&mut d.kit, d.data.as_deref(), &mut d.images, d.formats.as_deref(), &d.glyphs);
@@ -706,7 +858,7 @@ pub fn draw(
             t => listed(p, &mut c, v, snap, t),
         }
     });
-    *last = Some(snap.clone());
+    *last = Some((snap.clone(), labels));
 }
 
 /// A heading card's figures, as every view of the page writes them: current/maximum, "--"
@@ -720,7 +872,7 @@ pub(crate) const STATUS_PAGES: [&str; 6] = ["CND", "RAD", "EFF", "H2O", "FOD", "
 
 /// One line for the log: what the tab shows selected.
 fn describe(view: &StatsView, snap: &Snapshot, tab: usize) -> String {
-    let name = Page::Stats.tabs()[tab];
+    let name = Page::Stats.log_tab(tab);
     match tab {
         0 => {
             let limb = view.limb.filter(|_| view.status == 0).map_or(String::new(), |i| format!(" ({} chosen)", model::LIMB_NAMES[i]));
@@ -748,6 +900,15 @@ fn describe(view: &StatsView, snap: &Snapshot, tab: usize) -> String {
 fn keys(keys: &ButtonInput<KeyCode>, view: &mut StatsView, tab: usize, hardcore: bool) -> Option<UseHint> {
     use KeyCode::*;
     if tab == 0 {
+        if view.choosing_limb() {
+            let pushed = [ArrowUp, ArrowDown, ArrowLeft, ArrowRight].into_iter().position(|k| keys.just_pressed(k));
+            if let (Some(way), Some(at)) = (pushed, view.limb) {
+                view.limb = Some(LIMB_STEPS[at][way]);
+            }
+            // The Stimpak and the Doctor's Bag, on the part chosen [hypothesis: the original's
+            // buttons do in the mode what their hints go on saying].
+            return [(KeyS, model::STIMPAK), (KeyE, model::DOCTORS_BAG)].into_iter().find(|(k, _)| keys.just_pressed(*k)).and_then(|(_, i)| hint_pressed(view, i, hardcore));
+        }
         if keys.just_pressed(ArrowUp) && view.status > 0 {
             view.status -= 1;
         }
@@ -756,7 +917,7 @@ fn keys(keys: &ButtonInput<KeyCode>, view: &mut StatsView, tab: usize, hardcore:
         }
         if view.status == 0 {
             if keys.just_pressed(KeyX) {
-                view.cycle_limb();
+                view.press_limbs(on_controller());
             }
             for (i, k) in [Digit1, Digit2, Digit3, Digit4, Digit5, Digit6].into_iter().enumerate() {
                 if keys.just_pressed(k) {
@@ -820,7 +981,7 @@ fn on_over(over: On<PointerOver>, spots: Query<&Spot>, view: Option<ResMut<Stats
     let (Ok(&spot), Some(mut view)) = (spots.get(over.entity), view) else { return };
     let tab = pip.tab();
     // A row drawn under a pointer that has not moved keeps the selection; [design] so
-    // does the limb X just chose, against a limb's bar redrawn under it (`keep_limb`).
+    // does the limb a key just chose, against a limb's bar redrawn under it (`keep_limb`).
     let at = screen.as_ref().and_then(|s| s.pointer);
     let kept = match spot {
         Spot::Row(_) => true,
@@ -869,7 +1030,7 @@ fn on_click(click: On<PointerClick>, spots: Query<&Spot>, view: Option<ResMut<St
         Spot::Sub(i) => v.status = i,
         Spot::Row(i) => v.select(tab, i),
         Spot::Switch => v.switch(),
-        Spot::Hint(SWITCH_LIMBS) => v.cycle_limb(),
+        Spot::Hint(SWITCH_LIMBS) => v.click_limbs(),
         Spot::DescUp => v.scroll_desc(-1),
         Spot::DescDown => v.scroll_desc(1),
         Spot::ListUp => v.scroll(tab, -1),
@@ -895,8 +1056,12 @@ fn box_text_top(c: &Ctx, top: f32, h: f32) -> f32 {
     top + (h - c.line_height(2)) / 2.0 + BOX_TEXT_DROP
 }
 
-fn status_hints(status: usize) -> &'static [(usize, usize)] {
+/// The page's hints and their slots. Without a controller the limbs' slot stays empty and the
+/// Doctor's Bag keeps its place [observed: the original's CND with the keyboard and mouse,
+/// `tools/capture/menu_words`, 2026-12-31].
+fn status_hints(status: usize, controller: bool) -> &'static [(usize, usize)] {
     match status {
+        0 if !controller => &[(0, 0), (1, 2)],
         0 => &[(0, 0), (SWITCH_LIMBS, 1), (1, 2)],
         1 => &[(2, 0), (3, 1)],
         _ => &[],
@@ -908,6 +1073,8 @@ fn status(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Snap
     let o = STATUS.min;
     let h = c.line_height(2) + SUB_VERBUF;
     let mut spots = Vec::new();
+    // In the limb mode the buttons are dim [observed: #10068].
+    let choosing = v.choosing_limb();
     let names = [built_in_label("sStatsCNDAbbrev"), built_in_label("sStatsRADAbbrev"), built_in_label("sStatsEFFAbbrev")];
     for (i, name) in names.iter().enumerate() {
         let r = Rect::new(o.x, o.y + h * i as f32, o.x + SUB_WIDTH, o.y + h * (i as f32 + 1.0));
@@ -916,12 +1083,13 @@ fn status(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Snap
             let fill = selected.then(|| amber(FILL.0).with_alpha(FILL.1 / 255.0));
             c.boxed(p, r, amber(LINE), fill);
         }
-        c.text(p, 2, name, r.min.x + SUB_HORBUF / 2.0, box_text_top(c, r.min.y, h), Align::Left, c.bright());
+        c.text(p, 2, name, r.min.x + SUB_HORBUF / 2.0, box_text_top(c, r.min.y, h), Align::Left, if choosing { amber(DIMMED) } else { c.bright() });
         spots.push((r, Spot::Sub(i)));
     }
     // Keep the existing slots: Stimpak, limb switch, Doctor's Bag; or RadAway, Rad-X.
-    for &(i, slot) in status_hints(v.status) {
-        let text = if i == SWITCH_LIMBS { &s.switch_limbs } else { &s.hints.texts[i] };
+    for &(i, slot) in status_hints(v.status, on_controller()) {
+        let limbs = i == SWITCH_LIMBS;
+        let text = &if limbs { limb_word(&s.switch_limbs, choosing, on_controller()) } else { s.hints.texts[i].clone() };
         let size = text_box(c, text, HINT_HORBUF, HINT_VERBUF);
         let right = o.x + HINT_X;
         let top = o.y + HINT_Y + size.y * slot as f32;
@@ -937,13 +1105,13 @@ fn status(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Snap
         }
         let ty = box_text_top(c, top, size.y);
         c.text(p, 2, text, right - HINT_HORBUF / 2.0, ty, Align::Right, colour);
-        c.text(p, 2, &hint_key(v, i), right + HINT_KEY_GAP, ty, Align::Left, colour);
+        c.text(p, 2, &if limbs { limb_key(choosing) } else { hint_key(v, i) }, right + HINT_KEY_GAP, ty, Align::Left, colour);
         spots.push((r, Spot::Hint(i)));
     }
     match v.status {
         0 => condition(p, c, v, s, &mut spots),
         1 => radiation(p, c, s),
-        _ => effects(p, c, s),
+        _ => effects(p, c, v, s),
     }
     for (r, sp) in spots {
         spot(p, r, sp);
@@ -951,33 +1119,40 @@ fn status(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Snap
 }
 
 /// CND: the Vault Boy, his bars and the name; each bar takes the pointer (a Stimpak on
-/// that limb), boxed while pointed at or chosen [design].
+/// that limb), boxed while pointed at or chosen [design]; in the controller's limb mode the chosen
+/// part and its bar fade out and in instead [observed: #10068].
 fn condition(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &StatsView, s: &Snapshot, spots: &mut Vec<(Rect, Spot)>) {
     let z = BOY_ZOOM;
     let head_size = HEAD * z;
     let head = Vec2::new(STATUS.min.x + (STATUS.width() - head_size.x) / 2.0, STATUS.min.y + HEAD_Y);
     let crippled = |i: usize| s.limbs[i] <= 0.0;
+    let bright = c.bright();
+    let faded = v.limb.zip(v.limb_ink());
+    let ink = |i: usize| match faded {
+        Some((at, alpha)) if at == i => bright.with_alpha(alpha),
+        _ => bright,
+    };
     // A crippled piece by its "_broken" picture [hypothesis: the files' names].
     let piece = boy_picture;
     // Only the actual own image supplies density, independently for every piece.
     // Atlas-backed pieces retain the existing zoom (pipboy-paperdoll-density.md).
     let head_path = piece("head", crippled(0));
     let head_zoom = z * c.picture_zoom(&head_path, 128.0);
-    c.image_cut(p, &head_path, head.x, head.y, head_size.x, head_size.y, head_zoom, c.bright());
+    c.image_cut(p, &head_path, head.x, head.y, head_size.x, head_size.y, head_zoom, ink(0));
     // The face [hypothesis: face_00, the smile on the owner's screenshot; when the
     // others (01–04, 10) show is not known], centred in the head's height and 16 lower.
     let face_size = FACE.1 * z;
     let face_zoom = z * c.picture_zoom(BOY_FACE, 128.0);
-    c.image_cut(p, BOY_FACE, head.x + FACE.0.x, head.y + (head_size.y - face_size.y) / 2.0 + FACE.0.y * z, face_size.x, face_size.y, face_zoom, c.bright());
+    c.image_cut(p, BOY_FACE, head.x + FACE.0.x, head.y + (head_size.y - face_size.y) / 2.0 + FACE.0.y * z, face_size.x, face_size.y, face_zoom, ink(0));
     let torso = head + TORSO.0 * z;
     let torso_path = piece("torso", crippled(1));
     let torso_zoom = z * c.picture_zoom(&torso_path, 128.0);
-    c.image_cut(p, &torso_path, torso.x, torso.y, TORSO.1.x * z, TORSO.1.y * z, torso_zoom, c.bright());
+    c.image_cut(p, &torso_path, torso.x, torso.y, TORSO.1.x * z, TORSO.1.y * z, torso_zoom, ink(1));
     for (i, (place, size, name)) in LIMB_PIECES.iter().enumerate() {
         let y = if i == 0 { place.y } else { place.y * z };
         let path = piece(name, crippled(i + 2));
         let zoom = z * c.picture_zoom(&path, 128.0);
-        c.image_cut(p, &path, torso.x + place.x * z, torso.y + y, size.x * z, size.y * z, zoom, c.bright());
+        c.image_cut(p, &path, torso.x + place.x * z, torso.y + y, size.x * z, size.y * z, zoom, ink(i + 2));
     }
     // The bars, from the head: its bracket's file, place, the bar's x in it, and where
     // "Crippled" goes (right of the bracket's x, and down by the bar's y or not).
@@ -996,18 +1171,18 @@ fn condition(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &StatsView, s: &Snaps
         let path = format!("Interface\\VATS\\{file}.dds");
         let w = c.picture_size(&path).map_or(256.0, |s| s.x);
         let r = Rect::new(b.x, b.y, b.x + w, b.y + METER_HEIGHT);
-        if v.limb == Some(i) || v.hover == Some(Spot::Limb(i)) {
+        if faded.is_none() && (v.limb == Some(i) || v.hover == Some(Spot::Limb(i))) {
             c.boxed(p, r, amber(LINE), None);
         }
         spots.push((r, Spot::Limb(i)));
         if crippled(i) {
             // The bracket gives way to the word [documented: the text shows when the bar
-            // does not; hypothesis: the word, `sStatsCrippled` is not in the masters].
-            c.text(p, 2, "Crippled", b.x + text_x, b.y + if text_down { BAR_Y } else { 0.0 }, Align::Left, c.bright());
+            // does not; the word: observed, screen-strings-observed.md, `screens`].
+            c.text(p, 2, built_in_label("sStatsCrippled"), b.x + text_x, b.y + if text_down { BAR_Y } else { 0.0 }, Align::Left, ink(i));
             continue;
         }
-        c.image_cut(p, &path, b.x, b.y, w, METER_HEIGHT, 1.0, c.bright());
-        c.line(p, b.x + bar_x, b.y + BAR_Y, BAR_LENGTH * s.limbs[i] as f32, METER_HEIGHT - BAR_Y, c.bright());
+        c.image_cut(p, &path, b.x, b.y, w, METER_HEIGHT, 1.0, ink(i));
+        c.line(p, b.x + bar_x, b.y + BAR_Y, BAR_LENGTH * s.limbs[i] as f32, METER_HEIGHT - BAR_Y, ink(i));
     }
     // The name and level under him [observed: "Loot - Level 1"], centred, its middle on
     // the area's foot.
@@ -1032,7 +1207,7 @@ fn radiation(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Snapshot) {
     let top = o.y + RAD_Y;
     p.spawn((Node { overflow: Overflow::clip(), ..at(o.x, top, width, bracket.y) }, Pickable::IGNORE)).with_children(|q| {
         c.image_cut(q, RAD_BRACKET, width - bracket.x, 0.0, bracket.x, bracket.y, z, c.bright());
-        c.text(q, 2, "RAD RESIST", 0.0, NAME_Y, Align::Left, c.bright());
+        c.text(q, 2, word("sStatsRadResist", "RAD RESIST"), 0.0, NAME_Y, Align::Left, c.bright());
         let level = s.rad_resist.map_or("--".to_string(), |r| format!("{}%", model::whole(r)));
         c.text(q, 2, &level, width - 20.0, NAME_Y, Align::Right, c.bright());
     });
@@ -1040,7 +1215,7 @@ fn radiation(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Snapshot) {
     let meter = c.picture_size(RAD_METER).unwrap_or(Vec2::new(512.0, 128.0)) * z;
     let mx = o.x + bracket_x;
     c.image_cut(p, RAD_METER, mx, top, meter.x, meter.y, z, c.bright());
-    c.text(p, 2, "RADS", mx + left_edge, top + NAME_Y, Align::Left, c.bright());
+    c.text(p, 2, tr("RADS"), mx + left_edge, top + NAME_Y, Align::Left, c.bright());
     let (zero, full) = (RAD_ZERO * z, RAD_FULL * z);
     // [observed: no "0" at the zero mark on the owner's screenshot, nor a number at the
     // arrow at 0 rads; hypothesis: a 0 is not written.]
@@ -1078,23 +1253,45 @@ fn fit_text_width(c: &Ctx, font: usize, s: &str, max_w: f32) -> String {
     }
 }
 
-/// EFF: one line per source of changes, the list in the middle of the status area.
-fn effects(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Snapshot) {
+/// The steps of `step` canvas units the right stick's push `y` (up positive, dead zone taken
+/// off) scrolls in `dt` seconds at [`STICK_SPEED`], what is short of a whole step carried in
+/// `carry`: up scrolls back toward the top, as on DATA. A stick let go drops the carry.
+fn stick_steps(carry: &mut f32, y: f32, dt: f32, step: f32) -> i32 {
+    if y == 0.0 {
+        *carry = 0.0;
+        return 0;
+    }
+    *carry -= y * STICK_SPEED * dt / step;
+    let whole = carry.trunc();
+    *carry -= whole;
+    whole as i32
+}
+
+/// How many EFF lines the hand-built status area shows at once.
+fn effects_shown() -> usize {
+    ((STATUS.height() / EFF_ROW).floor() as usize).max(1)
+}
+
+/// EFF: one line per source of changes, the list in the middle of the status area, from the
+/// first line scrolled to (`top[0]`, #9475).
+fn effects(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Snapshot) {
+    v.set_rows_shown(0, effects_shown());
+    let first = v.top[0].min(s.effects.len());
     let th = c.line_height(2);
     if s.effects.is_empty() {
-        // [hypothesis: the words; `sStatsNoEffects` is not in the masters.]
-        c.text(p, 2, "No Effects", STATUS.min.x + STATUS.width() / 2.0, STATUS.min.y + (STATUS.height() - th) / 2.0, Align::Centre, c.bright());
+        // [observed: screen-strings-observed.md, `screens2` noeff]
+        c.text(p, 2, built_in_label("sStatsNoEffects"), STATUS.min.x + STATUS.width() / 2.0, STATUS.min.y + (STATUS.height() - th) / 2.0, Align::Centre, c.bright());
         return;
     }
     // The list is as high as its lines [hypothesis: fitted to the owner's screenshot,
     // where the one line stands at the middle].
     let x = STATUS.min.x + STATUS.width() - EFF_WIDTH + SCROLLBAR / 2.0 + EFF_ROW_X;
-    let height = EFF_ROW * s.effects.len() as f32;
+    let height = EFF_ROW * (s.effects.len() - first) as f32;
     let mut y = STATUS.min.y + ((STATUS.height() - height) / 2.0).max(0.0);
     let line_w = EFF_WIDTH - SCROLLBAR - ITEM_OFFSET / 2.0 - HIGHLIGHT_END - EFF_ROW_X;
     let gap = 24.0;
     let max_name_w = (line_w * 0.55).max(EFF_CHANGES_X - gap);
-    for (i, e) in s.effects.iter().enumerate() {
+    for (i, e) in s.effects.iter().enumerate().skip(first) {
         if y + EFF_ROW > STATUS.max.y {
             break;
         }
@@ -1289,7 +1486,7 @@ fn general(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Sna
     }
     if !s.hide_reputation {
         // The switch: the other list's name [hypothesis], its key after it.
-        let name = if v.reputation { built_in_label("sStatsGeneral") } else { "Reputation" };
+        let name = if v.reputation { built_in_label("sStatsGeneral") } else { tr("Reputation") };
         let size = text_box(c, name, HINT_HORBUF, HINT_VERBUF);
         let right = GENERAL.x + GENERAL_SWITCH.x;
         let top = GENERAL.y + GENERAL_SWITCH.y;
@@ -1306,7 +1503,7 @@ fn general(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Sna
     }
     if rows.is_empty() && v.reputation {
         // [hypothesis: the words.]
-        c.text(p, 2, "No reputations yet", r.min.x + r.width() / 2.0, r.min.y + (r.height() - th) / 2.0, Align::Centre, amber(DIMMED));
+        c.text(p, 2, tr("No reputations yet"), r.min.x + r.width() / 2.0, r.min.y + (r.height() - th) / 2.0, Align::Centre, amber(DIMMED));
     }
     list(p, c, v, 4, &rows, r, &mut spots);
     for (r, sp) in spots {

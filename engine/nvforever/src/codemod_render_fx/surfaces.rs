@@ -5,7 +5,7 @@
 use bevy::camera::visibility::RenderLayers;
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
-use nvf_play::codemod_p2a::fnv_codemod;
+use nvf_codemods::codemod_p2a::fnv_codemod;
 use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase5::{Binding, BindingKind};
@@ -14,7 +14,7 @@ use nvf_assets::nif_material::{
 };
 use nvf_assets::nif_surface_blend::{source_material, BlendShape};
 use nvf_assets::NifMaterial;
-use nvf_play::codemod_p3c::Phase3cBridge;
+use nvf_codemods::codemod_p3c::Phase3cBridge;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::CodemodRenderFxState;
@@ -1069,7 +1069,7 @@ pub(super) fn sync_scene_surfaces_and_optics(
         has_scope,
         is_aiming,
         third_person: control.as_deref().is_some_and(|c| c.third_person_view()),
-        native_lens_3d: scope.as_deref().is_some_and(|s| s.lens_3d),
+        native_lens_3d: false,
     };
     let inputs: Vec<BindingInput> = raw_bindings.iter().map(BindingInput::from_binding).collect();
     reconcile_scene_surfaces_and_optics(

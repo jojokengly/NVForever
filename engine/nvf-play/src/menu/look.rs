@@ -344,8 +344,10 @@ pub fn row_height(lines: usize) -> f32 {
 /// The first row to draw: the list's own first row, or a later one when rows of two
 /// lines above the selection would push it out of the list.
 pub fn first_shown(heights: &[f32], first: usize, selected: usize) -> usize {
+    // An emptied list with a selection left over has nothing to index (#9597).
+    let Some(last) = heights.len().checked_sub(1).map(|n| selected.min(n)) else { return 0 };
     let mut first = first.min(heights.len());
-    while first < selected && heights[first..=selected.min(heights.len().saturating_sub(1))].iter().sum::<f32>() > LIST_H {
+    while first < last && heights[first..=last].iter().sum::<f32>() > LIST_H {
         first += 1;
     }
     first
@@ -464,6 +466,11 @@ fn scroll_bar(p: &mut ChildSpawnerCommands, c: &mut Ctx, (x, y, height): (f32, f
 
 /// The scroll bar's width.
 pub const ROWS_BAR_W: f32 = BAR_W;
+
+/// The height of the scroll bar's arrow at each end, as [`spawn_rows_bar`] draws it now.
+pub fn rows_bar_arrow() -> f32 {
+    if vector_menu::on() { vector_menu::scroll_arrow(BAR_W).1 } else { BAR_ARROW }
+}
 
 struct Ctx<'a> {
     kit: &'a mut Kit,
@@ -1175,7 +1182,7 @@ pub const QUANTITY_BUTTONS: [&str; 2] = ["sOK", "sCancel"];
 pub fn quantity_words(game: Option<&fnv_game::Game<'_>>) -> [String; 2] {
     QUANTITY_BUTTONS.map(|name| match game {
         Some(g) => fnv_game::ui_loading::game_string(g, name),
-        None => fnv_ui::strings::built_in(name).unwrap_or_default().to_owned(),
+        None => fnv_ui::strings::shown(name).unwrap_or_default().to_owned(),
     })
 }
 
@@ -1608,6 +1615,9 @@ mod tests {
         // Seven rows of one line fit; two-line rows above the selection push the first
         // drawn row down until the selection fits.
         assert_eq!(first_shown(&[51.0; 10], 0, 6), 0);
+        // A list that emptied under its selection (#9597), or is shorter than it.
+        assert_eq!((first_shown(&[], 0, 6), first_shown(&[], 3, 0)), (0, 0));
+        assert_eq!(first_shown(&[51.0; 2], 0, 6), 0);
         let mut h = vec![51.0; 10];
         h[1] = 86.0;
         h[2] = 86.0;

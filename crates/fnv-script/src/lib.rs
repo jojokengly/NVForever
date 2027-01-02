@@ -21,6 +21,7 @@ pub mod decompile;
 pub mod float_json;
 pub mod ir;
 pub mod keys;
+pub mod lineup;
 pub mod resolve;
 pub mod table;
 pub mod unit;

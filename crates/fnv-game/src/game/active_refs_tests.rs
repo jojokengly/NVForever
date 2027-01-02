@@ -87,3 +87,45 @@ fn active_refs_follow_every_change_to_their_inputs_in_form_id_order() {
     g.data = &other_data;
     assert_eq!(active(&mut g), [B1, C1, NEW, OTHER]);
 }
+
+#[test]
+fn active_refs_include_live_scripted_imposters_once_in_form_id_order() {
+    use crate::data::Compiled;
+    use fnv_script::{Program, ScriptKind, ScriptUnit, UnitOwner};
+    let (mut data, mut forms, refs) = empty_game();
+    let script_id = FormId(0x9020);
+    let plain_base = FormId(0x9011);
+    forms.sigs.insert(BASE, *b"MISC");
+    forms.sigs.insert(plain_base, *b"MISC");
+    let unit = ScriptUnit {
+        plugin: "Test.esp".into(),
+        owner: UnitOwner::Other { sig: "SCPT".into(), form: script_id.0, ordinal: 0 },
+        kind: ScriptKind::Object,
+        header: Default::default(),
+        variables: Vec::new(),
+        refs: Vec::new(),
+        has_scda: true,
+        bytes: Vec::new(),
+        source: None,
+    };
+    let program = Program { script_name: false, blocks: Vec::new(), top: Vec::new() };
+    let unit_id = data.units.len();
+    data.units.push(Compiled::new(unit, program, 0));
+    data.scripts.insert(script_id, unit_id);
+    data.form_script.insert(BASE, script_id);
+    data.scripted_by_cell.insert(CELL_A, vec![A2]);
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    g.world.place_as(A1, BASE, Some(CELL_C), [0.0; 3], [0.0; 3]).unwrap();
+    g.world.place_as(A2, BASE, Some(CELL_A), [0.0; 3], [0.0; 3]).unwrap();
+    g.world.place_as(B1, BASE, Some(CELL_C), [0.0; 3], [0.0; 3]).unwrap();
+    g.world.place_as(C1, plain_base, Some(CELL_C), [0.0; 3], [0.0; 3]).unwrap();
+    g.world.set_deleted(B1, true).unwrap();
+    g.loaded_cells.insert(CELL_A);
+    g.imposter_refs = BTreeSet::from([A1, A2, B1, C1]);
+
+    // A1 is far and scripted (included), A2 is already loaded (once), B1 is deleted, C1 has no script.
+    assert_eq!(g.active_refs(), [A1, A2]);
+    // Clearing imposter_refs stops running A1.
+    g.imposter_refs.clear();
+    assert_eq!(g.active_refs(), [A2]);
+}

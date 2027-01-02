@@ -5,6 +5,7 @@
   {"kind": "actor_value", "of": "player", "av": "Speech", "value": 50}
  ],
  "actions": [
+  {"op": "get_item_count", "of": "VendorContainerTorresREF", "item": "ArmorPowerT45d", "label": "torres trunk before"},
   {"op": "note", "text": "Path (Hardin made Elder): the brotherhood chain's walk through Still in the Dark to the three lost patrols' discs (copied from brotherhood.actions.json, stand-ins as noted there); Hardin asks for help ousting McNamara (VMS55 objectives 50-52); Ramos is told (51) and later asked about the Chain That Binds (53); the datastore's Elder dismissal incidents (52) and Chain That Binds entry (54) are read; Hardin hears of the Chain and of the patrols' discs and calls the vote of no confidence (VMS55 101); the settling fade makes him Elder. He then sets the player's task for joining (VMS55a 10): the Van Graffs and their men killed (the quest script sees eight dead, 20); Hardin's thanks (objective 19) and the power armour training (100)."},
   {"op": "note", "text": "Stand-in for finding the first lost patrol at REPCONN HQ and taking its holotape (the disc's OnAdd gives the note with the password)."},
   {"op": "add_item", "to": "player", "item": "HVMissionDisc01", "count": 1},
@@ -115,16 +116,16 @@
   {"op": "choose", "topic": "VDialogueHiddenValleyEdgarHardinTopic030", "label": "the van graffs"},
   {"op": "wait_talk"},
   {"op": "get_quest", "quest": "VMS55a", "fields": ["running", "stage", "done.10", "objective.10.displayed"], "label": "milestone: VMS55a 10"},
-  {"op": "note", "text": "Stand-in for the trip to the Silver Rush in Freeside and the fight: the player kills Gloria, Jean-Baptiste, Simon and the five Van Graff thugs (each OnDeath counts NumVanGraffsDead in VMS29a); the quest script (every 5 s) sees eight dead."},
+  {"op": "note", "text": "Stand-in for the trip to the Silver Rush in Freeside and the fight: the player kills Gloria, Jean-Baptiste, Simon and the five Van Graff thugs (each OnDeath counts NumVanGraffsDead in VMS29a); the quest script (every 5 s) sees eight dead. Simon, who guards the door outside, comes last: the ones inside are killed while the player is in there, so the player need not go back in through a door whose script asks after Simon (with him killed third, a pilot run found the last thug behind that door and the door refused the player, #5177 [hypothesis: for want of his search]). The order counts for nothing in the quest."},
   {"op": "move_player", "to": "VFSGloriaVanGraffREF"},
   {"op": "kill", "actor": "VFSGloriaVanGraffREF", "killer": "player"},
   {"op": "kill", "actor": "VFSJeanBaptisteCuttingREF", "killer": "player"},
-  {"op": "kill", "actor": "VFSSimonREF", "killer": "player"},
   {"op": "kill", "actor": "VFSVanGraffThug01REF", "killer": "player"},
   {"op": "kill", "actor": "VFSVanGraffThug02REF", "killer": "player"},
   {"op": "kill", "actor": "VFSVanGraffThug03REF", "killer": "player"},
   {"op": "kill", "actor": "VFSVanGraffThug04REF", "killer": "player"},
   {"op": "kill", "actor": "VFSVanGraffThug05REF", "killer": "player"},
+  {"op": "kill", "actor": "VFSSimonREF", "killer": "player"},
   {"op": "advance_seconds", "seconds": 6},
   {"op": "get_quest", "quest": "VMS29a", "fields": ["var.NumVanGraffsDead"], "label": "van graffs dead"},
   {"op": "get_quest", "quest": "VMS55a", "fields": ["stage", "done.20", "objective.10.completed", "objective.19.displayed"], "label": "milestone: VMS55a 20"},
@@ -144,6 +145,16 @@
   {"op": "wait_talk"},
   {"op": "advance_seconds", "seconds": 1},
   {"op": "get_quest", "quest": "VMS55a", "fields": ["stage", "done.100", "completed"], "label": "final: VMS55a 100"},
-  {"op": "get_quest", "quest": "VDialogueHiddenValley", "fields": ["var.HVStore"], "label": "store opened"}
+  {"op": "get_quest", "quest": "VDialogueHiddenValley", "fields": ["var.HVStore"], "label": "store opened"},
+  {"op": "get_item_count", "of": "VendorContainerTorresREF", "item": "ArmorPowerT45d", "label": "torres trunk: ArmorPowerT45d"},
+  {"op": "get_item_count", "of": "VendorContainerTorresREF", "item": "ArmorPowerT45dHelmet", "label": "torres trunk: ArmorPowerT45dHelmet"},
+  {"op": "get_item_count", "of": "VendorContainerTorresREF", "item": "ArmorPowerT51b", "label": "torres trunk: ArmorPowerT51b"},
+  {"op": "get_item_count", "of": "VendorContainerTorresREF", "item": "ArmorPowerT51bHelmet", "label": "torres trunk: ArmorPowerT51bHelmet"},
+  {"op": "get_item_count", "of": "VendorContainerTorresREF", "item": "WeapNVGaussRifle", "label": "torres trunk: WeapNVGaussRifle"},
+  {"op": "get_item_count", "of": "VendorContainerTorresREF", "item": "WeapNVTriBeamLaserRifle", "label": "torres trunk: WeapNVTriBeamLaserRifle"},
+  {"op": "get_item_count", "of": "VendorContainerTorresREF", "item": "WeapNVLaserRCW", "label": "torres trunk: WeapNVLaserRCW"},
+  {"op": "get_item_count", "of": "VendorContainerTorresREF", "item": "WeapLaserRifle", "label": "torres trunk: WeapLaserRifle"},
+  {"op": "get_item_count", "of": "VendorContainerTorresREF", "item": "WeapLaserPistol", "label": "torres trunk: WeapLaserPistol"},
+  {"op": "get_item_count", "of": "VendorContainerTorresREF", "item": "WeapGatlingLaser", "label": "torres trunk: WeapGatlingLaser"}
  ]
 }

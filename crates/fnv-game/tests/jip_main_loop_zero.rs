@@ -229,7 +229,7 @@ fn fixture_with_plugin(plugin: &str) -> Fixture {
 }
 
 fn game(f: &Fixture) -> Game<'_> {
-    Game::new(
+    fnv_extender::new_game(
         &f.data,
         World::new(&f.forms, &f.refs, SimConfig::default()),
         GameConfig {
@@ -484,10 +484,11 @@ fn persistent_main_loop_keeps_its_registrar_and_does_not_collide_after_session_h
         "persistent SCPT main-loop callback must survive session handoff"
     );
 
-    // Register a new JIP handler in g2 with a non-script callable (Player NPC_); its seq
+    // Register a new JIP handler in g2 whose callable is a CompileScript handle not given
+    // out yet (kept, #9501; a record that is no function script is refused); its seq
     // must be > 1 so it cannot collide with the carried MainLoop's seq = 1.
     g2.run_query(
-        "Begin Function {}\nSetOnHitEventHandler Player 1\nEnd",
+        &format!("Begin Function {{}}\nSetOnHitEventHandler {}.0 1\nEnd", fnv_game::game::COMPILED_BASE + 90),
         RunCtx {
             self_ref: Some(FormId::PLAYER_REF),
             ..Default::default()
@@ -670,4 +671,47 @@ fn main_loop_supports_scpt_arrow_lambda_sgmlc_alias_delay_and_menu_flags() {
     g.tick();
     assert_eq!(g.world.global(COUNTER).unwrap(), 12.0);
     assert!(script_errors_since(&g, before).is_empty());
+}
+
+/// An add-on that has no master fetches the other mod's function by a bare number and a
+/// plugin name without its extension (#10441, #7592).
+#[test]
+fn a_function_fetched_from_another_plugin_registers_whichever_way_it_is_named() {
+    let f = fixture();
+    for id in ["GetFormFromMod \"OwnedMainLoop\" 820", "GetFormFromMod \"OwnedMainLoop.esm\" \"000820\""] {
+        let mut g = game(&f);
+        let before = g.events.len();
+        g.run_query(&format!("ref fn\nBegin Function {{}}\nlet fn := {id}\nSetGameMainLoopCallback fn 1 1 1\nEnd"), RunCtx::default()).unwrap();
+        g.tick();
+        assert_eq!(g.world.global(COUNTER).unwrap(), 1.0, "{id}");
+        assert!(script_errors_since(&g, before).is_empty(), "{id}");
+    }
+    // The line of smoke scenario jip-form-from-mod-spellings.
+    let mut g = game(&f);
+    g.run_query("Begin Function {}\nset OwnMainLoopCounter to 10 + 20 * ((GetFormFromMod \"OwnedMainLoop\" 820) == OwnedLoopFn)\nEnd", RunCtx::default()).unwrap();
+    assert_eq!(g.world.global(COUNTER).unwrap(), 30.0);
+}
+
+/// A mod's script that asks for a null callback at every run is reported once; a console or
+/// query line each time, and a second script on its own.
+#[test]
+fn a_scripts_refused_registration_is_reported_once() {
+    let f = fixture();
+    let mut g = game(&f);
+    let ask = |g: &mut Game| {
+        let before = g.events.len();
+        let warnings = capture_warnings(|| {
+            g.run_function(&XVal::Ref(REGISTRAR_ZERO), None, Vec::new(), None, RunCtx::default()).unwrap();
+        });
+        (script_errors_since(g, before).len(), warnings.len())
+    };
+    assert_eq!(ask(&mut g), (1, 1));
+    assert_eq!(ask(&mut g), (0, 0));
+    let before = g.events.len();
+    for _ in 0..2 {
+        g.run_query("ref empty\nBegin Function {}\nSetGameMainLoopCallback empty 1 1 1\nEnd", RunCtx::default()).unwrap();
+    }
+    assert_eq!(script_errors_since(&g, before).len(), 2);
+    // A new game (a load) reports it again.
+    assert_eq!(ask(&mut game(&f)), (1, 1));
 }

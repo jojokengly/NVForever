@@ -5,7 +5,7 @@
 name = "poker"
 source = "docs/design/poker.md: refused with 50 caps; with 500 the table opens at The Tops (buy-in 200), the player's seat plays by itself for a few hands, then leaves and the difference is settled in caps"
 areas = ["poker", "menus"]
-paths = ["crates/fnv-game/src/poker.rs", "engine/nvf-play/src/poker.rs", "engine/nvf-play/src/poker/**", "engine/nvforever/src/poker_view.rs"]
+paths = ["crates/fnv-game/src/poker.rs", "engine/nvf-minigames/src/poker.rs", "engine/nvf-minigames/src/poker/**", "engine/nvf-play/src/minigame_hooks.rs", "engine/nvforever/src/poker_view.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "off", NVF_PLAY_TEST_POKER = "2:seed:7,2:caps:50,3:open,5:caps:500,6:open:t,6.5:auto,44:exit", NVF_PLAY_TEST_SHOTS = "9:poker_table.png,30:poker_table_later.png" }
 args = ["--cell", "GSHouseInterior02", "--play", "--no-voice", "--no-messages"]
 run_seconds = 50

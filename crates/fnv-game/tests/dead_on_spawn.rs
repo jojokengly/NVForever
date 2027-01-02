@@ -6,8 +6,9 @@ use crate::common;
 
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
-use fnv_game::game::{Game, GameConfig, GameSnapshot};
+use fnv_game::game::{Game, GameConfig, GameSnapshot, RunCtx};
 use fnv_game::GameData;
+use fnv_script::vm::XVal;
 use fnv_script::FunctionTable;
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
 use serde_json::Value as Json;
@@ -137,7 +138,7 @@ fn fixture_of(addon: bool) -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig::default())
+    fnv_extender::new_game(&f.data, world, GameConfig::default())
 }
 
 #[test]
@@ -195,7 +196,7 @@ fn written(g: &Game) -> GameSnapshot {
 
 fn load<'a>(f: &'a Fixture, s: &GameSnapshot) -> Game<'a> {
     let world = World::restore(&f.forms, &f.refs, &s.sim).unwrap();
-    Game::restore(&f.data, world, GameConfig::default(), s).unwrap()
+    fnv_extender::restore(&f.data, world, GameConfig::default(), s).unwrap()
 }
 
 #[test]
@@ -258,4 +259,59 @@ fn a_save_from_before_the_record_keeps_its_corpses_as_saved() {
     let g = load(&after, &save);
     assert!(!g.is_dead(base_corpse), "known by its saved state");
     assert!(g.is_dead(addon_ref(ADDON_CORPSE)));
+}
+
+/// What `body` returns, run with `on` as the calling reference.
+fn run_on(g: &mut Game, on: FormId, body: &str) -> f64 {
+    match g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), RunCtx { self_ref: Some(on), ..RunCtx::default() }).unwrap() {
+        XVal::Num(n) => n,
+        v => panic!("{body}: {v:?}"),
+    }
+}
+
+/// A Base Health a script sets on an NPC's form is read back and counts in the maximum
+/// Health of every actor whose stats come from that form, those placed already included.
+/// The Health an actor has lost stays lost, as when its Endurance changes.
+#[test]
+fn a_base_health_set_on_an_npc_form_counts_for_the_actors_it_gives_stats_to() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.player_entered(Some(FormId(CELL)));
+    let own = FormId(reference(NPC_ALIVE));
+    let templated = FormId(reference(NPC_STATS_FROM_ALIVE));
+    assert_eq!(run_on(&mut g, own, "SetFunctionValue (GetBaseHealth TestFiend)"), 30.0);
+    // Endurance 5: 30 + 4 x 5.
+    assert_eq!((g.max_health(own), g.max_health(templated)), (50.0, 50.0));
+    run_on(&mut g, own, "DamageAV Health 10\nSetFunctionValue 0");
+
+    run_on(&mut g, own, "SetHealth 55 TestFiend\nSetFunctionValue 0");
+    assert_eq!(run_on(&mut g, own, "SetFunctionValue (GetBaseHealth TestFiend)"), 55.0);
+    assert_eq!((g.max_health(own), g.max_health(templated)), (75.0, 75.0));
+    assert_eq!(run_on(&mut g, own, "SetFunctionValue (GetAV Health)"), 65.0, "the 10 lost stay lost");
+    assert_eq!(run_on(&mut g, templated, "SetFunctionValue (GetAV Health)"), 75.0);
+
+    // The template gives the stats, so the copy's own field counts for nothing.
+    run_on(&mut g, own, "SetObjectHealth 200 TestFiendCopy\nSetFunctionValue 0");
+    assert_eq!(run_on(&mut g, own, "SetFunctionValue (GetBaseHealth TestFiendCopy)"), 200.0);
+    assert_eq!(g.max_health(templated), 75.0);
+
+    // A co-op guest keeps the host's figure for a hurt actor.
+    g.coop_vitals.insert(own, fnv_game::CoopVitals { health: 20.0, full: 90.0, dt: 0.0, dr: 0.0, fighting: false });
+    assert_eq!(g.max_health(own), 90.0);
+    g.coop_vitals.remove(&own);
+
+    // Set to 0 by a script, the actor still has its Endurance's Health to lose, and dies.
+    run_on(&mut g, own, "SetObjectHealth 0 TestFiend\nSetFunctionValue 0");
+    assert_eq!(g.max_health(templated), 20.0);
+    run_on(&mut g, templated, "DamageAV Health 20\nSetFunctionValue 0");
+    assert!(g.is_dead(templated));
+    run_on(&mut g, own, "SetObjectHealth 55 TestFiend\nSetFunctionValue 0");
+
+    // It is not written into the save: a new session has the record's until a script sets
+    // it again, and the damage is kept.
+    let save = written(&g);
+    let mut g = load(&f, &save);
+    assert_eq!(g.max_health(own), 50.0);
+    assert_eq!(run_on(&mut g, own, "SetFunctionValue (GetAV Health)"), 40.0);
 }

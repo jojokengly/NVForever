@@ -7,6 +7,8 @@
 mod ambush_trigger;
 #[path = "errands/find_kinds.rs"]
 mod find_kinds;
+#[path = "errands/use_item_at.rs"]
+mod use_item_at;
 
 use fnv_ai::errand::{Act, Errand};
 use fnv_ai::{Activity, Ai, AiConfig, AiEvent};
@@ -120,6 +122,9 @@ const P_FIND_CHAIR: u32 = 0x82D;
 const P_FIND_NPCS: u32 = 0x82E;
 const P_FIND_ACTORS: u32 = 0x82F;
 const P_ESCORT_PLAYER: u32 = 0x830;
+const P_ESCORT_NEAR: u32 = 0x831;
+const P_LED: u32 = 0x832;
+const P_GUARD: u32 = 0x833;
 // Bases.
 const N_LEADER: u32 = 0x840;
 const N_GUEST: u32 = 0x841;
@@ -190,6 +195,11 @@ fn plugin_bytes() -> Vec<u8> {
         pack(P_ESCORT, "EscortGuest", 0, ESCORT, 0, Some((0, MARK_FAR, 0)), None, Some((0, R_GUEST, 0)), Some(200)),
         // The same, leading the player (given as a script package, #7047).
         pack(P_ESCORT_PLAYER, "EscortPlayer", flags::MUST_COMPLETE, ESCORT, 0, Some((0, MARK_FAR, 0)), None, Some((0, 0x14, 0)), Some(200)),
+        // Leading the guest with 150 units between them, the guest along with the leader and
+        // a guard after the leader, both within 100 (#9336).
+        pack(P_ESCORT_NEAR, "EscortGuestNear", 0, ESCORT, 0, Some((0, MARK_FAR, 0)), None, Some((0, R_GUEST, 0)), Some(150)),
+        pack(P_LED, "AlongWithTheLeader", 0, 7, 0, None, None, Some((0, R_LEADER, 100)), None),
+        pack(P_GUARD, "GuardTheLeader", 0, 1, 0, None, None, Some((0, R_LEADER, 100)), None),
         // Find one bottle within 1500 of where it stands.
         pack(P_FIND, "FindBottle", flags::MUST_COMPLETE, FIND, 0, Some((2, 0, 1500)), None, Some((1, BOTTLE, 1)), None),
         // Find meat, which only an owned stack is: left alone without Allow Stealing,
@@ -320,6 +330,16 @@ fn plugin_bytes() -> Vec<u8> {
 
 /// A flat navmesh of 20 × 20 squares of side 100 at the origin.
 fn nav() -> NavGraph {
+    nav_split(None)
+}
+
+/// [`nav`], without the column of squares `gap` (no way from one side to the other).
+fn nav_split(gap: Option<usize>) -> NavGraph {
+    nav_split_at(gap.as_slice())
+}
+
+/// [`nav`], without the columns of squares `gaps`.
+fn nav_split_at(gaps: &[usize]) -> NavGraph {
     let n = 20usize;
     let vid = |i: usize, j: usize| (j * (n + 1) + i) as u16;
     let mut vertices = Vec::new();
@@ -329,7 +349,7 @@ fn nav() -> NavGraph {
         }
     }
     let tri = |i: isize, j: isize, h: usize| -> i16 {
-        if i < 0 || j < 0 || i >= n as isize || j >= n as isize {
+        if i < 0 || j < 0 || i >= n as isize || j >= n as isize || gaps.contains(&(i as usize)) {
             -1
         } else {
             ((j as usize * n + i as usize) * 2 + h) as i16
@@ -342,6 +362,16 @@ fn nav() -> NavGraph {
             let (ii, jj) = (i as isize, j as isize);
             triangles.push(Triangle { v: [a, b, c], edges: [tri(ii, jj - 1, 1), tri(ii + 1, jj, 1), tri(ii, jj, 1)], flags: 0, cover: 0 });
             triangles.push(Triangle { v: [a, c, d], edges: [tri(ii, jj, 0), tri(ii, jj + 1, 0), tri(ii - 1, jj, 0)], flags: 0, cover: 0 });
+        }
+    }
+    // A square of the gap keeps its triangles (their numbers count) but small and far below
+    // the floor: no neighbour leads there and no actor stands on it. (Not shrunk to one
+    // point: such a triangle counts as under every point of its bucket.)
+    let away = vertices.len() as u16;
+    vertices.extend([[-9000.0, -9000.0, -9000.0], [-8990.0, -9000.0, -9000.0], [-9000.0, -8990.0, -9000.0]]);
+    for t in gaps.iter().flat_map(|&gap| (0..n).map(move |j| (j * n + gap) * 2)) {
+        for h in 0..2 {
+            triangles[t + h] = Triangle { v: [away, away + 1, away + 2], edges: [-1; 3], flags: 0, cover: 0 };
         }
     }
     let m = NavMeshRecord { form_id: 1, vertices, triangles, ..Default::default() };
@@ -374,7 +404,7 @@ struct Sim<'a> {
 
 fn sim<'a>(f: &'a Fixture, actors: &[u32]) -> Sim<'a> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let game = Game::new(&f.data, world, GameConfig { strict: true, frame_seconds: 0.5, package_interval: Some(10.0), ..GameConfig::default() });
+    let game = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, frame_seconds: 0.5, package_interval: Some(10.0), ..GameConfig::default() });
     let mut ai = Ai::new(AiConfig { walk_speed: 100.0, run_speed: 400.0, ..AiConfig::default() });
     for a in actors {
         ai.add(&game, FormId(*a)).unwrap();
@@ -454,6 +484,40 @@ fn an_escort_waits_for_the_one_it_leads_and_goes_on_when_it_comes_up() {
     assert!(s.goal_met(R_LEADER));
 }
 
+/// One that follows the actor that leads it comes up as near as its escort asks for, also
+/// with another follower nearer to the leader: the two do not stand and wait for each other
+/// (#9336: Zimmer, Harkness and Zimmer's bodyguard).
+#[test]
+fn an_escort_and_the_one_it_leads_do_not_wait_for_each_other() {
+    let f = fixture();
+    for guarded in [false, true] {
+        let mut s = sim(&f, &[R_LEADER, R_GUEST, R_CALM]);
+        for (r, p) in [(R_LEADER, P_ESCORT_NEAR), (R_GUEST, P_LED), (R_CALM, P_GUARD)] {
+            if r != R_CALM || guarded {
+                s.game.extra.entry(FormId(r)).or_default().script_package = Some(FormId(p));
+            }
+        }
+        let at = s.feet(R_LEADER);
+        s.put(R_GUEST, [at[0], at[1] + 160.0, 0.0]);
+        if guarded {
+            s.put(R_CALM, [at[0] + 80.0, at[1], 0.0]);
+        }
+        s.run(0.5);
+        // 60 seconds at 20 updates a second, as the walk is in the game.
+        for _ in 0..1200 {
+            s.game.time += 0.05;
+            s.ai.update(&mut s.game, &s.nav, 0.05);
+        }
+        let ev = s.events(R_LEADER);
+        assert!(ev.iter().any(|e| matches!(e, AiEvent::Arrived { .. })), "guarded {guarded}: {ev:?}");
+        assert!(dist(s.feet(R_LEADER), [1850.0, 150.0, 0.0]) < 40.0, "guarded {guarded}: {:?}", s.feet(R_LEADER));
+        assert!(dist(s.feet(R_GUEST), s.feet(R_LEADER)) < 150.0);
+        // It walks along, and does not start and stop all the way.
+        let starts = s.events(R_GUEST).iter().filter(|e| matches!(e, AiEvent::Follow { .. })).count();
+        assert!(starts <= 6, "guarded {guarded}: {starts} starts: {:?}", s.events(R_GUEST));
+    }
+}
+
 /// Put the player at `at` in the cell.
 fn put_player(s: &mut Sim<'_>, at: [f32; 3]) {
     let p = s.game.world.get(FormId::PLAYER_REF).unwrap();
@@ -469,6 +533,117 @@ fn escorting_the_player(f: &Fixture, at: [f32; 3]) -> Sim<'_> {
     s.game.extra.entry(leader).or_default().script_package = Some(FormId(P_ESCORT_PLAYER));
     s.game.evaluate_package(leader);
     s
+}
+
+/// `seconds` with the one R_LEADER leads beside it.
+fn keep_up(s: &mut Sim<'_>, seconds: usize) {
+    for _ in 0..seconds {
+        let at = s.feet(R_LEADER);
+        s.put(R_GUEST, [at[0] - 60.0, at[1], 0.0]);
+        s.run(1.0);
+    }
+}
+
+/// The place of an escort with no complete way (a gap in the navmesh, as a bridge not
+/// extended): it keeps the package, goes as far as the gap, stands there and looks for the
+/// rest now and then, not at every update; once there is a way it goes on (#10114).
+#[test]
+fn an_escort_without_a_complete_way_goes_as_far_as_there_is_one() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_LEADER]);
+    s.nav = nav_split(Some(10));
+    let leader = FormId(R_LEADER);
+    keep_up(&mut s, 30);
+    let stood = s.feet(R_LEADER);
+    assert!((900.0..1000.0).contains(&stood[0]) && stood[1] < 300.0, "by the gap, nearest the marker: {stood:?}");
+    let ev = s.events(R_LEADER);
+    assert_eq!(ev.iter().filter(|e| matches!(e, AiEvent::EscortNoWay { end: Some(_), .. })).count(), 1, "told once: {ev:?}");
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Unreachable { .. } | AiEvent::Arrived { .. })), "{ev:?}");
+    // Two minutes of standing: 240 updates, a search every 16 seconds at most.
+    let looks = |s: &Sim<'_>| s.ai.agents[&leader].escort_no_way.unwrap().looks;
+    let before = looks(&s);
+    keep_up(&mut s, 120);
+    let looked = looks(&s) - before;
+    assert!((6..=10).contains(&looked), "{looked} searches");
+    assert_eq!(s.feet(R_LEADER), stood);
+    assert_eq!(s.game.current_package(leader), Some(FormId(P_ESCORT)));
+    assert!(!s.goal_met(R_LEADER));
+    // The gap closes.
+    s.nav = nav();
+    keep_up(&mut s, 40);
+    assert!(dist(s.feet(R_LEADER), [1850.0, 150.0, 0.0]) < 40.0, "{:?}", s.feet(R_LEADER));
+    assert!(s.goal_met(R_LEADER));
+    assert_eq!(s.ai.agents[&leader].escort_no_way, None);
+}
+
+/// The first of two gaps closes up: the escort goes on to the second at a later look, though
+/// there is no complete way yet (#10114).
+#[test]
+fn an_escort_goes_on_to_the_next_gap_when_the_first_closes_up() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_LEADER]);
+    s.nav = nav_split_at(&[6, 12]);
+    keep_up(&mut s, 60);
+    let x = s.feet(R_LEADER)[0];
+    assert!((500.0..600.0).contains(&x), "at the first gap: {x}");
+    s.nav = nav_split_at(&[12]);
+    keep_up(&mut s, 40);
+    let x = s.feet(R_LEADER)[0];
+    assert!((1100.0..1200.0).contains(&x), "at the second gap: {x}");
+    let ev = s.events(R_LEADER);
+    assert_eq!(ev.iter().filter(|e| matches!(e, AiEvent::EscortNoWay { .. })).count(), 2, "told at each: {ev:?}");
+    assert!(!s.goal_met(R_LEADER));
+    s.nav = nav();
+    keep_up(&mut s, 40);
+    assert!(s.goal_met(R_LEADER));
+}
+
+/// Closed doors that open in place, then a gap: it stands at a door, and goes on to the
+/// gap when they are open (#10114).
+#[test]
+fn an_escort_at_a_closed_door_goes_on_to_the_gap_behind_it_when_it_opens() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_LEADER]);
+    let with_door = |lock: Option<fnv_nav::graph::DoorLock>| {
+        let mut g = nav_split_at(&[12]);
+        // One door in each square of a column, so that no way leads round them.
+        let door = |j: u32| fnv_nav::InPlaceDoor {
+            door: 0xD00 + j,
+            space: C,
+            position: [650.0, j as f32 * 100.0 + 50.0, 0.0],
+            rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            scale: 1.0,
+            bounds: ([-4.0, -51.0, 0.0], [4.0, 51.0, 200.0]),
+        };
+        g.set_in_place_doors((0..20).map(door).collect(), |_| lock);
+        g
+    };
+    s.nav = with_door(Some(fnv_nav::graph::DoorLock { level: 255, key: None }));
+    keep_up(&mut s, 60);
+    let x = s.feet(R_LEADER)[0];
+    assert!((450.0..650.0).contains(&x), "at the door: {x} {:?}", s.events(R_LEADER));
+    s.nav = with_door(None);
+    keep_up(&mut s, 40);
+    let x = s.feet(R_LEADER)[0];
+    assert!((1100.0..1200.0).contains(&x), "at the gap: {x}");
+    assert!(!s.events(R_LEADER).iter().any(|e| matches!(e, AiEvent::Unreachable { .. })));
+}
+
+/// The one it leads left behind on the way to the gap is waited for as on any escort, and
+/// the walk to the gap goes on when it comes up (#10114).
+#[test]
+fn an_escort_without_a_complete_way_still_waits_for_the_one_it_leads() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_LEADER]);
+    s.nav = nav_split(Some(10));
+    s.run(15.0);
+    let ev = s.events(R_LEADER);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::EscortWaits { .. })), "{ev:?}");
+    let at = s.feet(R_LEADER);
+    assert!(at[0] < 500.0, "{at:?}");
+    s.put(R_GUEST, [at[0] - 60.0, at[1], 0.0]);
+    s.run(2.0);
+    assert!(s.feet(R_LEADER)[0] > at[0] + 50.0, "{:?}", s.feet(R_LEADER));
 }
 
 /// The player it leads is already near the destination, far more than the escort
@@ -531,6 +706,21 @@ fn a_find_package_goes_to_the_item_and_takes_it() {
     assert!(s.goal_met(R_FINDER), "the count is found");
     // GetIsUsedItem sees what it took.
     assert_eq!(s.game.extra[&FormId(R_FINDER)].used_item, Some(FormId(BOTTLE)));
+}
+
+/// No way to what it looks for: the log says so, with the reason, before it finds nothing
+/// more (#9338: Mister Crowley's armour behind a locked door read as nothing there).
+#[test]
+fn a_find_package_says_when_no_way_leads_to_the_item() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_FINDER]);
+    s.nav = nav_split(Some(4));
+    s.run(15.0);
+    let ev = s.events(R_FINDER);
+    let no_way = ev.iter().position(|e| matches!(e, AiEvent::FindNoWay { object, why, .. } if object.0 == R_BOTTLE && why.contains("cannot be reached")));
+    let nothing = ev.iter().position(|e| matches!(e, AiEvent::NothingFound { found: 0, .. }));
+    assert!(no_way.is_some() && no_way < nothing, "{ev:?}");
+    assert!(s.game.present(FormId(R_BOTTLE)));
 }
 
 #[test]

@@ -76,6 +76,7 @@ impl VoiceIndex {
     /// Read a load order: later plugins replace earlier definitions of the same record.
     pub fn build(lo: &LoadOrder) -> VoiceIndex {
         let mut ix = VoiceIndex { plugins: lo.plugins.iter().map(|p| p.name.clone()).collect(), ..VoiceIndex::default() };
+        let mut deleted_topics = HashSet::new();
         for (pi, p) in lo.plugins.iter().enumerate() {
             visit_records(p.nodes.get(1..).unwrap_or_default(), &mut |r, groups| {
                 let sig = &r.header.sig;
@@ -83,10 +84,21 @@ impl VoiceIndex {
                     return;
                 }
                 let Some(id) = lo.to_global(pi, r.header.form_id) else { return };
-                if r.header.flags & record_flags::DELETED != 0 {
+                let deleted = r.header.flags & record_flags::DELETED != 0;
+                if sig == b"DIAL" {
+                    if deleted {
+                        deleted_topics.insert(id);
+                    } else {
+                        deleted_topics.remove(&id);
+                    }
+                }
+                if deleted {
                     ix.lines.remove(&id);
                     ix.speakers.remove(&id);
                     ix.trait_templates.remove(&id);
+                    ix.speaker_forms.remove(&id);
+                    ix.edids.remove(&id);
+                    ix.voice_types.remove(&id);
                     return;
                 }
                 let Ok(subs) = r.subrecords() else { return };
@@ -155,6 +167,8 @@ impl VoiceIndex {
                 }
             });
         }
+        // A deleted topic takes its lines with it, as in the game's data (#10470).
+        ix.lines.retain(|_, l| !l.topic.is_some_and(|t| deleted_topics.contains(&t)));
         ix
     }
 

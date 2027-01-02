@@ -1,0 +1,13 @@
+[[scenario]]
+name = "voice-gambler-own-record"
+source = "issue #10439 (docs/spec-notes/voice.md §7): the Freeside gambler 0x001194E5 takes his Traits, so his voice, from a list; his greeting 0x001194C7 is recorded in his own record's voice only, and was silent. A line bound to the record now falls back to that voice (Game::record_voice)"
+note = "Freeside north, some 300 units from him at noon: at 3 s he says his GREETING to the player"
+areas = ["audio"]
+paths = ["crates/fnv-game/src/voice.rs", "crates/fnv-voice/src/bank.rs", "crates/fnv-voice/src/index.rs", "engine/nvf-play/src/voice.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT = "3:say_to:0x001194E5:player:GREETING" }
+args = ["--world", "FreesideNorthWorld", "--pos=8055,6527,1100", "--heading", "0", "--play", "--hour", "12", "--no-messages"]
+run_seconds = 10
+expect = [
+  { re = 'voice: playing \S+\\maleadult01default\\vfreeformfreeside_greeting_001194c7_1\.ogg', label = "the greeting plays from his own record's voice folder" },
+  { text = 'voice: no file for', count = 0, label = "no line without a file" },
+]

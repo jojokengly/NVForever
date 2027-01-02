@@ -8,8 +8,7 @@ use bevy::prelude::*;
 use nvf_play::settings::{self, ChoiceList, Setting, Settings, choice_part};
 
 pub(crate) const PRESET_KEY: &str = "mobile-performance";
-#[path = "mobile_performance_policy.rs"]
-pub(crate) mod policy;
+pub(crate) use nvf_platform::mobile_performance_policy as policy;
 use policy::{Level, Policy, Sample};
 
 pub(crate) const RESOLUTION_KEY: &str = "mobile-resolution";
@@ -944,6 +943,7 @@ mod tests {
         assert_eq!(edited.world().resource::<FramePace>().cap, 60);
         assert_eq!(preset_chosen(edited.world()), "Quality");
         std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(dir.join(fnv_install::home_lock::LOCK_DIR)).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
 
@@ -1187,6 +1187,7 @@ mod tests {
             UpscalerChoice::Off
         );
         std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(dir.join(fnv_install::home_lock::LOCK_DIR)).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
 
@@ -1236,6 +1237,7 @@ mod tests {
         impl Drop for File {
             fn drop(&mut self) {
                 let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_dir_all(self.0.parent().unwrap().join(fnv_install::home_lock::LOCK_DIR));
                 let _ = std::fs::remove_dir(self.0.parent().unwrap());
             }
         }

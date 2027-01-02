@@ -70,9 +70,9 @@ pub const PLAYER_BEHIND: f32 = 1500.0;
 /// Coordinates beyond this are refused, as the keys' are.
 const FAR: f32 = 10_000_000.0;
 
-/// A camera key. The key and the pose between keys are `nvf-play`'s, one copy for the
-/// benchmark's routes and for paths made in the game (`nvf_play::camera_path`).
-pub use nvf_play::camera_path::Waypoint;
+/// A camera key. The key and the pose between keys are `nvf-play-photo`'s, one copy for the
+/// benchmark's routes and for paths made in the game (`nvf_play_photo::camera_path`).
+pub use nvf_play_photo::camera_path::Waypoint;
 
 /// What `--benchmark` selected: the scenes, whether they are the stock suite's (the
 /// stock rules: `FalloutNV.esm` alone), and, for scenes of the engine home's scene folder,
@@ -338,7 +338,7 @@ impl Scene {
 
     /// The camera's pose `elapsed` seconds into the route: eased at every key.
     pub fn pose(&self, elapsed: f64) -> Waypoint {
-        nvf_play::camera_path::pose_eased(&self.waypoints, elapsed)
+        nvf_play_photo::camera_path::pose_eased(&self.waypoints, elapsed)
     }
 }
 

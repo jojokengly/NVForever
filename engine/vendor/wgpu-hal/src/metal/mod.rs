@@ -25,6 +25,8 @@ mod command;
 mod conv;
 mod device;
 mod library_from_metallib;
+#[cfg(target_os = "macos")]
+mod nvf_shader_folder;
 mod surface;
 mod time;
 

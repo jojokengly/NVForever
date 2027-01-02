@@ -128,12 +128,16 @@ fn ingestible_service(i: Option<&IngestibleDef>) -> u32 {
 
 impl Game<'_> {
     /// `actor`'s service flags (module notes): its class's with "Autocalc Service", else its
-    /// AI data's as SetServiceFlag left them (`nvse_lutana`). 0 for what is no actor.
+    /// AI data's as SetServiceFlag left them (`nvse_lutana`). An NPC a code mod defined has
+    /// them from its definition; one a code mod registered as a vendor
+    /// ([`Game::codemod_vendors`]) has those the registration set, whatever its class's
+    /// (#10305). 0 for what is no actor.
     pub fn services(&self, actor: FormId) -> u32 {
         let Some(b) = crate::functions::base_of(self, actor) else { return 0 };
-        let Some((ai_id, ai)) = self.template_source(b, actor, |d| d.template_ai) else { return 0 };
-        if &ai.sig == b"NPC_" && self.acbs_flag(ai_id, ai, crate::actor_values::acbs::AUTOCALC_SERVICE, |d| d.autocalc_service) {
-            let class = self.traits_class(actor);
+        let Some((ai_id, ai)) = self.template_source_resolved(b, actor, |d| d.template_ai) else { return 0 };
+        if &ai.sig == b"NPC_" && !self.codemod_vendors.contains(&actor) && self.acbs_flag(ai_id, &ai, crate::actor_values::acbs::AUTOCALC_SERVICE, |d| d.autocalc_service) {
+            // As `Game::traits_class`, a code mod's NPC included.
+            let class = self.forms.classes.get(&b).copied().or_else(|| self.template_source_resolved(b, actor, |d| d.template_traits)?.1.class);
             if let Some(s) = class.and_then(|c| self.data.class_services.get(&c)) {
                 return *s;
             }

@@ -3,6 +3,7 @@
 //! base faction ranks, the unarmed effect, the dead) and the engine channels (breath,
 //! falls, armour hits, the weapon condition penalty).
 
+use fnv_extender::traits::*;
 use crate::common;
 
 use common::*;
@@ -121,7 +122,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     g
 }
@@ -431,7 +432,7 @@ fn actor_velocity_getters_prefer_phys_velocity_over_position_diff() {
 /// The engine's physics, lent for a script tick: the player's character velocity only.
 struct PlayerMoving;
 impl fnv_game::phys_ask::PhysAsk for PlayerMoving {
-    fn view(&self, _r: FormId) -> Option<fnv_game::nvse_jip13::PhysView> {
+    fn view(&self, _r: FormId) -> Option<fnv_extender::nvse_jip13::PhysView> {
         None
     }
     fn velocity(&self, r: FormId) -> Option<[f32; 3]> {
@@ -457,4 +458,139 @@ fn actor_velocity_first_question_is_answered_by_the_lent_physics_and_marks_the_a
     g.jip2.phys_velocity.insert(FormId::PLAYER_REF, [10.0, 20.0, 30.0]);
     let y = fnv_game::phys_ask::with_phys(&PlayerMoving, || n(&mut g, "player.GetActorVelocity Y"));
     assert!((y - 20.0).abs() < 1e-4);
+}
+
+#[test]
+fn optional_patch_overrides_survive_start_menu_session_transfer() {
+    let f = fixture();
+    let mut startup = game(&f);
+    n(&mut startup, "SetOptionalPatch \"bNPCWeaponMods\" 1");
+    n(&mut startup, "SetOptionalPatch \"bSneakBoundingBoxFix\" 0");
+    n(&mut startup, "SetOptionalPatch \"bEnableFO3Repair\" 1");
+    startup.sync_engine_optional_patch("bLocalizedDTDR", true);
+    let mut loaded = game(&f);
+    assert_eq!(loaded.optional_patch_override("bNPCWeaponMods"), None);
+    loaded.put_session(startup.take_session());
+    assert_eq!(n(&mut loaded, "GetOptionalPatch \"bNPCWeaponMods\""), 1.0);
+    assert!(loaded.tweaks.npc_weapon_mods);
+    assert_eq!(n(&mut loaded, "GetOptionalPatch \"bSneakBoundingBoxFix\""), 0.0);
+    assert_eq!(n(&mut loaded, "GetOptionalPatch \"bEnableFO3Repair\""), 1.0);
+    assert_eq!(loaded.optional_patch_override("bLocalizedDTDR"), None);
+    assert!(!loaded.get_optional_patch("bLocalizedDTDR"));
+}
+
+#[test]
+fn optional_patch_api_defaults_case_insensitive_coercion_unknown_and_live_tweaks() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    // Observed 2026-12-28 no-INI defaults across all 9 live-verified JIP LN 57.30 keys.
+    assert_eq!(n(&mut g, "GetOptionalPatch \"bIgnoreDTDRFix\""), 1.0);
+    assert_eq!(n(&mut g, "GetOptionalPatch \"bignoredtdrfix\""), 1.0);
+    assert_eq!(n(&mut g, "GetOptionalPatch \"bProjImpactDmgFix\""), 1.0);
+    assert_eq!(n(&mut g, "GetOptionalPatch \"bHardcoreNeedsFix\""), 1.0);
+    assert_eq!(n(&mut g, "GetOptionalPatch \"bSneakBoundingBoxFix\""), 1.0);
+    assert_eq!(n(&mut g, "GetOptionalPatch \"bQttSelectShortKeys\""), 1.0);
+    assert_eq!(n(&mut g, "GetOptionalPatch \"bEnableFO3Repair\""), 0.0);
+    assert_eq!(n(&mut g, "GetOptionalPatch \"bLocalizedDTDR\""), 0.0);
+    assert_eq!(n(&mut g, "GetOptionalPatch \"bNPCWeaponMods\""), 0.0);
+    assert_eq!(n(&mut g, "GetOptionalPatch \"bLoadScreenFix\""), 0.0);
+
+    // Toggle off and coerce non-boolean (2 -> 1); SetOptionalPatch always returns 0.
+    assert_eq!(n(&mut g, "SetOptionalPatch \"bIgnoreDTDRFix\" 0"), 0.0);
+    assert_eq!(n(&mut g, "GetOptionalPatch \"bIgnoreDTDRFix\""), 0.0);
+    assert_eq!(n(&mut g, "SetOptionalPatch \"BIGNOREDTDRFIX\" 2"), 0.0);
+    assert_eq!(n(&mut g, "GetOptionalPatch \"bIgnoreDTDRFix\""), 1.0);
+
+    // Unknown and live-rejected patch names return 0 and are never stored.
+    // bNoMuzzleFlashCooldown belongs to JohnnyGuitar. The eight documented
+    // JIP options below are not supported by this implementation.
+    for rejected in [
+        "NoSuchPatchXYZ", "bNoMuzzleFlashCooldown",
+        "bEnableBigGunsSkill", "bGameDaysPassedFix", "bNoFailedScriptLocks", "bDoublePrecision", "bMultiProjectileFix", "bVoiceModulationFix", "bEnableNVACAlerts", "bCreatureSpreadFix",
+    ] {
+        assert_eq!(n(&mut g, &format!("GetOptionalPatch \"{rejected}\"")), 0.0);
+        assert_eq!(n(&mut g, &format!("SetOptionalPatch \"{rejected}\" 1")), 0.0);
+        assert_eq!(n(&mut g, &format!("GetOptionalPatch \"{rejected}\"")), 0.0);
+    }
+
+    // Live-wired Game::tweaks.npc_weapon_mods synchronization and script-override precedence.
+    assert!(!g.tweaks.npc_weapon_mods);
+    assert_eq!(n(&mut g, "SetOptionalPatch \"bNPCWeaponMods\" 1"), 0.0);
+    assert!(g.tweaks.npc_weapon_mods);
+    assert_eq!(g.optional_patch_override("bNPCWeaponMods"), Some(true));
+    assert_eq!(n(&mut g, "GetOptionalPatch \"bnpcweaponmods\""), 1.0);
+    // Syncing an engine setting of false does not erase the script override.
+    g.sync_engine_optional_patch("bNPCWeaponMods", false);
+    assert_eq!(n(&mut g, "GetOptionalPatch \"bNPCWeaponMods\""), 1.0);
+
+    // Engine setting sync vs script override precedence (e.g. bLocalizedDTDR).
+    g.sync_engine_optional_patch("bLocalizedDTDR", true);
+    assert_eq!(n(&mut g, "GetOptionalPatch \"bLocalizedDTDR\""), 1.0);
+    assert_eq!(g.optional_patch_override("bLocalizedDTDR"), None);
+    assert_eq!(n(&mut g, "SetOptionalPatch \"bLocalizedDTDR\" 0"), 0.0);
+    assert_eq!(g.optional_patch_override("bLocalizedDTDR"), Some(false));
+    assert_eq!(n(&mut g, "GetOptionalPatch \"bLocalizedDTDR\""), 0.0);
+}
+
+#[test]
+fn actor_tilt_angle_requires_a_loaded_actor_cell() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.set_loaded(Default::default());
+    assert_eq!(n(&mut g, "MarkRef.SetActorTiltAngle X 20"), 0.0);
+    assert_eq!(n(&mut g, "MarkRef.GetActorTiltAngle X"), 0.0);
+    assert!(!g.gaps.actor_tilt.contains_key(&FormId(MARK)));
+
+    g.set_loaded([FormId(CELL)].into());
+    assert_eq!(n(&mut g, "MarkRef.GetActorTiltAngle X"), 0.0);
+    assert_eq!(n(&mut g, "MarkRef.SetActorTiltAngle X 20"), 0.0);
+    assert_eq!(n(&mut g, "MarkRef.GetActorTiltAngle X"), 20.0);
+    g.set_loaded(Default::default());
+    assert_eq!(n(&mut g, "MarkRef.GetActorTiltAngle X"), 0.0);
+    n(&mut g, "MarkRef.SetActorTiltAngle X 5");
+    g.set_loaded([FormId(CELL)].into());
+    assert_eq!(n(&mut g, "MarkRef.GetActorTiltAngle X"), 20.0);
+}
+
+#[test]
+fn actor_tilt_angle_stores_xy_on_actors_ignores_z_and_non_actors() {
+    let f = fixture();
+    let mut g = game(&f);
+
+    g.set_loaded([FormId(CELL)].into());
+    // Initial values on PlayerRef and NPC (MarkRef) are 0.
+    assert_eq!(n(&mut g, "player.GetActorTiltAngle X"), 0.0);
+    assert_eq!(n(&mut g, "player.GetActorTiltAngle Y"), 0.0);
+    assert_eq!(n(&mut g, "player.GetActorTiltAngle Z"), 0.0);
+    assert_eq!(n(&mut g, "MarkRef.GetActorTiltAngle X"), 0.0);
+
+    // SetActorTiltAngle returns 0, stores X and Y, and ignores Z.
+    assert_eq!(n(&mut g, "player.SetActorTiltAngle X 15.0"), 0.0);
+    assert_eq!(n(&mut g, "player.SetActorTiltAngle Y -10.0"), 0.0);
+    assert_eq!(n(&mut g, "player.SetActorTiltAngle Z 25.0"), 0.0);
+    assert_eq!(n(&mut g, "player.GetActorTiltAngle X"), 15.0);
+    assert_eq!(n(&mut g, "player.GetActorTiltAngle Y"), -10.0);
+    assert_eq!(n(&mut g, "player.GetActorTiltAngle Z"), 0.0);
+
+    assert_eq!(n(&mut g, "MarkRef.SetActorTiltAngle X 20.0"), 0.0);
+    assert_eq!(n(&mut g, "MarkRef.GetActorTiltAngle X"), 20.0);
+    assert_eq!(g.gaps.actor_tilt.get(&FormId(MARK)), Some(&[20.0, 0.0]));
+
+    // Persists across game ticks.
+    g.tick();
+    assert_eq!(n(&mut g, "player.GetActorTiltAngle X"), 15.0);
+    assert_eq!(n(&mut g, "player.GetActorTiltAngle Y"), -10.0);
+    assert_eq!(n(&mut g, "MarkRef.GetActorTiltAngle X"), 20.0);
+
+    // Non-actor reference (placed armor HatRef) reads 0 and ignores SetActorTiltAngle.
+    assert_eq!(n(&mut g, "HatRef.GetActorTiltAngle X"), 0.0);
+    assert_eq!(n(&mut g, "HatRef.SetActorTiltAngle X 12.0"), 0.0);
+    assert_eq!(n(&mut g, "HatRef.GetActorTiltAngle X"), 0.0);
+    assert!(!g.gaps.actor_tilt.contains_key(&FormId(HAT_REF)));
+
+    // Zeroing both axes cleans up the actor_tilt map entry.
+    assert_eq!(n(&mut g, "player.SetActorTiltAngle X 0.0"), 0.0);
+    assert_eq!(n(&mut g, "player.SetActorTiltAngle Y 0.0"), 0.0);
+    assert!(!g.gaps.actor_tilt.contains_key(&FormId::PLAYER_REF), "zeroed tilt cleans up entry");
 }

@@ -159,7 +159,7 @@ fn mirror_fixture() -> (App, crate::outfits::tests::TestFiles, [Entity; 2]) {
 fn nif_call(app: &mut App, name: &str, args: &[XVal]) -> XVal {
     let mut script = app.world_mut().resource_mut::<ScriptState>();
     let game = &mut script.rt.as_mut().unwrap().game;
-    fnv_game::nvse::call(
+    fnv_extender::nvse::call(
         game,
         &RunCtx::default(),
         name,
@@ -309,7 +309,7 @@ fn empty_mask_keeps_appearance_and_rig_roots() {
     assert!(body.third.drawn.iter().any(|shape| {
         app.world()
             .get::<BipedShape>(shape.entity)
-            .is_some_and(|slots| slots.slots == slot::UPPER_BODY)
+            .is_some_and(|slots| slots.slots() == slot::UPPER_BODY)
     }));
     app.add_systems(
         PostUpdate,

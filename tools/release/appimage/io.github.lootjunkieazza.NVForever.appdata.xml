@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The AppImage's AppStream metadata (docs/design/linux-appimage.md, #6630).
+     tools/release/appimage.sh fills in @VERSION@ and @DATE@ from the release tag. -->
+<component type="desktop-application">
+  <id>io.github.lootjunkieazza.NVForever</id>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>NVForever</name>
+  <summary>Open-source engine for Fallout: New Vegas</summary>
+  <developer id="io.github.lootjunkieazza">
+    <name>NVForever contributors</name>
+  </developer>
+  <description>
+    <p>
+      NVForever is a free, open-source, clean-room reimplementation of the engine behaviour
+      of Fallout: New Vegas, written from scratch in Rust. It is an engine only: it needs the
+      data files of your own copy of the game and does not help anyone obtain them.
+    </p>
+    <p>
+      NVForever is an independent, non-commercial project. It is not affiliated with,
+      endorsed by, sponsored by or otherwise connected to Bethesda Softworks, ZeniMax Media,
+      Microsoft, Obsidian Entertainment or Valve.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.lootjunkieazza.NVForever.desktop</launchable>
+  <url type="homepage">https://github.com/LootJunkieAzza/NVForever</url>
+  <url type="bugtracker">https://github.com/LootJunkieAzza/NVForever/issues</url>
+  <categories>
+    <category>Game</category>
+  </categories>
+  <content_rating type="oars-1.1">
+    <content_attribute id="violence-realistic">intense</content_attribute>
+    <content_attribute id="violence-bloodshed">intense</content_attribute>
+    <content_attribute id="drugs-alcohol">moderate</content_attribute>
+    <content_attribute id="drugs-narcotics">moderate</content_attribute>
+    <content_attribute id="language-profanity">intense</content_attribute>
+    <content_attribute id="sex-themes">mild</content_attribute>
+    <content_attribute id="money-gambling">moderate</content_attribute>
+  </content_rating>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

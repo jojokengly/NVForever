@@ -582,3 +582,33 @@ fn quest_data_of_two_bytes_is_flags_and_priority() {
     let v = d.value.unwrap();
     assert_eq!((v["priority"].as_u64(), v["quest_delay"].as_f64()), (Some(40), Some(1.0)));
 }
+
+/// Opening a load order at once gives what opening each file gives, in the order asked:
+/// plugins of several sizes, the same file twice, and files that fail.
+#[test]
+fn a_load_order_opened_at_once_is_each_plugin_opened_alone() {
+    let dir = std::env::temp_dir().join(format!("fnv-esm-open-all-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let many: Vec<u8> = (0..20_000).flat_map(|i| glob(0x2000 + i, "Many", i as f32)).collect();
+    let big = [tes4(&["Small.esm"], 20_001, &[]), group(b"GLOB", 0, &many)].concat();
+    for (name, data) in [("Small.esm", master()), ("Big.esp", big), ("Empty.esp", vec![]), ("Broken.esp", b"not a plugin".to_vec())] {
+        std::fs::write(dir.join(name), data).unwrap();
+    }
+    let paths: Vec<_> = ["Big.esp", "Gone.esp", "Small.esm", "Empty.esp", "Broken.esp", "Small.esm", ""].map(|n| dir.join(n)).into();
+    let told = |p: Result<Plugin, _>| match p {
+        Ok(p) => Ok((p.name.clone(), p.file_size, p.header.clone(), p.to_bytes())),
+        Err(e) => Err(format!("{e}")),
+    };
+    let at_once: Vec<_> = Plugin::open_all(&paths).into_iter().map(told).collect();
+    let alone: Vec<_> = paths.iter().map(|p| told(Plugin::open(p))).collect();
+    // The files stay mapped until the reading ahead is over.
+    for _ in 0..100 {
+        if std::fs::remove_dir_all(&dir).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(at_once == alone);
+    assert_eq!(at_once.iter().map(|p| p.is_ok()).collect::<Vec<_>>(), [true, false, true, false, false, true, false]);
+    assert!(Plugin::open_all(&[]).is_empty());
+}

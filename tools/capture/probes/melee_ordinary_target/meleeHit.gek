@@ -1,0 +1,7 @@
+ref rVictim
+ref rSource
+Begin Function {rVictim rSource}
+if rSource == player
+ PrintToConsole "MELEE HIT %i frame %.0f" rVictim (Player.AuxVarGetFlt "*meleeFrame")
+endif
+End

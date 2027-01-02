@@ -6,6 +6,7 @@
 //! - `Cursor`, a bounds-checked little-endian byte reader
 //! - [`words`]: translations of NVForever's own words (#1443)
 
+pub mod sound_falloff;
 pub mod words;
 
 /// Deserialize NVForever metadata with the same TOML parser as the language files.

@@ -9,7 +9,7 @@ beyond reading the game data.
 |---|---|---|---|
 | **Original game** | `F:\SteamLibrary\steamapps\common\Fallout New Vegas` | Steam only | `Data\*.esm`, `*.bsa`, loose files: **read-only input** for NVForever |
 | **NVForever program** | `C:\Games\NVForever\` (any folder outside the game) | installer / you | `nvforever.exe`, `fnvtool.exe`, `schemas\` |
-| **NVForever home** | `Documents\My Games\NVForever\` (or the launcher's Home folder, or `NVFOREVER_HOME`; [Moving the home](#moving-the-home-6080)) | NVForever | `NVForever.ini`, `plugins.txt` (its own load order), `saves\`, `logs\` (run logs, crash reports), `mods\`, `themes\` (the launcher's player-made themes), `picture-loading` (while the launcher decodes a theme picture; a leftover one skips that picture once) |
+| **NVForever home** | `Documents\My Games\NVForever\` (or the launcher's Home folder, or `NVFOREVER_HOME`; [Moving the home](#moving-the-home-6080)) | NVForever | `NVForever.ini`, `plugins.txt` (its own load order), `saves\`, `logs\` (run logs, crash reports), `mods\`, `themes\` (the launcher's player-made themes), `picture-loading` (while the launcher decodes a theme picture; a leftover one skips that picture once), `style-loading` (the same for a launcher style; a leftover one keeps that style off until it is picked again) |
 | NVForever cache | `%LOCALAPPDATA%\NVForever\cache\` (`<home>\cache` with a chosen home or `NVFOREVER_HOME`) | NVForever | generated LOD; can be deleted |
 
 The home is beside the original game's own `My Games\FalloutNV` (owner request
@@ -25,6 +25,10 @@ the one of the two installs that has the files serves both (#8793, [DLSS](../dls
 `<program>\ffx\` after the player accepts AMD's license
 ([owner decision 2026-12-01, #5046](https://github.com/LootJunkieAzza/NVForever/pull/5046)).
 Both downloads use staging beside their destinations and keep the original game's folder read-only.
+
+The Linux AppImage's programs run from a read-only mount, so nothing is written beside
+them: the launcher's updater replaces the AppImage file as a whole ([linux-appimage.md](linux-appimage.md),
+#6630), and the DLSS folder is Windows only.
 
 The original game's user folder
 `%USERPROFILE%\Documents\My Games\FalloutNV` (its INIs and saves) and its plugin list
@@ -50,6 +54,13 @@ The game's folder comes from, in order:
    [Game]
    Path=F:\SteamLibrary\steamapps\common\Fallout New Vegas
    ```
+   It is written whole or not at all: beside its place as `NVForever.ini.tmp`, flushed, then
+   put in its place. The game and the launcher each hold the home's lock
+   (`.codemod-browser/lock`, `fnv_install::home_lock`) from the read to the write, so neither
+   writes over the other's change; the game writes it on a thread of its own, since the flush
+   can take seconds on a busy hard disk (`nvf_play::ini_file`, #10911) [design].
+   An empty `Path=`, as in the INI the launcher makes at its first launch
+   (docs/design/launcher.md), names no folder: NVForever asks, as with no INI.
 3. Otherwise NVForever asks: a welcome box, then the system's folder picker (opened at
    Steam's or GOG's default folder when one exists). The player picks the **game's root
    folder** (the one holding `FalloutNV.exe` and `Data`; picking `Data` itself is accepted
@@ -58,6 +69,15 @@ The game's folder comes from, in order:
 
 A stored folder that no longer works (moved, files missing) brings back the picker with the
 reason. Saving the INI changes only `Path` and keeps other lines and comments.
+
+Before that, the home and its folders are made and each is checked with a small file
+written and removed (#9225): a folder that exists can still refuse writes (Windows
+Security's Controlled folder access lets the game read `Documents` and refuses the write
+[hypothesis, from a player's report]). A refused write (`PermissionDenied`,
+`ReadOnlyFilesystem`) shows a message box naming the folder and what to allow (Controlled
+folder access, the folder's permissions, OneDrive); the start goes on without keeping what
+it writes there, or ends when the folder could not be made at all. Other errors are in the
+log only. Unattended runs and a handoff's new run show no box (`crash::tell_player_at_start`).
 
 A player's start is `nvforever.exe` with no arguments (double-clicked, or through
 `tools/release/nvforever.cmd` / `.sh`): the folder comes from step 2 or 3, then the game
@@ -82,7 +102,8 @@ Another is read at start only and never written: `rt-ignore-known-crash`, off wh
 read only by a run that reads the INI (a `--play` run, or a benchmark with stored settings),
 as the GPU row; a value other than a switch word is warned of and off. Set to `1`, it admits
 AMD integrated graphics on Windows to the ray-traced rows, which a known-crash rule otherwise
-refuses (#8069), at the player's own risk: the graphics device may be lost. On any other
+refuses (#8069), at the player's own risk: the graphics device may be lost. It admits the
+adapters Blend meshes into ground is refused on (#8607) in the same way. On any other
 adapter it changes nothing. The rule and the key: docs/design/rtgi-entry.md "The device"
 (`engine/nvforever/src/rtgi_volume/admit.rs`).
 
@@ -187,6 +208,8 @@ outside ASCII, are read as Qt writes them [hypothesis: only `\\` seen, #1996]),
 not the INI's, and does not store it. Without the hook, or without MO2's header, nothing changes. Player guide:
 docs/mod-organizer-2.md.
 
+When discovering plugins for an MO2 profile, `fnv_install::plugins::PluginRoots` lists each mod root folder once rather than scanning per plugin [design: speed-up with the same result as `plugin_path_in`].
+
 On the first start of the new home, the settings and saves of the earlier home
 (`%LOCALAPPDATA%\NVForever`, builds before 2026-10-16) are **copied** over once (the old
 folder is left alone; saves already in the new home are not replaced). `nvforever.json`
@@ -232,7 +255,8 @@ refuses a move while the game, a benchmark or a mod install runs, and under
 
 **Copy, not move** [design]. The player chooses between copying the current home into the
 new folder and starting empty there. The copy takes every file and folder of the home
-except `cache` (it is made again and can be gigabytes) and `home-location.txt`; a file
+except `cache` (it is made again and can be gigabytes), top-level `nightly` (the AppImage's
+nightly install when it sits in the default local data folder, #9871), and `home-location.txt`; a file
 already in the new folder is kept, not replaced; folder links are not followed; every
 write passes `guard_write`. The old home is never changed or deleted, so a copy cut short
 (the launcher closed, a full disk) loses nothing: the location file is written **only

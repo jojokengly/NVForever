@@ -3,7 +3,7 @@
 The original's Caravan card game: a dialogue line runs `ShowCaravanMenu` and the player
 bets caps against the speaker, builds a deck of at least 30 cards from the cards they own
 and plays three caravans against the speaker's three. Rules and the opponent:
-`fnv_game::caravan`; the menu: nvf-play `caravan.rs` (drawn flat in `caravan/screen.rs`
+`fnv_game::caravan`; the menu: nvf-minigames `caravan.rs` (drawn flat in `caravan/screen.rs`
 from the game's textures).
 
 Sources: FalloutNV.esm (the CCRD and CDCK records, the dialogue result scripts, the card
@@ -11,8 +11,7 @@ and deck items' scripts, the four `HelpCaravan*` messages), the menu files
 `menus\caravan_*.xml` and their prefabs (`Fallout - Misc.bsa`), the textures and models
 under `terminals\nv_caravan\` and `terminals\nv_playingcards\`, the sounds under
 `sound\fx\fx\games\caravan\`, the GECK wiki (owner's export: ShowCaravanMenu,
-AddCardToPlayer, GetMenuTargetRef), the Fallout fandom wiki's Caravan page (pasted by the
-owner, 2026-10-19), 43 screenshots of a game against Ringo taken by the owner
+AddCardToPlayer, GetMenuTargetRef), 43 screenshots of a game against Ringo taken by the owner
 (2026-10-19, kept privately in `C:\fnv-private\caravan`) and the owner's rulings of
 2026-10-19. Nothing here comes from the executable.
 
@@ -99,13 +98,11 @@ From the screenshots [observed] and the in-game help `HelpCaravanBetting` [docum
   player's funds and Raise is dimmed [observed: Ringo bid 54, the player held 18; Auto
   Match gave 18, and the pot on the table was 36].
 - The opponent's bid is its currency times `maxBetPercent`, rounded down [hypothesis:
-  fits Ringo, 54 of about 216 caps at 0.25; the fandom wiki's "one quarter of their
-  currency" for merchants]. Its currency is the caps it carries and those in its merchant
+  fits Ringo, 54 of about 216 caps at 0.25; observer check 9672-caravan-stakes]. Its currency is the caps it carries and those in its merchant
   container (XMRC) [hypothesis, as barter, menu/model.rs `Trade::stock`].
 - Auto Match sets the ante to the bid (no more than the player's funds or the opponent's).
   Raise adds a tenth of the bid (at least 1) up to one and a half times the bid [design:
-  the fandom wiki says opponents raise to about half again their bid; the step is
-  NVForever's]. An opponent with nothing to bid plays for nothing (Accept at 0) [design].
+  the step; hypothesis: the ceiling, observer check 9672-caravan-stakes]. An opponent with nothing to bid plays for nothing (Accept at 0) [design].
 - Caps, NCR dollars and Legion coins are bet (§3.1).
 - The pot is twice the ante. The player's ante is taken at Accept; the winner gets the
   pot, so the opponent's ante leaves its caps (merchant container first) when the player
@@ -134,7 +131,8 @@ From the screenshots [observed] and the in-game help `HelpCaravanBetting` [docum
   bottom row's middle card up, "Remove A)" takes the top row's middle card out,
   "Randomize Caravan Deck S)" makes a new random deck, "Play Caravan F)" starts the game
   [observed: screenshots; the rows scroll left and right under the arrows]. A card owned
-  twice (the same form) is offered once [documented: fandom wiki].
+  twice (the same form) is offered once [hypothesis: observer check
+  9672-caravan-stakes].
 - The last deck built is remembered for the next game [documented: the help].
 - Randomize picks between 30 cards and every card owned, at random [design: the
   screenshot's random deck had 51 of 54].
@@ -142,8 +140,7 @@ From the screenshots [observed] and the in-game help `HelpCaravanBetting` [docum
 ## 5. The game (third screen)
 
 From the help messages `HelpCaravanStartingCaravans` and `HelpCaravanContractWar`
-[documented], the fandom wiki [documented], the screenshots [observed] and the owner's
-rulings:
+[documented], the screenshots [observed] and the owner's rulings:
 
 - Each side draws 8 cards from its shuffled deck. The three tracks are named on the
   table: Boneyard, Redding, Shady Sands for the opponent, Dayglow, New Reno, The Hub for
@@ -153,7 +150,7 @@ rulings:
 - **Opening.** In turn, each side lays one numbered card or ace on one of its own empty
   caravans until both have three. Laying a card draws none. A side may instead discard a
   card and draw one (Discard Card was lit with a face card chosen in the opening; the
-  help allows it; the fandom wiki says no discarding — the game's own help wins). Discard
+  help allows it). Discard
   Track is dimmed in the opening [observed]. The opponent goes first [observed: its 9♣
   was down before the player's first card].
 - **Contract war.** A turn is one of: play a card from the hand and draw one; discard a
@@ -203,8 +200,7 @@ Not the original's (unknown: it is in the executable) [design]:
   and Quartermaster Mayes' 0.30, Lacey's 0.33, Isaac's 0.56, Dale Barton's and Ambassador
   Crocker's 0.60, Jules' 0.64, Little Buster's 0.88, Johnson Nash's "Mojave Express
   Spectacular" (52 cards, 28 face cards) and No-bark Noonan's (0x0017B41B, also named
-  "Ringo's Caravan Deck") 1.0. The fandom wiki's note that Johnson Nash plays many face
-  cards fits.
+  "Ringo's Caravan Deck") 1.0.
 
 ## 7. Results (last screen)
 
@@ -243,7 +239,7 @@ Misc statistics: Caravan Games Won and Caravan Games Lost are counted (misc-stat
 ## 9. Better Caravan INI compatibility
 
 Clean-room support for `BetterCaravan.ini` (`crates/fnv-game/src/caravan.rs`,
-`engine/nvf-play/src/caravan.rs`, `engine/nvf-play/src/caravan/screen.rs`).
+`engine/nvf-minigames/src/caravan.rs`, `engine/nvf-minigames/src/caravan/screen.rs`).
 
 **Sources and provenance.** All 16 key names, `[Better Caravan]` section name, install
 path (`Data\NVSE\Plugins\BetterCaravan.ini`), and key meanings come strictly from

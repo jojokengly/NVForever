@@ -28,8 +28,9 @@ listed the records]
   with the perks its game told the host (item `repl::kind::PERKS` 0x15, guest to host: on
   a change, on a stream start and every 15 s; forms that are PERK records, at most 256),
   and buttonless corner messages without format arguments and sounds go to that player
-  alone (`repl::Effect::Shown`, `Effect::Heard`). Random encounters are unchanged: their
-  trigger admission, `player.HasPerk`, `ShowMessage`, and `PlaySound` stay as before.
+  alone (`repl::Effect::Shown`, `Effect::Heard`). An ambush that checks perks stays per player.
+  A guest sets off eligible encounter setup triggers for the whole party
+  ([coop-guest-first-triggers](../spec-notes/coop-guest-first-triggers.md)).
 - What the script does to the world (enabling props) is the world's, seen by all. Enable-parent
   visibility across distant cells (such as `WildWastelandEnabler`) is left to #7768.
 - Each player gets such a trigger once, as each would in its own game: a guest's run has
@@ -52,8 +53,26 @@ Not covered:
   example `VFSRobotShopDoorSCRIPT`).
 - Messages with buttons, the Message Box flag, or format arguments during a guest-run perk
   trigger: these are dropped rather than forwarded or shown on the host's screen.
-- Random-encounter trigger admission and encounter `player.HasPerk` / `ShowMessage` /
-  `PlaySound` (preserved as before).
+- What a random encounter's GameMode block asks and shows: nobody walks into it, so
+  `player.HasPerk`, `ShowMessage` and `PlaySound` there are the host's.
 - Persistence of guest per-player trigger variables or guest spent sets across sessions
   (session-scoped; only the host's own spent set is saved). Triggers already disabled in
   single player or in an older pre-feature save remain disabled.
+
+## Other scripts that ask a guest's actor [design]
+
+On the host `HasPerk` called by any script on a guest's stand-in actor (a mod's hit handler
+asking the attacker) is answered from the same list, or by a perk a script gave the actor in the
+host's world. Only the answer changes: the stand-in gets no ability and no entry point.
+
+A condition (CTDA) on the stand-in does not count the list, except while the guest's own hit is
+tested for a knockdown (`Game::coop_perk_hit`,
+[coop-guest-knockdown](../spec-notes/coop-guest-knockdown.md)). An effect whose condition asks
+for the perk works in the guest's own game; if it were on here too it could count twice
+[hypothesis: no such case was measured].
+
+Not covered:
+- `GetPerkRank`, `HasPerkRank` and `GetAllPerks` on a guest's actor answer as before. The list
+  has no ranks, so the first two could only be guessed.
+- An effect in the host's world whose condition asks for a guest's perk, outside that
+  knockdown test: not met, as before.

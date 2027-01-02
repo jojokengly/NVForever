@@ -1,0 +1,174 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "issue10340_showoff_lockpick_menu_close",
+  "description": "Manual console replay of lockpick events in an isolated copy. See ext-showoff.md section 15.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "ShowOffNVSE Plugin": "184",
+    "JohnnyGuitarNVSE": "528",
+    "lStewieAl's Tweaks": "1005"
+  },
+  "batches": [
+    {
+      "id": "issue10340_showoff_lockpick_menu_close",
+      "title": "ShowOff lockpick actions and xNVSE event timing",
+      "extender": "ShowOffNVSE 184",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "ShowOffNVSE.dll",
+        "johnnyguitar.dll",
+        "nvse_stewie_tweaks.dll"
+      ],
+      "probes": [
+        {
+          "id": "lockpick_close_watch",
+          "bucket": "A",
+          "extender": "ShowOffNVSE 184",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "ShowOffNVSE.dll",
+            "johnnyguitar.dll",
+            "nvse_stewie_tweaks.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-showoff.md",
+          "spec_line": 580,
+          "functions_tested": [
+            "SetEventHandlerAlt",
+            "SetEventHandler",
+            "SetOnMenuCloseEventHandler",
+            "GetSelfAlt",
+            "GetActiveMenuMode",
+            "GetLocked",
+            "GetItemCount"
+          ],
+          "claim": "ShowOff reports actions while menu 1014 is active. A pin break precedes inventory removal.",
+          "expected": "Force 1, open 0, Exit 3. CloseActiveMenu alone produces no ShowOff callback.",
+          "script_lines": [
+            "PrintToConsole \"PROBE|lockpick_close_watch|start\"",
+            "Player.AuxVarSetFlt \"*lp_ready\" 0",
+            "Player.AuxVarSetFlt \"*lp_c1i\" 0",
+            "Player.AuxVarSetFlt \"*lp_cold\" 0",
+            "Player.AuxVarSetFlt \"*lp_cmc\" 0",
+            "Player.AuxVarSetFlt \"*lp_cbrk\" 0",
+            "Player.AuxVarSetFlt \"*lp_cpbrk\" 0",
+            "Player.AuxVarSetFlt \"*lp_csuc\" 0",
+            "Player.AuxVarSetFlt \"*lp_mm\" 0",
+            "Player.AuxVarSetFlt \"*lp_pins\" 0",
+            "SetGameMainLoopCallback (CompileScript \"nvseprobe_lp_watch.gek\") 1 10 3"
+          ],
+          "wait_ticks_after": 5,
+          "helper_scripts": {
+            "nvseprobe_lp_h1i.gek": [
+              "begin Function { int a1 }",
+              "  ref rSelf = GetSelfAlt",
+              "  ref rSafe = Player.AuxVarGetRef \"*lp_safe\"",
+              "  ref rPins = GetFormFromMod \"FalloutNV.esm\" \"00000A\"",
+              "  int c = Player.AuxVarGetFlt \"*lp_c1i\" + 1",
+              "  Player.AuxVarSetFlt \"*lp_c1i\" c",
+              "  PrintToConsole \"PROBE|h1i|c=%g self=%i isSafe=%g a1=%g safeLocked=%g pins=%g mm=%g\" c rSelf (rSelf == rSafe) a1 (rSafe.GetLocked) (Player.GetItemCount rPins) (GetActiveMenuMode)",
+              "end"
+            ],
+            "nvseprobe_lp_mc.gek": [
+              "begin Function { int iMenuID }",
+              "  ref rSafe = Player.AuxVarGetRef \"*lp_safe\"",
+              "  ref rPins = GetFormFromMod \"FalloutNV.esm\" \"00000A\"",
+              "  int c = Player.AuxVarGetFlt \"*lp_cmc\" + 1",
+              "  Player.AuxVarSetFlt \"*lp_cmc\" c",
+              "  PrintToConsole \"PROBE|onmenuclose|c=%g menu=%g safeLocked=%g pins=%g mm=%g\" c iMenuID (rSafe.GetLocked) (Player.GetItemCount rPins) (GetActiveMenuMode)",
+              "end"
+            ],
+            "nvseprobe_lp_brk.gek": [
+              "begin Function { ref a1 }",
+              "  ref rPins = GetFormFromMod \"FalloutNV.esm\" \"00000A\"",
+              "  int c = Player.AuxVarGetFlt \"*lp_cbrk\" + 1",
+              "  Player.AuxVarSetFlt \"*lp_cbrk\" c",
+              "  PrintToConsole \"PROBE|onlockbroken|c=%g a1=%i pins=%g mm=%g\" c a1 (Player.GetItemCount rPins) (GetActiveMenuMode)",
+              "end"
+            ],
+            "nvseprobe_lp_pbrk.gek": [
+              "begin Function { ref a1 }",
+              "  ref rPins = GetFormFromMod \"FalloutNV.esm\" \"00000A\"",
+              "  int c = Player.AuxVarGetFlt \"*lp_cpbrk\" + 1",
+              "  Player.AuxVarSetFlt \"*lp_cpbrk\" c",
+              "  PrintToConsole \"PROBE|onlockpickbroken|c=%g a1=%i pins=%g mm=%g\" c a1 (Player.GetItemCount rPins) (GetActiveMenuMode)",
+              "end"
+            ],
+            "nvseprobe_lp_suc.gek": [
+              "begin Function { ref a1 }",
+              "  ref rSafe = Player.AuxVarGetRef \"*lp_safe\"",
+              "  int c = Player.AuxVarGetFlt \"*lp_csuc\" + 1",
+              "  Player.AuxVarSetFlt \"*lp_csuc\" c",
+              "  PrintToConsole \"PROBE|onlockpicksuccess|c=%g a1=%i safeLocked=%g mm=%g\" c a1 (rSafe.GetLocked) (GetActiveMenuMode)",
+              "end"
+            ],
+            "nvseprobe_lp_hold.gek": [
+              "begin Function {}",
+              "  ref rSelf = GetSelfAlt",
+              "  ref rSafe = Player.AuxVarGetRef \"*lp_safe\"",
+              "  int c = Player.AuxVarGetFlt \"*lp_cold\" + 1",
+              "  Player.AuxVarSetFlt \"*lp_cold\" c",
+              "  PrintToConsole \"PROBE|hold|c=%g self=%i isSafe=%g safeLocked=%g mm=%g\" c rSelf (rSelf == rSafe) (rSafe.GetLocked) (GetActiveMenuMode)",
+              "end"
+            ],
+            "nvseprobe_lp_watch.gek": [
+              "begin Function {}",
+              "  int mm = GetActiveMenuMode",
+              "  if mm == 1013",
+              "    return",
+              "  endif",
+              "  if (Player.AuxVarGetFlt \"*lp_ready\") == 0",
+              "    if mm != 0",
+              "      return",
+              "    endif",
+              "    ref f1i = CompileScript \"nvseprobe_lp_h1i.gek\"",
+              "    ref fmc = CompileScript \"nvseprobe_lp_mc.gek\"",
+              "    ref fbrk = CompileScript \"nvseprobe_lp_brk.gek\"",
+              "    ref fpbrk = CompileScript \"nvseprobe_lp_pbrk.gek\"",
+              "    ref fsuc = CompileScript \"nvseprobe_lp_suc.gek\"",
+              "    int r1i = SetEventHandlerAlt \"ShowOff:OnLockpickMenuClose\" f1i",
+              "    int rmc = SetOnMenuCloseEventHandler fmc 1 1014",
+              "    int rbrk = SetEventHandler \"OnLockBroken\" fbrk",
+              "    int rpbrk = SetEventHandler \"OnLockpickBroken\" fpbrk",
+              "    int rsuc = SetEventHandler \"OnLockpickSuccess\" fsuc",
+              "    ref rSafe = GetFormFromMod \"FalloutNV.esm\" \"10873F\"",
+              "    Player.AuxVarSetRef \"*lp_safe\" rSafe",
+              "    ref fold = CompileScript \"nvseprobe_lp_hold.gek\"",
+              "    int rold = SetEventHandler \"ShowOff:OnLockpickMenuClose\" fold",
+              "    PrintToConsole \"PROBE|ready|r1i=%g rold=%g rmc=%g rbrk=%g rpbrk=%g rsuc=%g safe=%i\" r1i rold rmc rbrk rpbrk rsuc rSafe",
+              "    Player.AuxVarSetFlt \"*lp_ready\" 1",
+              "  endif",
+              "  ref target = Player.AuxVarGetRef \"*lp_safe\"",
+              "  ref rPins = GetFormFromMod \"FalloutNV.esm\" \"00000A\"",
+              "  int pins = Player.GetItemCount rPins",
+              "  if mm != (Player.AuxVarGetFlt \"*lp_mm\") || pins != (Player.AuxVarGetFlt \"*lp_pins\")",
+              "    PrintToConsole \"PROBE|state|mm=%g locked=%g pins=%g c1i=%g cpbrk=%g cmc=%g\" mm (target.GetLocked) pins (Player.AuxVarGetFlt \"*lp_c1i\") (Player.AuxVarGetFlt \"*lp_cpbrk\") (Player.AuxVarGetFlt \"*lp_cmc\")",
+              "    Player.AuxVarSetFlt \"*lp_mm\" mm",
+              "    Player.AuxVarSetFlt \"*lp_pins\" pins",
+              "  endif",
+              "end"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

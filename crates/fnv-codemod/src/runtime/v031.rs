@@ -24,75 +24,13 @@ use crate::phase3h::{
     MAX_LISTENER_OVERRIDE_FADE_MS,
 };
 
-#[allow(
-    ambiguous_associated_items,
-    reason = "WIT terrain-brush-kind::lower matches wasmtime::component::Lower"
-)]
-mod wit_v031 {
-    wasmtime::component::bindgen!({
-        path: "../../schemas/codemod/wit-v031",
-        world: "code-mod-host-v031",
-        imports: { "nvforever:api/actor-query": async | trappable },
-        exports: { default: async },
-        with: {
-            "nvforever:api/types@0.1.0": crate::runtime::nvforever::api::types,
-            "nvforever:api/log@0.1.0": crate::runtime::nvforever::api::log,
-            "nvforever:api/game-time@0.1.0": crate::runtime::nvforever::api::game_time,
-            "nvforever:api/random@0.1.0": crate::runtime::nvforever::api::random,
-            "nvforever:api/codemod@0.1.0": crate::runtime::nvforever::api::codemod,
-            "nvforever:api/forms@0.1.0": crate::runtime::nvforever::api::forms,
-            "nvforever:api/refs@0.1.0": crate::runtime::nvforever::api::refs,
-            "nvforever:api/actors@0.1.0": crate::runtime::nvforever::api::actors,
-            "nvforever:api/inventory@0.1.0": crate::runtime::nvforever::api::inventory,
-            "nvforever:api/quests@0.1.0": crate::runtime::nvforever::api::quests,
-            "nvforever:api/globals@0.1.0": crate::runtime::nvforever::api::globals,
-            "nvforever:api/script@0.1.0": crate::runtime::nvforever::api::script,
-            "nvforever:api/storage@0.1.0": crate::runtime::nvforever::api::storage,
-            "nvforever:api/events@0.1.0": crate::runtime::nvforever::api::events,
-            "nvforever:api/hooks@0.1.0": crate::runtime::nvforever::api::hooks,
-            "nvforever:api/config@0.1.0": crate::runtime::nvforever::api::config,
-            "nvforever:api/ui@0.1.0": crate::runtime::nvforever::api::ui,
-            "nvforever:api/visual-bones@0.1.0": crate::runtime::nvforever::api::visual_bones,
-            "nvforever:api/nif-data@0.1.0": crate::runtime::nvforever::api::nif_data,
-            "nvforever:api/world-query@0.1.0": crate::runtime::nvforever::api::world_query,
-            "nvforever:api/modifier-types@0.2.0": crate::runtime::v02::nvforever::api0_2_0::modifier_types,
-            "nvforever:api/mod-scope@0.2.0": crate::runtime::v02::nvforever::api0_2_0::mod_scope,
-            "nvforever:api/weather-sky@0.2.0": crate::runtime::v02::nvforever::api0_2_0::weather_sky,
-            "nvforever:api/vfx-render@0.2.0": crate::runtime::v02::nvforever::api0_2_0::vfx_render,
-            "nvforever:api/audio-3d@0.2.0": crate::runtime::v02::nvforever::api0_2_0::audio_3d,
-            "nvforever:api/physics-movement@0.2.0": crate::runtime::v02::nvforever::api0_2_0::physics_movement,
-            "nvforever:api/input-camera@0.2.0": crate::runtime::v02::nvforever::api0_2_0::input_camera,
-            "nvforever:api/animations@0.2.0": crate::runtime::v02::nvforever::api0_2_0::animations,
-            "nvforever:api/spatial-query@0.2.0": crate::runtime::v02::nvforever::api0_2_0::spatial_query,
-            "nvforever:api/events-v02@0.2.0": crate::runtime::v02::nvforever::api0_2_0::events_v02,
-            "nvforever:api/hud-overlay@0.2.0": crate::runtime::v02::nvforever::api0_2_0::hud_overlay,
-            "nvforever:api/combat-pipeline@0.2.0": crate::runtime::v02::nvforever::api0_2_0::combat_pipeline,
-            "nvforever:api/content@0.2.0": crate::runtime::v02::nvforever::api0_2_0::content,
-            "nvforever:api/ai-patrols@0.2.0": crate::runtime::v02::nvforever::api0_2_0::ai_patrols,
-            "nvforever:api/dialogue-audio@0.2.0": crate::runtime::v02::nvforever::api0_2_0::dialogue_audio,
-            "nvforever:api/quests-world@0.2.0": crate::runtime::v02::nvforever::api0_2_0::quests_world,
-            "nvforever:api/rpg-economy@0.2.0": crate::runtime::v02::nvforever::api0_2_0::rpg_economy,
-            "nvforever:api/status-effects@0.2.0": crate::runtime::v02::nvforever::api0_2_0::status_effects,
-            "nvforever:api/vehicles@0.2.0": crate::runtime::v02::nvforever::api0_2_0::vehicles,
-            "nvforever:api/coop-net@0.3.0": crate::runtime::v03::coop_net,
-            "nvforever:api/world-builder@0.3.0": crate::runtime::v03::world_builder,
-            "nvforever:api/render-fx@0.3.0": crate::runtime::v03::render_fx,
-            "nvforever:api/mod-interop@0.3.0": crate::runtime::v03::mod_interop,
-            "nvforever:api/anim-ik@0.3.0": crate::runtime::v03::anim_ik,
-            "nvforever:api/ui-menus@0.3.0": crate::runtime::v03::ui_menus,
-            "nvforever:api/world-sim@0.3.0": crate::runtime::v03::world_sim,
-            "nvforever:api/events-v03@0.3.0": crate::runtime::v03::events_v03,
-            "nvforever:api/pad-input@0.3.0": crate::runtime::v03::pad_input,
-            "nvforever:api/player-facing@0.3.0": crate::runtime::v03::player_facing,
-            "nvforever:api/visual-share@0.3.0": crate::runtime::v03::visual_share,
-        },
-    });
-}
+use fnv_codemod_wit::v031 as wit_v031;
 
 pub(crate) use wit_v031::{CodeModHostV031, CodeModHostV031Pre};
 pub use wit_v031::nvforever::api0_3_1::{
-    actor_query, anim_ik_ext, assets, audio_3d_ext, audio_live, events_v031, input_camera_ext,
-    render_ext, spatial_query_ext, world_builder_ext, world_sim_ext,
+    actor_query, ai_pursuit, anim_ik_ext, assets, audio_3d_ext, audio_live, events_v031,
+    game_controls, input_camera_ext, player_barrier, player_melee, player_weapons, render_ext,
+    spatial_query_ext, viewmodel, world_builder_ext, world_sim_ext,
 };
 
 fn invalid_arg(message: impl Into<String>) -> types::Error {
@@ -649,7 +587,7 @@ impl assets::Host for Data {
             path: request.path,
             kind: from_wit_asset_kind(request.kind),
         };
-        validate_asset_request(&req).map_err(invalid_arg)?;
+        self.gate_assets(|| validate_asset_request(&req)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         let host = self
             .scope
@@ -809,10 +747,11 @@ impl anim_ik_ext::Host for Data {
     ) -> Result<v02::modifier_types::OwnedHandle, types::Error> {
         let rig = self.checked_rig(rig)?;
         self.v031_stage("audio-3d-ext", "audio.play", true)?;
-        phase2a::validate_asset_path(&spec.audio, &[".wav", ".ogg"], false, "voice")
+        self.gate_assets(|| phase2a::validate_asset_path(&spec.audio, &[".wav", ".ogg"], false, "voice"))
             .map_err(invalid_arg)?;
         if let Some(p) = &spec.lip {
-            phase2a::validate_asset_path(p, &[".lip"], false, "lip").map_err(invalid_arg)?;
+            self.gate_assets(|| phase2a::validate_asset_path(p, &[".lip"], false, "lip"))
+                .map_err(invalid_arg)?;
         }
         let voice = crate::phase3b::FacialVoice {
             audio: spec.audio,
@@ -1157,6 +1096,150 @@ impl spatial_query_ext::Host for Data {
                 })
             })
             .collect())
+    }
+}
+
+impl game_controls::Host for Data {
+    fn state(&mut self, name: String) -> Result<game_controls::ControlState, types::Error> {
+        self.v031_stage("game-controls", "input.bind", false)?;
+        phase2b::validate_control_name(&name).map_err(invalid_arg)?;
+        let state = match self.phase2b_host() {
+            Some(host) => host
+                .control_state(&name)
+                .ok_or_else(|| invalid_arg(format!("no game control is named {name:?}")))?,
+            None => phase2b::ControlState::default(),
+        };
+        Ok(game_controls::ControlState {
+            pressed: state.pressed,
+            just_pressed: state.just_pressed,
+            just_released: state.just_released,
+        })
+    }
+
+    fn set_blocked(&mut self, name: String, blocked: bool) -> Result<(), types::Error> {
+        self.v031_stage("game-controls", "input.bind", true)?;
+        phase2b::validate_control_name(&name).map_err(invalid_arg)?;
+        if self.phase2b_host().is_some_and(|host| host.control_state(&name).is_none()) {
+            return Err(invalid_arg(format!("no game control is named {name:?}")));
+        }
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2b1_command(
+            &owner,
+            crate::phase2b1::Phase2b1Command::SetControlBlocked { owner: owner.clone(), name, blocked },
+        );
+        Ok(())
+    }
+}
+
+impl player_melee::Host for Data {
+    fn strike(&mut self, spec: player_melee::MeleeStrike) -> Result<(), types::Error> {
+        self.v031_stage("player-melee", "combat.write", true)?;
+        let spec = crate::phase2b1::MeleeStrikeSpec { damage: spec.damage, reach: spec.reach, delay: spec.delay };
+        crate::phase2b1::validate_melee_strike(&spec).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2b1_command(
+            &owner,
+            crate::phase2b1::Phase2b1Command::MeleeStrike { owner: owner.clone(), spec },
+        );
+        Ok(())
+    }
+}
+
+impl viewmodel::Host for Data {
+    fn play_motion(&mut self, spec: viewmodel::MotionSpec) -> Result<(), types::Error> {
+        self.v031_stage("viewmodel", "anim.play", true)?;
+        let spec = crate::phase2b1::ViewMotionSpec {
+            keys: spec
+                .keys
+                .into_iter()
+                .map(|k| crate::phase2b1::ViewMotionKey {
+                    time: k.time,
+                    offset: v02::from_wit_vec3(k.offset),
+                    turn: v02::from_wit_vec3(k.turn),
+                })
+                .collect(),
+            settle: spec.settle,
+        };
+        crate::phase2b1::validate_view_motion(&spec).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2b1_command(
+            &owner,
+            crate::phase2b1::Phase2b1Command::PlayViewMotion { owner: owner.clone(), spec },
+        );
+        Ok(())
+    }
+
+    fn stop_motions(&mut self) -> Result<(), types::Error> {
+        self.v031_stage("viewmodel", "anim.play", true)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2b1_command(
+            &owner,
+            crate::phase2b1::Phase2b1Command::StopViewMotions { owner: owner.clone() },
+        );
+        Ok(())
+    }
+}
+
+impl ai_pursuit::Host for Data {
+    fn set_approach(&mut self, actor: u32, ring: f32) -> Result<(), types::Error> {
+        self.v031_stage("ai-pursuit", "ai.control", true)?;
+        if actor == 0 {
+            return Err(invalid_arg("actor must be a reference"));
+        }
+        crate::phase2b1::validate_approach_ring(ring).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2b1_command(
+            &owner,
+            crate::phase2b1::Phase2b1Command::SetAiApproach { owner: owner.clone(), actor, ring },
+        );
+        Ok(())
+    }
+}
+
+impl player_barrier::Host for Data {
+    fn set_wall(
+        &mut self,
+        key: String,
+        a: types::Vec3,
+        b: types::Vec3,
+        bottom: f32,
+        top: f32,
+    ) -> Result<(), types::Error> {
+        self.v031_stage("player-barrier", "world.build", true)?;
+        let wall = crate::phase2b1::PlayerWallSpec { a: [a.x, a.y], b: [b.x, b.y], bottom, top };
+        crate::phase2b1::validate_player_wall(&key, &wall).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2b1_command(
+            &owner,
+            crate::phase2b1::Phase2b1Command::SetPlayerWall { owner: owner.clone(), key, wall },
+        );
+        Ok(())
+    }
+
+    fn remove_wall(&mut self, key: String) -> Result<(), types::Error> {
+        self.v031_stage("player-barrier", "world.build", true)?;
+        crate::phase2b1::validate_player_wall_key(&key).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2b1_command(
+            &owner,
+            crate::phase2b1::Phase2b1Command::RemovePlayerWall { owner: owner.clone(), key },
+        );
+        Ok(())
+    }
+}
+
+impl player_weapons::Host for Data {
+    fn swap_to(&mut self, item: u32) -> Result<(), types::Error> {
+        self.v031_stage("player-weapons", "game.write", true)?;
+        if item == 0 {
+            return Err(invalid_arg("item must be a form"));
+        }
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2b1_command(
+            &owner,
+            crate::phase2b1::Phase2b1Command::SwapWeapon { owner: owner.clone(), item },
+        );
+        Ok(())
     }
 }
 

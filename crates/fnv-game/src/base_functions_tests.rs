@@ -29,6 +29,10 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with_records(&[])
+}
+
+fn fixture_with_records(extra: &[u8]) -> Fixture {
     let actor = |id: u32, edid: &str, faction: FormId, race: FormId, class: FormId| {
         record(
             b"NPC_",
@@ -55,6 +59,7 @@ fn fixture() -> Fixture {
     let cell = [record(b"CELL", 0, 0x200, &[sub(b"DATA", vec![1])]), group(0x200u32.to_le_bytes(), 6, &group(0x200u32.to_le_bytes(), 8, &refs))].concat();
     let bytes = [
         tes4(),
+        extra.to_vec(),
         top(b"GLOB", &record(b"GLOB", 0, DAYS.0, &[sub(b"EDID", z("GameDaysPassed")), sub(b"FNAM", vec![b'f']), sub(b"FLTV", 2.0f32.to_le_bytes().to_vec())])),
         top(b"FACT", &[record(b"FACT", 0, A.0, &[sub(b"EDID", z("FirstFaction"))]), record(b"FACT", 0, B.0, &[sub(b"EDID", z("SecondFaction"))])].concat()),
         top(b"RACE", &[record(b"RACE", 0, RACE_ONE.0, &[sub(b"EDID", z("RaceOne"))]), record(b"RACE", 0, RACE_TWO.0, &[sub(b"EDID", z("RaceTwo"))])].concat()),
@@ -346,5 +351,243 @@ fn race_and_class_functions_answer_as_conditions() {
     for subject in [MEMBER_A, MEMBER_B, FormId::PLAYER_REF] {
         assert!(g.conditions_pass(&[c(129, RunOn::Subject, Some(CLASS_ONE))], Some(subject), None, "GetPCIsClass"));
         assert!(!g.conditions_pass(&[c(129, RunOn::Subject, Some(CLASS_TWO))], Some(subject), None, "GetPCIsClass"));
+    }
+}
+
+#[test]
+fn mod_faction_rank_nonpositive_delta_does_not_join() {
+    let f = fixture();
+    for delta in [0, -1] {
+        let mut g = game(&f);
+        run(&mut g, &format!("MemberBRef.ModFactionRank FirstFaction {delta}"));
+        assert_eq!(n(&mut g, "MemberBRef.GetFactionRank FirstFaction"), -1.0);
+        assert_eq!(n(&mut g, "MemberBRef.GetInFaction FirstFaction"), 0.0);
+    }
+}
+
+#[test]
+fn mod_faction_rank_uses_effective_signed_rank_and_persists_per_reference() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(n(&mut g, "MemberBRef.GetFactionRank FirstFaction"), -1.0);
+    run(&mut g, "MemberBRef.ModFactionRank FirstFaction 2");
+    assert_eq!(n(&mut g, "MemberBRef.GetFactionRank FirstFaction"), 1.0);
+    run(&mut g, "MemberBRef.AddToFaction FirstFaction 0");
+    run(&mut g, "MemberBRef.ModFactionRank FirstFaction 3");
+    assert_eq!(n(&mut g, "MemberBRef.GetFactionRank FirstFaction"), 3.0);
+    run(&mut g, "MemberBRef.ModFactionRank FirstFaction -200");
+    assert_eq!(n(&mut g, "MemberBRef.GetFactionRank FirstFaction"), 0.0);
+    run(&mut g, "PlayerRef.ModFactionRank SecondFaction 300");
+    assert_eq!(n(&mut g, "PlayerRef.GetFactionRank SecondFaction"), 127.0);
+    // Implicit self is the player. Invalid explicit receivers must never use it.
+    run(&mut g, "ModFactionRank SecondFaction -2");
+    for body in [
+        "ref empty\nempty.ModFactionRank SecondFaction 1",
+        "ref bad\nlet bad := 0x123456\nbad.ModFactionRank SecondFaction 1",
+        "PlayerRef.ModFactionRank FirstFaction \"bad\"",
+        "PlayerRef.ModFactionRank Box 1",
+    ] {
+        let ctx = RunCtx { self_ref: Some(FormId::PLAYER_REF), ..Default::default() };
+        assert!(g.run_query(&format!("Begin Function {{}}\n{body}\nEnd\n"), ctx).is_err(), "{body}");
+    }
+    assert_eq!(n(&mut g, "PlayerRef.GetFactionRank SecondFaction"), 125.0);
+    run(&mut g, "MemberARef.ModFactionRank FirstFaction 5");
+    assert!(!g.forms.base_faction_ranks.contains_key(&FormId(0x801)));
+    run(&mut g, "BoxRef.ModFactionRank FirstFaction 5");
+    assert_eq!(n(&mut g, "BoxRef.GetFactionRank FirstFaction"), -1.0);
+    let saved = serde_json::from_slice(&serde_json::to_vec(&g.snapshot()).unwrap()).unwrap();
+    let mut loaded = Game::restore(&f.data, World::new(&f.forms, &f.refs, Default::default()), GameConfig::default(), &saved).unwrap();
+    assert_eq!(n(&mut loaded, "MemberARef.GetFactionRank FirstFaction"), 5.0);
+    assert_eq!(n(&mut loaded, "MemberBRef.GetFactionRank FirstFaction"), 0.0);
+    assert_eq!(n(&mut loaded, "PlayerRef.GetFactionRank SecondFaction"), 125.0);
+}
+
+mod showoff_gameplay_events {
+    //! Player events through the same compiled UDFs and game state as the command tests.
+    use super::*;
+    use crate::game::menus;
+
+    const QUEST_A: u32 = 0x930;
+    const QUEST_B: u32 = 0x931;
+    const SKILL_BOOK: FormId = FormId(0x932);
+    const LORE_BOOK: FormId = FormId(0x933);
+    const SKILL_REF: FormId = FormId(0xFF00_0202);
+
+    fn fixture() -> Fixture {
+        let quest = |id, name: &str| {
+            let mut subs = vec![sub(b"EDID", z(name)), sub(b"DATA", vec![0; 8])];
+            for index in [10i32, 20, 30] {
+                subs.push(sub(b"QOBJ", index.to_le_bytes().to_vec()));
+                subs.push(sub(b"NNAM", z("Reach the overlook")));
+            }
+            record(b"QUST", 0, id, &subs)
+        };
+        let book = |id: FormId, name: &str, skill| {
+            let mut data = vec![0; 10];
+            data[1] = skill;
+            record(b"BOOK", 0, id.0, &[sub(b"EDID", z(name)), sub(b"DATA", data)])
+        };
+        fixture_with_records(&[
+            top(b"QUST", &[quest(QUEST_A, "FirstJourney"), quest(QUEST_B, "SecondJourney")].concat()),
+            top(b"BOOK", &[book(SKILL_BOOK, "TestSkillGuns", 9), book(LORE_BOOK, "TestLore", 255)].concat()),
+        ].concat())
+    }
+
+    fn query(g: &mut Game, body: &str) -> XVal {
+        g.run_query(&format!("Begin Function {{}}\n{body}\nEnd"), Default::default()).unwrap()
+    }
+
+    fn num(g: &mut Game, key: &str) -> f64 {
+        n(g, &format!("GetModLocalData \"{key}\""))
+    }
+
+    fn form(g: &mut Game, key: &str) -> FormId {
+        let XVal::Ref(id) = query(g, &format!(r#"SetFunctionValue (GetModLocalData "{key}")"#)) else {
+            panic!("expected ref for {key}")
+        };
+        FormId(id)
+    }
+
+    fn no_errors(g: &Game) {
+        assert!(!g.events.iter().any(|e| matches!(e.kind, crate::trace::EventKind::ScriptError { .. })), "{:?}", g.events);
+    }
+
+    #[test]
+    fn stat_reports_committed_player_total_once() {
+        let f = fixture();
+        let mut g = game(&f);
+        query(&mut g, r#"SetEventHandler "ShowOff:OnPCMiscStatChange" (Begin Function {int iCode, int iDelta, int iTotal}
+SetModLocalData "stat.calls" ((GetModLocalData "stat.calls") + 1)
+SetModLocalData "stat.actor" GetSelfAlt
+SetModLocalData "stat.code" iCode
+SetModLocalData "stat.delta" iDelta
+SetModLocalData "stat.total" iTotal
+SetModLocalData "stat.inside" (GetPCMiscStat "Locations Discovered")
+End)"#);
+        g.set_found_markers([FormId(101), FormId(102)]);
+        assert_eq!(num(&mut g, "stat.calls"), 1.0);
+        assert_eq!(form(&mut g, "stat.actor"), FormId::PLAYER_REF);
+        assert_eq!(num(&mut g, "stat.code"), 1.0);
+        assert_eq!(num(&mut g, "stat.delta"), 2.0);
+        assert_eq!(num(&mut g, "stat.total"), 2.0);
+        g.set_found_markers([FormId(102), FormId(103)]);
+        query(&mut g, r#"ModPCMiscStat "Locations Discovered" 0
+InitExtraMiscStat "Independent"
+ModExtraMiscStat "Independent" 4
+ModPCMiscStat "Locations Discovered" -1"#);
+        assert_eq!(n(&mut g, r#"GetExtraMiscStat "Independent""#), 4.0);
+        assert_eq!(num(&mut g, "stat.calls"), 2.0);
+        assert_eq!(num(&mut g, "stat.delta"), -1.0);
+        assert_eq!(num(&mut g, "stat.total"), 1.0);
+        assert_eq!(num(&mut g, "stat.inside"), 1.0);
+        g.count_stat(2, 0.0);
+        g.count_stat(2, 0.5);
+        g.count_stat(2, 0.5);
+        assert_eq!(num(&mut g, "stat.calls"), 3.0);
+        assert_eq!(num(&mut g, "stat.code"), 2.0);
+        assert_eq!(num(&mut g, "stat.delta"), 1.0);
+        no_errors(&g);
+    }
+
+    const WATCH_ADDED: &str = r#"SetModLocalData "added.calls" 0
+SetEventHandlerAlt "ShowOff:OnQuestAdded" (Begin Function {ref rQuest}
+SetModLocalData "added.calls" ((GetModLocalData "added.calls") + 1)
+SetModLocalData "added.quest" rQuest
+End)"#;
+
+    #[test]
+    fn journal_first_insertion_survives_hiding_and_reload() {
+        let mut f = fixture();
+        let q = FormId(QUEST_A);
+        let def = f.data.quests.get_mut(&q).unwrap();
+        def.name = Some("Le passage".into());
+        def.stages.insert(1, vec![]);
+        def.stages.insert(2, vec![]);
+        let mut g = game(&f);
+        query(&mut g, WATCH_ADDED);
+        assert!(g.set_stage(q, 1));
+        assert!(!g.set_stage(q, 1));
+        assert!(!g.set_objective(q, 999, Some(true), None));
+        assert!(g.set_objective(FormId(QUEST_B), 10, Some(true), None));
+        assert_eq!(num(&mut g, "added.calls"), 0.0);
+        assert!(g.set_objective(q, 10, Some(true), None));
+        assert_eq!(form(&mut g, "added.quest"), q);
+        assert!(g.set_stage(q, 2));
+        for on in [true, false, true, false] {
+            assert!(g.set_objective(q, 10, Some(on), None));
+        }
+        assert_eq!(num(&mut g, "added.calls"), 1.0);
+        no_errors(&g);
+        let saved = serde_json::from_slice(&serde_json::to_vec(&g.snapshot()).unwrap()).unwrap();
+        let mut loaded = Game::restore(&f.data, World::new(&f.forms, &f.refs, Default::default()), GameConfig::default(), &saved).unwrap();
+        query(&mut loaded, WATCH_ADDED);
+        assert!(loaded.set_objective(q, 30, Some(true), None));
+        assert_eq!(num(&mut loaded, "added.calls"), 0.0);
+        no_errors(&loaded);
+    }
+
+    #[test]
+    fn completed_objective_can_insert_a_quest() {
+        let mut f = fixture();
+        let q = FormId(QUEST_B);
+        f.data.quests.get_mut(&q).unwrap().name = Some("Another journal entry".into());
+        let mut g = game(&f);
+        query(&mut g, WATCH_ADDED);
+        assert!(g.set_objective(q, 20, None, Some(true)));
+        assert!(g.set_objective(q, 10, Some(true), None));
+        assert_eq!(num(&mut g, "added.calls"), 1.0);
+        assert_eq!(form(&mut g, "added.quest"), q);
+        no_errors(&g);
+    }
+
+    #[test]
+    fn only_successful_player_reads_supply_the_base_book() {
+        let f = fixture();
+        let mut g = game(&f);
+        g.world.place_as(SKILL_REF, SKILL_BOOK, None, [0.0; 3], [0.0; 3]).unwrap();
+        query(&mut g, r#"SetModLocalData "reads" 0
+SetEventHandler "ShowOff:OnReadBook" (Begin Function {ref rBook}
+SetModLocalData "reads" ((GetModLocalData "reads") + 1)
+SetModLocalData "reader" GetSelfAlt
+SetModLocalData "book" rBook
+End)"#);
+        g.menu = Some(menus::MESSAGE);
+        g.menu_under = Some(menus::INVENTORY);
+        g.boxes.push(FormId(0x999));
+        assert!(!g.show_book_menu(SKILL_BOOK, Some(SKILL_REF), true));
+        g.boxes.clear();
+        g.menu = None;
+        g.menu_under = None;
+        assert!(g.show_book_menu(SKILL_BOOK, Some(SKILL_REF), true));
+        assert_eq!(g.close_menu(), Some(menus::BOOK));
+        assert!(g.show_book_menu(SKILL_BOOK, Some(SKILL_REF), true));
+        assert!(g.take_open_book().unwrap());
+        let _ = g.close_menu();
+        assert!(g.read_book(FormId::PLAYER_REF, LORE_BOOK).is_none());
+        assert!(g.read_book(MEMBER_A, SKILL_BOOK).is_some());
+        let reads = |g: &mut Game<'_>| query(g, r#"SetFunctionValue (GetModLocalData "reads")"#);
+        assert_eq!(reads(&mut g), XVal::Num(0.0));
+        run(&mut g, "PlayerRef.EquipItem TestSkillGuns");
+        assert_eq!(reads(&mut g), XVal::Num(1.0));
+        assert_eq!(form(&mut g, "reader"), FormId::PLAYER_REF);
+        assert_eq!(form(&mut g, "book"), SKILL_BOOK);
+        no_errors(&g);
+    }
+
+    #[test]
+    fn existing_journal_entries_do_not_replay_for_late_listeners_or_older_saves() {
+        let mut f = fixture();
+        let q = FormId(QUEST_A);
+        f.data.quests.get_mut(&q).unwrap().name = Some("Earlier entry".into());
+        let mut g = game(&f);
+        assert!(g.set_objective(q, 10, Some(true), None));
+        assert!(g.quests[&q].journal_added);
+        // A pre-marker save has visible objectives but defaults the new field to false.
+        g.quests.get_mut(&q).unwrap().journal_added = false;
+        query(&mut g, WATCH_ADDED);
+        assert!(g.set_objective(q, 10, Some(false), None));
+        assert!(g.set_objective(q, 20, Some(true), None));
+        assert_eq!(num(&mut g, "added.calls"), 0.0);
+        no_errors(&g);
     }
 }

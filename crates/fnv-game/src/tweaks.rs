@@ -10,6 +10,39 @@
 //! A field's name is the plugin's INI key it stands for, in snake case, so the catalogue
 //! in docs/design/tweaks.md can be followed both ways.
 
+/// What a dialogue choice shows of the skill or perk check it is [design: the Tweaks tab's
+/// Skill Check Tags; `Full` is the original's].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SkillTags {
+    /// The skill and its numbers, "[Speech 35/50]", and the red frame of a check the player
+    /// falls short of.
+    #[default]
+    Full,
+    /// The skill alone, "[Speech]": the player sees that it is a check, not whether it passes.
+    NameOnly,
+    /// No tag.
+    Hidden,
+}
+
+impl SkillTags {
+    /// In the settings page's order.
+    pub const ALL: [SkillTags; 3] = [SkillTags::Full, SkillTags::NameOnly, SkillTags::Hidden];
+
+    /// The choice's name on the page and in the INI.
+    pub fn name(self) -> &'static str {
+        match self {
+            SkillTags::Full => "Skill and number",
+            SkillTags::NameOnly => "Skill only",
+            SkillTags::Hidden => "Hidden",
+        }
+    }
+
+    /// The on/off switch the row was before (`bNoSkillTags`): on hides the tags.
+    pub fn from_switch(on: bool) -> SkillTags {
+        if on { SkillTags::Hidden } else { SkillTags::Full }
+    }
+}
+
 /// Every tweak's value. `Default` is the original's behaviour: every switch off, every
 /// number at the value that changes nothing.
 #[derive(Debug, Clone, PartialEq)]
@@ -189,8 +222,9 @@ pub struct Tweaks {
     pub grabbing_is_theft_min_value: f32,
     /// `bLockNeedsKeyShowName`: "requires a key" names the key.
     pub lock_needs_key_name: bool,
-    /// `bNoSkillTags`: dialogue topics show no [Speech 50]-style tag.
-    pub no_skill_tags: bool,
+    /// What a dialogue choice shows of its skill or perk check (`bNoSkillTags`:
+    /// [`SkillTags::Hidden`]).
+    pub skill_tags: SkillTags,
     /// `bPreventNPCAddiction`: only the player becomes addicted.
     pub no_npc_addiction: bool,
     /// `bPickpocketFleeingActors`: a fleeing actor can be pickpocketed.
@@ -246,6 +280,10 @@ pub struct Tweaks {
     // ---- batch 17: menus ----
     /// `bDialogueKeepVoiceActingNotes`: spoken lines keep their {acting notes}.
     pub keep_acting_notes: bool,
+    /// NVForever's own: a line the actor spoken to says for somebody else in the room (the
+    /// Think Tank's, all said through Dr. Klein) shows that one speaking
+    /// (`crate::line_speaker`).
+    pub show_line_speaker: bool,
     /// `bHideCompletedQuests`: the Pip-Boy lists only quests under way.
     pub hide_completed_quests: bool,
     /// `bHideMapMarkerFactionReputation`: no reputation line under map markers.
@@ -579,11 +617,19 @@ pub struct Tweaks {
     /// `bPlantingLiveGrenadesRequiresWeaponSkill`: an explosive placed in a pocket goes
     /// live only for a player who meets its skill requirement.
     pub planting_needs_skill: bool,
-    /// `bFastTravelCostsSpecialNukaBottles`: fast travel takes a Nuka-Cola Quantum,
-    /// Quartz or Victory, and is refused without one.
+    /// `bFastTravelCostsSpecialNukaBottles`: fast travel takes one of three bottles
+    /// (nvf-play `pipboy::data::travel::TRAVEL_BOTTLES`), and is refused without one.
     pub travel_costs_bottle: bool,
     /// `bAllowUnsafeFastTravel`: fast travel from places that forbid it (indoors).
     pub unsafe_fast_travel: bool,
+    /// `bDisableFastTravel`: fast travel is always refused.
+    pub disable_fast_travel: bool,
+    /// `bMidairFastTravel`: fast travel is not refused for being in the air.
+    pub midair_fast_travel: bool,
+    /// `bFastTravelWithEnemiesNearby`: fast travel is not refused for enemies nearby.
+    pub fast_travel_enemies_nearby: bool,
+    /// `bFastTravelOverencumbered`: fast travel is not refused for carrying too much.
+    pub fast_travel_overencumbered: bool,
     /// `bArmorCausesSinking`: medium and heavy body armour pull a swimmer down.
     pub armor_sinks: bool,
     /// `bRememberBobbyPinHealth`: the bobby pin keeps its wear from lock to lock.
@@ -849,7 +895,7 @@ impl crate::game::Game<'_> {
         if !self.tweaks.disarm_needs_skill {
             return None;
         }
-        let field = |g: &Self, path: &str| match crate::nvse::record_value(g, weapon, "DNAM", path) {
+        let field = |g: &Self, path: &str| match crate::live_reads::record_value(g, weapon, "DNAM", path) {
             Some(XVal::Num(x)) => x,
             _ => 0.0,
         };
@@ -874,7 +920,7 @@ impl crate::game::Game<'_> {
         if !self.tweaks.weapon_requirements_matter || self.world.forms.item(weapon).map(|i| i.kind) != Some(ItemKind::Weapon) {
             return None;
         }
-        let field = |g: &Self, path: &str| match crate::nvse::record_value(g, weapon, "DNAM", path) {
+        let field = |g: &Self, path: &str| match crate::live_reads::record_value(g, weapon, "DNAM", path) {
             Some(XVal::Num(x)) => x,
             _ => 0.0,
         };
@@ -964,7 +1010,7 @@ impl Default for Tweaks {
             grabbing_is_theft: false,
             grabbing_is_theft_min_value: 0.0,
             lock_needs_key_name: false,
-            no_skill_tags: false,
+            skill_tags: SkillTags::Full,
             no_npc_addiction: false,
             pickpocket_fleeing: false,
             full_reload_swaps_ammo: false,
@@ -991,6 +1037,7 @@ impl Default for Tweaks {
             no_caps_added_message: false,
             subtitle_names: false,
             keep_acting_notes: false,
+            show_line_speaker: false,
             hide_completed_quests: false,
             hide_marker_reputation: false,
             no_show_quest_location: false,
@@ -1136,6 +1183,10 @@ impl Default for Tweaks {
             planting_needs_skill: false,
             travel_costs_bottle: false,
             unsafe_fast_travel: false,
+            disable_fast_travel: false,
+            midair_fast_travel: false,
+            fast_travel_enemies_nearby: false,
+            fast_travel_overencumbered: false,
             armor_sinks: false,
             remember_pin_health: false,
             force_spares_lock: false,

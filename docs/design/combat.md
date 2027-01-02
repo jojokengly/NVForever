@@ -438,8 +438,8 @@ role; their exact names come from C1.
 
   Lobbers (grenades, mines) are rapier dynamic bodies that bounce until their trigger
   fires (§5.8). Shotguns fire the ammo's projectiles per shot, each with its own
-  spread. Small-transparent objects stop a projectile unless its PROJ flag lets it
-  pass.
+  spread. Shots pass Transparent and Transparent Small objects (#2340, #9781); an
+  animated small-transparent one stops a projectile unless its PROJ flag lets it pass.
 - **Spread** is a cone around the crosshair. Its size comes from the documented New
   Vegas spread (§4.2): the actor's spread (aiming, moving, crouching, crippled arms,
   requirements, skill, perks) plus the weapon's (Min Spread, mods), times the ammo's
@@ -450,7 +450,8 @@ role; their exact names come from C1.
   - The crosshair shows the current cone.
   - **Bloom**: each shot widens the cone, scaled by the weapon's spread. Continuous fire
     keeps widening it; it closes again once the trigger has rested a moment.
-  - **Recoil**: the view climbs up in a random pattern that leans side to side,
+  - **Recoil**: by default a shot leaves the aim where it was, as in the original (combat-rules.md §3).
+    With the option Camera Recoil on it climbs up in a random pattern that leans side to side,
     stronger for heavier weapons. It stays there: the player pulls it back down.
   - Jumping adds a penalty of its own.
 
@@ -503,10 +504,10 @@ are marked [design].
    critical [design]. The critical adds the weapon's Crit Dmg through
    the critical-damage perks before armour, and applies its critical effect. For
    automatic weapons the chance multiplier is divided by the fire rate (§4.2).
-4. **Armour**: the target's DT is subtracted, the ammo's DT effect changing it, and DR,
-   if the target has any, reduces what's left; a floor (20 %) lets weak weapons still do
-   a fraction of their damage, and the body part's multiplier comes last. The order is
-   the original's, measured (docs/spec-notes/damage-armour.md).
+4. **Armour**: DR, if the target has any, reduces the hit, and the target's DT is
+   subtracted from what's left, the ammo's DT effect changing it; a floor (20 %) lets weak
+   weapons still do a fraction of their damage, and the body part's multiplier comes last.
+   The order is the original's, measured (docs/spec-notes/damage-armour.md).
 5. **Apply** through the actor-value damage part of Health (as `DamageAV`), fire OnHit
    on the target's scripts, and at zero health mark it dead and fire OnDeath. Limb
    health and crippling come later.

@@ -65,6 +65,8 @@ pub enum SaveError {
     BadName(String),
     #[error("bad save name {0:?}: that is a rolling slot's name")]
     SlotName(String),
+    #[error("a save named {0:?} is already there")]
+    Taken(String),
 }
 
 /// How a save was made.
@@ -284,6 +286,10 @@ pub struct EngineSnapshot {
     pub chosen_ammo: BTreeMap<u32, u32>,
     #[serde(default)]
     pub active_quest: Option<u32>,
+    /// No quest is active by choice (`UiRequests::no_active_quest`, #10773). Absent in older
+    /// saves, whose `active_quest` of none lets the Pip-Boy pick one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_active_quest: bool,
     #[serde(default)]
     pub extra: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -354,9 +360,9 @@ impl<G> SaveBody<G> {
 /// RNG positions) and isolating optional Code Mods sections as raw JSON spans
 /// before whole-body `Value` materialization.
 #[derive(Debug, Deserialize)]
-pub struct RemappableSaveBody {
+pub struct RemappableSaveBody<G = serde_json::Value> {
     pub format: String,
-    pub game: serde_json::Value,
+    pub game: G,
     pub engine: serde_json::Value,
     #[serde(default, deserialize_with = "codemod_limits::records")]
     pub codemods: BTreeMap<String, CodeModSaveState>,
@@ -368,7 +374,7 @@ pub struct RemappableSaveBody {
     codemod_vehicles_v1: Option<Box<serde_json::value::RawValue>>,
 }
 
-impl RemappableSaveBody {
+impl<G> RemappableSaveBody<G> {
     /// Decode the isolated optional Code Mods sections with the same deferred
     /// typed recovery and warning behavior as [`SaveBody`].
     pub fn decode_optional_sections(
@@ -875,6 +881,8 @@ where
 
 pub const MAX_CODEMOD_SAVED_VEHICLES: usize = 128;
 pub const MAX_CODEMOD_TRUNK_ITEMS: usize = 256;
+/// A vehicle's seats at most (`fnv_codemod::phase2d::MAX_VEHICLE_SEATS`).
+pub const MAX_CODEMOD_SAVED_SEATS: usize = 8;
 
 fn de_saved_vehicles<'de, D>(d: D) -> Result<Vec<SavedCodemodVehicle>, D::Error>
 where
@@ -888,6 +896,13 @@ where
     D: serde::Deserializer<'de>,
 {
     de_bounded_vec(d, MAX_CODEMOD_TRUNK_ITEMS, "trunk_items")
+}
+
+fn de_vehicle_seats<'de, D>(d: D) -> Result<Vec<SavedVehicleSeat>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_bounded_vec(d, MAX_CODEMOD_SAVED_SEATS, "seats")
 }
 
 fn de_trunk_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
@@ -930,6 +945,15 @@ pub struct SavedVehicleTrunkItem {
     pub count: u32,
 }
 
+/// An NPC in a vehicle's seat. The player's seat is not saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedVehicleSeat {
+    /// Index into the vehicle's seats.
+    pub seat: u32,
+    #[serde(deserialize_with = "de_nonzero_u32")]
+    pub actor: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedCodemodVehicle {
     #[serde(deserialize_with = "de_mod_id")]
@@ -942,6 +966,20 @@ pub struct SavedCodemodVehicle {
     pub rot: [f32; 4],
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_trunk_items")]
     pub trunk_items: Vec<SavedVehicleTrunkItem>,
+    /// The NPCs in its seats (left out by saves from before #11266).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_vehicle_seats")]
+    pub seats: Vec<SavedVehicleSeat>,
+    /// Where it stands (left out by saves from before #11266: where the player is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<SavedVehiclePlace>,
+}
+
+/// The place a vehicle stands in, by FormIDs: an interior, or the worldspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedVehiclePlace {
+    pub world: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interior: Option<u32>,
 }
 
 /// Versioned `codemod_vehicles_v1` section in `.nvfsave` for Phase 2D vehicle
@@ -1210,6 +1248,110 @@ pub fn write(path: &Path, header: &SaveHeader, shot: &[u8], body: &[u8], keep_ba
         }
     }
     fs::rename(&tmp, path).map_err(io)
+}
+
+/// The stem of a save's file: its name on the load list.
+fn stem_of(path: &Path) -> String {
+    path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Rename save `path` to `new_name` in its folder (docs/design/save-load.md §6.1.2) and
+/// return its new path. The name is the file's (the header holds none): the file moves,
+/// with the `.bak` its slot kept beside it. A rolling slot's save leaves its slot, so its
+/// header's kind becomes [`SaveKind::Manual`] and a later quick or auto save does not
+/// roll it over; the thumbnail and the body are kept byte for byte. A name another save
+/// in the folder has, in any case, is refused ([`SaveError::Taken`]); so are the slots'
+/// names ([`check_manual_name`]).
+///
+/// As safe as [`write`]: the renamed file is written whole beside its place as `.tmp`,
+/// flushed, and put under the new name only where none is (a hard link, which fails on a
+/// name already there; where the file system has none, a check and a rename). The old
+/// file goes last, so a crash at any step leaves the save whole under one of its names.
+pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, SaveError> {
+    let new_name = check_manual_name(new_name)?;
+    let old_name = stem_of(path);
+    if old_name == new_name {
+        return Ok(path.to_path_buf());
+    }
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let new_path = path_of(dir, new_name)?;
+    fnv_install::guard_write(&new_path, None)?;
+    fnv_install::guard_write(path, None)?;
+    let io = |p: &Path| { let p = p.to_path_buf(); move |e| SaveError::Io(p, e) };
+    let only_case = old_name.eq_ignore_ascii_case(new_name);
+    let taken = |dir: &Path| -> Result<bool, SaveError> {
+        Ok(fs::read_dir(dir).map_err(io(dir))?.flatten().map(|e| e.path()).any(|p| {
+            p.extension().is_some_and(|x| x == EXTENSION) && stem_of(&p).eq_ignore_ascii_case(new_name) && !stem_of(&p).eq_ignore_ascii_case(&old_name)
+        }))
+    };
+    let mut file = read(path)?;
+    file.header.kind = SaveKind::Manual;
+    let head = serde_json::to_vec(&file.header).map_err(|e| SaveError::Json(path.to_path_buf(), e))?;
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    if taken(dir)? {
+        return Err(SaveError::Taken(new_name.to_string()));
+    }
+    let tmp = new_path.with_extension(format!("{EXTENSION}.tmp"));
+    {
+        let mut f = fs::File::create(&tmp).map_err(io(&tmp))?;
+        f.write_all(MAGIC).map_err(io(&tmp))?;
+        f.write_all(&CONTAINER_VERSION.to_le_bytes()).map_err(io(&tmp))?;
+        for block in [head.as_slice(), &file.shot, &file.body] {
+            f.write_all(&(block.len() as u32).to_le_bytes()).map_err(io(&tmp))?;
+            f.write_all(block).map_err(io(&tmp))?;
+        }
+        f.sync_all().map_err(io(&tmp))?;
+    }
+    // On a file system that ignores case (NTFS, APFS) a case-only rename's new name is the
+    // old file itself: the rename replaces it, and nothing is removed afterwards (whatever
+    // case the directory keeps, that entry is the only copy). Where case counts, the two
+    // names are two files, placed and removed as for any other name (#9077).
+    let same = only_case && same_file(path, &new_path);
+    let placed = if same {
+        fs::rename(&tmp, &new_path)
+    } else {
+        match fs::hard_link(&tmp, &new_path) {
+            Ok(()) => fs::remove_file(&tmp),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+            Err(_) if new_path.exists() => Err(std::io::ErrorKind::AlreadyExists.into()),
+            Err(_) => fs::rename(&tmp, &new_path),
+        }
+    };
+    if let Err(e) = placed {
+        let _ = fs::remove_file(&tmp);
+        return Err(if e.kind() == std::io::ErrorKind::AlreadyExists { SaveError::Taken(new_name.to_string()) } else { SaveError::Io(new_path, e) });
+    }
+    let (old_bak, new_bak) = (path.with_extension(format!("{EXTENSION}.bak")), new_path.with_extension(format!("{EXTENSION}.bak")));
+    if old_bak.exists() {
+        if let Err(e) = fs::rename(&old_bak, &new_bak) {
+            // The save stays where it was, whole: the new name goes again.
+            if !same {
+                let _ = fs::remove_file(&new_path);
+            }
+            return Err(SaveError::Io(old_bak, e));
+        }
+    }
+    // The old name goes last, and only when it is another file than the new one.
+    if !same {
+        fs::remove_file(path).map_err(io(path))?;
+    }
+    Ok(new_path)
+}
+
+/// Whether `a` and `b` name one file (a hard link, or one name in another case on a file
+/// system that ignores case): the same device and inode on Unix, elsewhere the same
+/// canonical path (on Windows the name the file system holds). `false` when either is
+/// missing.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((fs::metadata(a), fs::metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev() && x.ino() == y.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+    }
 }
 
 fn check_size(path: &Path, section: &'static str, len: u64, limit: u64) -> Result<(), SaveError> {
@@ -1640,7 +1782,7 @@ mod tests {
     fn coop_players_in_the_header() {
         let mut h = header();
         assert!(!serde_json::to_string(&h).unwrap().contains("coop"));
-        h.coop = vec![CoopEntry { slot: 2, name: "Boone".into(), level: 3 }, CoopEntry { slot: 4, name: "Cass".into(), level: 7 }];
+        h.coop = vec![CoopEntry { slot: 2, name: "Brock".into(), level: 3 }, CoopEntry { slot: 4, name: "Cleo".into(), level: 7 }];
         let d = dir("coop");
         let p = path_of(&d, "coop").unwrap();
         write(&p, &h, b"", b"{}", false).unwrap();
@@ -1753,6 +1895,119 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// The save files in `d`, by file name, sorted.
+    fn files(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_renamed_save_lists_under_its_new_name_with_its_body_and_thumbnail() {
+        let d = dir("rename");
+        let p = path_of(&d, "Save 1").unwrap();
+        let mut h = header();
+        h.kind = SaveKind::Manual;
+        write(&p, &h, b"png", b"{\"body\":1}", false).unwrap();
+        let before = fs::read(&p).unwrap();
+        let new = rename(&p, "Before the Strip").unwrap();
+        assert_eq!(new, path_of(&d, "Before the Strip").unwrap());
+        assert_eq!(files(&d), ["Before the Strip.nvfsave"], "the old name and no .tmp are left");
+        let listed = list(&d);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, new);
+        assert_eq!(listed[0].1, h, "a manual save's header is as it was");
+        let f = read(&new).unwrap();
+        assert_eq!((f.shot.as_slice(), f.body.as_slice()), (&b"png"[..], &b"{\"body\":1}"[..]));
+        assert_eq!(fs::read(&new).unwrap(), before, "a manual save's bytes are unchanged");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_rolling_slot_renamed_leaves_its_slot_and_takes_its_bak() {
+        let d = dir("rename-bak");
+        let p = path_of(&d, QUICK_NAME).unwrap();
+        write(&p, &header(), b"shot", b"1", true).unwrap();
+        write(&p, &header(), b"shot", b"2", true).unwrap();
+        let new = rename(&p, "Kept").unwrap();
+        assert_eq!(files(&d), ["Kept.nvfsave", "Kept.nvfsave.bak"]);
+        let f = read(&new).unwrap();
+        assert_eq!((f.header.kind, f.shot.as_slice(), f.body.as_slice()), (SaveKind::Manual, &b"shot"[..], &b"2"[..]));
+        assert_eq!(f.header.player_name, "Courier", "the rest of the header is kept");
+        assert_eq!(read(&new.with_extension("nvfsave.bak")).unwrap().body, b"1", "the .bak follows");
+        // The slot's next save starts afresh, and does not roll the renamed one over.
+        write(&p, &header(), b"", b"3", true).unwrap();
+        assert_eq!(read(&new).unwrap().body, b"2");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_rename_onto_another_save_or_a_slot_is_refused() {
+        let d = dir("rename-clash");
+        let a = path_of(&d, "Alpha").unwrap();
+        let b = path_of(&d, "Beta").unwrap();
+        write(&a, &header(), b"", b"a", false).unwrap();
+        write(&b, &header(), b"", b"b", false).unwrap();
+        assert!(matches!(rename(&a, "Beta"), Err(SaveError::Taken(n)) if n == "Beta"));
+        assert!(matches!(rename(&a, "beta"), Err(SaveError::Taken(_))), "in any case");
+        assert!(matches!(rename(&a, "QuickSave"), Err(SaveError::SlotName(_))));
+        assert!(matches!(rename(&a, "bad/name"), Err(SaveError::BadName(_))));
+        assert!(matches!(rename(&a, ""), Err(SaveError::BadName(_))));
+        assert_eq!(files(&d), ["Alpha.nvfsave", "Beta.nvfsave"], "nothing moved and no .tmp is left");
+        assert_eq!((read(&a).unwrap().body, read(&b).unwrap().body), (b"a".to_vec(), b"b".to_vec()));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_rename_to_the_same_name_in_another_case_keeps_one_file() {
+        let d = dir("rename-case");
+        let p = path_of(&d, "alpha").unwrap();
+        write(&p, &header(), b"", b"a", false).unwrap();
+        assert_eq!(rename(&p, "alpha").unwrap(), p, "the same name: nothing to do");
+        let new = rename(&p, "Alpha").unwrap();
+        assert_eq!(files(&d), ["Alpha.nvfsave"]);
+        assert_eq!(read(&new).unwrap().body, b"a");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// #9077: on a file system that ignores case the old and new names of a case-only
+    /// rename are one file, and that file is never removed, whatever case the folder keeps.
+    /// Here a hard link stands for it: both names are one file (a file system where case
+    /// counts, so the two names can be made).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_case_only_rename_never_removes_the_one_file_both_names_are() {
+        let d = dir("rename-case-one-file");
+        let p = path_of(&d, "beta").unwrap();
+        write(&p, &header(), b"", b"b", false).unwrap();
+        let upper = path_of(&d, "Beta").unwrap();
+        fs::hard_link(&p, &upper).unwrap();
+        assert!(same_file(&p, &upper) && !same_file(&p, &d.join("missing.nvfsave")));
+        let new = rename(&p, "Beta").unwrap();
+        assert_eq!(new, upper);
+        assert_eq!(read(&new).unwrap().body, b"b");
+        assert_eq!(read(&new).unwrap().header.kind, SaveKind::Manual);
+        assert!(p.exists(), "the old name, the same file, is not removed");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Where case counts, a save already under the new name in another case is another
+    /// save: a case-only rename onto it is refused and both stay whole.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_case_only_rename_onto_another_file_is_refused() {
+        let d = dir("rename-case-two-files");
+        let p = path_of(&d, "gamma").unwrap();
+        write(&p, &header(), b"", b"g", false).unwrap();
+        let other = path_of(&d, "Gamma").unwrap();
+        write(&other, &header(), b"", b"G", false).unwrap();
+        assert!(matches!(rename(&p, "Gamma"), Err(SaveError::Taken(_))));
+        assert_eq!(read(&p).unwrap().body, b"g");
+        assert_eq!(read(&other).unwrap().body, b"G");
+        assert!(!p.with_extension("nvfsave.tmp").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn a_rolling_slot_keeps_the_previous_file_and_no_tmp_is_left() {
         let d = dir("bak");
@@ -1778,7 +2033,7 @@ mod tests {
 
     #[test]
     fn names_are_kept_to_safe_characters() {
-        assert!(check_name("Before Primm_2-b").is_ok());
+        assert!(check_name("Before Brack_2-b").is_ok());
         for bad in ["", "../x", "a/b", "c:", " lead", "x".repeat(65).as_str()] {
             assert!(check_name(bad).is_err(), "{bad:?}");
         }
@@ -2096,6 +2351,41 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// `float_roundtrip` reads an f32 as one and refuses a number too big for it, where it
+    /// used to become an infinity (#9815). No save holds such a number: an f32 is written
+    /// from an f32, so the largest finite one is the largest in the file, also with the
+    /// longer digits it gets on its way through a `Value`; an infinity is written as `null`.
+    #[test]
+    fn every_f32_a_save_can_hold_reads_back() {
+        let floats = vec![f32::MAX, f32::MIN, f32::MIN_POSITIVE, f32::from_bits(1), 0.1, -0.0];
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let body = SaveBody::new(floats.clone(), EngineSnapshot::new());
+        let direct = serde_json::to_vec(&body).unwrap();
+        let through_value = serde_json::to_vec(&serde_json::to_value(&body).unwrap()).unwrap();
+        assert_ne!(direct, through_value, "a Value writes an f32 with an f64's digits");
+        for bytes in [direct, through_value] {
+            let back: SaveBody<Vec<f32>> = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(bits(&back.game), bits(&floats));
+        }
+        assert_eq!(serde_json::to_string(&[f32::INFINITY, f32::NEG_INFINITY]).unwrap(), "[null,null]");
+        assert!(serde_json::from_str::<f32>("1e50").is_err());
+    }
+
+    /// A perk a code mod registered and the player took (#6540): loaded with the mod
+    /// off, the rank and its place in the order go and the plugins' perks stay; loaded
+    /// with the form under another id, both follow it.
+    #[test]
+    fn a_taken_registered_perk_goes_with_its_mod_and_follows_its_form() {
+        let body = || serde_json::json!({"player": {"perks": {"0x00031DB4": 2, "0xFE7F8000": 1}, "perk_order": ["0xFE7F8000", "0x00031DB4"]}});
+        let mut off = body();
+        let report = rebind_runtime_forms_json(&mut off, &BTreeMap::new(), &std::collections::BTreeSet::from([0xFE7F_8000]));
+        assert_eq!(off, serde_json::json!({"player": {"perks": {"0x00031DB4": 2}, "perk_order": ["0x00031DB4"]}}));
+        assert_eq!((report.dropped_refs, report.dropped_items), (1, 1));
+        let mut moved = body();
+        rebind_runtime_forms_json(&mut moved, &BTreeMap::from([(0xFE7F_8000, 0xFE7F_8005)]), &std::collections::BTreeSet::new());
+        assert_eq!(moved, serde_json::json!({"player": {"perks": {"0x00031DB4": 2, "0xFE7F8005": 1}, "perk_order": ["0xFE7F8005", "0x00031DB4"]}}));
+    }
+
     #[test]
     fn rebind_runtime_forms_json_swap_and_chain_no_clobber() {
         let a = CODEMOD_RUNTIME_FORM_BASE;
@@ -2312,6 +2602,20 @@ mod tests {
         let parsed: CodemodVehiclesSection = serde_json::from_value(ok).expect("valid vehicles section");
         assert_eq!(parsed.vehicles.len(), 1);
         assert_eq!(parsed.vehicles[0].trunk_items[0].count, 42);
+        // A save from before the seats were kept has none; too many, or nobody, is refused.
+        assert!(parsed.vehicles[0].seats.is_empty() && parsed.vehicles[0].place.is_none());
+        let seats = |seats: Vec<(usize, u32)>| {
+            let seats: Vec<_> = seats.iter().map(|(seat, actor)| serde_json::json!({ "seat": seat, "actor": actor })).collect();
+            serde_json::from_value::<SavedCodemodVehicle>(serde_json::json!({
+                "mod_id": "m", "vehicle_key": "v", "pos": [0.0, 0.0, 0.0], "rot": [0.0, 0.0, 0.0, 1.0], "seats": seats
+            }))
+        };
+        let inside = SavedCodemodVehicle { place: Some(SavedVehiclePlace { world: 0xDA726, interior: Some(0x900) }), ..parsed.vehicles[0].clone() };
+        let back: SavedCodemodVehicle = serde_json::from_value(serde_json::to_value(&inside).unwrap()).unwrap();
+        assert_eq!(back, inside);
+        assert_eq!(seats(vec![(1, 0x801)]).unwrap().seats, [SavedVehicleSeat { seat: 1, actor: 0x801 }]);
+        assert!(seats(vec![(0, 0)]).is_err());
+        assert!(seats((0..=MAX_CODEMOD_SAVED_SEATS).map(|i| (i, 0x801)).collect()).is_err());
 
         let zero_item = serde_json::json!({
             "version": 1,
@@ -2406,6 +2710,8 @@ mod tests {
                 pos: [1.0, 2.0, 3.0],
                 rot: [0.0, 0.0, 0.0, 1.0],
                 trunk_items: vec![SavedVehicleTrunkItem { item: 15, count: 3 }],
+                seats: vec![],
+                place: None,
             }],
         };
         let mut valid_codemods = BTreeMap::new();

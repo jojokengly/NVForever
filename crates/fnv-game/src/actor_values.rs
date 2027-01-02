@@ -169,7 +169,7 @@ const CREATURE_COMBAT_SKILLS: [u16; 6] = [BIG_GUNS, ENERGY_WEAPONS, EXPLOSIVES, 
 /// Actor base configuration flags (`ACBS/flags`, `u32` bitmask)
 /// [documented: GECK wiki GetActorBaseFlagsLow, GetActorBaseFlagsHigh, ActorHasBaseFlag;
 /// `schemas/fnv/gameplay.json` NPC_ and CREA ACBS].
-pub(crate) mod acbs {
+pub mod acbs {
     pub const FEMALE: u32 = 0; // NPC_ only (bit 0 on CREA is Biped)
     pub const ESSENTIAL: u32 = 1;
     pub const RESPAWN: u32 = 3;
@@ -224,7 +224,7 @@ impl<'a> Game<'a> {
     /// Resolve the target actor base for `Get/SetActorBaseFlagsLow/High`: a placed
     /// reference resolves through `LVLN`/`LVLC` carriers to its spawned `NPC_`/`CREA`
     /// base without following template links; a base form is returned as-is.
-    pub(crate) fn actor_flags_target(&self, form: FormId) -> FormId {
+    pub fn actor_flags_target(&self, form: FormId) -> FormId {
         let b = base_of(self, form).unwrap_or(form);
         if b != form {
             self.template_source(b, form, |_| false).map_or(b, |(id, _)| id)
@@ -235,11 +235,11 @@ impl<'a> Game<'a> {
 
     /// Current 32-bit `ACBS/flags` of actor base `b`: session override first, then raw
     /// decoded record field (`record_value`), then `ActorDef::authored_acbs_flags`.
-    pub(crate) fn actor_base_flags_raw(&self, b: FormId) -> u32 {
+    pub fn actor_base_flags_raw(&self, b: FormId) -> u32 {
         if let Some(flags) = self.acbs_flags_override(b) {
             return flags;
         }
-        if let Some(fnv_script::vm::XVal::Num(x)) = crate::nvse::record_value(self, b, "ACBS", "flags") {
+        if let Some(fnv_script::vm::XVal::Num(x)) = crate::live_reads::record_value(self, b, "ACBS", "flags") {
             return x as u32;
         }
         self.data.actors.get(&self.unclone(b)).map_or(0, ActorDef::authored_acbs_flags)
@@ -247,7 +247,7 @@ impl<'a> Game<'a> {
 
     /// Write the low (`high == false`) or high (`high == true`) 16 bits of actor base
     /// `b`'s `ACBS/flags` for this session, keeping the other half intact.
-    pub(crate) fn set_actor_base_flags(&mut self, b: FormId, high: bool, half: u16) {
+    pub fn set_actor_base_flags(&mut self, b: FormId, high: bool, half: u16) {
         let cur = self.actor_base_flags_raw(b);
         let new = if high { (cur & 0xFFFF) | (u32::from(half) << 16) } else { (cur & !0xFFFF) | u32::from(half) };
         self.other.acbs_flags.insert(b, new);
@@ -267,12 +267,12 @@ impl<'a> Game<'a> {
     /// the base's template while `from_template` says the template supplies that group, a
     /// leveled list on the way standing for one of its entries
     /// ([`crate::GameData::template_source`]) [documented: xEdit template flags].
-    pub(crate) fn source_following(&self, r: FormId, from_template: fn(&ActorDef) -> bool) -> Option<(FormId, &'a ActorDef)> {
+    pub fn source_following(&self, r: FormId, from_template: fn(&ActorDef) -> bool) -> Option<(FormId, &'a ActorDef)> {
         self.template_source(base_of(self, r)?, r, from_template)
     }
 
     /// The actor definition supplying one group of `r`'s data.
-    pub(crate) fn def_following(&self, r: FormId, from_template: fn(&ActorDef) -> bool) -> Option<&'a ActorDef> {
+    pub fn def_following(&self, r: FormId, from_template: fn(&ActorDef) -> bool) -> Option<&'a ActorDef> {
         self.source_following(r, from_template).map(|(_, d)| d)
     }
 
@@ -306,7 +306,12 @@ impl<'a> Game<'a> {
         if &def.sig != b"CREA" {
             return None;
         }
-        crate::nvse::record_value(self, id, "TNAM", "").and_then(|v| v.num().ok()).map(|v| v as f32)
+        self.turning_speed_of(id)
+    }
+
+    /// The Turning Speed of the creature definition `id` itself.
+    pub(crate) fn turning_speed_of(&self, id: FormId) -> Option<f32> {
+        crate::live_reads::record_value(self, id, "TNAM", "").and_then(|v| v.num().ok()).map(|v| v as f32)
     }
 
     /// The resolved `(base_id, ActorDef)` supplying `r`'s traits (template flag "Traits").
@@ -321,17 +326,28 @@ impl<'a> Game<'a> {
         self.def_following(r, |d| d.template_traits)
     }
 
+    /// A face donor supplies race and sex. Class and voice still come from the
+    /// clone's Traits, which may be authored directly on the runtime overlay.
+    pub(crate) fn class_and_voice_traits(&self, r: FormId) -> Option<std::borrow::Cow<'a, ActorDef>> {
+        let base = base_of(self, r)?;
+        if self.data.has_runtime_face_request(base) {
+            self.template_source_resolved(base, r, |d| d.template_traits).map(|(_, def)| def)
+        } else {
+            self.template_source(base, r, |d| d.template_traits).map(|(_, def)| std::borrow::Cow::Borrowed(def))
+        }
+    }
+
     /// GetClass's class of `f` (docs/spec-notes/actors.md §2.2): a reference's Traits
     /// source, the actor its leveled list gave it included [observed: tmpl3 (#1057)]; an
     /// actor base's along its Traits templates through NPC records, the record's own
     /// when the chain reaches a list [hypothesis, as GetRace].
     /// A class SetClass gave the actor's base wins over the records'.
-    pub(crate) fn traits_class(&self, f: FormId) -> Option<FormId> {
+    pub fn traits_class(&self, f: FormId) -> Option<FormId> {
         if let Some(c) = self.forms.classes.get(&base_of(self, f).unwrap_or(f)) {
             return Some(*c);
         }
         match base_of(self, f) {
-            Some(_) => self.traits_def(f).and_then(|d| d.class),
+            Some(_) => self.class_and_voice_traits(f).and_then(|d| d.class),
             None => self.data.actors.get(&self.data.base_template_source(f, |d| d.template_traits)).and_then(|d| d.class),
         }
     }
@@ -421,13 +437,17 @@ impl<'a> Game<'a> {
     }
 
     /// Whether `r` is a creature flagged "Immobile", "prevents movement" [documented: GECK
-    /// wiki Animation Tab], from the definition supplying its base data, a leveled list's
-    /// pick included, as [`Game::is_fixture`] reads it [hypothesis: the flag goes with
-    /// "Use Base Data"; `can_knock_down` reads the actor's own record and GetIsImmobile
-    /// the spawned base, and those are left as they are] (#7069).
+    /// wiki Animation Tab]: its own record's flag, never an actor template's; a leveled
+    /// list, placed or supplying its base data, stands for its pick (#7069), as for Is
+    /// Ghost and Invulnerable (`Game::own_flags_source`). Yes Man's screen is flagged
+    /// Immobile itself and takes its base data from the walking Securitron [observed:
+    /// FalloutNV.esm, YesManMainframe 0x0016A21D and VMQTopsYesMan 0x001164F9];
+    /// [hypothesis: that the own flag counts, which a template that overruled it would
+    /// leave without effect; the owner's rule is that the screen never turns, #2150]
+    /// (#9900, actor-flags.md §11).
     pub fn is_immobile(&self, r: FormId) -> bool {
         r != FormId::PLAYER_REF
-            && self.base_data_source(r).is_some_and(|(id, d)| &d.sig == b"CREA" && self.acbs_flag(id, d, acbs::IMMOBILE, |d| d.immobile))
+            && base_of(self, r).and_then(|b| self.own_flags_source(b, r)).is_some_and(|(id, d)| &d.sig == b"CREA" && self.acbs_flag(id, d, acbs::IMMOBILE, |d| d.immobile))
     }
 
     /// `r`'s Energy level (AIDT Energy, 0 to 100) as its AI reads it now: the value
@@ -476,7 +496,38 @@ impl<'a> Game<'a> {
         if self.player.tag_skills.contains(&skill) { setting(self, "fAVDTagSkillBonus", 15.0) } else { 0.0 }
     }
 
+    pub(crate) fn duplicated_npc_stats(&self, r: FormId) -> Option<&crate::game::DuplicatedNpcStats> {
+        let stats = &self.forms.duplicated_npc_stats;
+        if stats.is_empty() {
+            return None;
+        }
+        stats.get(&base_of(self, r)?)
+    }
+
+    /// [design] Proxy for class recalculation (actor-flags.md §7). Exclude
+    /// SetAV, damage, player tags and spent skill points.
+    pub(crate) fn npc_stats_for_duplication(&self, r: FormId) -> Option<crate::game::DuplicatedNpcStats> {
+        let level = self.actor_level(r);
+        if let Some(stats) = self.duplicated_npc_stats(r) {
+            return Some(crate::game::DuplicatedNpcStats { level, ..stats.clone() });
+        }
+        let d = self.stats_def(r)?;
+        let attributes = d.attributes?;
+        let values = d.skills.filter(|_| r != FormId::PLAYER_REF);
+        let skills = std::array::from_fn(|i| {
+            if let Some(values) = values {
+                return f64::from(values[i]) + d.skill_offsets.map_or(0.0, |offsets| f64::from(offsets[i]));
+            }
+            let attribute = |code: u16| f64::from(attributes[(code - STRENGTH) as usize]);
+            self.skill_formula(BARTER + i as u16, attribute(GOVERNING[i]), attribute(LUCK))
+        });
+        Some(crate::game::DuplicatedNpcStats { level, attributes, skills })
+    }
+
     fn base_skill(&self, r: FormId, skill: u16) -> f64 {
+        if let Some(stats) = self.duplicated_npc_stats(r) {
+            return stats.skills[(skill - BARTER) as usize];
+        }
         let i = (skill - BARTER) as usize;
         if r == FormId::PLAYER_REF {
             let tag = self.tag_bonus(skill);
@@ -518,6 +569,9 @@ impl<'a> Game<'a> {
     pub(crate) fn inspect_base_actor_value(&self, r: FormId, code: u16) -> Result<f64, String> {
         if SPECIALS.contains(&code) {
             let i = (code - STRENGTH) as usize;
+            if let Some(stats) = self.duplicated_npc_stats(r) {
+                return Ok(f64::from(stats.attributes[i]));
+            }
             return match self.stats_def(r).and_then(|d| d.attributes) {
                 Some(a) => Ok(a[i] as f64),
                 None => self.world.actor_value(r, fnv_sim::forms::SPECIAL[i]).map(|v| v as f64).map_err(|e| e.to_string()),

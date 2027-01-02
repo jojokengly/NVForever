@@ -2,8 +2,8 @@
 //! shaders' clock stands still for this player while the world's clock goes on.
 //!
 //! In co-op nothing pauses (the virtual clock drives the simulation and the network), so
-//! the drawn picture is held instead: `nvf_play::photo_mode` holds the drawn places and
-//! poses, the systems that only move the picture wait (`nvf_play::photo_mode::view_live`),
+//! the drawn picture is held instead: `nvf_play_photo::photo_mode` holds the drawn places and
+//! poses, the systems that only move the picture wait (`nvf_play_photo::photo_mode::view_live`),
 //! and here the time the shaders read (`globals.time`: water, grass and tree wind, fire)
 //! is the time photo mode opened at, with no time passing, until it closes [design, #5226: a frozen snapshot you fly around in].
 //!
@@ -11,7 +11,7 @@
 
 use bevy::prelude::*;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
-use nvf_play::photo_mode::PhotoMode;
+use nvf_play_photo::photo_mode::PhotoMode;
 use std::time::Duration;
 
 pub struct ViewHoldPlugin;

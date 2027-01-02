@@ -222,7 +222,8 @@ impl RenderDevice {
 
     /// Creates a [`Buffer`] and initializes it with the specified data.
     pub fn create_buffer_with_data(&self, desc: &wgpu::util::BufferInitDescriptor) -> Buffer {
-        let wgpu_buffer = self.device.create_buffer_init(desc);
+        // NVForever (#10017): no panic when the device is lost.
+        let wgpu_buffer = super::nvf_lost::create_buffer_init(&self.device, desc);
         Buffer::from(wgpu_buffer)
     }
 

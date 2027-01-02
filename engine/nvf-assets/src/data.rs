@@ -1,10 +1,12 @@
 //! ArchivePlugin: the game's virtual file system and the NIF schema as resources.
 
+use crate::anim_play::Clip;
 use bevy::prelude::*;
 use fnv_nif::Schema;
 use fnv_vfs::Vfs;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 #[derive(Resource, Clone)]
 pub struct GameData {
@@ -19,6 +21,10 @@ pub struct GameData {
     /// ([`GameData::pbr_scalars`]); clones share both, as they share `vfs`. Private, so it is
     /// only ever made together with its VFS and renewed with it.
     pbr: Arc<PbrMount>,
+    /// The mount's KF clips in use, by path: one copy of each file however many threads
+    /// read it, so a clip can be told by its address (nvforever `clip_edits.rs`). Private
+    /// for the reason above.
+    clips: Arc<Mutex<HashMap<String, Weak<Clip>>>>,
 }
 
 /// What belongs to one mount's authored sets: the index and the scalar files read.
@@ -31,7 +37,24 @@ struct PbrMount {
 impl GameData {
     /// `vfs` and `schema` with an authored-material index of their own, not yet built.
     pub fn new(vfs: Arc<Vfs>, schema: Arc<Schema>) -> GameData {
-        GameData { vfs, schema, pbr: Arc::default() }
+        GameData { vfs, schema, pbr: Arc::default(), clips: Arc::default() }
+    }
+
+    /// The clip of the KF file at `path` (normalized): the copy in use, else what `read`
+    /// gives. Read outside the lock; of two threads that read it at once the first one's
+    /// copy is kept.
+    pub(crate) fn shared_clip(&self, path: &str, read: impl FnOnce() -> Result<Clip, String>) -> Result<Arc<Clip>, String> {
+        let in_use = |m: &HashMap<String, Weak<Clip>>| m.get(path).and_then(Weak::upgrade);
+        if let Some(c) = in_use(&self.clips.lock().unwrap_or_else(PoisonError::into_inner)) {
+            return Ok(c);
+        }
+        let clip = Arc::new(read()?);
+        let mut clips = self.clips.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(c) = in_use(&clips) {
+            return Ok(c);
+        }
+        clips.insert(path.to_owned(), Arc::downgrade(&clip));
+        Ok(clip)
     }
 
     /// Mount another VFS: the authored-material index starts afresh with it. Clones made
@@ -41,6 +64,7 @@ impl GameData {
     pub fn set_vfs(&mut self, vfs: Arc<Vfs>) {
         self.vfs = vfs;
         self.pbr = Arc::default();
+        self.clips = Arc::default();
     }
 
     /// The sets of authored material maps the VFS supplies (docs/spec-notes/pbr-materials.md),
@@ -178,6 +202,14 @@ impl GameData {
 /// `metalarmor\farmor_em.dds`; [observed: `fnvtool bsa list` over every archive of a stock
 /// Steam install, #8611 and #6069]), so such a gap says nothing about the player's archive,
 /// and saying it would also use up the one note a damaged archive gets later in the run.
+///
+/// Nor is one any mod's mesh names (#9485): a mod's mesh or material asks for maps the mod
+/// did not ship (`metallamp01_m.dds`, `nv_noso_ranchhouse01_m.dds`), which a stock archive
+/// with that folder never held [observed: `fnvtool bsa list` over a stock install's
+/// `Fallout - Textures.bsa` and `Textures2.bsa`, #9485]. Such a texture gets only its
+/// per-file line. What is left is a texture no mesh named so far (a record's, an
+/// interface's), which the stock archives are expected to hold [hypothesis]. A list of the
+/// stock archives' files would tell more, but is the game's data and is not shipped.
 pub fn note_absent(data: &GameData, path: &str) -> Option<String> {
     note_lacking(data.vfs.archive_lacking(path)?, path)
 }
@@ -189,7 +221,8 @@ fn note_lacking(archive: &str, path: &str) -> Option<String> {
     }
     // A mesh path is never a texture's key (`texture_namers` keeps `textures\…` paths), so
     // only textures are passed over here.
-    if crate::texture_namers::named_by(path).base_only() {
+    let named = crate::texture_namers::named_by(path);
+    if named.base_only() || named.other {
         return None;
     }
     static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -280,6 +313,28 @@ impl Plugin for ArchivePlugin {
 mod tests {
     use super::*;
 
+    /// One copy of a clip in use, whoever reads its file next; read again once nobody has
+    /// it, and by another mount.
+    #[test]
+    fn a_clip_in_use_is_shared_by_every_reader() {
+        let root = std::env::temp_dir().join(format!("nvf-shared-clip-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let vfs = || Arc::new(Vfs::open(&root, &[]).unwrap());
+        let mut data = GameData::new(vfs(), Arc::new(Schema::default()));
+        let read = || Ok(Clip::from_controllers(Vec::new(), Vec::new(), Vec::new()));
+        let first = data.shared_clip("a.kf", read).unwrap();
+        let other_thread = data.clone();
+        let same = std::thread::spawn(move || other_thread.shared_clip("a.kf", || Err("read twice".into()))).join().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        assert!(!Arc::ptr_eq(&first, &data.shared_clip("b.kf", read).unwrap()));
+        drop((first, same));
+        assert!(data.shared_clip("a.kf", || Err("gone".into())).is_err(), "nobody had it");
+        let kept = data.shared_clip("a.kf", read).unwrap();
+        data.set_vfs(vfs());
+        assert!(!Arc::ptr_eq(&kept, &data.shared_clip("a.kf", read).unwrap()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn broken_file_list() {
         assert_eq!(
@@ -293,7 +348,8 @@ mod tests {
 
     /// #8611: a texture only the base game's meshes name, missing from a stock archive that
     /// has its folder, does not draw the "Reinstall the archive" note, nor use up the one
-    /// note per archive; one a mod's mesh names, or that no mesh named (a record's), does.
+    /// note per archive; nor (#9485) does one a mod's mesh names; one no mesh named (a
+    /// record's) does.
     #[test]
     fn a_texture_only_base_meshes_name_does_not_blame_the_archive() {
         let base_only = "textures\\t8611\\memorial\\memorial01_em.dds";
@@ -303,9 +359,12 @@ mod tests {
         crate::texture_namers::note([mod_named], true);
         crate::texture_namers::note([mod_named], false);
         assert_eq!(note_lacking("Fallout - Textures.bsa", base_only), None, "the base game's own dangling name");
-        assert_eq!(note_lacking("Fallout - Textures.bsa", mod_named).as_deref(), Some("Fallout - Textures.bsa"), "not used up by the base-only gap");
-        assert_eq!(note_lacking("Fallout - Textures.bsa", unnamed), None, "once per archive");
-        assert_eq!(note_lacking("fallout - textures2.bsa", unnamed).as_deref(), Some("fallout - textures2.bsa"), "named by no mesh");
+        assert_eq!(note_lacking("Fallout - Textures.bsa", mod_named), None, "a mod's mesh names it (#9485)");
+        let mod_only = "textures\\t8611\\clutter\\metallamp01_m.dds";
+        crate::texture_namers::note([mod_only], false);
+        assert_eq!(note_lacking("Fallout - Textures.bsa", mod_only), None, "only a mod's mesh names it (#9485)");
+        assert_eq!(note_lacking("Fallout - Textures.bsa", unnamed).as_deref(), Some("Fallout - Textures.bsa"), "named by no mesh, not used up by the gaps above");
+        assert_eq!(note_lacking("Fallout - Textures.bsa", "textures\\t8611\\other.dds"), None, "once per archive");
         assert_eq!(note_lacking("Mod.bsa", mod_named), None, "not a base archive");
     }
 

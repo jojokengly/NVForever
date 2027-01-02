@@ -968,6 +968,12 @@ end
 "#));
     host.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
     let parts = fx.scene.loadout(gun.0, 0).unwrap();
+    let identified = fx.scene.drain_identified_equipment();
+    assert_eq!(identified.len(), 1, "first equipment.identity call records one tagging event; repeat call does not duplicate");
+    assert_eq!(identified[0].item, gun.0);
+    assert_eq!(identified[0].mods, 0);
+    assert_eq!(identified[0].equipment_id, parts.instance);
+    assert!(fx.scene.drain_identified_equipment().is_empty());
     assert_eq!(parts.grip.unwrap().pos, [10., -2., 0.]);
     assert_eq!(parts.damage, 1.1);
     assert_eq!(parts.recoil, 0.8);

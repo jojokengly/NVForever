@@ -1,0 +1,14 @@
+[[scenario]]
+name = "weapon-fidgets-crouched"
+source = "docs/spec-notes/idles.md §11: GeneralIdles wants IsSneaking 0, so the player standing still in third person with a rifle out has no fidget while it sneaks"
+note = "Goodsprings, nobody to fight; the player draws a varmint rifle (0007EA24) at 3 s, goes to third person at 4 s and crouches at 5 s, before the first look for a fidget, then keeps still. Standing (weapon-fidgets) it gets about 5 in 120 s; crouched they stood it up"
+areas = ["idles"]
+paths = ["crates/fnv-game/src/idles.rs", "engine/nvforever/src/idles.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_EQUIP = "0007EA24", NVF_PLAY_TEST_CONTROL = "3:weapon,4:view,5:sneak" }
+args = ["--cell", "Goodsprings", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 120
+expect = [
+  { re = 'test aid: control Sneak: sneak true weapon out true aiming None view Third', label = "the player crouches with the rifle out in third person" },
+  # `idles: ` before it: the furniture and holstered summaries end in the same words.
+  { re = 'idles: fidget summary: .*, (?P<n>\d+) on the player', range = [0, 0], label = "the crouched player has no standing fidget" },
+]

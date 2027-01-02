@@ -1,5 +1,7 @@
 #[cfg(feature = "raw_vulkan_init")]
 pub mod raw_vulkan_init;
+// NVForever (#10017): a buffer made on a lost device does not panic.
+mod nvf_lost;
 mod render_context;
 mod render_device;
 mod wgpu_wrapper;
@@ -7,6 +9,7 @@ mod wgpu_wrapper;
 pub use render_context::{
     CurrentView, FlushCommands, PendingCommandBuffers, RenderContext, RenderContextState, ViewQuery,
 };
+pub use nvf_lost::{nvf_mapped_at_creation, nvf_note_device_lost};
 pub use render_device::*;
 
 pub(crate) use wgpu_wrapper::wgpu_wrapper;
@@ -91,6 +94,9 @@ pub fn render_system(
     #[cfg(feature = "trace")]
     let _span = info_span!("main_render_schedule").entered();
 
+    use crate::nvf_waits::{render_stage, RENDER_PART};
+    RENDER_PART.set(render_stage::RECORD);
+    let _drawing = crate::nvf_waits::DRAWING.enter();
     world.run_schedule(RenderGraph);
 
     {
@@ -103,6 +109,7 @@ pub fn render_system(
         crate::view::screenshot::submit_screenshot_commands(world, screenshot_state, &mut encoder);
         crate::gpu_readback::submit_readback_commands(world, &mut encoder);
 
+        let _inside = crate::nvf_waits::SUBMIT.enter();
         render_queue.submit([encoder.finish()]);
     }
 
@@ -135,6 +142,7 @@ pub fn render_system(
     }
 
     crate::view::screenshot::collect_screenshots(world);
+    RENDER_PART.set(render_stage::CLEANUP);
 }
 
 wgpu_wrapper! {

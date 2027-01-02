@@ -34,14 +34,22 @@
 //!   owner 2026-10-31, #1106; it may not match the original]. With a weapon drawn the
 //!   equip waits until its holster clip has run, so the old weapon is the one seen and
 //!   heard going away (`crate::weapon_wheel`'s `SwapWait`).
+//! - **Scripts** ([`sync_scripts`]): SetHotkeyItem, SetHotkeyItemRef, SetHotkey,
+//!   ClearHotkey, ClearAllHotkeys and RestoreHotkeys change these slots, and GetHotkeyItem,
+//!   GetHotkeyItemRef, GetHotkeySlot and SaveHotkeys read them. The two are compared before
+//!   a frame's scripts and after them. Slot 2 stays Ammo Swap whatever a script puts there
+//!   [design].
 //! - **Saved** under `hotkeys` in the engine's part of a save ([`SAVE_HOOK`]); the
 //!   remembered slots of gone items under `hotkeys_gone` ([`GONE_SAVE_HOOK`]).
 //!
 //! Log lines: `hotkeys: slot <n> holds <name> (<form>)`, `hotkeys: slot <n>: <outcome>`.
 
+use fnv_extender::traits::*;
 use crate::bindings::Control;
 use crate::save::SaveHook;
 use bevy::prelude::*;
+use fnv_game::ext_state::nvse_other::HotkeyRow;
+use fnv_game::game::Game;
 use fnv_sim::forms::{FormStore, ItemKind};
 use fnv_sim::world::SimError;
 use fnv_sim::{FormId, Pick, World};
@@ -90,6 +98,17 @@ impl Slot {
     }
 }
 
+/// A newly assigned Code Mods `equipment_id` on a previously untagged unit of `item`
+/// with native `mods` and `condition`, used to update untagged hotkey slots in batch
+/// without order dependence (#8867).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IdentifiedUnit {
+    pub item: FormId,
+    pub mods: u8,
+    pub condition: f32,
+    pub equipment_id: [u8; 16],
+}
+
 /// The eight slots, slot 0 being key 1, and whether slot 2 (key 2) is a hotkey like the
 /// others instead of Ammo Swap: the player's Hotkey 2 tweak (#6527, not in the original;
 /// `crate::tweaks::TweakSettings::hotkey_two`, kept in step each frame). Off, an item
@@ -136,6 +155,135 @@ impl Hotkeys {
         }
         self.0[index] = Some(slot);
         Ok(from)
+    }
+
+    /// Transfer a single newly assigned `equipment_id` to an untagged hotkey slot that
+    /// pointed at that copy before it was tagged (#8867).
+    ///
+    /// Thin wrapper around [`Self::adopt_equipment_ids`]; returns whether a slot changed.
+    pub fn adopt_equipment_id(
+        &mut self,
+        world: &mut World<'_>,
+        item: FormId,
+        mods: u8,
+        condition: f32,
+        equipment_id: [u8; 16],
+    ) -> bool {
+        self.adopt_equipment_ids(
+            world,
+            &[IdentifiedUnit { item, mods, condition, equipment_id }],
+        )
+    }
+
+    /// Transfer a batch of newly assigned `equipment_id`s to untagged hotkey slots that
+    /// pointed at those copies before they were tagged, so switching weapons and pressing
+    /// the hotkey returns to the tagged copy instead of falling back to another copy (#8867).
+    ///
+    /// Evaluates every untagged slot against ALL competitors (`remaining untagged copies in
+    /// inventory ∪ all pending transitions in the batch for the same item and mods`), so
+    /// result assignment is independent of transition order in `identified`.
+    ///
+    /// Returns whether any slot was updated.
+    pub fn adopt_equipment_ids(
+        &mut self,
+        world: &mut World<'_>,
+        identified: &[IdentifiedUnit],
+    ) -> bool {
+        if identified.is_empty() {
+            return false;
+        }
+        let mut pending: Vec<IdentifiedUnit> = Vec::with_capacity(identified.len());
+        for &unit in identified {
+            if !unit.condition.is_finite() {
+                continue;
+            }
+            if self.0.iter().flatten().any(|s| s.item == unit.item.0 && s.equipment_id == Some(unit.equipment_id)) {
+                continue;
+            }
+            if pending.iter().any(|p| p.item == unit.item && p.equipment_id == unit.equipment_id) {
+                continue;
+            }
+            pending.push(unit);
+        }
+        if pending.is_empty() {
+            return false;
+        }
+        let Ok(inv) = world.inventory_mut(PLAYER) else {
+            return false;
+        };
+        let untagged_remaining: Vec<(FormId, u8, f32)> = inv
+            .groups()
+            .filter(|g| {
+                !g.1.live
+                    && g.1.equipment_id.is_none()
+                    && pending.iter().any(|p| p.item == g.0 && p.mods == g.1.mods)
+            })
+            .map(|g| (g.0, g.1.mods, g.1.condition_or_whole()))
+            .collect();
+
+        // Candidate tuple: (priority, condition_distance, equipment_id, slot_index, item_id).
+        // Canonical ordering by `equipment_id` keeps even exact-condition ties order-independent.
+        let mut candidates: Vec<(u8, f32, [u8; 16], usize, u32)> = Vec::new();
+        for (index, slot) in self.0.iter().enumerate() {
+            let Some(s) = *slot else { continue };
+            if s.equipment_id.is_some() {
+                continue;
+            }
+            let matching_pending: Vec<&IdentifiedUnit> = pending
+                .iter()
+                .filter(|p| p.item.0 == s.item && p.mods == s.mods)
+                .collect();
+            if matching_pending.is_empty() {
+                continue;
+            }
+            if let Some(want) = s.condition {
+                let best_untagged = untagged_remaining
+                    .iter()
+                    .filter(|(item, mods, _)| item.0 == s.item && *mods == s.mods)
+                    .map(|(_, _, c)| (*c - want).abs())
+                    .min_by(f32::total_cmp);
+                let best_pending = matching_pending
+                    .iter()
+                    .map(|p| (p.condition - want).abs())
+                    .min_by(f32::total_cmp)
+                    .unwrap();
+                if best_untagged.is_some_and(|u| u.total_cmp(&best_pending) == std::cmp::Ordering::Less) {
+                    continue;
+                }
+                for p in matching_pending {
+                    let dist = (p.condition - want).abs();
+                    if dist.total_cmp(&best_pending) == std::cmp::Ordering::Equal {
+                        candidates.push((0u8, dist, p.equipment_id, index, s.item));
+                    }
+                }
+            } else {
+                for p in matching_pending {
+                    candidates.push((1u8, 0.0f32, p.equipment_id, index, s.item));
+                }
+            }
+        }
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+
+        let mut claimed_slots = [false; SLOTS];
+        let mut claimed_ids: Vec<(u32, [u8; 16])> = Vec::new();
+        let mut changed = false;
+        for (_, _, equipment_id, index, item_id) in candidates {
+            if claimed_slots[index] || claimed_ids.contains(&(item_id, equipment_id)) {
+                continue;
+            }
+            if let Some(slot) = &mut self.0[index] {
+                slot.equipment_id = Some(equipment_id);
+                claimed_slots[index] = true;
+                claimed_ids.push((item_id, equipment_id));
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -299,6 +447,117 @@ pub(crate) fn clear_gone_items(mut hotkeys: ResMut<Hotkeys>, mut gone: ResMut<Go
         };
         let name = sim.name(FormId(s.item)).as_deref().unwrap_or("?").to_string();
         info!("hotkeys: slot {}: {name} ({}) {what}", i + 1, FormId(s.item));
+    }
+}
+
+/// The unit a script's hotkey without one (SetHotkeyItem) stands for: of the player's units
+/// of `item` the one in use, else the first [hypothesis: the functions name an item only].
+fn unit_of(world: &mut World<'_>, item: FormId) -> Slot {
+    let unit = world.inventory_mut(PLAYER).ok().and_then(|inv| {
+        let mut units = inv.groups().filter(|g| g.0 == item).map(|g| g.1);
+        let first = units.next()?;
+        Some(if first.equipped { first } else { units.find(|e| e.equipped).unwrap_or(first) })
+    });
+    unit.map_or(Slot::new(item.0, 0), |e| Slot { item: item.0, mods: e.mods, condition: e.condition, equipment_id: e.equipment_id })
+}
+
+/// The slot `index` as scripts see it: its item, and its unit's health (-1: any) and mods
+/// as SetHotkey takes them and SaveHotkeys gives them.
+fn script_row(game: &Game<'_>, slot: Option<Slot>) -> Option<HotkeyRow> {
+    slot.map(|s| {
+        let item = FormId(s.item);
+        let full = game.world.forms.item(item).and_then(|i| i.health).unwrap_or(0).max(0) as f32;
+        let health = s.condition.filter(|_| full > 0.0).map_or(-1.0, |c| c * full);
+        (item, Some((health, s.mods)))
+    })
+}
+
+/// Make the scripts' hotkeys (`OtherState::hotkeys`) and the player's one (module notes):
+/// what a script changed since the last time goes into the slots, then the slots as they
+/// are go to the scripts. The slots that changed.
+pub fn sync_scripts(hotkeys: &mut Hotkeys, gone: &mut GoneHotkeys, game: &mut Game<'_>) -> Vec<usize> {
+    let cleared = std::mem::take(&mut game.other.hotkeys_cleared);
+    let before = hotkeys.0;
+    let rows: [_; SLOTS] = std::array::from_fn(|i| game.other.hotkeys[i].map(|item| (item, game.other.lutana.lu2.hotkey_data[i])));
+    let set = |i: usize| rows[i] != game.other.hotkeys_seen[i];
+    let changed: Vec<usize> = (0..SLOTS).filter(|&i| !hotkeys.is_ammo_swap(i) && set(i)).collect();
+    // Emptied slots first: an item a script moved is then not taken out of its new slot.
+    for i in 0..SLOTS {
+        if hotkeys.is_ammo_swap(i) {
+            continue;
+        }
+        if cleared & (1 << i) != 0 {
+            gone.0[i] = None;
+        }
+        if rows[i].is_none() && changed.contains(&i) {
+            hotkeys.0[i] = None;
+            gone.0[i] = None;
+        }
+    }
+    for i in changed {
+        let Some((item, unit)) = rows[i] else { continue };
+        let (kind, full) = game.world.forms.item(item).map_or((None, 0.0), |f| (Some(f.kind), f.health.unwrap_or(0) as f32));
+        let slot = match unit {
+            None => unit_of(&mut game.world, item),
+            // Its health out of the item's full health [hypothesis: as GetCurrentHealth]; a
+            // negative one is any.
+            Some((health, mods)) => Slot { item: item.0, mods, condition: (health >= 0.0 && full > 0.0).then(|| (health / full).clamp(0.0, 1.0)), equipment_id: None },
+        };
+        if let Err(why) = hotkeys.assign(i, slot, kind) {
+            debug!("hotkeys: slot {}: a script's {item} not assigned: {why:?}", i + 1);
+        }
+    }
+    for i in (0..SLOTS).filter(|&i| !hotkeys.is_ammo_swap(i)) {
+        let row = script_row(game, hotkeys.0[i]);
+        game.other.hotkeys[i] = row.map(|r| r.0);
+        game.other.lutana.lu2.hotkey_data[i] = row.and_then(|r| r.1);
+        game.other.hotkeys_seen[i] = row;
+    }
+    (0..SLOTS).filter(|&i| hotkeys.0[i] != before[i]).collect()
+}
+
+/// [`sync_scripts`] as a system, before a frame's scripts and after them: only when a side
+/// changed, and not while a save is being put back (as [`clear_gone_items`]).
+pub(crate) fn sync_script_hotkeys(
+    mut hotkeys: ResMut<Hotkeys>,
+    mut gone: ResMut<GoneHotkeys>,
+    sim: Option<ResMut<crate::sim::SimState>>,
+    script: Option<ResMut<crate::script::ScriptState>>,
+    pending: Option<Res<crate::save::PendingEngine>>,
+) {
+    let (Some(mut sim), Some(mut script)) = (sim, script) else { return };
+    if pending.is_some() {
+        return;
+    }
+    let same = |game: &Game<'_>| {
+        let (o, d) = (&game.other, &game.other.lutana.lu2.hotkey_data);
+        o.hotkeys_cleared == 0
+            && (0..SLOTS).all(|i| {
+                hotkeys.is_ammo_swap(i) || (o.hotkeys[i].map(|item| (item, d[i])) == o.hotkeys_seen[i] && script_row(game, hotkeys.0[i]) == o.hotkeys_seen[i])
+            })
+    };
+    if script.bypass_change_detection().rt.as_ref().is_none_or(|rt| same(&rt.game)) {
+        return;
+    }
+    let sim = &mut *sim;
+    let Some(rt) = script.rt.as_mut() else { return };
+    let before = gone.0;
+    let changed = crate::script::with_world(rt, sim, |rt| sync_scripts(hotkeys.bypass_change_detection(), gone.bypass_change_detection(), &mut rt.game));
+    if gone.0 != before {
+        gone.set_changed();
+    }
+    if changed.is_empty() {
+        return;
+    }
+    hotkeys.set_changed();
+    for i in changed {
+        match hotkeys.0[i] {
+            Some(s) => {
+                let name = sim.name(FormId(s.item)).as_deref().unwrap_or("?").to_string();
+                info!("hotkeys: slot {} holds {name} ({}{}) (script)", i + 1, FormId(s.item), s.condition_note());
+            }
+            None => info!("hotkeys: slot {} emptied (script)", i + 1),
+        }
     }
 }
 
@@ -941,5 +1200,292 @@ mod tests {
         assert_eq!(icon_override(item, Some(&script)).as_deref(), Some("interface\\icons\\explicit.dds"));
         script.rt.as_mut().unwrap().game.showoff.hotkey_icons.remove(&item);
         assert_eq!(icon_override(item, Some(&script)).as_deref(), Some("interface\\icons\\ysi_pistol.dds"));
+    }
+
+    /// A game with two weapons (0x900, 0x901, full health 100), an aid item (0x902) and a
+    /// miscellaneous one (0x903), one of each carried.
+    fn scripted() -> crate::script::ScriptState {
+        use crate::script_draw::tests::{record, sub, top};
+        let z = |s: &str| [s.as_bytes(), &[0]].concat();
+        let gun = |id, name| {
+            let data = [0i32.to_le_bytes().to_vec(), 100i32.to_le_bytes().to_vec(), 1f32.to_le_bytes().to_vec(), 10i16.to_le_bytes().to_vec(), vec![1]].concat();
+            record(b"WEAP", 0, id, &[sub(b"EDID", z(name)), sub(b"DNAM", vec![0; 204]), sub(b"DATA", data)])
+        };
+        let header = [1.34f32.to_le_bytes(), 0u32.to_le_bytes(), 0x1000u32.to_le_bytes()].concat();
+        let bytes = [
+            record(b"TES4", 1, 0, &[sub(b"HEDR", header)]),
+            top(b"NPC_", &record(b"NPC_", 0, 7, &[sub(b"EDID", z("Player"))])),
+            top(b"WEAP", &[gun(0x900, "GunA"), gun(0x901, "GunB")].concat()),
+            top(b"ALCH", &record(b"ALCH", 0, 0x902, &[sub(b"EDID", z("Aid")), sub(b"DATA", 1f32.to_le_bytes().to_vec())])),
+            top(b"MISC", &record(b"MISC", 0, 0x903, &[sub(b"EDID", z("Junk")), sub(b"DATA", vec![0; 8])])),
+        ]
+        .concat();
+        let mut s = crate::script::ScriptState::over_plugins(&[fnv_esm::Plugin::parse(&bytes, "Hotkeys.esm".into()).unwrap()]);
+        let w = &mut s.rt.as_mut().unwrap().game.world;
+        for id in [0x900, 0x901, 0x902, 0x903] {
+            w.add_item(PLAYER, FormId(id), 1).unwrap();
+        }
+        s
+    }
+
+    fn run(g: &mut Game<'_>, body: &str) -> f64 {
+        match g.run_query(&format!("Begin Function {{}}\n{body}\nEnd\n"), Default::default()) {
+            Ok(fnv_script::vm::XVal::Num(n)) => n,
+            Ok(fnv_script::vm::XVal::Ref(r)) => f64::from(r),
+            other => panic!("{body}: {other:?}"),
+        }
+    }
+
+    /// What scripts set is what the keys use, and what the player assigned is what scripts
+    /// read.
+    #[test]
+    fn scripts_and_the_player_share_the_hotkeys() {
+        let mut s = scripted();
+        let g = &mut s.rt.as_mut().unwrap().game;
+        let (mut h, mut gone) = (Hotkeys::default(), GoneHotkeys::default());
+        let read = |g: &mut Game<'_>, k: u32| run(g, &format!("SetFunctionValue (GetHotkeyItem {k})")) as u32;
+        // The player's: scripts read it.
+        h.assign(0, slot(0x900), Some(ItemKind::Weapon)).unwrap();
+        assert!(sync_scripts(&mut h, &mut gone, g).is_empty(), "the slots are as the player set them");
+        assert_eq!((read(g, 1), read(g, 3)), (0x900, 0));
+        assert_eq!(h.0[0], Some(slot(0x900)));
+        // A script's: the slot holds it.
+        run(g, "SetHotkeyItem 3 GunB");
+        assert_eq!(sync_scripts(&mut h, &mut gone, g), [2]);
+        assert_eq!(h.0[2].map(|s| s.item), Some(0x901));
+        assert_eq!(use_slot(&mut g.world, h.0[2]), Used::Equipped);
+        // Moved by the player: both keys follow for scripts.
+        h.assign(4, h.0[2].unwrap(), Some(ItemKind::Weapon)).unwrap();
+        sync_scripts(&mut h, &mut gone, g);
+        assert_eq!((read(g, 3), read(g, 5)), (0, 0x901));
+        // Cleared by a script.
+        run(g, "ClearHotkey 1");
+        assert_eq!(sync_scripts(&mut h, &mut gone, g), [0]);
+        assert_eq!(h.0[0], None);
+        // Nothing more to do, and nothing a hotkey cannot hold.
+        assert!(sync_scripts(&mut h, &mut gone, g).is_empty());
+        run(g, "SetHotkeyItem 4 Junk");
+        assert!(sync_scripts(&mut h, &mut gone, g).is_empty());
+        assert_eq!(read(g, 4), 0);
+        // Key 2 is Ammo Swap: the script's item stays the script's.
+        run(g, "SetHotkeyItem 2 Aid");
+        assert!(sync_scripts(&mut h, &mut gone, g).is_empty());
+        assert_eq!((h.0[1], read(g, 2)), (None, 0x902));
+    }
+
+    /// Saving the keys, clearing them and restoring them (mods that swap sets) gives back
+    /// each key with its unit, also when the script moves items between keys.
+    #[test]
+    fn a_script_saves_clears_and_restores_the_hotkeys() {
+        let mut s = scripted();
+        let g = &mut s.rt.as_mut().unwrap().game;
+        let (mut h, mut gone) = (Hotkeys::default(), GoneHotkeys::default());
+        let modded = Slot { item: 0x900, mods: 2, condition: Some(0.5), equipment_id: None };
+        h.0[0] = Some(modded);
+        h.0[3] = Some(slot(0x902));
+        sync_scripts(&mut h, &mut gone, g);
+        let before = h.clone();
+        run(g, "array_var a\nlet a := SaveHotkeys\nClearAllHotkeys\nRestoreHotkeys a");
+        assert!(sync_scripts(&mut h, &mut gone, g).is_empty(), "cleared and restored in one run");
+        assert_eq!(h, before);
+        // A swap of two keys' items in one run.
+        run(g, "SetHotkeyItem 1 Aid\nSetHotkey 4 GunA 50 2");
+        assert_eq!(sync_scripts(&mut h, &mut gone, g), [0, 3]);
+        assert_eq!((h.0[0].map(|s| s.item), h.0[3]), (Some(0x902), Some(modded)));
+        // From one key to another, the first emptied after.
+        run(g, "SetHotkey 6 GunA 50 2\nClearHotkey 4");
+        assert_eq!(sync_scripts(&mut h, &mut gone, g), [3, 5]);
+        assert_eq!((h.0[3], h.0[5]), (None, Some(modded)));
+    }
+
+    /// An item that is gone leaves its key for scripts too; a key a script then clears does
+    /// not get it back.
+    #[test]
+    fn a_script_clears_the_hotkey_of_an_item_that_is_gone() {
+        let mut s = scripted();
+        let g = &mut s.rt.as_mut().unwrap().game;
+        let (mut h, mut gone) = (Hotkeys::default(), GoneHotkeys::default());
+        h.0[0] = Some(slot(0x900));
+        sync_scripts(&mut h, &mut gone, g);
+        g.world.remove_item(PLAYER, FormId(0x900), 1).unwrap();
+        clear_gone(&mut h, &mut gone, &mut g.world);
+        sync_scripts(&mut h, &mut gone, g);
+        assert_eq!(run(g, "SetFunctionValue (GetHotkeyItem 1)"), 0.0);
+        assert_eq!(gone.0[0], Some(slot(0x900)));
+        run(g, "ClearHotkey 1");
+        sync_scripts(&mut h, &mut gone, g);
+        assert_eq!(gone.0[0], None);
+        g.world.add_item(PLAYER, FormId(0x900), 1).unwrap();
+        assert!(clear_gone(&mut h, &mut gone, &mut g.world).is_empty());
+    }
+
+    /// The system: another game's table (a save loaded) never empties the player's keys.
+    #[test]
+    fn a_new_games_scripts_read_the_loaded_hotkeys() {
+        let mut app = App::new();
+        let h = Hotkeys([Some(slot(0x900)), None, None, None, None, None, None, None], false);
+        app.insert_resource(h.clone()).init_resource::<GoneHotkeys>().insert_resource(crate::sim::test_world::sim(Vec::new(), Vec::new()));
+        app.add_systems(Update, sync_script_hotkeys);
+        for _ in 0..2 {
+            let s = scripted();
+            app.insert_resource(s);
+            app.update();
+            assert_eq!(*app.world().resource::<Hotkeys>(), h);
+            let s = app.world().resource::<crate::script::ScriptState>();
+            assert_eq!(s.rt.as_ref().unwrap().game.other.hotkeys[0], Some(FormId(0x900)));
+        }
+    }
+
+    /// Tagging an untagged weapon copy transfers its equipment_id to the hotkey slot that
+    /// pointed at it, without stealing a slot pointing at a different untagged copy (#8867).
+    #[test]
+    fn tagging_an_untagged_copy_transfers_id_to_its_hotkey_slot() {
+        use crate::sim::test_world;
+        use fnv_sim::forms::BaseData;
+        use fnv_sim::inventory::Extra;
+
+        let gun = FormId(0x100);
+        let mut base = test_world::item_base(gun.0);
+        let BaseData::Item(item) = &mut base.data else { unreachable!() };
+        item.kind = ItemKind::Weapon;
+        item.health = Some(100);
+        let mut sim = test_world::sim(vec![base], Vec::new());
+        let w = &mut sim.world;
+
+        // Two untagged rifles: 0.9 (on hotkey slot 0) and 0.3 (not hotkeyed).
+        w.add_item_extra(PLAYER, gun, 1, Extra { condition: Some(0.3), ..Extra::default() }).unwrap();
+        w.add_item_extra(PLAYER, gun, 1, Extra { condition: Some(0.9), ..Extra::default() }).unwrap();
+
+        let mut keys = Hotkeys::default();
+        let initial = Slot { item: gun.0, mods: 0, condition: Some(0.9), equipment_id: None };
+        assert_eq!(keys.assign(0, initial, Some(ItemKind::Weapon)), Ok(None));
+
+        // Player equips the 0.9 copy and a mod tags it.
+        assert_eq!(use_slot(w, keys.0[0]), Used::Equipped);
+        let key = [0x42u8; 16];
+        assert_eq!(w.inventory_mut(PLAYER).unwrap().identify_equipped(gun, key), Some(key));
+        assert!(keys.adopt_equipment_id(w, gun, 0, 0.9, key));
+        assert_eq!(keys.0[0].and_then(|s| s.equipment_id), Some(key));
+        // Re-running with the same key is a no-op.
+        assert!(!keys.adopt_equipment_id(w, gun, 0, 0.9, key));
+
+        // Switching to the 0.3 copy and pressing slot 0 must return to the tagged 0.9 copy.
+        w.equip_at(PLAYER, gun, Pick::row_unit(Some(0.3), 0, None)).unwrap();
+        let in_hand = |w: &mut World<'_>| w.inventory_mut(PLAYER).unwrap().groups().find(|g| g.1.equipped).map(|g| (g.1.condition, g.1.equipment_id));
+        assert_eq!(in_hand(w), Some((Some(0.3), None)));
+        assert!(takes_hand(w, keys.0[0]));
+        assert_eq!(use_slot(w, keys.0[0]), Used::Equipped);
+        assert_eq!(in_hand(w), Some((Some(0.9), Some(key))));
+    }
+
+    /// Tagging one untagged copy must not steal an untagged hotkey slot whose condition
+    /// points at another untagged copy, nor disturb an already-tagged slot (#8867).
+    #[test]
+    fn tagging_another_copy_leaves_unrelated_hotkey_slot_untagged() {
+        use crate::sim::test_world;
+        use fnv_sim::forms::BaseData;
+        use fnv_sim::inventory::Extra;
+
+        let gun = FormId(0x100);
+        let mut base = test_world::item_base(gun.0);
+        let BaseData::Item(item) = &mut base.data else { unreachable!() };
+        item.kind = ItemKind::Weapon;
+        item.health = Some(100);
+        let mut sim = test_world::sim(vec![base], Vec::new());
+        let w = &mut sim.world;
+
+        let existing_key = [0x11u8; 16];
+        w.add_item_extra(PLAYER, gun, 1, Extra { condition: Some(0.3), ..Extra::default() }).unwrap();
+        w.add_item_extra(PLAYER, gun, 1, Extra { condition: Some(0.9), ..Extra::default() }).unwrap();
+        w.add_item_extra(PLAYER, gun, 1, Extra { condition: Some(0.9), equipment_id: Some(existing_key), ..Extra::default() }).unwrap();
+
+        let mut keys = Hotkeys::default();
+        let low = Slot { item: gun.0, mods: 0, condition: Some(0.3), equipment_id: None };
+        let tagged = Slot { item: gun.0, mods: 0, condition: Some(0.9), equipment_id: Some(existing_key) };
+        assert_eq!(keys.assign(0, low, Some(ItemKind::Weapon)), Ok(None));
+        assert_eq!(keys.assign(2, tagged, Some(ItemKind::Weapon)), Ok(None));
+
+        // Equip and tag the untagged 0.9 copy: neither slot 0 (pointing at 0.3) nor slot 2
+        // (already bound to existing_key) may adopt the new key.
+        w.equip_at(PLAYER, gun, Pick::row_unit(Some(0.9), 0, None)).unwrap();
+        let new_key = [0x77u8; 16];
+        assert_eq!(w.inventory_mut(PLAYER).unwrap().identify_equipped(gun, new_key), Some(new_key));
+        assert!(!keys.adopt_equipment_id(w, gun, 0, 0.9, new_key));
+        assert_eq!(keys.0[0], Some(low));
+        assert_eq!(keys.0[2], Some(tagged));
+
+        // Pressing slot 0 still equips the untagged 0.3 copy.
+        assert_eq!(use_slot(w, keys.0[0]), Used::Equipped);
+        let in_hand = w.inventory_mut(PLAYER).unwrap().groups().find(|g| g.1.equipped).map(|g| (g.1.condition, g.1.equipment_id));
+        assert_eq!(in_hand, Some((Some(0.3), None)));
+    }
+
+    /// When multiple untagged copies are tagged before hotkey sync runs, batched adoption
+    /// matches each untagged slot to its closest copy independent of event order (#8867).
+    #[test]
+    fn batched_tagging_picks_closest_copy_regardless_of_event_order() {
+        use crate::sim::test_world;
+        use fnv_sim::forms::BaseData;
+        use fnv_sim::inventory::Extra;
+
+        let gun = FormId(0x100);
+        let key_a = [0xAAu8; 16];
+        let key_b = [0xBBu8; 16];
+        let ev_a = IdentifiedUnit { item: gun, mods: 0, condition: 0.9, equipment_id: key_a };
+        let ev_b = IdentifiedUnit { item: gun, mods: 0, condition: 0.3, equipment_id: key_b };
+
+        for batch in [[ev_a, ev_b], [ev_b, ev_a]] {
+            let mut base = test_world::item_base(gun.0);
+            let BaseData::Item(item) = &mut base.data else { unreachable!() };
+            item.kind = ItemKind::Weapon;
+            item.health = Some(100);
+            let mut sim = test_world::sim(vec![base], Vec::new());
+            let w = &mut sim.world;
+
+            // Two untagged rifles: 0.9 and 0.3; untagged hotkey points at 0.3.
+            w.add_item_extra(PLAYER, gun, 1, Extra { condition: Some(0.9), ..Extra::default() }).unwrap();
+            w.add_item_extra(PLAYER, gun, 1, Extra { condition: Some(0.3), ..Extra::default() }).unwrap();
+
+            let mut keys = Hotkeys::default();
+            let low = Slot { item: gun.0, mods: 0, condition: Some(0.3), equipment_id: None };
+            assert_eq!(keys.assign(0, low, Some(ItemKind::Weapon)), Ok(None));
+
+            // Both copies get tagged before hotkey adoption runs (leaving zero untagged copies).
+            w.equip_at(PLAYER, gun, Pick::row_unit(Some(0.9), 0, None)).unwrap();
+            assert_eq!(w.inventory_mut(PLAYER).unwrap().identify_equipped(gun, key_a), Some(key_a));
+            w.equip_at(PLAYER, gun, Pick::row_unit(Some(0.3), 0, None)).unwrap();
+            assert_eq!(w.inventory_mut(PLAYER).unwrap().identify_equipped(gun, key_b), Some(key_b));
+
+            // Regardless of [A, B] vs [B, A] order, slot 0 must adopt B (0.3), never A (0.9).
+            assert!(keys.adopt_equipment_ids(w, &batch));
+            assert_eq!(keys.0[0].and_then(|s| s.equipment_id), Some(key_b));
+
+            // Switching to A (0.9) and pressing slot 0 must return to B (0.3).
+            w.equip_at(PLAYER, gun, Pick::row_unit(Some(0.9), 0, Some(key_a))).unwrap();
+            assert_eq!(use_slot(w, keys.0[0]), Used::Equipped);
+            let in_hand = w.inventory_mut(PLAYER).unwrap().groups().find(|g| g.1.equipped).map(|g| (g.1.condition, g.1.equipment_id));
+            assert_eq!(in_hand, Some((Some(0.3), Some(key_b))));
+        }
+
+        // Exact-condition ties are also deterministic and order-independent.
+        let tie_a = IdentifiedUnit { item: gun, mods: 0, condition: 1.0, equipment_id: key_a };
+        let tie_b = IdentifiedUnit { item: gun, mods: 0, condition: 1.0, equipment_id: key_b };
+        let mut results = Vec::new();
+        for batch in [[tie_a, tie_b], [tie_b, tie_a]] {
+            let mut base = test_world::item_base(gun.0);
+            let BaseData::Item(item) = &mut base.data else { unreachable!() };
+            item.kind = ItemKind::Weapon;
+            item.health = Some(100);
+            let mut sim = test_world::sim(vec![base], Vec::new());
+            let w = &mut sim.world;
+            w.add_item_extra(PLAYER, gun, 1, Extra { condition: Some(1.0), equipment_id: Some(key_a), ..Extra::default() }).unwrap();
+            w.add_item_extra(PLAYER, gun, 1, Extra { condition: Some(1.0), equipment_id: Some(key_b), ..Extra::default() }).unwrap();
+            let mut keys = Hotkeys::default();
+            assert_eq!(keys.assign(0, Slot { item: gun.0, mods: 0, condition: Some(1.0), equipment_id: None }, Some(ItemKind::Weapon)), Ok(None));
+            assert!(keys.adopt_equipment_ids(w, &batch));
+            results.push(keys.0[0].and_then(|s| s.equipment_id));
+        }
+        assert_eq!(results[0], Some(key_a));
+        assert_eq!(results[0], results[1]);
     }
 }

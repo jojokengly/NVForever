@@ -10,14 +10,14 @@ use bevy::{
     mesh::{PrimitiveTopology, VertexAttributeValues},
     prelude::*,
 };
-use nvf_play::{
+use nvf_codemods::{
     codemod_p2a::fnv_codemod::{
         phase3c::{NodePose, Phase3cHost},
         phase5::{self, BindingKind, Geometry, Model, Node},
     },
     codemod_p3c::Phase3cBridge,
-    space::{to_bevy, to_game},
 };
+use nvf_play::space::{to_bevy, to_game};
 use std::collections::{BTreeMap, HashMap};
 
 pub struct ScenePlugin;

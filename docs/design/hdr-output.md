@@ -12,6 +12,9 @@ Test aid `NVF_PLAY_TEST_SDR_SURFACE=1`: the window's surface counts as offering 
 `Rgba16Float`, so a run with HDR asked for stays SDR on any machine (smoke scenario
 `hdr-sdr-fallback`). Test aid `NVF_PLAY_TEST_NO_SCRGB=1`: the surface counts as offering
 `Rgba16Float` in plain sRGB only, the case #6256 is about (smoke `hdr-fp16-no-scrgb`).
+`NVF_PLAY_TEST_SDR_SURFACE=12:1,20:0` switches the first aid during the run (seconds from the
+start; 1 no `Rgba16Float`, 0 what the screen offers), as a move to another screen and back
+does (smoke `hdr-monitor-move`, on a machine with an HDR screen).
 
 - Windows HDR on for the screen (Settings, Display, Use HDR).
 - On Linux, a Wayland window on a compositor with HDR on. An X11 window (an X11 desktop,
@@ -36,10 +39,35 @@ Test aid `NVF_PLAY_TEST_SDR_SURFACE=1`: the window's surface counts as offering 
   the game counted any `Rgba16Float` as HDR and could report HDR on while every highlight
   clipped to white [hypothesis: the reported all-white peak picture, #6256].
 - No restart: turning HDR on or off reconfigures the window's surface on the next frame
-  (vendored bevy_render `view/window/mod.rs`, `nvf_hdr_changed`) and swaps the tonemapping
+  (vendored bevy_render `view/window/mod.rs`, `nvf_surface_formats`) and swaps the tonemapping
   clip (`lights.rs` `patch_clip`). A corner message says what the screen now shows: `HDR on:
   scRGB, peak N nits, paper white M nits`, `HDR off: SDR output`, or HDR asked for on a
   screen that offers none.
+
+## Another screen
+
+What the window's surface offers is its screen's: moved from an HDR screen to one without HDR,
+a surface that offered `Rgba16Float` lists 8-bit and 10-bit formats only [observed: a player's
+log, Windows, RTX 3070 Laptop GPU, #9326]. The format was chosen once, at the start, so every
+configure after the move asked for a format not offered, and the game stopped after 20
+validation errors (#9326). Now [design, #9326]:
+
+- Each time the surface is configured again its formats are read again
+  (`nvf_surface_formats`): fp16 scRGB where HDR is asked for and offered, else the SDR format in
+  use, or the one a start would pick where that is not offered. The surface's colour space, view
+  format and `NVF_HDR_SURFACE_ACTIVE` change with it, which the blit, the tonemapping clip, the
+  materials, the stand-ins of deferred present and frame generation follow, as for the HDR row.
+- An outdated surface whose format has to change gets no image that frame and is configured
+  again on the next (`prepare_windows`).
+- When the window's monitor changes with HDR asked for (`hdr.rs` `follow_monitor`), and when the
+  HDR row changes, the formats are read again even if the window's size stays, so HDR comes
+  back on an HDR screen. The surface is configured again only if the format changes; with DLSS
+  Frame Generation on it is also configured again, after a frame presented with it off.
+- Windows HDR switched on for the screen the window stays on is seen when the surface is next
+  configured again (a resize, an outdated surface) or the HDR row is switched off and on.
+
+Not tried on real screens yet: the move between an HDR and an SDR monitor by the Monitor row
+and by dragging, also with deferred present and with frame generation on.
 
 ## Signal path
 
@@ -139,6 +167,18 @@ cut: a red area is at the peak, not past it.
 no pixel was above paper white. The game's light is authored in display values, so in a
 plain daylight view only the sun, fire, emitters and stacked effects pass white. With the
 expansion at 50 % the brightest clouds rose 25 to 50 % into the room.
+
+## Bloom with HDR output
+
+- [design, #9409] Each `bright` pass sample in `engine/nvforever/src/post.wesl` is scaled by
+  `min(1.0, 1.0 / max(max(s.r, max(s.g, s.b)), 1e-4))`: a no-op for SDR samples `<= 1.0`,
+  holding HDR output values above `1.0` (`GAME_HDR` fp16 values past tonemapping) to white.
+- [design, #9409] `blur` tap spacing is tightened from `2.0` to `1.5` quarter-size texels so
+  the bilinear taps leave no grid gaps.
+- [observed: Forever-Sunset, 2026-12-02] With HDR output enabled, Megaton's string lights
+  bloomed far too strongly and showed the blur taps as a grid. Ported from
+  [Forever-Sunset `a0100c603`](https://github.com/FadedLight/Forever-Sunset/commit/a0100c60377a660ba4add812b8da68283a0690bc)
+  (DCO certified by FadedLight in #9368).
 
 ## Frame generation and the HUD
 

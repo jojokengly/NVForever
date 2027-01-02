@@ -38,7 +38,7 @@ use crate::activate::{Target, Targeted};
 use crate::control::ControlLocks;
 use crate::interface::{amber, at, bc_supported, plain_font, set_text, Face, Picture, Pictures, Set};
 use crate::sim::SimState;
-use crate::tiles::vanilla::{DrawnByTiles, PromptTexts as Texts};
+use crate::tiles::vanilla::{DrawnByTiles, PromptPart};
 use crate::vector_hud::{Decor, Decoration};
 use crate::{PlaySet, PlayState};
 use bevy::image::CompressedImageFormatSupport;
@@ -109,7 +109,7 @@ const VALUE_END: f32 = 135.0;
 /// over "Sunny Smiles", `o40i_target5.016.sunny_0`]. The prompt names the
 /// Activate control's own key, or its controller button while a controller works the
 /// controls (`crate::bindings::Bindings::prompt`: "A)").
-const KEY: &str = "E)";
+pub const KEY: &str = "E)";
 /// The least room between a figure's word and the figure, when a long word or figure
 /// would otherwise meet it [design].
 const FIGURE_GAP: f32 = 8.0;
@@ -158,6 +158,9 @@ pub struct Prompt {
     /// A second action on the action line, its key ("R)") and word: a cold campfire's
     /// "Light fire" (`crate::campfire`).
     pub second: Option<(String, String)>,
+    /// Code mods' actions, each on a line of its own under the action line, its key ("G)")
+    /// and word. These labels never claim the secondary action.
+    pub lines: Vec<(String, String)>,
 }
 
 /// Under the name of an empty container or body [owner 2026-10-27].
@@ -177,9 +180,9 @@ pub fn set_stack_figures(on: bool) {
 
 /// The XATO Activation Prompt of reference `form_id`, else of its base (an ACTI).
 pub fn activation_prompt(sim: &SimState, form_id: u32) -> Option<String> {
-    // NVForever's poker tables are blackjack tables in the plugins (`crate::poker_tables`).
-    if crate::poker_tables::is_poker_table(sim, fnv_sim::FormId(form_id)) {
-        return Some(crate::poker_tables::prompt().into());
+    // NVForever's poker tables are blackjack tables in the plugins (`nvf_minigames::poker_tables`).
+    if let Some(prompt) = crate::minigame_hooks::poker_table_prompt(sim, fnv_sim::FormId(form_id)) {
+        return Some(prompt.into());
     }
     let own = sim.refs.get(fnv_sim::FormId(form_id)).and_then(|r| r.prompt.clone());
     own.or_else(|| sim.base_of(form_id).and_then(|b| sim.forms.get(b)).and_then(|b| b.prompt.clone()))
@@ -192,7 +195,7 @@ impl Prompt {
     }
 
     /// Bind the same prompt for drawing and tile writes [design].
-    pub(crate) fn bound(t: &Targeted, sim: &SimState, bindings: Option<&crate::bindings::Bindings>) -> Prompt {
+    pub fn bound(t: &Targeted, sim: &SimState, bindings: Option<&crate::bindings::Bindings>) -> Prompt {
         let key = bindings.map(|b| b.prompt(crate::bindings::Control::Activate)).unwrap_or_default();
         Prompt { key, ..Prompt::of(t, sim) }
     }
@@ -207,10 +210,33 @@ impl Prompt {
         self
     }
 
+    /// Whether a mod's second action joins this prompt: it has an action to stand beside
+    /// and no second one of the engine's own.
+    fn takes_mod_second(&self, claim: Option<&crate::codemod_hooks::ModSecondAction>) -> bool {
+        claim.is_some() && self.second.is_none() && !self.action.is_empty()
+    }
+
+    /// With the second action a code mod claimed on this reference (`second-action-v04`,
+    /// `crate::codemod_hooks::SECOND`): the mod's word on Ready Item, and its word for
+    /// Activate when it gave one. The engine's own second action, where there is one,
+    /// stays; without a claim the prompt is left as it is.
+    pub(crate) fn with_mod_second(mut self, claim: Option<&crate::codemod_hooks::ModSecondAction>, bindings: Option<&crate::bindings::Bindings>) -> Prompt {
+        if !self.takes_mod_second(claim) {
+            return self;
+        }
+        let Some(claim) = claim else { return self };
+        if let Some(word) = &claim.activate_word {
+            self.action = word.clone();
+        }
+        let key = bindings.map(|b| b.prompt(crate::codemod_hooks::SECOND)).unwrap_or_else(|| "R)".into());
+        self.second = Some((key, claim.word.clone()));
+        self
+    }
+
     pub fn of(t: &Targeted, sim: &SimState) -> Prompt {
         let (mut action, mut name) = outcome::prompt(&t.name, &t.action);
-        if crate::poker_tables::is_poker_table(sim, fnv_sim::FormId(t.form_id)) {
-            name = crate::poker_tables::name().into();
+        if let Some(poker_name) = crate::minigame_hooks::poker_table_name(sim, fnv_sim::FormId(t.form_id)) {
+            name = poker_name.into();
         }
         // Session changes share the script reader's authority; XATO below still wins
         // (docs/spec-notes/string-settings.md).
@@ -227,10 +253,33 @@ impl Prompt {
         if t.crime && matches!(t.action, Action::Take { .. }) {
             action = crate::pipboy::labels::verb("sSteal", "Steal").into();
         }
+        // A terminal still to hack and a sink say "Activate" [observed:
+        // screen-strings-observed.md, `screens3`]; so do a tap and a valve to drink from
+        // [hypothesis]. Open water has no shot of its own yet (observer check
+        // 8372-open-water-drink).
+        let activator = sim.base_of(t.form_id).and_then(|b| sim.forms.get(b)).filter(|b| matches!(b.data, BaseData::Activator));
+        if activator.is_some_and(|b| match t.action {
+            Action::Locked { .. } => &b.sig == b"TERM",
+            Action::Drink => t.source != crate::activate::pick::Source::Water && fnv_game::drink_table::piece_of(fnv_sim::FormId(t.form_id)).is_none(),
+            _ => false,
+        }) {
+            action = Action::Activate.label();
+        }
+        // Quick Use (`bQuickUse` / `bRealtimeQuickUse`): holding Shift on a quick-usable
+        // world item previews Equip / Use in the crosshair prompt [design].
+        if matches!(t.action, Action::Take { .. }) && crate::activate::quick_use_held() {
+            if let Some(base) = sim.base_of(t.form_id).and_then(|b| sim.forms.get(b)) {
+                if let BaseData::Item(item) = &base.data {
+                    if let Some(verb) = crate::activate::quick_use_verb(item) {
+                        action = fnv_util::words::tr(verb).into();
+                    }
+                }
+            }
+        }
         // An Activation Prompt (XATO) of the reference, else of its activator base, in
         // place of the action word; not over a lock or an inaccessible door
         // (docs/spec-notes/cells-refs.md §3) [hypothesis: which states it replaces].
-        if !matches!(t.action, Action::Locked { .. } | Action::UsePassword | Action::Unlock | Action::Name | Action::Hostile | Action::Inaccessible | Action::Revive { .. } | Action::Player) {
+        if !matches!(t.action, Action::Locked { .. } | Action::UsePassword | Action::Unlock | Action::Name | Action::Hostile | Action::Inaccessible | Action::Revive { .. } | Action::Player | Action::Listen { .. }) {
             if let Some(p) = activation_prompt(sim, t.form_id) {
                 action = p;
             }
@@ -238,23 +287,43 @@ impl Prompt {
         let figures = item_figures(sim, t.form_id, &t.action);
         // A localized install's language plugin names it (`sEmpty`) [observed: a Russian
         // install, 2026-12-05, #5956]; else ours in the language shown.
-        let mut note = t.empty.then(|| crate::pipboy::labels::word("sEmpty", EMPTY).to_string());
+        let mut note = t.empty.then(|| crate::pipboy::labels::word("sEmpty", EMPTY).to_string()).or_else(|| outcome::lock_line(&t.action));
         // A co-op revive with nothing to revive with says so, greyed [design: as the game
         // shows a missing key].
         let grey = matches!(t.action, Action::Revive { with: None });
         if grey {
             note = Some(fnv_util::words::tr(NOTHING_TO_REVIVE_WITH).into());
         }
-        Prompt { action, name, figures, crime: t.crime, key: String::new(), note, grey, second: None }
+        Prompt {
+            action,
+            name,
+            figures,
+            crime: t.crime,
+            key: String::new(),
+            note,
+            grey,
+            second: None,
+            lines: Vec::new(),
+        }
     }
 }
 
 /// The same stack-aware item figures for drawing and crosshair event queries.
 pub(crate) fn item_figures(sim: &SimState, form_id: u32, action: &Action) -> Option<[String; 2]> {
     let Action::Take { count } = *action else { return None };
-    let BaseData::Item(item) = &sim.forms.get(sim.base_of(form_id)?)?.data else { return None };
     let n = if count > 1 && STACK_FIGURES.load(std::sync::atomic::Ordering::Relaxed) { count } else { 1 };
-    Some([weight_text(item.weight.map(|w| w * n as f32)), value_text(item.worth().map(|v| v.saturating_mul(n)))])
+    base_figures(sim, sim.base_of(form_id)?, n)
+}
+
+/// Figures for a stack of a known base item, including prompts without a placed reference.
+pub fn base_figures(sim: &SimState, base: fnv_sim::FormId, n: i32) -> Option<[String; 2]> {
+    let BaseData::Item(item) = &sim.forms.get(base)?.data else {
+        return None;
+    };
+    Some([
+        weight_text(item.weight.map(|w| w * n as f32)),
+        value_text(sim.world.effective_worth(base).map(|v| v.saturating_mul(n))),
+    ])
 }
 
 /// An item's weight as written: "--" for none [observed: a bottle cap's, §3]; else
@@ -304,7 +373,15 @@ fn laid_out(p: &Prompt, font: &Font, wg_word: &str) -> Layout {
     let glyph = p.key_text().strip_suffix(')').and_then(crate::pad::Glyph::named).filter(|g| g.is_face()).filter(|_| !p.action.is_empty());
     let key = line(if glyph.is_some() { ")" } else { p.key_text() });
     let name = line(&p.name);
-    let name_base = ACTION_BASE + LINE_PITCH;
+    // The action's line and the mods' under it; the name follows the last. Added lines grow
+    // the block upward, so the name stays where it is with one action, clear of a compass
+    // at the foot of the view [design].
+    let first_added = usize::from(!p.action.is_empty());
+    // Make room for the divider below a note, including with all four action rows.
+    let extra = usize::from(p.note.is_some() && p.figures.is_some());
+    let rows = (first_added + p.lines.len()).max(1);
+    let top = ACTION_BASE - LINE_PITCH * (rows - 1 + extra) as f32;
+    let name_base = top + LINE_PITCH * rows as f32;
     // The second action's key and word, when there is one (a cold campfire).
     // Its key gets a glyph the same way as the first [design, #1452].
     let face = |k: &str| k.strip_suffix(')').and_then(crate::pad::Glyph::named).filter(|g| g.is_face());
@@ -323,27 +400,47 @@ fn laid_out(p: &Prompt, font: &Font, wg_word: &str) -> Layout {
         }
     };
     let key_x = action_x - KEY_GAP - key.width;
+    let added: Vec<(Line, Line)> = p.lines.iter().map(|(k, a)| (line(k), line(a))).collect();
+    // The added lines start where the action line does (its glyph, else its key); with no
+    // action their first is centred where the action would be [design].
+    let left = match (p.action.is_empty(), added.first()) {
+        (false, _) => {
+            key_x
+                - if glyph.is_some() {
+                    GLYPH_GAP + font.size * GLYPH_SHARE
+                } else {
+                    0.0
+                }
+        }
+        (true, Some((k, a))) => ACTION_X - (k.width + KEY_GAP + a.width) / 2.0,
+        (true, None) => 0.0,
+    };
     // No action (an actor shown by name only, `Action::Name`): the name alone, on its
     // own line [hypothesis: the line stays where it is with an action].
-    let mut texts = if p.action.is_empty() {
-        vec![set(name.clone(), NAME_X - name.width / 2.0, name_base)]
-    } else {
-        let mut texts = vec![set(key.clone(), key_x, ACTION_BASE), set(action.clone(), action_x, ACTION_BASE)];
+    let mut texts = Vec::new();
+    if !p.action.is_empty() {
+        texts.push(set(key.clone(), key_x, top));
+        texts.push(set(action.clone(), action_x, top));
         if let Some((key2, action2)) = second {
             let key2_x = action_x + action.width + gap2;
             let action2_x = key2_x + key2.width + KEY_GAP;
-            texts.push(set(key2, key2_x, ACTION_BASE));
-            texts.push(set(action2, action2_x, ACTION_BASE));
+            texts.push(set(key2, key2_x, top));
+            texts.push(set(action2, action2_x, top));
         }
-        texts.push(set(name.clone(), NAME_X - name.width / 2.0, name_base));
-        texts
-    };
+    }
+    for (i, (k, a)) in added.into_iter().enumerate() {
+        let base = top + LINE_PITCH * (first_added + i) as f32;
+        let word_x = left + k.width + KEY_GAP;
+        texts.push(set(k, left, base));
+        texts.push(set(a, word_x, base));
+    }
+    texts.push(set(name.clone(), NAME_X - name.width / 2.0, name_base));
     // The note on its own line under the name, centred as the name is [design].
     if let Some(note) = p.note.as_deref().map(line) {
         texts.push(set(note.clone(), NAME_X - note.width / 2.0, name_base + LINE_PITCH));
     }
     let divider = p.figures.as_ref().map(|[weight, value]| {
-        let top = name_base + DIVIDER_BELOW;
+        let top = name_base + DIVIDER_BELOW + LINE_PITCH * extra as f32;
         let base = top + FIGURES_BELOW;
         let (weight, value, wg, val) = (line(weight), line(value), line(wg_word), line(value_word()));
         // The weight ends against the stem; its word starts at its place, or further left
@@ -361,13 +458,13 @@ fn laid_out(p: &Prompt, font: &Font, wg_word: &str) -> Layout {
     let glyph = glyph.map(|g| {
         let side = font.size * GLYPH_SHARE;
         let x = key_x - GLYPH_GAP - side;
-        (g, Vec2::new(x, ACTION_BASE - side * GLYPH_RISE), side)
+        (g, Vec2::new(x, top - side * GLYPH_RISE), side)
     });
     let glyph2 = glyph2.and_then(|g| {
         let key2_x = texts.get(2).filter(|_| !p.action.is_empty())?.x;
         let side = font.size * GLYPH_SHARE;
         let x = key2_x - GLYPH_GAP - side;
-        Some((g, Vec2::new(x, ACTION_BASE - side * GLYPH_RISE), side))
+        Some((g, Vec2::new(x, top - side * GLYPH_RISE), side))
     });
     Layout { texts, divider, glyph, glyph2 }
 }
@@ -382,9 +479,25 @@ pub(crate) fn layout_inked(p: &Prompt, font: &Font, ink: &Ink) -> Layout {
     let span = |set: &Set| ink.span(font, &set.line).map_or((set.x, set.x + set.line.width), |(a, b)| (set.x + a, set.x + b));
     // The texts in `layout`'s order: the key's row, the name, the note, the four figures.
     let (row, named, figures) = text_groups(p, l.divider.is_some());
+    // The first line sets the shift, so the action stands where it does without added
+    // lines, and those keep its left edge.
+    let head = if p.action.is_empty() {
+        row.min(2)
+    } else {
+        2 + 2 * usize::from(p.second.is_some())
+    };
     let on_row: Vec<usize> = (0..row).chain(figures..l.texts.len()).collect();
-    let glyphs = [l.glyph.as_ref(), l.glyph2.as_ref()].into_iter().flatten().map(|(_, at, side)| (at.x, at.x + side));
-    if let Some((lo, hi)) = on_row.iter().map(|&i| span(&l.texts[i])).chain(glyphs).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) {
+    let glyphs = [l.glyph.as_ref(), l.glyph2.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|(_, at, side)| (at.x, at.x + side));
+    if let Some((lo, hi)) = on_row
+        .iter()
+        .filter(|&&i| i < head || i >= figures)
+        .map(|&i| span(&l.texts[i]))
+        .chain(glyphs)
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    {
         let dx = MIDDLE - (lo + hi) / 2.0;
         for &i in &on_row {
             l.texts[i].x += dx;
@@ -405,10 +518,14 @@ pub(crate) fn layout_inked(p: &Prompt, font: &Font, ink: &Ink) -> Layout {
     l
 }
 
-/// Where [`layout`]'s texts end: the key's row (`0..row`), the name and note
+/// Where [`layout`]'s texts end: the key's rows (`0..row`), the name and note
 /// (`row..named`), the figures (`named..figures`).
 fn text_groups(p: &Prompt, figures: bool) -> (usize, usize, usize) {
-    let row = if p.action.is_empty() { 0 } else { 2 + 2 * usize::from(p.second.is_some()) };
+    let row = if p.action.is_empty() {
+        0
+    } else {
+        2 + 2 * usize::from(p.second.is_some())
+    } + 2 * p.lines.len();
     let named = row + 1 + usize::from(p.note.is_some());
     (row, named, named + if figures { 4 } else { 0 })
 }
@@ -579,6 +696,18 @@ pub fn under_bar(t: &Targeted, bar_form_id: u32) -> bool {
     t.form_id == bar_form_id
 }
 
+/// Only a visible replacement can fill the crosshair on its own.
+fn prompt_visibility(
+    target: Option<&Targeted>,
+    bar: Option<u32>,
+    hud_allows: bool,
+    replacement: bool,
+) -> (bool, bool) {
+    let show = hud_allows && !target.zip(bar).is_some_and(|(t, id)| under_bar(t, id));
+    let aimed = (show && replacement) || target.is_some_and(Targeted::prompted);
+    (show, aimed)
+}
+
 /// Whether the crosshair's arrows part with the weapon's spread (module notes).
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct DynamicCrosshair(pub bool);
@@ -643,14 +772,19 @@ pub fn pipboy_hides_crosshair(glance: Option<&crate::pipboy::glance::Glance>) ->
     glance.is_some_and(|g| g.shown())
 }
 
+/// The tile renderer yields only to a replacement the reticle actually shows.
+#[derive(Resource, Default)]
+pub(crate) struct ShownModPrompt(pub bool);
+
 pub struct ReticlePlugin;
 
 impl Plugin for ReticlePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DynamicCrosshair>()
+            .init_resource::<ShownModPrompt>()
             .init_resource::<CrosshairStyle>()
             .init_resource::<look::ArrowPicture>()
-            .add_systems(Update, (draw.in_set(PlaySet::Ui).in_set(crate::test_aid::activation_sweep::Draw), look::update_preview));
+            .add_systems(Update, (draw.in_set(PlaySet::Ui).in_set(crate::test_aid::activation_sweep::Draw).after(crate::menu::MenuCommands), look::update_preview));
         crate::settings::add_setting(
             app,
             crate::settings::Setting {
@@ -715,6 +849,9 @@ impl Kit {
 
 #[derive(Component)]
 pub(crate) struct Root;
+
+#[derive(Component)]
+struct Texts;
 
 /// One of the two crosshairs: the filled one is shown while something can be used. The
 /// plain one is drawn in two halves (`side` −1 left, 1 right) that the spread moves apart.
@@ -787,13 +924,13 @@ fn spawn(commands: &mut Commands, kit: &Kit) {
             }
         }
         match kit.filled.clone() {
-            Some(p) => r.spawn((Cross { filled: true, side: 0.0 }, at(-half, -half, RETICLE, RETICLE), picture_node(p, color), Visibility::Hidden, DrawnByTiles, Decor::new(Decoration::CrossFilled))),
-            None => r.spawn((Cross { filled: true, side: 0.0 }, at(-3.0, -3.0, 6.0, 6.0), BackgroundColor(color), Visibility::Hidden, DrawnByTiles)),
+            Some(p) => r.spawn((Cross { filled: true, side: 0.0 }, at(-half, -half, RETICLE, RETICLE), picture_node(p, color), Visibility::Hidden, PromptPart::Filled, Decor::new(Decoration::CrossFilled))),
+            None => r.spawn((Cross { filled: true, side: 0.0 }, at(-3.0, -3.0, 6.0, 6.0), BackgroundColor(color), Visibility::Hidden, PromptPart::Filled)),
         };
         for piece in look::PIECES {
             look::spawn_piece(r, piece, (Drawn(piece), DrawnByTiles));
         }
-        r.spawn((Texts, Node { position_type: PositionType::Absolute, top: crate::interface::u(prompt_drop(crate::interface::ui_scale())), ..default() }));
+        r.spawn((Texts, PromptPart::Texts, Node { position_type: PositionType::Absolute, top: crate::interface::u(prompt_drop(crate::interface::ui_scale())), ..default() }));
     });
 }
 
@@ -836,32 +973,46 @@ fn draw(
     target: Res<Target>,
     sim: Res<SimState>,
     (combat, hostile, bar, camera, time, dynamic, control): (Option<Res<crate::combat::Combat>>, Option<Res<crate::hud_target::AimHostile>>, Option<Res<crate::hud_target::HudTarget>>, Query<&Projection, With<crate::PlayerCamera>>, Res<Time>, Option<Res<DynamicCrosshair>>, Option<Res<crate::control::PlayerControl>>),
-    (mut spread, mut tile_logged): (Local<f32>, Local<Option<bool>>),
+    (mut spread, mut tile_logged, mut info_logged): (Local<f32>, Local<Option<bool>>, Local<Option<bool>>),
     mut logged: Local<(bool, i32, bool, Option<String>, Option<bool>, Option<String>, Option<CrosshairStyle>, Option<bool>)>,
-    (locks, bindings, creator, sights, scope, driven, kill_cam, tweaks, vats): (
+    (locks, bindings, creator, sights, scope, driven, kill_cam, tweaks, vats, consumed, menus): (
         Option<Res<ControlLocks>>,
         Option<Res<crate::bindings::Bindings>>,
         Option<Res<crate::creator::CreatorMenu>>,
         Option<Res<crate::aim_zoom::TrueSights>>,
         Option<Res<crate::aim_zoom::Scope>>,
         Option<Res<crate::player::ViewDriven>>,
-        Option<Res<crate::kill_cam::KillCam>>,
+        Option<Res<crate::camera_hooks::KillCamState>>,
         Option<Res<crate::tweaks::TweakSettings>>,
         Option<Res<crate::vats_mode::VatsMode>>,
+        Option<Res<crate::codemod_hooks::ControlConsumeState>>,
+        Option<Res<crate::hud::MenuHidesHud>>,
     ),
     data: Option<Res<GameData>>,
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
     mut kit: Local<Option<Kit>>,
-    (mut shown, mut sweep, campfires): (Local<Option<Prompt>>, Option<ResMut<crate::test_aid::activation_sweep::ActivationSweep>>, Option<Res<crate::campfire::Campfires>>),
+    (mut shown, mut mod_second, mut sweep, campfires, p2c, mut mod_prompt): (
+        Local<Option<Prompt>>,
+        Option<ResMut<crate::codemod_hooks::ShownSecond>>,
+        Option<ResMut<crate::test_aid::activation_sweep::ActivationSweep>>,
+        Option<Res<crate::campfire::Campfires>>,
+        Option<Res<crate::codemod_hooks::CodemodWorldHooks>>,
+        ResMut<ShownModPrompt>,
+    ),
     mut root: Query<&mut Visibility, With<Root>>,
     (mut crosses, mut bars, mut rings): (
         Query<(&Cross, &mut Visibility, &mut Node, Option<&mut ImageNode>), (Without<Root>, Without<look::Ring>)>,
         Query<(&Drawn, &mut Visibility, &mut Node, &mut BackgroundColor, &mut Outline, Option<&Children>), (Without<Root>, Without<Cross>, Without<look::Ring>)>,
         look::Rings,
     ),
-    (texts, (roots, mut rebuild, mut seen), glance, arm, arm_seat, script, fx): (Query<Entity, With<Texts>>, (Query<Entity, With<Root>>, crate::interface::HudRebuild, Local<u32>), Option<Res<crate::pipboy::glance::Glance>>, Option<Res<crate::armwrestle::ArmScreen>>, Option<Res<crate::armwrestle_coop::ArmSeat>>, Option<Res<crate::script::ScriptState>>, Option<Res<crate::codemod_p3c::Phase3cBridge>>),
+    (texts, (roots, mut rebuild, mut seen), glance, minigames, script, fx): (Query<Entity, With<Texts>>, (Query<Entity, With<Root>>, crate::interface::HudRebuild, Local<u32>), Option<Res<crate::pipboy::glance::Glance>>, Option<Res<crate::minigame_hooks::MinigameState>>, Option<Res<crate::script::ScriptState>>, Option<Res<crate::codemod_hooks::CodemodFxHooks>>),
 ) {
+    mod_prompt.0 = false;
+    // A mod's second action is on the screen only if this pass gets to draw it.
+    if let Some(m) = mod_second.as_deref_mut().filter(|m| m.0.is_some()) {
+        m.0 = None;
+    }
     // Record only what this drawing pass shows, including early hidden returns
     // [design: #2528, test_aid/activation_sweep.rs].
     if let Some(s) = sweep.as_deref_mut() {
@@ -884,7 +1035,7 @@ fn draw(
     // (the opening's wake-up, `crate::player::ViewDriven`): only subtitles then [owner
     // 2026-10-24: "E) Talk Doc Mitchell" showed in the starting bed sequence].
     let held = driven.is_some_and(|d| d.0);
-    // Nor while a kill camera plays (`crate::kill_cam`) [owner's playtest request #1034],
+    // Nor while a kill camera plays (`nvf_play_photo::kill_cam`) [owner's playtest request #1034],
     // nor under the weapon wheel (docs/design/weapon-wheel.md §7).
     let killcam = kill_cam.is_some_and(|k| k.active());
     // Nor while the classic VATS style chooses targets: the pointer and the target screen
@@ -892,7 +1043,9 @@ fn draw(
     // no crosshair and no prompt].
     // Nor while it plays its queued attacks (`VatsMode::playing_back`).
     let targeting = vats.is_some_and(|v| v.classic_target().is_some() || v.playing_back());
-    let playing = *state.get() == PlayState::Playing && !creator.is_some_and(|c| c.is_open()) && !held && !killcam && !targeting && !wheel.is_some_and(|w| w.is_open());
+    // Nor while this player listens to another's conversation (`crate::coop_listen`): the
+    // dialogue menu has the screen, as in a conversation of its own.
+    let playing = *state.get() == PlayState::Playing && !crate::coop_listen::holds_input() && !creator.is_some_and(|c| c.is_open()) && !held && !killcam && !targeting && !menus.is_some_and(|m| m.0) && !wheel.is_some_and(|w| w.is_open());
     // What the idle keeps off the screen, once per target.
     let kept = held.then(|| target.0.as_ref().map(|t| t.name.clone())).flatten();
     if kept != logged.3 {
@@ -973,11 +1126,10 @@ fn draw(
     // Nor over an arm-wrestling match: its card holds the keys (in co-op it stays up while
     // playing). Nor is the crosshair itself over the bout and its result, drawn by the
     // table's own HUD (`ArmSeat::hud`): it sat on the clasped hands [design].
-    let wrestling = arm.is_some_and(|a| a.0.is_some());
-    let bout = arm_seat.is_some_and(|a| a.hud);
+    let wrestling = minigames.as_deref().is_some_and(|m| m.armwrestle_open);
+    let bout = minigames.as_deref().is_some_and(|m| m.armwrestle_hud);
     locks.movement |= pip_up || bout;
     locks.rollover |= wrestling;
-    let aimed = target.0.as_ref().is_some_and(Targeted::prompted);
     let foe = hostile.is_some_and(|h| h.0);
     // The chosen colour, red over a hostile, at the crosshair's opacity.
     let colour = look.faded(if foe || target.0.as_ref().is_some_and(|t| t.crime) { crime_colour() } else { look.colour() });
@@ -1018,14 +1170,40 @@ fn draw(
         logged.5 = Some(words);
     }
     let hud_ui = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game.ui_tree);
-    let info_hidden = hud_ui.is_some_and(hud_info_suppressed);
+    let info_hide = hud_ui.and_then(hud_info_hide);
+    let info_hidden = info_hide.is_some();
+    let replacement = consumed.as_deref().and_then(|c| c.requested_prompt());
+    // One mod's hold hides the prompt and every replacement another mod asks for.
+    let hide_prompt = consumed.as_deref().is_some_and(|c| c.holds_prompt_off());
+    // Quick Loot's list stands for the prompt while it shows (`crate::quick_loot`).
+    // A HUD mod that hides or moves `HUDMainMenu/Info` (or `InfoWrap`) offscreen
+    // suppresses the hand-built prompt so no duplicate draws alongside its replacement.
+    let (show_prompt, aimed) = prompt_visibility(
+        target.0.as_ref(),
+        bar.as_ref().and_then(|b| b.0.as_ref()).map(|b| b.form_id),
+        !hide_prompt && !info_hidden && !locks.rollover && !crate::quick_loot::holds_input(),
+        replacement.is_some(),
+    );
+    // The prompt's hide as the crosshair's below: a player's log then says which trait took
+    // the prompt away (#9003).
+    if *info_logged != Some(info_hidden) {
+        match (&info_hide, info_logged.is_some()) {
+            (Some((path, hide)), _) => info!("prompt: hidden: {path} has {hide} (a script or menu mod)"),
+            (None, true) => info!("prompt: the HUD's Info shows again"),
+            (None, false) => {}
+        }
+        *info_logged = Some(info_hidden);
+    }
     let engine_zero = situation.aiming || situation.sights || scoped;
-    let reticle_hidden = hud_ui.is_some_and(|ui| hud_reticle_suppressed(ui, engine_zero));
+    let reticle_hide = hud_ui.and_then(|ui| hud_reticle_hide(ui, engine_zero));
+    let reticle_hidden = reticle_hide.is_some();
     // One line when the HUD's ReticleCenter starts or stops hiding the crosshair: the
     // only hide that said nothing before (#7741).
     if *tile_logged != Some(reticle_hidden) {
-        if reticle_hidden || tile_logged.is_some() {
-            info!("crosshair: {}", if reticle_hidden { "hidden: the HUD's ReticleCenter is hidden or off the screen (a script or menu mod)" } else { "the HUD's ReticleCenter shows again" });
+        match (&reticle_hide, tile_logged.is_some()) {
+            (Some((path, hide)), _) => info!("crosshair: hidden: the HUD's ReticleCenter or its picture is hidden or off the screen (a script or menu mod): {path} has {hide}"),
+            (None, true) => info!("crosshair: the HUD's ReticleCenter shows again"),
+            (None, false) => {}
         }
         *tile_logged = Some(reticle_hidden);
     }
@@ -1054,11 +1232,34 @@ fn draw(
             }
         }
     }
-    let barred = |t: &Targeted| bar.as_ref().and_then(|b| b.0.as_ref()).is_some_and(|b| under_bar(t, b.form_id));
-    // Quick Loot's list stands for the prompt while it shows (`crate::quick_loot`);
-    // a HUD mod that hides or moves `HUDMainMenu/Info` (or `InfoWrap`) offscreen
-    // suppresses the hand-built prompt so no duplicate draws alongside its replacement.
-    let want = target.0.as_ref().filter(|t| !info_hidden && !locks.rollover && t.prompted() && !barred(t) && !crate::quick_loot::holds_input()).map(|t| Prompt::bound(t, &sim, bindings.as_deref()).with_second(t, campfires.as_deref(), bindings.as_deref()));
+    let want = if !show_prompt {
+        None
+    } else if let Some(prompt) = replacement {
+        // A display-only row must never arm the reference behind it for Ready Item.
+        Some(prompt.clone())
+    } else {
+        target
+            .0
+            .as_ref()
+            .filter(|t| t.prompted())
+            .map(|t| {
+                let claim = p2c.as_deref().and_then(|b| b.0.second_action_for(t.form_id));
+                let own = Prompt::bound(t, &sim, bindings.as_deref()).with_second(
+                    t,
+                    campfires.as_deref(),
+                    bindings.as_deref(),
+                );
+                // The Tweaks tab's crosshair key hides the prompt with the crosshair (`Root` above).
+                if own.takes_mod_second(claim.as_ref())
+                    && !tweaks.as_ref().is_some_and(|t| t.crosshair_hidden)
+                {
+                    if let Some(m) = mod_second.as_deref_mut() {
+                        m.0 = Some(t.form_id);
+                    }
+                }
+                own.with_mod_second(claim.as_ref(), bindings.as_deref())
+            })
+    };
     if *shown != want {
         let Ok(e) = texts.single() else { return };
         commands.entity(e).despawn_related::<Children>().with_children(|p| {
@@ -1075,66 +1276,95 @@ fn draw(
         }
         *shown = want;
     }
+    mod_prompt.0 = show_prompt && replacement.is_some() && !tweaks.as_ref().is_some_and(|t| t.crosshair_hidden);
     if let Some(s) = sweep.as_deref_mut() {
         s.drawn = shown.clone();
     }
 }
 
-/// Whether a tile in `HUDMainMenu` has been explicitly hidden (`visible == 0` while the
-/// HUD root itself is visible, or `alpha <= 0`) or moved completely outside the HUD
-/// virtual viewport (`x`/`y`, e.g. `SetUIFloatMultiple "HUDMainMenu/Info" "x" -5000`)
-/// [design]. Unmodded vanilla `FalloutNV.esm` leaves `Info` and `ReticleCenter` onscreen
-/// with positive alpha and non-zero `visible`, so this returns `false` on stock installs.
-/// `visible_counts` false leaves `visible` out: the engine wrote 0 there itself this frame.
-fn tile_hidden_or_offscreen(ui: &fnv_ui::Ui, root: fnv_ui::TileId, tile_id: fnv_ui::TileId, default_w: f64, default_h: f64, visible_counts: bool) -> bool {
-    let root_visible = ui.tile(root).get("visible").is_none_or(fnv_ui::Value::truthy);
-    let tile = ui.tile(tile_id);
-    if !tile.live {
-        return false;
+/// The trait that hides a HUD tile, and its value ([`tile_hide`]); a place is the tile's on
+/// the HUD's view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Hide {
+    Visible,
+    Alpha(f64),
+    X(f64),
+    Y(f64),
+}
+
+impl std::fmt::Display for Hide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Hide::Visible => write!(f, "visible 0"),
+            Hide::Alpha(a) => write!(f, "alpha {a:.0}"),
+            Hide::X(x) => write!(f, "x {x:.0}, off the screen"),
+            Hide::Y(y) => write!(f, "y {y:.0}, off the screen"),
+        }
     }
-    if visible_counts && root_visible && tile.get("visible").is_some_and(|v| !v.truthy()) {
-        return true;
-    }
-    if tile.get("alpha").is_some_and(|v| v.num() <= 0.0) {
-        return true;
-    }
+}
+
+/// The HUD's view in its interface units: 960 high at a UI scale of 1 (16:9 without a
+/// screen size).
+pub(crate) fn hud_view(ui: &fnv_ui::Ui) -> (f64, f64) {
     let screen = ui.tile(ui.screen());
     let size = screen.get("width").zip(screen.get("height")).map(|(w, h)| (w.num(), h.num()));
-    let (view_w, view_h) = match size.filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0) {
+    match size.filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0) {
         Some((sw, sh)) => {
             let scale = f64::from(crate::interface::ui_scale()).max(0.1);
             let vh = 960.0 / scale;
             (vh * sw / sh, vh)
         }
         None => (1707.0, 960.0),
-    };
-    let w = tile.get("width").map_or(default_w, fnv_ui::Value::num).max(0.0);
-    let h = tile.get("height").map_or(default_h, fnv_ui::Value::num).max(0.0);
-    if let Some(x) = tile.get("x").map(fnv_ui::Value::num).filter(|x| x.is_finite()) {
-        if x + w <= 0.0 || x >= view_w {
-            return true;
-        }
     }
-    if let Some(y) = tile.get("y").map(fnv_ui::Value::num).filter(|y| y.is_finite()) {
-        if y + h <= 0.0 || y >= view_h {
-            return true;
-        }
-    }
-    false
 }
 
-/// Whether a script or mod XML has hidden or moved `HUDMainMenu/Info` (or `InfoWrap`, or
-/// its prompt caption children) offscreen in the tile tree, suppressing the hand-built
-/// crosshair prompt.
-pub(crate) fn hud_info_suppressed(ui: &fnv_ui::Ui) -> bool {
-    let Some(root) = ui.find_tile("HUDMainMenu") else { return false };
-    let info = ui.find_child_path(root, "Info").or_else(|| ui.find_child_path(root, "InfoWrap/Info"));
-    let Some(info) = info else { return false };
+/// How a tile in `HUDMainMenu` has been explicitly hidden (`visible == 0` while the
+/// HUD root itself is visible, or `alpha <= 0`) or moved completely outside the HUD
+/// virtual viewport (`x`/`y`, e.g. `SetUIFloatMultiple "HUDMainMenu/Info" "x" -5000`)
+/// [design]. Unmodded vanilla `FalloutNV.esm` leaves `Info` and `ReticleCenter` onscreen
+/// with positive alpha and non-zero `visible`, so this returns `None` on stock installs.
+/// `visible_counts` false leaves `visible` out: the engine wrote 0 there itself this frame.
+/// `origin` is where the tile's own `x` and `y` count from: (0, 0) for a piece of the HUD's
+/// root, its parent's place for a tile inside a piece (`crate::tiles::layout`).
+fn tile_hide(ui: &fnv_ui::Ui, root: fnv_ui::TileId, tile_id: fnv_ui::TileId, origin: (f64, f64), default_w: f64, default_h: f64, visible_counts: bool) -> Option<Hide> {
+    let root_visible = ui.tile(root).get("visible").is_none_or(fnv_ui::Value::truthy);
+    let tile = ui.tile(tile_id);
+    if !tile.live {
+        return None;
+    }
+    if visible_counts && root_visible && tile.get("visible").is_some_and(|v| !v.truthy()) {
+        return Some(Hide::Visible);
+    }
+    if let Some(alpha) = tile.get("alpha").map(fnv_ui::Value::num).filter(|a| *a <= 0.0) {
+        return Some(Hide::Alpha(alpha));
+    }
+    let (view_w, view_h) = hud_view(ui);
+    let w = tile.get("width").map_or(default_w, fnv_ui::Value::num).max(0.0);
+    let h = tile.get("height").map_or(default_h, fnv_ui::Value::num).max(0.0);
+    if let Some(x) = tile.get("x").map(|x| origin.0 + x.num()).filter(|x| x.is_finite()) {
+        if x + w <= 0.0 || x >= view_w {
+            return Some(Hide::X(x));
+        }
+    }
+    if let Some(y) = tile.get("y").map(|y| origin.1 + y.num()).filter(|y| y.is_finite()) {
+        if y + h <= 0.0 || y >= view_h {
+            return Some(Hide::Y(y));
+        }
+    }
+    None
+}
+
+/// The tile (its path) and the trait by which a script or mod XML has hidden or moved
+/// `HUDMainMenu/Info` (or `InfoWrap`, or its prompt caption children) offscreen in the tile
+/// tree, suppressing the hand-built crosshair prompt.
+pub(crate) fn hud_info_hide(ui: &fnv_ui::Ui) -> Option<(String, Hide)> {
+    let root = ui.find_tile("HUDMainMenu")?;
+    let info = ui.find_child_path(root, "Info").or_else(|| ui.find_child_path(root, "InfoWrap/Info"))?;
     let wrap = ui.find_child_path(root, "InfoWrap").filter(|&w| ui.tile(info).parent == Some(w));
-    if tile_hidden_or_offscreen(ui, root, info, 320.0, 80.0, true)
-        || wrap.is_some_and(|w| tile_hidden_or_offscreen(ui, root, w, 320.0, 80.0, true))
-    {
-        return true;
+    for tile in std::iter::once(info).chain(wrap) {
+        if let Some(hide) = tile_hide(ui, root, tile, (0.0, 0.0), 320.0, 80.0, true) {
+            return Some((ui.path_of(tile), hide));
+        }
     }
     // Defense-in-depth: if a script moved Info's caption children far offscreen (e.g.
     // `SetUIFloatMultiple "HUDMainMenu/Info" "x" -5000`), suppress the hand-built prompt.
@@ -1145,30 +1375,55 @@ pub(crate) fn hud_info_suppressed(ui: &fnv_ui::Ui) -> bool {
         .map(|(w, h)| (w.num(), h.num()))
         .filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
         .map_or(1707.0, |(w, h)| (960.0 * w / h).floor());
-    ["justify_center_text:2", "justify_center_hotrect"].iter().any(|child| {
-        ui.find_child_path(info, child).is_some_and(|c| {
-            let t = ui.tile(c);
-            let x_off = t.get("x").map(fnv_ui::Value::num).filter(|v| v.is_finite()).is_some_and(|x| x <= -1000.0 || x >= view_w + 1000.0);
-            let y_off = t.get("y").map(fnv_ui::Value::num).filter(|v| v.is_finite()).is_some_and(|y| y <= -1000.0 || y >= 1960.0);
-            x_off || y_off
-        })
+    ["justify_center_text:2", "justify_center_hotrect"].iter().find_map(|child| {
+        let c = ui.find_child_path(info, child)?;
+        let at = |name: &str| ui.tile(c).get(name).map(fnv_ui::Value::num).filter(|v| v.is_finite());
+        let hide = at("x").filter(|x| *x <= -1000.0 || *x >= view_w + 1000.0).map(Hide::X)
+            .or_else(|| at("y").filter(|y| *y <= -1000.0 || *y >= 1960.0).map(Hide::Y))?;
+        Some((ui.path_of(c), hide))
     })
 }
 
-/// Whether a script or mod XML has hidden or moved `HUDMainMenu/ReticleCenter` offscreen
-/// in the tile tree, suppressing the hand-built crosshair. `engine_zero`: aiming, down the
-/// true sights or through a scope, where `fnv_game::ui_hud::write` itself writes the
-/// piece's `visible` 0 [observed: hud.md §14.1]; that 0 is not a mod's, so only `alpha`
-/// and the place count then, and the crosshair rows decide what shows (#7741).
-pub(crate) fn hud_reticle_suppressed(ui: &fnv_ui::Ui, engine_zero: bool) -> bool {
-    let Some(root) = ui.find_tile("HUDMainMenu") else { return false };
-    let Some(reticle) = ui.find_child_path(root, "ReticleCenter") else { return false };
-    tile_hidden_or_offscreen(ui, root, reticle, 63.0, 75.0, !engine_zero)
+/// The tile (its path) and the trait by which a script or mod XML has hidden or moved
+/// `HUDMainMenu/ReticleCenter` offscreen in the tile tree, suppressing the hand-built
+/// crosshair. `engine_zero`: aiming, down the true sights or through a scope, where
+/// `fnv_game::ui_hud::write` itself writes the piece's `visible` 0 [observed: hud.md
+/// §14.1]; that 0 is not a mod's, so only `alpha` and the place count then, and the
+/// crosshair rows decide what shows (#7741).
+///
+/// The crosshair's picture inside it, `ReticleCenter/reticle_center`, counts as much: JAM's Just
+/// Dynamic Crosshair hides that and not the rect, by the reading of its script in #9910, and drew
+/// its own beside NVForever's. The engine makes that copy and writes its picture and its colour, its
+/// `alpha` once and only when the template has none, and never its `visible`
+/// (`fnv_game::ui_hud`'s copies): its own hides are the root's and the rect's. So a 0 there is a
+/// script's always, while aiming and with the HUD's root hidden too.
+pub(crate) fn hud_reticle_hide(ui: &fnv_ui::Ui, engine_zero: bool) -> Option<(String, Hide)> {
+    let root = ui.find_tile("HUDMainMenu")?;
+    let reticle = ui.find_child_path(root, "ReticleCenter")?;
+    if let Some(hide) = tile_hide(ui, root, reticle, (0.0, 0.0), 63.0, 75.0, !engine_zero) {
+        return Some((ui.path_of(reticle), hide));
+    }
+    let at = |name: &str| ui.tile(reticle).get(name).map(fnv_ui::Value::num).filter(|v| v.is_finite()).unwrap_or(0.0);
+    let picture = ui.find_child_path(reticle, "reticle_center")?;
+    let hide = if ui.tile(picture).get("visible").is_some_and(|v| !v.truthy()) {
+        Hide::Visible
+    } else {
+        tile_hide(ui, root, picture, (at("x"), at("y")), 64.0, 64.0, false)?
+    };
+    Some((ui.path_of(picture), hide))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hud_info_suppressed(ui: &fnv_ui::Ui) -> bool {
+        hud_info_hide(ui).is_some()
+    }
+
+    fn hud_reticle_suppressed(ui: &fnv_ui::Ui, engine_zero: bool) -> bool {
+        hud_reticle_hide(ui, engine_zero).is_some()
+    }
 
     /// Every character 17 wide: about the game's font 7.
     fn font() -> Font {
@@ -1187,8 +1442,43 @@ mod tests {
         }
     }
 
+    /// A code mod's second action (`second-action-v04`, #9732): its word on the second
+    /// key, its word for Activate when it gave one; nothing for no claim, for a prompt
+    /// with no action, and where the engine's own second action already stands.
+    #[test]
+    fn a_mods_second_action_joins_the_prompt() {
+        use crate::codemod_hooks::ModSecondAction;
+        let claim = |activate: Option<&str>| ModSecondAction { mod_id: "mod-a".into(), target: 0x501, word: "Light fire".into(), activate_word: activate.map(str::to_owned) };
+        let p = prompt("Activate", "Campfire", None).with_mod_second(Some(&claim(Some("Craft"))), None);
+        assert_eq!((p.action.as_str(), p.second.clone()), ("Craft", Some(("R)".to_string(), "Light fire".to_string()))));
+        let p = prompt("Activate", "Campfire", None).with_mod_second(Some(&claim(None)), None);
+        assert_eq!((p.action.as_str(), p.second.is_some()), ("Activate", true), "Activate's word is kept");
+        assert_eq!(prompt("Activate", "Campfire", None).with_mod_second(None, None), prompt("Activate", "Campfire", None));
+        assert_eq!(prompt("", "Rock", None).with_mod_second(Some(&claim(None)), None).second, None, "no action to stand beside");
+        let own = Prompt { second: Some(("R)".into(), "Light fire".into())), ..prompt("Craft", "Campfire", None) };
+        assert_eq!(own.clone().with_mod_second(Some(&ModSecondAction { mod_id: "m".into(), target: 0x501, word: "Other".into(), activate_word: None }), None), own);
+    }
+
+    #[test]
+    fn crosshair_prompt_tracks_name_and_action_without_refresh() {
+        let shown = Some(prompt("Use", "Valve", None));
+        assert_eq!(shown, Some(prompt("Use", "Valve", None)));
+        assert_ne!(shown, Some(prompt("Use", "Switch", None)));
+        assert_ne!(shown, Some(prompt("Turn", "Valve", None)));
+    }
+
     fn prompt(action: &str, name: &str, figures: Option<[&str; 2]>) -> Prompt {
-        Prompt { action: action.into(), name: name.into(), figures: figures.map(|f| f.map(String::from)), crime: false, key: String::new(), note: None, grey: false, second: None }
+        Prompt {
+            action: action.into(),
+            name: name.into(),
+            figures: figures.map(|f| f.map(String::from)),
+            crime: false,
+            key: String::new(),
+            note: None,
+            grey: false,
+            second: None,
+            lines: Vec::new(),
+        }
     }
 
     #[test]
@@ -1290,7 +1580,7 @@ mod tests {
     #[test]
     fn the_sharp_lines_are_centred_by_their_ink() {
         let ink = font7_ink();
-        let p = prompt("Take", "Antivenom", Some(["0.5", "25"]));
+        let p = prompt("Take", "Sting-Eze", Some(["0.5", "25"]));
         let l = layout_inked(&p, &font(), &ink);
         let [key, action, name, ..] = &l.texts[..] else { panic!("{:?}", l.texts) };
         // The row from the key's ink to the action's, and the name's ink, on the middle line.
@@ -1306,7 +1596,7 @@ mod tests {
         assert_eq!(first_capital("WEIGHT"), "Weight");
         // A glyph in the key's place ("Cross)": the glyph, then ")"): the row from the
         // glyph's left edge to the action's ink, and the glyph moved with its ")".
-        let ps = Prompt { key: "Cross)".into(), ..prompt("Take", "Antivenom", None) };
+        let ps = Prompt { key: "Cross)".into(), ..prompt("Take", "Sting-Eze", None) };
         let l = layout_inked(&ps, &font(), &ink);
         let action = &l.texts[1];
         let (_, corner, _) = l.glyph.unwrap();
@@ -1318,7 +1608,7 @@ mod tests {
     #[test]
     fn the_game_fonts_layout_is_untouched_by_the_sharp_pass() {
         // `layout` is the game font's: the places measured on the original's screen.
-        let l = layout(&prompt("Take", "Antivenom", Some(["0.5", "25"])), &font());
+        let l = layout(&prompt("Take", "Sting-Eze", Some(["0.5", "25"])), &font());
         let [_, action, name, ..] = &l.texts[..] else { panic!("{:?}", l.texts) };
         assert_eq!(action.x + action.line.width / 2.0, ACTION_X);
         assert_eq!(name.x + name.line.width / 2.0, NAME_X);
@@ -1343,7 +1633,7 @@ mod tests {
 
     #[test]
     fn an_items_figures_stand_either_side_of_the_stem() {
-        let l = layout(&prompt("Take", "Bottle Cap", Some(["--", "1"])), &font());
+        let l = layout(&prompt("Take", "Button Cap", Some(["--", "1"])), &font());
         let corner = l.divider.unwrap();
         assert_eq!(corner.x + STEM_IN_PICTURE, STEM_X);
         assert_eq!(corner.y, ACTION_BASE + LINE_PITCH + DIVIDER_BELOW);
@@ -1378,7 +1668,7 @@ mod tests {
         // A text's box: its advances across, a font size up from its line.
         let boxed = |s: &Set| (s.x, s.base - f.size, s.x + s.line.width, s.base);
         let meet = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3;
-        for name in ["Sunset Sarsaparilla Crate", "Sunset Sarsaparilla Crate Sunset Sarsaparilla Crate"] {
+        for name in ["Meadow Raspberryade Crate", "Meadow Raspberryade Crate Meadow Raspberryade Crate"] {
             let empty = Prompt { note: Some(EMPTY.into()), ..prompt("Open", name, None) };
             let item = prompt("Take", name, Some(["123.5", "1234"]));
             for p in [empty, item] {
@@ -1408,17 +1698,149 @@ mod tests {
     }
 
     #[test]
+    fn a_mods_lines_stand_under_the_action_at_its_left_edge() {
+        let one = layout(&prompt("Ride", "Test mount", None), &font());
+        let two = Prompt {
+            lines: vec![("G)".into(), "Actions".into())],
+            ..prompt("Ride", "Test mount", None)
+        };
+        let l = layout(&two, &font());
+        let [key, action, key2, word, name] = &l.texts[..] else {
+            panic!("{:?}", l.texts)
+        };
+        // The action line one up; the added line in its place at the same left edge.
+        assert_eq!((key.x, action.x), (one.texts[0].x, one.texts[1].x));
+        assert_eq!(
+            (key.base, action.base),
+            (ACTION_BASE - LINE_PITCH, ACTION_BASE - LINE_PITCH)
+        );
+        assert_eq!(
+            (key2.x, key2.base, word.base),
+            (key.x, ACTION_BASE, ACTION_BASE)
+        );
+        assert_eq!(key2.x + key2.line.width, word.x - KEY_GAP);
+        // The name where it was.
+        assert_eq!((name.x, name.base), (one.texts[2].x, one.texts[2].base));
+        // With no action the added line takes the action's line, centred, the name under it.
+        let alone = Prompt {
+            lines: vec![("G)".into(), "Actions".into())],
+            ..prompt("", "Test mount", None)
+        };
+        let l = layout(&alone, &font());
+        let [key, word, name] = &l.texts[..] else {
+            panic!("{:?}", l.texts)
+        };
+        assert_eq!(
+            (key.base, name.base),
+            (ACTION_BASE, ACTION_BASE + LINE_PITCH)
+        );
+        assert!(((key.x + word.x + word.line.width) / 2.0 - ACTION_X).abs() < 0.01);
+        // Two added lines under it, the name under those, whatever its length.
+        let more = Prompt {
+            lines: vec![
+                ("G)".into(), "Actions".into()),
+                ("H)".into(), "Brush".into()),
+            ],
+            ..prompt("Ride", "Long label for a test mount", None)
+        };
+        let l = layout(&more, &font());
+        let bases: Vec<f32> = l.texts.iter().map(|t| t.base).collect();
+        let [a, b, c] = [-2.0, -1.0, 0.0].map(|i| ACTION_BASE + LINE_PITCH * i);
+        assert_eq!(bases, vec![a, a, b, b, c, c, c + LINE_PITCH]);
+        assert!(((l.texts[6].x + l.texts[6].line.width / 2.0) - NAME_X).abs() < 0.01);
+        // A third grows the block upward again: the name stays.
+        let mut three = more.clone();
+        three.lines.push(("J)".into(), "Pack".into()));
+        let up = layout(&three, &font());
+        assert_eq!(
+            (up.texts[0].base, up.texts[8].base),
+            (a - LINE_PITCH, c + LINE_PITCH)
+        );
+        // A PlayStation glyph before the action's key is the block's left edge.
+        let ps = Prompt {
+            key: "Cross)".into(),
+            ..two
+        };
+        let l = layout(&ps, &font());
+        let (_, corner, _) = l.glyph.expect("a glyph");
+        assert!((l.texts[2].x - corner.x).abs() < 0.01);
+    }
+
+    #[test]
+    fn hidden_replacements_do_not_fill_the_crosshair() {
+        assert_eq!(prompt_visibility(None, None, true, true), (true, true));
+        assert_eq!(prompt_visibility(None, None, false, true), (false, false));
+    }
+
+    /// One mod hides the prompt while another replaces it: the hide wins, with and without
+    /// a target, and whichever mod asks first. The replacement shows once the hide ends.
+    #[test]
+    fn a_mod_that_hides_the_prompt_wins_over_one_that_replaces_it() {
+        use crate::codemod_hooks::ControlConsumeState;
+
+        let target = Targeted { form_id: 42, name: "Own".into(), action: Action::Activate, distance: 1.0, source: crate::activate::pick::Source::Bounds, crime: false, empty: false, through: None };
+        for target in [None, Some(target)] {
+            let aimed_alone = target.is_some();
+            let mut app = App::new();
+            app.add_plugins(bevy::state::app::StatesPlugin)
+                .insert_state(PlayState::Playing)
+                .init_resource::<Time>()
+                .init_resource::<Assets<Image>>()
+                .init_resource::<ShownModPrompt>()
+                .init_resource::<ControlConsumeState>()
+                .insert_resource(crate::sim::test_world::sim(vec![], vec![]))
+                .insert_resource(Target(target))
+                .add_systems(Update, draw);
+            // The first pass makes the crosshair's nodes.
+            app.update();
+            for (hide, replace, hide_first) in [
+                (false, true, false),
+                (true, true, false),
+                (false, true, false),
+                (true, true, true),
+                (true, false, false),
+                (false, false, false),
+            ] {
+                let mut controls = app.world_mut().resource_mut::<ControlConsumeState>();
+                controls.clear_frame();
+                if hide && hide_first {
+                    assert!(controls.consume_control("hider", "prompt"));
+                }
+                if replace {
+                    controls.request_prompt(0, "replacer".into(), Prompt { action: "Replace".into(), ..default() });
+                }
+                if hide && !hide_first {
+                    assert!(controls.consume_control("hider", "prompt"));
+                }
+                app.update();
+                let world = app.world_mut();
+                let why = format!("target={aimed_alone} hide={hide} replace={replace}");
+                assert_eq!(world.resource::<ShownModPrompt>().0, replace && !hide, "{why}");
+                let drawn = world.query_filtered::<Option<&Children>, With<Texts>>().single(world).unwrap().is_some_and(|c| !c.is_empty());
+                assert_eq!(drawn, !hide && (replace || aimed_alone), "{why}");
+                let filled = world.query::<(&Cross, &Visibility)>().iter(world).any(|(c, v)| c.filled && *v != Visibility::Hidden);
+                assert_eq!(filled, aimed_alone || (replace && !hide), "{why}");
+            }
+        }
+    }
+
+    #[test]
     fn the_prompt_steps_aside_for_the_bar_over_the_same_actor() {
-        let t = Targeted { form_id: 0x1234, name: "Cazador".into(), action: Action::Name, distance: 100.0, source: crate::activate::pick::Source::Bounds, crime: false, empty: false, through: None };
+        let t = Targeted { form_id: 0x1234, name: "Stinger".into(), action: Action::Name, distance: 100.0, source: crate::activate::pick::Source::Bounds, crime: false, empty: false, through: None };
         assert!(under_bar(&t, 0x1234));
         assert!(!under_bar(&t, 0x5678));
+        assert_eq!(prompt_visibility(Some(&t), Some(0x1234), true, true), (false, true));
+        assert_eq!(prompt_visibility(Some(&t), Some(0x5678), true, true), (true, true));
+        assert_eq!(prompt_visibility(Some(&t), None, false, false), (false, true));
+        let hostile = Targeted { action: Action::Hostile, ..t };
+        assert_eq!(prompt_visibility(Some(&hostile), Some(0x1234), true, true), (false, false));
     }
 
     /// Issue #2536: a living hostile under the crosshair is a target with no prompt (and
     /// no word for E); a peaceful creature with nothing to say keeps its name.
     #[test]
     fn a_hostile_actor_has_no_prompt() {
-        let of = |action| Targeted { form_id: 0x1234, name: "Radscorpion".into(), action, distance: 100.0, source: crate::activate::pick::Source::Bounds, crime: false, empty: false, through: None };
+        let of = |action| Targeted { form_id: 0x1234, name: "Fenscorpion".into(), action, distance: 100.0, source: crate::activate::pick::Source::Bounds, crime: false, empty: false, through: None };
         assert!(!of(Action::Hostile).prompted());
         assert_eq!(Action::Hostile.label(), "");
         for shown in [Action::Name, Action::Talk, Action::Steal, Action::Search] {
@@ -1460,6 +1882,7 @@ mod tests {
             sneak: None, sneak_warning: false,
             prompt_key: None,
             prompt_verb: None,
+            target_crime: false,
             frame: Default::default(),
         };
         let shown = fnv_game::ui_hud::Shown { root: true, corners: true, reticle: true, info: true, ..Default::default() };
@@ -1478,18 +1901,112 @@ mod tests {
         ui.update();
         assert_eq!(ui.get_float("HUDMainMenu/Info/x"), Some(-5000.0));
         assert!(hud_info_suppressed(&ui));
+        let said = |hide: Option<(String, Hide)>| hide.map(|(path, hide)| format!("{path} has {hide}"));
+        assert_eq!(said(hud_info_hide(&ui)).as_deref(), Some("HUDMainMenu/Info has x -5000, off the screen"));
         assert!(!hud_reticle_suppressed(&ui, false));
 
         // Script hides ReticleCenter via alpha = 0 or x = -5000.
         let reticle = ui.find_tile("HUDMainMenu/ReticleCenter").unwrap();
         ui.set_trait(reticle, "alpha", fnv_ui::Value::Num(0.0));
         assert!(hud_reticle_suppressed(&ui, false));
+        assert_eq!(said(hud_reticle_hide(&ui, false)).as_deref(), Some("HUDMainMenu/ReticleCenter has alpha 0"));
         ui.set_trait(reticle, "alpha", fnv_ui::Value::Num(255.0));
         assert!(!hud_reticle_suppressed(&ui, false));
         ui.set_trait(reticle, "x", fnv_ui::Value::Num(-5000.0));
         fnv_game::ui_hud::write(&mut ui, shown, &texts);
         assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/x"), Some(-5000.0));
         assert!(hud_reticle_suppressed(&ui, false));
+    }
+
+    /// A HUD with the crosshair's picture as the game's code copies it into `ReticleCenter`
+    /// (hud.md §14.4: x 2, y 9, 64 x 64), written once for `shown`.
+    fn hud_with_picture(shown: fnv_game::ui_hud::Shown) -> fnv_ui::Ui {
+        let mut ui = fnv_ui::Ui::new();
+        ui.set_trait(ui.screen(), "width", fnv_ui::Value::Num(1280.0));
+        ui.set_trait(ui.screen(), "height", fnv_ui::Value::Num(720.0));
+        let src = fnv_ui::MemSource::default().with(
+            "menus/hud.xml",
+            r#"<menu name="HUDMainMenu"><visible>1</visible>
+                <template name="template_reticle_center"><image name="reticle_center"><x>2</x><y>9</y><width>64</width><height>64</height></image></template>
+                <rect name="ReticleCenter"><width>63</width><height>75</height></rect>
+            </menu>"#,
+        );
+        ui.load_menu(&src, "menus/hud.xml").unwrap();
+        fnv_game::ui_hud::build(&mut ui);
+        fnv_game::ui_hud::write(&mut ui, shown, &no_texts());
+        ui.update();
+        assert!(ui.find_tile("HUDMainMenu/ReticleCenter/reticle_center").is_some(), "the copy is made");
+        ui
+    }
+
+    fn no_texts() -> fnv_game::ui_hud::Texts {
+        fnv_game::ui_hud::Texts {
+            radiation_word: String::new(),
+            radiation_value: String::new(),
+            xp_label: String::new(),
+            xp_level_up: String::new(),
+            needs: Default::default(),
+            sneak: None, sneak_warning: false,
+            prompt_key: None,
+            prompt_verb: None,
+            target_crime: false,
+            frame: Default::default(),
+        }
+    }
+
+    /// #9910: a script that hides the crosshair's picture, not the rect around it, hides the
+    /// hand-built crosshair, aiming too; put back, the crosshair is back.
+    #[test]
+    fn a_script_hiding_the_crosshairs_picture_hides_the_hand_built_crosshair() {
+        for aiming in [false, true] {
+            let shown = fnv_game::ui_hud::Shown { root: true, corners: true, reticle: true, aiming, ..Default::default() };
+            let mut ui = hud_with_picture(shown);
+            assert!(!hud_reticle_suppressed(&ui, aiming), "vanilla, aiming {aiming}");
+            let picture = ui.find_tile("HUDMainMenu/ReticleCenter/reticle_center").unwrap();
+            for (name, hidden, back) in [("visible", 0.0, 1.0), ("alpha", 0.0, 255.0), ("x", -5000.0, 2.0), ("y", 5000.0, 9.0)] {
+                ui.set_trait(picture, name, fnv_ui::Value::Num(hidden));
+                // The engine's next frame leaves a script's value on the picture.
+                fnv_game::ui_hud::write(&mut ui, shown, &no_texts());
+                ui.update();
+                assert_eq!(ui.tile(picture).get(name).map(fnv_ui::Value::num), Some(hidden), "{name}, aiming {aiming}");
+                assert!(hud_reticle_suppressed(&ui, aiming), "{name} {hidden}, aiming {aiming}");
+                ui.set_trait(picture, name, fnv_ui::Value::Num(back));
+                assert!(!hud_reticle_suppressed(&ui, aiming), "{name} back, aiming {aiming}");
+            }
+        }
+    }
+
+    /// #9910: the engine hides the HUD by its root and the pieces under it, never the picture: a
+    /// menu alone hides no crosshair, and a script's 0 on the picture holds through one.
+    #[test]
+    fn the_pictures_zero_counts_with_the_huds_root_hidden() {
+        let in_menu = fnv_game::ui_hud::Shown::default();
+        let mut ui = hud_with_picture(in_menu);
+        assert_eq!(ui.get_float("HUDMainMenu/visible"), Some(0.0));
+        assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/visible"), Some(0.0));
+        assert!(!hud_reticle_suppressed(&ui, false), "the engine's own hides");
+        let picture = ui.find_tile("HUDMainMenu/ReticleCenter/reticle_center").unwrap();
+        ui.set_trait(picture, "visible", fnv_ui::Value::Num(0.0));
+        assert!(hud_reticle_suppressed(&ui, false));
+    }
+
+    /// The picture's place counts from `ReticleCenter`'s: left of or above that rect it is still on
+    /// the screen, and gone only once it is past the view's edge.
+    #[test]
+    fn the_crosshairs_picture_is_off_the_screen_by_its_place_on_the_view() {
+        let shown = fnv_game::ui_hud::Shown { root: true, corners: true, reticle: true, ..Default::default() };
+        let mut ui = hud_with_picture(shown);
+        let picture = ui.find_tile("HUDMainMenu/ReticleCenter/reticle_center").unwrap();
+        // The rect stands about 818 and 440 in: -100 is past the picture's own 64 units, on
+        // the screen all the same.
+        for (name, on, off) in [("x", -100.0, -900.0), ("y", -100.0, -600.0), ("x", 700.0, 1000.0), ("y", 400.0, 600.0)] {
+            let before = ui.tile(picture).get(name).cloned().unwrap();
+            ui.set_trait(picture, name, fnv_ui::Value::Num(on));
+            assert!(!hud_reticle_suppressed(&ui, false), "{name} {on} is on the screen");
+            ui.set_trait(picture, name, fnv_ui::Value::Num(off));
+            assert!(hud_reticle_suppressed(&ui, false), "{name} {off} is off it");
+            ui.set_trait(picture, name, before);
+        }
     }
 
     /// The engine's own `visible` 0 while aiming is not a mod hiding the crosshair (#7741):
@@ -1515,6 +2032,7 @@ mod tests {
             sneak: None, sneak_warning: false,
             prompt_key: None,
             prompt_verb: None,
+            target_crime: false,
             frame: Default::default(),
         };
         let aiming = fnv_game::ui_hud::Shown { root: true, corners: true, reticle: true, aiming: true, ..Default::default() };

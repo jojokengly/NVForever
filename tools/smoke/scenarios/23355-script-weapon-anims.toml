@@ -1,0 +1,15 @@
+[[scenario]]
+name = "script-weapon-anims"
+source = "#2272 (docs/spec-notes/weapon-stat-bridge.md §4): the weapon type and animations a script sets choose the clips, not only the getters' answers"
+note = "The player's 10mm pistol, in the hand, is made a rifle (type 5) with the Attack3 animation from the console, by the number the getter answers: it is taken up with the rifle's clips and fires with 2hrattack3. Unchanged, it fires with 1hpattackright"
+areas = ["combat", "scripts", "actors"]
+paths = ["engine/nvforever/src/weapon_anims.rs", "engine/nvforever/src/weapon_models.rs", "crates/fnv-game/src/weapon_stats.rs", "crates/fnv-extender/src/nvse.rs", "crates/fnv-combat/src/attack.rs", "engine/nvf-play/src/combat/script_weapon_stats.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_EQUIP = "0000434F", NVF_PLAY_TEST_GIVE = "00004241:100", NVF_PLAY_TEST_CONSOLE = "8:SetWeaponType 5 Weap10mmPistol;SetWeaponAttackAnimation 1 Weap10mmPistol;8.5:close", NVF_PLAY_TEST_CONTROL = "6:weapon,12:fire" }
+args = ["--cell", "GSGeneralStore", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 16
+expect = [
+  { re = 'player weapon: 0x0000434F, animations 1hp', min = 1, label = "a pistol at first" },
+  { re = 'player weapon: 0x0000434F, animations 2hr', min = 1, label = "then held as the rifle the script made it" },
+  { re = 'player First rig: \S+\\2hrattack3\.kf ', min = 1, label = "it fires with the script's attack clip" },
+]
+forbid = [{ re = 'player First rig: \S+\\1hpattackright\.kf ', label = "it fires with the record's clip" }]

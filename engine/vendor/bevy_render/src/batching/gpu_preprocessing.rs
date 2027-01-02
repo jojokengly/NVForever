@@ -2315,6 +2315,14 @@ pub fn batch_and_prepare_binned_render_phase<BPI, GFBD>(
         ref mut late_non_indexed_indirect_parameters_buffer,
     } = phase_batched_instance_buffers.buffers;
 
+    // NVForever batch sets of this frame (engine/vendor/README.md, #10442): every phase starts
+    // from none, also one whose view nothing prepared this frame (a kept shadow phase whose
+    // light was left out). It still held an earlier frame's batch sets, with their places in
+    // that frame's draw count buffer: past the end of this frame's when that one was longer.
+    for phase in binned_render_phases.values_mut() {
+        phase.prepare_for_new_frame();
+    }
+
     // We have to prepare unbatchables and batchables before multidrawables.
     // This is because:
     //

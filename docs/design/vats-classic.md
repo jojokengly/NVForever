@@ -13,11 +13,9 @@ target the project measures, so where the public pages give no number the choice
 
 Sources read 2026-11-09 (public pages only; no executable was read):
 
-- fallout.wiki, "Fallout: New Vegas V.A.T.S.", "Fallout 3 V.A.T.S." (the game settings
-  table; Fallout 3's defaults), "Action Points (Fallout: New Vegas)", "Special Attack
-  (Fallout: New Vegas)", "Fallout: New Vegas perks", "Fallout: New Vegas traits".
-- fallout.fandom.com "VATS" and wikihow.com "Use V.A.T.S. in Fallout 3 and New Vegas"
-  refused automated reading; nothing here rests on them.
+- The GECK wiki's "VATS Settings", as cited below, and xEdit's record definitions.
+- Pages of a fan wiki were read too. They are not a source (LEGAL.md, #9672): what rested
+  on them is now [observed] from the data or a capture, or [hypothesis].
 
 ## 1. The owner's decisions (fork owner, 2026-11-09)
 
@@ -63,8 +61,8 @@ destructibles (`Game::vats_targetable`), live armed mines (`Mines::live_entries`
 thrown grenades (`Combat::live_grenades`), and projectiles allowed by the
 `vats_target_projectiles` tweak (`Combat::vats_projectiles`) [design: #6911], that is
 
-- within the weapon's reach and `fVATSMaxEngageDistance` (5000) [documented:
-  fallout.wiki "Fallout 3 V.A.T.S.", settings table]. A melee or unarmed weapon's reach
+- within the weapon's reach and `fVATSMaxEngageDistance` (5000) [observed
+  2026-11-08: vats.engage, ext-showoff.md]. A melee or unarmed weapon's reach
   is the swing's (`fCombatDistance` 107 x the weapon's Reach) times `fVATSMeleeReachMult`
   (2), at most `fVATSMeleeMaxDistance` (300), from the body [documented: GECK wiki "VATS
   Settings"; neither setting is in FalloutNV.esm, so these defaults apply, observed; that
@@ -179,8 +177,9 @@ GetVATSValue). One set of rules for both styles.
 ## 7. Damage while the attacks play
 
 A hit on the player is multiplied by `fVATSPlayerDamageMult` while the classic style's
-attacks play: 0.75 without the setting [documented: fallout.wiki "Fallout: New Vegas
-V.A.T.S.", 75 % in New Vegas, 10 % in Fallout 3]. Not while targets are chosen
+attacks play: 0.75 without the setting [documented: GECK wiki, "VATS
+Settings", that it multiplies the damage the player takes in V.A.T.S.; hypothesis: the value,
+and that playback is when, observer check 9672-vats-playback-damage]. Not while targets are chosen
 [design: owner]. Dead Eye does not apply it, as before.
 
 ## 8. The cameras while the attacks play
@@ -258,7 +257,12 @@ and a burst under way on it is cut short; attacks queued on other targets play o
 none left to play the mode ends 2 real seconds later (`AFTER_KILL`), the cameras going
 on meanwhile [design: the fork owner 2026-11-10, "when the target dies, vats should
 automatically end ... currently the player character keeps shooting the dead body"].
-Dead Eye does the same. Any started attack that kills its target can trigger the kill
+Dead Eye does the same. The drop comes on the first frame after the killing hit, before
+another attack can leave. A target left with less than 1 Health is dead, as in the
+original [observed: 36 of 36 left at 0 to 0.99 dead, 24 of 24 at 1 and more alive, by a
+script's damage; jobs p73b, p73c, #10011] (that a weapon's hit goes by the same limit:
+[hypothesis]; unconscious.md §2.2), so no attack is spent on a fraction of a point. The
+log's hit lines show the fraction a corpse keeps ("health 0.10/100"). Any started attack that kills its target can trigger the kill
 camera (including an early mark whose remaining queued attacks are dropped), and VATS
 mode stays active until a VATS kill camera finishes before ending immediately.
 
@@ -292,10 +296,11 @@ still observer check 215, item 8.
 
 A melee weapon's special attack is its record's own (WEAP `VATS`: the effect it puts on
 the target, the weapon skill it needs, the damage multiplier, its AP) [documented: xEdit
-wbDefinitionsFNV.pas WEAP; fallout.wiki "Special Attack (Fallout: New Vegas)"; observed:
+wbDefinitionsFNV.pas WEAP; observed:
 FalloutNV.esm, the baseball bat skill 50, x2.0, 35 AP beside its swing's 25; the machete
 x0.7, 16 beside 20; the sledgehammer x0.5, 48 beside 38 with an effect; a weapon without
-one has zeros]. So the AP is the special attack's whole cost, not an addition.
+one has zeros]. The AP is the special attack's whole cost, not an addition [hypothesis:
+observer check 9672-vats-playback-damage].
 
 - Offered in the classic style, for a melee weapon, when the player's skill with the
   weapon is at least the one it needs.
@@ -425,6 +430,8 @@ box on the screen is drawn fainter than the others [observed: the owner's screen
 of the original's VATS, 2026-11-10] (`engine/nvforever/src/vats_highlight.rs`, whose
 notes are the full account).
 
+- Every part of the choice is lit, as the original does (a creature's legs of one side,
+  #9449; vats-mode.md §17.5, combat-data.md §1.5).
 - A part's triangles are those carried mostly by the bones of its chain, the bones the
   hit volumes use; a bone in no chain goes with the chain above it [design]. The weapon
   in the target's hand is a part too. [design, #2659] For mixed meshes, a triangle is

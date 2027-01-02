@@ -1382,6 +1382,7 @@ type PlacedLights<'w, 's> = Query<
         Option<&'static PointLight>,
         Option<&'static SpotLight>,
         Option<&'static crate::lights::MovingLight>,
+        Option<&'static crate::light_shadows::ShadowSource>,
         Option<&'static InheritedVisibility>,
         Option<&'static crate::place_layers::PlaceLayered>,
         Has<crate::place_layers::Retag>,
@@ -1408,8 +1409,9 @@ impl PlaceLights<'_, '_> {
     fn lamps(&self) -> Vec<(u64, Lamp)> {
         self.lights
             .iter()
-            .filter(|(e, .., vis, placed, retag)| {
-                vis.is_none_or(|v| v.get())
+            .filter(|(e, .., source, vis, placed, retag)| {
+                !source.is_some_and(|s| s.0 == crate::light_shadows::SourceKind::Attached)
+                    && vis.is_none_or(|v| v.get())
                     && self.slots.as_deref().is_none_or(|s| crate::place_layers::in_current_by_root(*e, *placed, *retag, s, &self.parents, &self.roots))
             })
             .filter_map(|(e, gt, point, spot, moving, ..)| {
@@ -1468,7 +1470,7 @@ pub fn produce(
     mut probes: Query<(Entity, &mut room_probes::RoomProbe)>,
     (shown_room, p4c_world): (
         Option<Res<ShownCaptureRoom>>,
-        Option<Res<nvf_play::codemod_p4c_world::Phase4cWorldBridge>>,
+        Option<Res<nvf_codemods::codemod_p4c_world::Phase4cWorldBridge>>,
     ),
 ) {
     if matches!(state.phase, Phase::Off(_)) {
@@ -1565,7 +1567,7 @@ pub fn produce(
 /// override into the world camera's reflection cube inputs.
 pub(crate) fn apply_codemod_reflection_probe(
     inputs: &mut Inputs,
-    probe: nvf_play::codemod_p4c_world::BlendedReflectionProbe,
+    probe: nvf_codemods::codemod_p4c_world::BlendedReflectionProbe,
 ) {
     let w = probe.weight.clamp(0.0, 1.0);
     if w <= 1e-4 {

@@ -73,7 +73,7 @@ fn fixture() -> Fixture {
 }
 
 fn game(f: &Fixture) -> Game<'_> {
-    Game::new(
+    fnv_extender::new_game(
         &f.data,
         World::new(&f.forms, &f.refs, Default::default()),
         GameConfig {
@@ -211,7 +211,7 @@ fn redeclaration_errors_and_new_game_or_reload_reset_console_locals() {
     assert_eq!(run(&mut g, "int tempLocal = 7").unwrap().value, Some("7".into()));
     let snap = g.snapshot();
     let session = g.take_session();
-    let mut restored = Game::restore(
+    let mut restored = fnv_extender::restore(
         &f.data,
         World::new(&f.forms, &f.refs, Default::default()),
         GameConfig { strict: true, ..Default::default() },
@@ -323,4 +323,115 @@ fn implicit_let_bindings_compound_ops_ar_sv_construct_vars_and_reset() {
     assert!(g.console_repl_vars().is_empty());
     assert_eq!(g.ext.arrays.len(), arrays_before);
     assert_eq!(g.ext.strings.len(), strings_before);
+}
+
+/// A FormID in front of a dot means that reference for the commands the compiler runs
+/// too, however it is written (#10629).
+#[test]
+fn a_form_id_in_front_of_an_extender_command_names_that_reference() {
+    let f = fixture();
+    let mut g = game(&f);
+    let run = |g: &mut Game<'_>, line: &str| g.run_console_line(line, RunCtx::default());
+    let made = g.create_at(FormId(BOX_ID), Some(FormId(0x200)), [0.0; 3], [0.0; 3]).unwrap();
+
+    // GetBaseForm is an extender function: it answers with the receiver's base form.
+    let boxed = run(&mut g, &format!("{made}.GetBaseForm")).unwrap().value.unwrap();
+    assert!(boxed.contains("ConsoleTestBox"), "{boxed}");
+    for name in [format!("{:x}", made.0), format!("0x{:X}", made.0)] {
+        assert_eq!(run(&mut g, &format!("{name}.GetBaseForm")).unwrap().value.as_ref(), Some(&boxed), "{name}");
+    }
+    let player = run(&mut g, "player.GetBaseForm").unwrap().value;
+    for name in ["14", "0x14", "000014", "00000014", "0x00000014"] {
+        assert_eq!(run(&mut g, &format!("{name}.GetBaseForm")).unwrap().value, player, "{name}");
+    }
+    // Inside an expression, and for the game's own functions with one.
+    g.run_console_line("player.SetAV Health 60", RunCtx::default()).unwrap();
+    assert_eq!(run(&mut g, "14.GetAV Health + 4").unwrap().value, Some("64".into()));
+
+    // A name that starts with a digit but is no FormID, and a FormID nothing has.
+    for name in ["104zz", "0x104zz", "104f0b", "123456789"] {
+        assert_eq!(run(&mut g, &format!("{name}.GetBaseForm")).unwrap_err(), format!("unresolved name: {name}"));
+    }
+    // A console local spelled in hex digits still wins.
+    run(&mut g, "ref fa = player").unwrap();
+    assert_eq!(run(&mut g, "fa.GetBaseForm").unwrap().value, player);
+}
+
+/// Eleven plugins, so the last one's forms start with 0A. Each form is an item, and
+/// GetBaseForm on an item answers the item itself: the reply says which form was meant.
+fn eleven_plugins() -> Fixture {
+    let item = |id: u32, edid: &str| {
+        record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"FULL", z(edid)), sub(b"MODL", z(r"Test\Box.nif"))])
+    };
+    let plugin = |i: usize, items: &[Vec<u8>]| {
+        let bytes = [tes4(), top(b"MISC", &items.concat())].concat();
+        Plugin::parse(&bytes, format!("ConsoleTest{i}.esm")).unwrap()
+    };
+    let mut plugins = vec![plugin(
+        0,
+        &[
+            item(0x1810, "ItemFourDigits"),
+            item(0x1_2ABC, "ItemFiveDigits"),
+            item(0x12_ABCD, "ItemSixDigits"),
+            item(0xABCD, "ItemUnderVariable"),
+            // An Editor ID that also reads as the FormID of another item.
+            item(0x1820, "ItemUnderEditorId"),
+            item(0x1821, "1820"),
+        ],
+    )];
+    plugins.extend((1..10).map(|i| plugin(i, &[item(0x900, &format!("ItemFiller{i}"))])));
+    plugins.push(plugin(10, &[item(0x32F3, "ItemLastPlugin")]));
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    let schema = Schema::load_dir(root.join("fnv")).unwrap();
+    let path = root.join("script/functions.json");
+    let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &json, &refs);
+    Fixture { data, forms, refs }
+}
+
+#[test]
+fn form_ids_of_every_length_and_plugin_work_and_names_of_the_same_spelling_win() {
+    let f = eleven_plugins();
+    let mut g = game(&f);
+    let run = |g: &mut Game<'_>, line: &str| g.run_console_line(line, RunCtx::default());
+
+    for (names, edid) in [
+        (&["1810", "0x1810", "001810", "00001810", "0x00001810"][..], "ItemFourDigits"),
+        (&["12abc", "12ABC", "0x12abc", "012abc", "00012abc"][..], "ItemFiveDigits"),
+        (&["12abcd", "0x12abcd", "0012ABCD"][..], "ItemSixDigits"),
+        (&["0A0032F3", "0a0032f3", "a0032f3", "0xA0032F3", "0x0A0032F3"][..], "ItemLastPlugin"),
+    ] {
+        let want = run(&mut g, &format!("{edid}.GetBaseForm")).unwrap().value;
+        assert!(want.as_ref().is_some_and(|w| w.contains(edid)), "{want:?}");
+        for name in names {
+            assert_eq!(run(&mut g, &format!("{name}.GetBaseForm")).unwrap().value, want, "{name}");
+        }
+    }
+    // The same number in a plugin that has no such form.
+    assert_eq!(run(&mut g, "090032F3.GetBaseForm").unwrap_err(), "unresolved name: 090032F3");
+
+    // An Editor ID wins over the FormID it also spells; the full spelling still means the FormID.
+    let named = run(&mut g, "00001821.GetBaseForm").unwrap().value;
+    let under = run(&mut g, "ItemUnderEditorId.GetBaseForm").unwrap().value;
+    assert_ne!(named, under);
+    assert_eq!(run(&mut g, "1820.GetBaseForm").unwrap().value, named);
+    assert_eq!(run(&mut g, "00001820.GetBaseForm").unwrap().value, under);
+
+    // So does a console variable.
+    let item = run(&mut g, "ItemUnderVariable.GetBaseForm").unwrap().value;
+    assert_eq!(run(&mut g, "abcd.GetBaseForm").unwrap().value, item);
+    run(&mut g, "ref abcd = player").unwrap();
+    let player = run(&mut g, "player.GetBaseForm").unwrap().value;
+    assert_eq!(run(&mut g, "abcd.GetBaseForm").unwrap().value, player);
+    assert_eq!(run(&mut g, "0xabcd.GetBaseForm").unwrap().value, item);
+
+    // The game's own commands and an extender's take the same spellings.
+    run(&mut g, "player.SetAV Health 60").unwrap();
+    for name in ["14", "0x14", "00000014"] {
+        assert_eq!(run(&mut g, &format!("{name}.GetAV Health")).unwrap().value, Some("60".into()), "{name}");
+        assert_eq!(run(&mut g, &format!("{name}.GetBaseForm")).unwrap().value, player, "{name}");
+    }
 }

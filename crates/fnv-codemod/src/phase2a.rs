@@ -683,9 +683,85 @@ pub fn validate_transform(t: MeshTransform) -> Result<(), String> {
     validate_positive_max(t.scale, 100.0, "transform.scale")
 }
 
-/// Validates a package-confined relative asset path (`assets/...`) with strict
-/// extension checking. Optionally permits `procedural:box|sphere|cylinder|plane`.
-pub fn validate_asset_path(
+/// Prefix naming a file in the player's own game data (`game:/meshes/...`),
+/// read from the game VFS and never copied into the mod (#8192). The uniform
+/// alternative to the package prefix `assets/` at every asset path except
+/// bone-prop meshes, which stay package-only (#7980).
+pub const GAME_ASSET_PREFIX: &str = "game:/";
+
+/// Whether `path` names a game-data file (`game:/...`, #8192).
+pub fn is_game_asset_path(path: &str) -> bool {
+    path.starts_with(GAME_ASSET_PREFIX)
+}
+
+/// The game-data-relative remainder of a `game:/...` path (`meshes/...`).
+pub fn game_asset_path(path: &str) -> Option<&str> {
+    path.strip_prefix(GAME_ASSET_PREFIX)
+}
+
+/// Reject a `game:/` path from a manifest whose API predates the prefix
+/// (api 0.4.1, #8192): an older declaration must not silently gain it.
+pub fn require_game_asset_api(path: &str, api: crate::ApiVersion) -> Result<(), String> {
+    if is_game_asset_path(path) && api < crate::ApiVersion::V041 {
+        return Err(format!(
+            "{path:?} uses game:/ paths, which need api = \"0.4.1\" (manifest declares api = \"{}\")",
+            api.as_str()
+        ));
+    }
+    Ok(())
+}
+
+thread_local! {
+    /// The manifest API of the host call being validated, set by
+    /// [`with_asset_api`]; `None` outside a host boundary (no gate).
+    static ASSET_API: std::cell::Cell<Option<crate::ApiVersion>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `validate` with `api` as the manifest API every asset-path validator
+/// (`validate_asset_path`, `phase4b::validate_asset_path`) checks `game:/`
+/// against (#8192). The one host-boundary wrapper: a path inside any spec is
+/// gated without each call site listing the spec's path fields.
+pub fn with_asset_api<R>(api: crate::ApiVersion, validate: impl FnOnce() -> R) -> R {
+    struct Restore(Option<crate::ApiVersion>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ASSET_API.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(ASSET_API.with(|c| c.replace(Some(api))));
+    validate()
+}
+
+/// [`require_game_asset_api`] against the API set by [`with_asset_api`], if any.
+pub(crate) fn require_scoped_game_asset_api(path: &str) -> Result<(), String> {
+    match ASSET_API.with(std::cell::Cell::get) {
+        Some(api) => require_game_asset_api(path, api),
+        None => Ok(()),
+    }
+}
+
+/// Checks the segments of a path remainder (after `assets/` or `game:/`):
+/// no empty, `.`/`..`, trailing space/dot, control or reserved-character
+/// segment. Shared by the package, game and phase 4B validators.
+pub fn validate_path_segments(rest: &str, field: &str) -> Result<(), String> {
+    for segment in rest.split('/') {
+        if segment.is_empty()
+            || matches!(segment, "." | "..")
+            || segment.ends_with([' ', '.'])
+            || segment
+                .chars()
+                .any(|c| c.is_control() || "<>\"|?*".contains(c))
+        {
+            return Err(format!("{field} path contains an invalid segment"));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a package-confined asset path (`assets/...` only, plus optionally
+/// `procedural:box|sphere|cylinder|plane`) with strict extension checking.
+/// Bone-prop meshes use this so `game:/` stays refused there (#7980, #8192).
+pub fn validate_package_asset_path(
     path: &str,
     allowed_extensions: &[&str],
     allow_procedural: bool,
@@ -713,17 +789,50 @@ pub fn validate_asset_path(
     if rest.is_empty() {
         return Err(format!("{field} path must name a file under assets/"));
     }
-    for segment in rest.split('/') {
-        if segment.is_empty()
-            || matches!(segment, "." | "..")
-            || segment.ends_with([' ', '.'])
-            || segment
-                .chars()
-                .any(|c| c.is_control() || "<>\"|?*".contains(c))
-        {
-            return Err(format!("{field} path contains an invalid segment"));
-        }
+    validate_path_segments(rest, field)?;
+    let lower = path.to_ascii_lowercase();
+    if !allowed_extensions.iter().any(|ext| lower.ends_with(ext)) {
+        return Err(format!(
+            "{field} path must end with one of: {}",
+            allowed_extensions.join(", ")
+        ));
     }
+    Ok(())
+}
+
+/// Validates an asset path: package-confined (`assets/...`) or a game-data
+/// path (`game:/...`, #8192), with the same segment and extension rules for
+/// both. Optionally permits `procedural:box|sphere|cylinder|plane`.
+pub fn validate_asset_path(
+    path: &str,
+    allowed_extensions: &[&str],
+    allow_procedural: bool,
+    field: &str,
+) -> Result<(), String> {
+    if allow_procedural
+        && matches!(
+            path,
+            "procedural:box" | "procedural:sphere" | "procedural:cylinder" | "procedural:plane"
+        )
+    {
+        return Ok(());
+    }
+    if path.is_empty() || path.len() > MAX_ASSET_PATH_BYTES {
+        return Err(format!(
+            "{field} path must be 1..={MAX_ASSET_PATH_BYTES} bytes"
+        ));
+    }
+    let Some(rest) = path.strip_prefix(GAME_ASSET_PREFIX) else {
+        return validate_package_asset_path(path, allowed_extensions, false, field);
+    };
+    require_scoped_game_asset_api(path)?;
+    if rest.is_empty() {
+        return Err(format!("{field} path must name a file under game:/"));
+    }
+    if rest.contains([':', '\\']) {
+        return Err(format!("{field} path must use forward slashes with no drive/scheme"));
+    }
+    validate_path_segments(rest, field)?;
     let lower = path.to_ascii_lowercase();
     if !allowed_extensions.iter().any(|ext| lower.ends_with(ext)) {
         return Err(format!(
@@ -1077,6 +1186,22 @@ mod tests {
         assert!(validate_asset_path("procedural:sphere", &[".nif"], true, "asset").is_ok());
         assert!(validate_asset_path("assets/meshes/prop.nif", &[".nif"], true, "asset").is_ok());
         assert!(validate_asset_path("assets/textures/mark.dds", &[".dds", ".png"], false, "tex").is_ok());
+        // #8192: game-data paths validate under the same rules.
+        assert!(validate_asset_path("game:/meshes/clutter/crate01.nif", &[".nif"], false, "asset").is_ok());
+        assert!(validate_asset_path("game:/textures/interface/icons/item.dds", &[".dds", ".png"], false, "tex").is_ok());
+        assert!(validate_asset_path("game:/sound/fx/ping.wav", &[".ogg", ".wav"], false, "source").is_ok());
+        assert!(validate_asset_path("game:/meshes/characters/_male/idle.kf", &[".kf"], false, "asset-or-kf").is_ok());
+        assert!(is_game_asset_path("game:/meshes/x.nif"));
+        assert!(!is_game_asset_path("assets/meshes/x.nif"));
+        assert_eq!(game_asset_path("game:/meshes/x.nif"), Some("meshes/x.nif"));
+        assert_eq!(game_asset_path("assets/meshes/x.nif"), None);
+        // Package-only validation (bone props, #7980) refuses game:/.
+        assert!(validate_package_asset_path("game:/meshes/x.nif", &[".nif"], true, "mesh-asset").is_err());
+        assert!(validate_package_asset_path("assets/meshes/x.nif", &[".nif"], true, "mesh-asset").is_ok());
+        // game:/ needs api 0.4.1.
+        assert!(require_game_asset_api("game:/meshes/x.nif", crate::ApiVersion::V041).is_ok());
+        assert!(require_game_asset_api("game:/meshes/x.nif", crate::ApiVersion::V04).is_err());
+        assert!(require_game_asset_api("assets/meshes/x.nif", crate::ApiVersion::V01).is_ok());
 
         for bad in [
             "",
@@ -1088,6 +1213,14 @@ mod tests {
             "assets/audio/bad.mp3",
             "assets/audio/.wav.",
             "procedural:unknown",
+            "game:/",
+            "game:meshes/x.wav",
+            "game:/../secret.wav",
+            "game:/sound/../secret.wav",
+            "game:/sound\\bad.wav",
+            "game:/sound/bad.mp3",
+            "game:/sound/.wav.",
+            "game://sound.wav",
         ] {
             assert!(
                 validate_asset_path(bad, &[".ogg", ".wav"], true, "path").is_err(),

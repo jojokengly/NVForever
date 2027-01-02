@@ -2,16 +2,12 @@
 //! the places a bet can go (the table's model's bet points), what each pays, the bets on
 //! the table, the spin and the paying out. The casino record, the player's earnings and
 //! the winnings levels are blackjack's (`crate::blackjack`); the engine draws the table and
-//! the wheel (nvf-play `roulette`, nvforever `roulette_view.rs`).
+//! the wheel (nvf-minigames `roulette`, nvforever `roulette_view.rs`).
 
-use crate::game::Game;
 use fnv_sim::FormId;
 use rand_chacha::ChaCha8Rng;
 use rand_core::RngCore;
 
-/// The help message shown the first time the menu opens (roulette.md §5) [observed:
-/// FalloutNV.esm MESG `HelpRoulette`, flags Message Box and Auto Display].
-pub const HELP_MESSAGE: FormId = FormId(0x0017_2095);
 /// The menu's code to scripts (roulette.md §1) [documented: GECK wiki MenuMode /
 /// `fnv_ui::value::MENU_CLASSES`, `RouletteMenu = 1082`].
 pub const MENU_CODE: u16 = 1082;
@@ -326,34 +322,17 @@ pub fn neighbour(from: &str, dx: f32, dy: f32) -> Option<String> {
     best.map(|(_, p)| p)
 }
 
-/// The help message to show as the menu opens, the first time only (as lockpicking's).
-pub fn first_help(g: &mut Game) -> Option<(String, String)> {
-    // The player's tweak: no first-time help [design: docs/design/tweaks.md].
-    if g.player.roulette_help_shown || g.tweaks.no_tutorials {
-        return None;
-    }
-    let m = g.data.messages.get(&HELP_MESSAGE)?;
-    let text = m.text.clone()?;
-    g.player.roulette_help_shown = true;
-    Some((m.title.clone().unwrap_or_default(), text))
-}
-
-/// A spun pocket: each pocket as likely [hypothesis].
+/// A spun pocket: each pocket as likely [hypothesis], whatever the player's Luck
+/// (casino-luck.md §4) [observed: 27,500 bets on the 16/19 split at Luck 1 to 10].
 pub fn spin(rng: &mut ChaCha8Rng) -> u8 {
     (rng.next_u32() % POCKETS as u32) as u8
 }
 
-/// A spin for the bets on `table` with the player's Luck tilt (`crate::casino::luck_tilt`,
-/// casino-luck.md §4): a pocket that loses the player chips is spun once more with a high
-/// Luck's chance, one that wins them chips with a low Luck's; the second spin stands
-/// [hypothesis: the original's way is not in the data].
-pub fn spin_with_luck(rng: &mut ChaCha8Rng, table: &Table, tilt: f64) -> u8 {
-    let pocket = spin(rng);
-    let net = table.net(pocket);
-    if net != 0 && crate::casino::luck_redraws(tilt, net > 0, rng) {
-        return spin(rng);
-    }
-    pocket
+/// What opens the line of a win at this Luck level: "You feel lucky." from Luck 6 up, on
+/// every win [observed: 668 of 668 wins at Luck 6 to 10, none of 975 at 1 to 5;
+/// casino-luck.md §4]. Luck still changes nothing about the wheel.
+pub fn feel(luck: u8) -> Option<crate::casino::Feel> {
+    (luck >= 6).then_some(crate::casino::Feel::Lucky)
 }
 
 /// Why a bet was refused.
@@ -623,33 +602,13 @@ mod tests {
     }
 
     #[test]
-    fn luck_tilts_the_wheel_slightly() {
-        // The net before the spin is the settle's.
+    fn the_net_before_the_spin_is_the_settles() {
         let mut t = Table::new(1, 200);
         t.place("S08", 10, 100).unwrap();
         t.place("D12", 5, 100).unwrap();
         for pocket in 0..POCKETS as u8 {
             let mut c = t.clone();
             assert_eq!(t.net(pocket), c.settle(pocket).1, "{pocket}");
-        }
-        // Red alone: 18 of 38 pockets win straight; Luck 10 brings it near half, Luck 1 lower.
-        let mut red = Table::new(1, 200);
-        red.place("S08", 1, 100).unwrap();
-        let rate = |luck: f64| {
-            let mut rng = ChaCha8Rng::seed_from_u64(11);
-            let n = 200_000;
-            let tilt = crate::casino::luck_tilt_by(luck, crate::casino::TEST_STEP);
-            (0..n).filter(|_| red.net(spin_with_luck(&mut rng, &red, tilt)) > 0).count() as f64 / n as f64
-        };
-        let (low, mid, high) = (rate(1.0), rate(5.0), rate(10.0));
-        let p = 18.0 / 38.0;
-        assert!((mid - p).abs() < 0.005, "{mid}");
-        assert!((high - (p + (1.0 - p) * 0.10 * p)).abs() < 0.005, "{high}");
-        assert!((low - (p - p * 0.08 * (1.0 - p))).abs() < 0.005, "{low}");
-        // Neutral Luck spins exactly as the plain wheel.
-        let (mut a, mut b) = (ChaCha8Rng::seed_from_u64(4), ChaCha8Rng::seed_from_u64(4));
-        for _ in 0..100 {
-            assert_eq!(spin_with_luck(&mut a, &red, 0.0), spin(&mut b));
         }
     }
 

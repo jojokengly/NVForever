@@ -1,0 +1,85 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "w4_getallitems_filters_20261229",
+  "description": "Wave 4 isolated-staging console probe verifying GetAllItems excludes non-playable, quest, and equipped items according to its optional exclusion flags.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "JohnnyGuitarNVSE": "528"
+  },
+  "batches": [
+    {
+      "id": "w4_getallitems_filters",
+      "title": "Wave 4: GetAllItems non-playable, quest, and equipped exclusion flags",
+      "extender": "JIP LN NVSE",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "w4_getallitems_filters",
+          "bucket": "inventory_filters",
+          "extender": "JIP LN NVSE",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": null,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/scripts.md",
+          "spec_line": 1829,
+          "functions_tested": [
+            "GetAllItems",
+            "LNSetIsPlayable",
+            "SetQuestItem"
+          ],
+          "claim": "GetAllItems honors noNonPlayable, noQuestItems, and noEquipped exclusion flags individually and combined.",
+          "expected": "Record bitmask of [normal, nonPlayable, quest, equipped] across (0,0,0), (1,0,0), (0,1,0), (0,0,1), and (1,1,1).",
+          "script_lines": [
+            "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+            "ref rW = GetFormFromMod \"FalloutNV.esm\" \"434F\"",
+            "ref rNorm = TempCloneForm rW 0",
+            "ref rNoPlay = TempCloneForm rW 0",
+            "ref rQuest = TempCloneForm rW 0",
+            "ref rEquip = rDoc.GetEquippedObject 2",
+            "LNSetIsPlayable 0 rNoPlay",
+            "SetQuestItem 1 rQuest",
+            "rDoc.AddItem rNorm 1 1",
+            "rDoc.AddItem rNoPlay 1 1",
+            "rDoc.AddItem rQuest 1 1",
+            "int iPlayN = LNIsPlayable rNorm",
+            "int iPlayNP = LNIsPlayable rNoPlay",
+            "int iIsQ = IsQuestItem rQuest",
+            "int iIsEq = rDoc.GetEquipped rEquip",
+            "array_var a0 = rDoc.GetAllItems 0 0 0 0",
+            "array_var aNP = rDoc.GetAllItems 0 1 0 0",
+            "array_var aQ = rDoc.GetAllItems 0 0 1 0",
+            "array_var aEq = rDoc.GetAllItems 0 0 0 1",
+            "array_var aAll = rDoc.GetAllItems 0 1 1 1",
+            "int m0 = ((Ar_Find rNorm a0) >= 0) + ((Ar_Find rNoPlay a0) >= 0) * 2 + ((Ar_Find rQuest a0) >= 0) * 4 + ((Ar_Find rEquip a0) >= 0) * 8",
+            "int mNP = ((Ar_Find rNorm aNP) >= 0) + ((Ar_Find rNoPlay aNP) >= 0) * 2 + ((Ar_Find rQuest aNP) >= 0) * 4 + ((Ar_Find rEquip aNP) >= 0) * 8",
+            "int mQ = ((Ar_Find rNorm aQ) >= 0) + ((Ar_Find rNoPlay aQ) >= 0) * 2 + ((Ar_Find rQuest aQ) >= 0) * 4 + ((Ar_Find rEquip aQ) >= 0) * 8",
+            "int mEq = ((Ar_Find rNorm aEq) >= 0) + ((Ar_Find rNoPlay aEq) >= 0) * 2 + ((Ar_Find rQuest aEq) >= 0) * 4 + ((Ar_Find rEquip aEq) >= 0) * 8",
+            "int mAll = ((Ar_Find rNorm aAll) >= 0) + ((Ar_Find rNoPlay aAll) >= 0) * 2 + ((Ar_Find rQuest aAll) >= 0) * 4 + ((Ar_Find rEquip aAll) >= 0) * 8",
+            "PrintToConsole \"PROBE|w4_getallitems_filters|playN=%g|playNP=%g|isQ=%g|isEq=%g|m0=%g|mNP=%g|mQ=%g|mEq=%g|mAll=%g\" iPlayN iPlayNP iIsQ iIsEq m0 mNP mQ mEq mAll"
+          ]
+        }
+      ]
+    }
+  ]
+}

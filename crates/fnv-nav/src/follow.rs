@@ -116,6 +116,16 @@ fn hdist(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
+/// How far over a radius around `q` feet put down right on it can read: twice the spacing
+/// of the coordinates' own values, 0.001 at least. A step that stops at the radius
+/// ([`Walker::update_with`]) is rounded to those values, 1/256 unit apart from 32,768 units
+/// out: with 0.001 alone a walker could stand there a hair outside, with a step left too
+/// short to move it, and mark time for good (#10140) [design].
+fn rounding(feet: [f32; 3], q: [f32; 3]) -> f32 {
+    let far = [feet[0], feet[1], q[0], q[1]].iter().fold(0.0f32, |m, c| m.max(c.abs()));
+    (2.0 * f32::EPSILON * far).max(1e-3)
+}
+
 /// Whether feet are at a height that fits the end of a path `goal` (a point on the
 /// navmesh: the path's own end, where the destination was snapped to) [design,
 /// docs/design/navmesh.md §4.1].
@@ -168,7 +178,7 @@ impl Follower {
                 (feet[0] - q[0]) * sx + (feet[1] - q[1]) * sy >= 0.0
             };
             // A hair over, from a step that stopped at the radius (`Walker::update_with`).
-            if d <= radius + 1e-3 || passed {
+            if d <= radius + rounding(feet, q) || passed {
                 if let Some(s) = stop {
                     self.holding = true;
                     return Steer::OpenDoor { door: s.door, at: q };
@@ -326,6 +336,12 @@ impl Follower {
         self.path.legs.iter().skip(self.leg).flat_map(|l| &l.corridor).any(|&t| (t as usize) < nav.tris.len() && !nav.usable(t))
     }
 
+    /// Whether the rest of the path crosses a triangle under a high part of an enabled
+    /// obstacle, closed to large creatures (`crate::obstacles`).
+    pub fn under_obstacle(&self, nav: &NavGraph) -> bool {
+        self.crosses(&nav.cut_overhead)
+    }
+
     /// Whether the rest of the path (the leg being walked and those after it) crosses one
     /// of `tris`.
     pub fn crosses(&self, tris: &std::collections::HashSet<u32>) -> bool {
@@ -344,6 +360,14 @@ impl Follower {
         let leg = self.path.legs.get(self.leg)?;
         let h = *leg.hops.iter().find(|h| h.point + 1 == self.next)?;
         Some((h, *leg.points.get(self.next)?))
+    }
+
+    /// How much of the path is left from `feet` (horizontally), all its legs.
+    pub fn left(&self, feet: [f32; 3]) -> f32 {
+        let along = |p: &[[f32; 3]]| p.windows(2).map(|w| hdist(w[0], w[1])).sum::<f32>();
+        let Some(leg) = self.path.legs.get(self.leg) else { return 0.0 };
+        let here = leg.points.get(self.next).map_or(0.0, |q| hdist(feet, *q) + along(&leg.points[self.next..]));
+        here + self.path.legs[self.leg + 1..].iter().map(|l| along(&l.points)).sum::<f32>()
     }
 
     /// The take-off point of the ledge link [`Follower::hop`] names: the path point
@@ -429,6 +453,13 @@ pub enum Advice {
     /// Replanning did not help either.
     GiveUp,
 }
+
+/// How near (horizontally) what a walker goes for is before it climbs up to it, game units
+/// [design: the reach a fetch counts as there, `fnv_ai::rearm::ARRIVE_WITHIN`].
+pub const CLIMB_FOR_WITHIN: f32 = 160.0;
+/// A thing this far above the way is out of reach from it, game units [design: a person's
+/// height].
+pub const OUT_OF_REACH: f32 = 128.0;
 
 /// Getting an actor moved by physics past obstacles the navmesh does not know about
 /// (low rocks the navmesh covers but the character controller cannot climb, clutter,
@@ -557,6 +588,24 @@ impl Unstuck {
         self.advise(self.moved_left, want, dt)
     }
 
+    /// A step of `dt` seconds in the air, to `feet`, on a jump that keeps its way: the
+    /// second before counts on and a detour's time runs out, but nothing new is advised.
+    /// Down again, [`Unstuck::advise_moved`] judges the whole of it [design, issue #9899: a
+    /// detour that began in the air took a climber off the side of what it had jumped].
+    pub fn aloft(&mut self, feet: [f32; 3], want: [f32; 2], dt: f32) {
+        if self.standing() {
+            return;
+        }
+        if let Some((at, way)) = self.last {
+            self.moved_left -= (feet[0] - at[0]) * way[0] + (feet[1] - at[1]) * way[1];
+        }
+        self.last = Some(([feet[0], feet[1]], want));
+        self.history.push_back((self.moved_left, dt, self.speed));
+        if let Some((i, left)) = self.detour {
+            self.detour = (left > dt).then_some((i, left - dt));
+        }
+    }
+
     /// Record the path's remaining length after a step of `dt` seconds and say which way
     /// to head next, given the path's direction `want`. Moving without getting closer
     /// along the path (sliding round an obstacle, a detour that does not help) is not
@@ -668,6 +717,16 @@ pub struct Walker {
     /// every [`Walker::go_to`]: set it after the one it is for. [design]
     #[serde(skip)]
     pub sidestep: bool,
+    /// What it goes for at the end of its walk (an item to pick up), where it lies, not
+    /// the navmesh point the path ends at: its height decides whether it climbs up there
+    /// ([`Walker::climbs_for`]). Cleared by every [`Walker::go_to`], as `sidestep`. [design]
+    #[serde(skip)]
+    pub reach_for: Option<[f32; 3]>,
+    /// The place its walk comes no nearer to than a distance, game units: a creature's
+    /// target and its own length ([`Walker::kept_speed`]). Cleared by every
+    /// [`Walker::go_to`], as `sidestep`. [design, #10552]
+    #[serde(skip)]
+    pub keep_from: Option<([f32; 2], f32)>,
     /// Moved in the last update (a walker that did not is standing).
     pub moving: bool,
     pub follower: Option<Follower>,
@@ -696,6 +755,12 @@ pub struct Walker {
     /// (`Follower::passed`; issue #2123).
     #[serde(skip)]
     pub passed: Vec<u32>,
+    /// For one that opens no doors itself: the doors that open in place it may go through
+    /// now, those standing open. `None`: it opens what it comes to. Whoever moves a walker
+    /// asks [`Walker::may_pass`] before it has a door opened, whatever the path was planned
+    /// for [design, #10153]. Set by its owner before each step.
+    #[serde(skip)]
+    pub only_open: Option<Vec<u32>>,
 }
 
 /// Where a [`Walker`] was last asked to go: the place as asked for, not where the path
@@ -803,6 +868,8 @@ impl Walker {
             spot_turn_start: SPOT_TURN_START,
             turning: false,
             sidestep: false,
+            reach_for: None,
+            keep_from: None,
             moving: false,
             follower: None,
             travelled: 0.0,
@@ -814,12 +881,40 @@ impl Walker {
             height_searches: 0,
             height_waivers: 0,
             passed: Vec::new(),
+            only_open: None,
         }
+    }
+
+    /// Whether it may go through `door`, one that opens in place, or have it opened
+    /// ([`Self::only_open`]). Where not, it is held at the door.
+    pub fn may_pass(&self, door: u32) -> bool {
+        self.only_open.as_ref().is_none_or(|open| open.contains(&door))
     }
 
     /// The speed it moves at: [`Self::speed`] times [`Self::pace`].
     pub fn moving_speed(&self) -> f32 {
         self.speed * self.pace
+    }
+
+    /// `speed` along `dir`, or what brings it from `feet` just to [`Self::keep_from`]'s
+    /// distance in `dt` seconds, if that is slower: a step taken at the speed itself ends
+    /// up to that step nearer [design, #10552: the check that ended a chase came a frame or
+    /// two late, and a mole rat behind a player who stopped ran 9 units too far]. Going
+    /// across or away from the place, `speed` as it is.
+    pub fn kept_speed(&self, feet: [f32; 3], dir: [f32; 2], speed: f32, dt: f32) -> f32 {
+        let Some((at, off)) = self.keep_from else { return speed };
+        let to = [at[0] - feet[0], at[1] - feet[1]];
+        let away = to[0].hypot(to[1]);
+        let share = (dir[0] * to[0] + dir[1] * to[1]) / away.max(1e-3);
+        if share <= 0.1 { speed } else { speed.min((away - off).max(0.0) / share / dt.max(1e-3)) }
+    }
+
+    /// The height it climbs to at `feet` for what it goes for ([`Self::reach_for`]): that
+    /// thing's, when it lies within [`CLIMB_FOR_WITHIN`] and more than [`OUT_OF_REACH`]
+    /// above `way`, the height its path walks at. `None` for a thing it can take from its
+    /// path: nobody climbs a desk for what lies on it [design, issue #9899].
+    pub fn climbs_for(&self, feet: [f32; 3], way: f32) -> Option<f32> {
+        self.reach_for.filter(|r| hdist(feet, *r) <= CLIMB_FOR_WITHIN && r[2] - way > OUT_OF_REACH).map(|r| r[2])
     }
 
     /// Turn on the spot towards `heading` for `dt` seconds, at the standing turn speed.
@@ -855,6 +950,8 @@ impl Walker {
         let path = nav.find_path(Place { space: self.space, pos: self.feet }, to, params)?;
         let walking = self.follower.is_some();
         self.sidestep = false;
+        self.reach_for = None;
+        self.keep_from = None;
         self.follower = Some(Follower::new(path));
         let same = self.trip.as_ref().filter(|t| walking && t.to.space == to.space && (0..3).map(|i| (t.to.pos[i] - to.pos[i]).powi(2)).sum::<f32>() <= SAME_TRIP * SAME_TRIP);
         let (replans, waived) = same.map_or((0, false), |t| (t.replans, t.waived));
@@ -955,7 +1052,7 @@ impl Walker {
                 }
                 Steer::Arrived | Steer::OffPath => return if moved { WalkEvent::Arrived } else { WalkEvent::Idle },
                 Steer::OpenDoor { door, .. } => {
-                    if open(door) {
+                    if self.may_pass(door) && open(door) {
                         f.door_opened();
                         continue;
                     }
@@ -1023,7 +1120,10 @@ impl Walker {
                     let to_goal = f.goal_radius > GOAL_RADIUS
                         && f.leg + 1 == f.path.legs.len() && f.path.legs[f.leg].door.is_none() && f.next + 1 == f.path.legs[f.leg].points.len();
                     let reach = if to_goal { (to_target - f.goal_radius).max(0.0) } else { to_target };
-                    let step = (budget * slow).min(reach);
+                    let step = self.kept_speed(self.feet, dir, budget * slow, 1.0).min(reach);
+                    if step <= 0.0 && self.keep_from.is_some() {
+                        break;
+                    }
                     let start = self.feet;
                     let mut p = [start[0] + dir[0] * step, start[1] + dir[1] * step, start[2]];
                     // Height: the navmesh under the new point, else along the segment.

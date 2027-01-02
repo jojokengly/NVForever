@@ -3,7 +3,7 @@ name = "benchmark-quality-low"
 source = "[design, #5085] docs/design/benchmark-mode.md (Quality presets): --benchmark-quality applies the game folder's quality preset over the look in every scene process, with no INI read or written, and records it"
 note = "The presets are the made-up files of tools/smoke/fixtures/quality-presets (NVF_PLAY_TEST_QUALITY_PRESETS in the driver's environment; the driver hands the folder to the scene process, whose environment has no test aid). Low sets the file's nine rows and Smooth terrain Off, as in settings-quality-presets"
 areas = ["benchmark", "settings"]
-paths = ["engine/nvforever/src/benchmark/**", "engine/nvforever/src/quality.rs", "engine/nvforever/src/settings.rs", "engine/nvf-play/src/settings.rs", "tools/smoke/fixtures/quality-presets/"]
+paths = ["engine/nvforever/src/benchmark/**", "engine/nvf-platform/src/quality.rs", "engine/nvf-platform/src/settings.rs", "engine/nvforever/src/platform_rows.rs", "engine/nvf-play/src/settings.rs", "tools/smoke/fixtures/quality-presets/"]
 env = { NVF_PLAY_TEST_QUALITY_PRESETS = "{repo}/tools/smoke/fixtures/quality-presets" }
 args = ["--benchmark", "saloon-interior", "--benchmark-quality", "low", "--size", "960x540"]
 run_seconds = 24

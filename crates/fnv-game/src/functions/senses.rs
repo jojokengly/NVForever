@@ -29,6 +29,9 @@ pub struct Motion {
     pub swimming: bool,
     /// Its character is airborne (physics: not grounded and not swimming; `IsInAir`).
     pub in_air: bool,
+    /// How much of its height is under the water it is in: 0 dry, 1 wholly under
+    /// (GetWaterImmersionPerc).
+    pub immersion: f32,
 }
 
 /// What the engine told the scripts, and the switches scripts set for it.
@@ -62,10 +65,11 @@ pub struct Senses {
     /// crosshair's ray meets at any range (GetCrosshairRefEx), as the engine tells them.
     pub crosshair_ref: Option<FormId>,
     pub crosshair_far: Option<FormId>,
-    /// Whether the activation prompt is currently shown for `crosshair_ref` (`Some(bool)`
-    /// when supplied by the play loop, `None` falling back to `crosshair_ref.is_some()`
-    /// for headless callers) [design].
+    /// Whether the native target qualifies for an activation prompt. Headless callers
+    /// fall back to `crosshair_ref.is_some()` when the play loop supplies no answer [design].
     pub activation_prompt_shown: Option<bool>,
+    /// Prompt eligibility after mod targeting, before the HUD applies visibility rules.
+    pub any_prompt_shown: Option<bool>,
     /// The reference the player holds with the grab (`nvf-play` grab.rs), told by the
     /// engine ([`Game::set_player_grab`]); `None` while the player holds nothing. Not
     /// part of the saved state: a grab ends with the frame the game is saved in.
@@ -117,7 +121,27 @@ impl Reticle {
 
 impl Default for Senses {
     fn default() -> Senses {
-        Senses { motion: BTreeMap::new(), first_person: true, always_subtitles: BTreeSet::new(), looks: BTreeMap::new(), weapon_told: BTreeMap::new(), open_states: BTreeMap::new(), anim: BTreeMap::new(), reticle: None, crosshair_ref: None, crosshair_far: None, activation_prompt_shown: None, grabbed: None, radiation: Default::default(), rad_zones: Vec::new(), rad_serial: 0, activating: BTreeMap::new(), camera_sees: BTreeMap::new(), camera_movement: [0.0; 2] }
+        Senses {
+            motion: BTreeMap::new(),
+            first_person: true,
+            always_subtitles: BTreeSet::new(),
+            looks: BTreeMap::new(),
+            weapon_told: BTreeMap::new(),
+            open_states: BTreeMap::new(),
+            anim: BTreeMap::new(),
+            reticle: None,
+            crosshair_ref: None,
+            crosshair_far: None,
+            activation_prompt_shown: None,
+            any_prompt_shown: None,
+            grabbed: None,
+            radiation: Default::default(),
+            rad_zones: Vec::new(),
+            rad_serial: 0,
+            activating: BTreeMap::new(),
+            camera_sees: BTreeMap::new(),
+            camera_movement: [0.0; 2],
+        }
     }
 }
 
@@ -203,9 +227,9 @@ impl Game<'_> {
         }
         if on {
             self.senses.first_person = true;
-            self.showoff_on_pov_change(true);
+            (crate::ext_calls::EXTENDER.showoff_on_pov_change)(self, true);
         } else {
-            self.showoff_on_pov_change(false);
+            (crate::ext_calls::EXTENDER.showoff_on_pov_change)(self, false);
             self.senses.first_person = false;
         }
     }
@@ -460,11 +484,31 @@ pub fn set_force_sneak(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Strin
     none()
 }
 
+/// [observed] Both setting and clearing succeed, including a nonzero flag of 2.
+pub fn set_force_run(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    let r = ctx.subject()?;
+    g.extra.entry(r).or_default().force_run = a.num(0)? != 0.0;
+    yes(true)
+}
+
 impl Game<'_> {
+    /// SetForceRun requests a running gait independently of package flags.
+    pub fn force_run(&self, actor: FormId) -> bool {
+        self.extra.get(&actor).is_some_and(|e| e.force_run)
+    }
+
     /// Whether `actor`'s current package (as last chosen) has the PKDT general flag `flag`
     /// (`crate::package::flags`).
     pub fn package_has(&self, actor: FormId, flag: u32) -> bool {
         self.extra.get(&actor).and_then(|e| e.current_package).and_then(|p| self.package_def(&p)).is_some_and(|d| d.has(flag))
+    }
+
+    /// Whether `actor`'s current package has it run with its weapon out: Always Run and
+    /// Weapon Drawn, or Pretend In Combat, which does both here
+    /// ([`Game::wants_weapon_out`]) [design, #9214].
+    pub fn package_charges(&self, actor: FormId) -> bool {
+        use crate::package::flags;
+        (self.package_has(actor, flags::ALWAYS_RUN) && self.package_has(actor, flags::WEAPON_DRAWN)) || self.package_has(actor, flags::PRETEND_IN_COMBAT)
     }
 
     /// Whether `actor`'s current package allows a Fallout behaviour (a

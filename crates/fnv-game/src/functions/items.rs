@@ -4,7 +4,7 @@
 use super::{none, yes, Args, Ctx};
 use crate::game::{event, menus, Game, InstKey};
 use crate::trace::EventKind;
-use fnv_script::vm::Value;
+use fnv_script::vm::{Value, XVal};
 use fnv_sim::forms::ItemKind;
 use fnv_sim::inventory::Extra;
 use fnv_sim::world::EquipLock;
@@ -32,6 +32,85 @@ fn hide_flag(a: &Args, i: usize) -> bool {
     a.num_or(i, 0.0) != 0.0
 }
 
+pub(crate) fn handles_source(name: &str) -> bool {
+    name.eq_ignore_ascii_case("DuplicateAllItems")
+}
+
+// Catalogue-unnumbered. FunctionTable::ext_name also maps the measured command
+// (schemas/script/command_opcodes.json) to this same named handler.
+pub(crate) fn call_source(
+    g: &mut Game,
+    ctx: &Ctx,
+    receiver: Option<Value>,
+    name: &str,
+    values: &[XVal],
+) -> Option<Result<XVal, String>> {
+    if !handles_source(name) {
+        return None;
+    }
+    Some((|| {
+        let from = match receiver {
+            Some(value) => value.as_form().map(FormId).ok_or("invalid calling reference")?,
+            None => ctx.self_ref.ok_or("DuplicateAllItems requires a calling reference")?,
+        };
+        let [XVal::Ref(to)] = values else {
+            return Err("DuplicateAllItems expects one target reference".into());
+        };
+        let to = FormId(*to);
+        let to_player = to == FormId::PLAYER_REF;
+        // As with AddItem, the player already received the items during live play.
+        if g.coop_replaying && to_player {
+            return Ok(XVal::Num(0.0));
+        }
+        no_hand_out(g, to_player, |g| {
+            story_items(g, ctx, |g| {
+                duplicate_all_items(g, from, to)?;
+                none()
+            })
+        })?;
+        Ok(XVal::Num(0.0))
+    })())
+}
+
+/// Copy all items to the one named target [documented: GECK wiki DuplicateAllItems].
+/// FNV 1.4.0.525 retained both inventories (docs/spec-notes/ext-showoff.md,
+/// w6d9_33_container_removeall_duplicateall_showoff_and_reset). That probe measures
+/// counts only. Preserve ownership and condition, include quest and non-playable
+/// items, clear worn state and run OnAdd once per base as for RemoveAllItems
+/// [hypothesis]. Keep the existing item identity and save representation [design]:
+/// scripted base cloning and the wiki's FO3 reload bug are not established for FNV.
+pub(super) fn duplicate_all_items(g: &mut Game, from: FormId, to: FormId) -> Result<(), String> {
+    g.settle_actor_sources();
+    // Snapshot before any writes, including when both references are the same.
+    // A planted explosive is reserved for its pending blast (Extra::live) [design].
+    let source = g.world.inventory_mut(from).map_err(|e| e.to_string())?;
+    let stacks: Vec<_> = source.free_iter().collect();
+    let groups: Vec<_> = source.groups().filter(|(_, extra, _)| !extra.live).collect();
+    let target = g.world.inventory_mut(to).map_err(|e| e.to_string())?;
+    for &(item, count) in &stacks {
+        target.count(item).checked_add(count).ok_or("DuplicateAllItems count overflow")?;
+    }
+    if stacks.is_empty() {
+        return Ok(());
+    }
+    if stacks.iter().any(|&(item, _)| g.world.resolve_item(item).is_none()) {
+        return Err("DuplicateAllItems encountered an unresolved item".into());
+    }
+    for (item, mut extra, count) in groups {
+        extra.equipped = false;
+        g.world.add_item_extra(to, item, count, extra).map_err(|e| e.to_string())?;
+    }
+    // Let even a reentrant handler see the complete copy.
+    for &(item, count) in &stacks {
+        g.emit(EventKind::ItemAdded { to, item, count, silent: false });
+    }
+    for (item, _) in stacks {
+        g.item_event(to, item, event::ON_ADD, Some(Value::Ref(to.0)));
+    }
+    mark_item_menu_refresh(g);
+    Ok(())
+}
+
 /// `Container.AddItem item count [silent]`: leveled lists resolve as in Layer 4; OnAdd
 /// runs on the item's script [documented: GECK wiki AddItem, once per item in the count;
 /// here once per call, hypothesis]. A `count` of `0` adds nothing and is a silent no-op
@@ -49,6 +128,29 @@ pub fn add_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     story_items(g, ctx, |g| add_item_now(g, ctx, a))
 }
 
+// Only the host pays direct stage caps. For ordinary grants either game
+// can be first. Match units already received, once per occurrence,
+// even if the player has since spent them or the script gives more later.
+fn stage_grant(g: &mut Game, ctx: &Ctx, to: FormId, item: FormId, count: i32) -> (i32, Option<crate::coop_story::HandOut>) {
+    use crate::coop_story::{HandOut, HandOutKind};
+    let Some((q, stage)) = g.coop_rewards.stage else { return (count, None) };
+    if to != FormId::PLAYER_REF || count <= 0 || g.coop_rewards.choice.unit.is_none() {
+        return (count, None);
+    }
+    if item == crate::coop_rewards::CAPS {
+        return (0, None);
+    }
+    if ctx.quest != Some(q) || g.coop_rewards.choice.transferring || !g.story_counts(ctx)
+        || g.world.forms.leveled(item).is_some()
+        || g.world.forms.item(item).is_some_and(|f| matches!(f.kind, ItemKind::Note | ItemKind::CaravanCard))
+        || g.data.caravan_cards.contains_key(&item)
+    {
+        return (count, None);
+    }
+    let count = g.coop_rewards.choice.local_count((q, stage), item, count);
+    (count, Some(HandOut { item, count, kind: HandOutKind::Item, quest: Some(q), stage: Some(stage) }))
+}
+
 fn add_item_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let to = ctx.subject()?;
     let count = a.int(1)?;
@@ -57,13 +159,26 @@ fn add_item_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     }
     let silent = hide_flag(a, 2);
     for item in items(g, a.form(0)?) {
+        let (count, grant) = stage_grant(g, ctx, to, item, count);
+        if count == 0 {
+            // A received gift emitted the inventory change but never ran OnAdd.
+            if grant.is_some() {
+                g.item_event(to, item, event::ON_ADD, Some(Value::Ref(to.0)));
+            }
+            continue;
+        }
         // A weapon or armour given by AddItem comes at 99.9% of its health [observed: the
         // peer's jip-fifth rows, a 10mm pistol 79.92 of 80, leather armour 149.85 of 150].
-        let added = match g.data.sig(item) {
-            Some(s) if &s == b"WEAP" || &s == b"ARMO" => g.world.add_item_at_condition(to, item, count, Some(ADDED_CONDITION)),
-            _ => g.world.add_item(to, item, count),
+        let condition = g.data.sig(item).filter(|s| s == b"WEAP" || s == b"ARMO").map(|_| ADDED_CONDITION);
+        let added = match condition {
+            Some(c) => g.world.add_item_at_condition(to, item, count, Some(c)),
+            None => g.world.add_item(to, item, count),
         }
         .map_err(|e| e.to_string())?;
+        if let Some(h) = grant {
+            g.coop_rewards.choice.granted(&h);
+            g.coop_story.terminal_grants.push((h, Extra { condition, ..Extra::default() }));
+        }
         for (i, n) in added {
             g.emit(EventKind::ItemAdded { to, item: i, count: n, silent });
             g.item_event(to, i, event::ON_ADD, Some(Value::Ref(to.0)));
@@ -76,7 +191,8 @@ fn add_item_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 
 /// Request a one-shot menu refresh when `AddItem` or `AddItemHealthPercent` runs while
 /// an inventory, container, or barter menu is open, keeping `MenuModel` aligned with
-/// `World` [design; Stewie's Tweaks 9.70 public changelog].
+/// `World` [design; Stewie's Tweaks 9.70 public changelog]; `RemoveItem` and `RemoveMe` too,
+/// for a bought item whose OnAdd takes it away again (#10010) [design].
 fn mark_item_menu_refresh(g: &mut Game) {
     if g.menu_open(menus::INVENTORY) || g.menu_open(menus::CONTAINER) || g.menu_open(menus::BARTER) {
         g.gaps.jip3.refresh_items_list = true;
@@ -84,8 +200,8 @@ fn mark_item_menu_refresh(g: &mut Game) {
 }
 
 /// An actor given something by AddItem equips the best armour and weapon it has
-/// (`fnv_sim::World::review_equipment`) [documented: GECK wiki AddItem notes]: OnEquip and
-/// OnUnequip run for what changed (owner's playtest list 7 item 12: Trudy is given a
+/// (`fnv_sim::World::review_equipment`) [documented: GECK wiki AddItem notes], and by
+/// AddItemHealthPercent too [hypothesis, #10225]: OnEquip and OnUnequip run for what changed (owner's playtest list 7 item 12: Trudy is given a
 /// shotgun by VMS16 stage 70 and fought unarmed).
 pub fn review_equipment(g: &mut Game, actor: FormId) {
     review_equipment_for(g, actor, "given an item");
@@ -136,12 +252,22 @@ fn remove_item_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         return none();
     }
     let silent = hide_flag(a, 2);
+    let player = from == FormId::PLAYER_REF;
     for item in items(g, a.form(0)?) {
+        // Given back already as a co-op guest, when a claimed stage replays (`crate::coop_loans`).
+        let count = if player && g.coop_replaying && count > 0 { count - g.coop_given_back_live(item, count, ctx.quest) } else { count };
+        if count == 0 {
+            continue;
+        }
         let n = g.world.remove_item(from, item, count).map_err(|e| e.to_string())?;
         if n > 0 {
             g.emit(EventKind::ItemRemoved { from, item, count: n, silent });
         }
+        if player {
+            g.coop_item_taken(item, count, n);
+        }
     }
+    mark_item_menu_refresh(g);
     none()
 }
 
@@ -181,11 +307,14 @@ pub fn remove_all_items(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
 /// [design].
 fn no_hand_out(g: &mut Game, to_player: bool, f: impl FnOnce(&mut Game) -> Result<Value, String>) -> Result<Value, String> {
     let on = g.coop_rewards.on;
+    let transferring = g.coop_rewards.choice.transferring;
     if to_player {
         g.coop_rewards.on = false;
+        g.coop_rewards.choice.transferring = true;
     }
     let r = f(g);
     g.coop_rewards.on = on;
+    g.coop_rewards.choice.transferring = transferring;
     r
 }
 
@@ -253,9 +382,9 @@ fn remove_all_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
 pub fn equip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let actor = ctx.subject()?;
     let item = a.form(0)?;
-    if g.handled(crate::nvse_showoff::ON_PRE_ACTIVATE_INVENTORY_ITEM_ALT)
+    if g.handled(crate::ext_state::nvse_showoff::ON_PRE_ACTIVATE_INVENTORY_ITEM_ALT)
         && g.world.item_count(actor, item).unwrap_or(0) > 0
-        && !g.pre_activate_inventory_item_alt(actor, item, 0, true)
+        && !(crate::ext_calls::EXTENDER.pre_activate_inventory_item_alt)(g, actor, item, 0, true)
     {
         return none();
     }
@@ -330,12 +459,23 @@ pub fn unequip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     // `w6d1_15_pre_activate_inv_aid_and_unequip` and
     // `w6d1p3_15_unequip_alt_beq_and_veto`: `pre=1|veto(eq=1,n=1,bEq=1)|alw(eq=0,n=2,bEq=1)`;
     // no DLL, PDB, or third-party source consulted].
-    if g.handled(crate::nvse_showoff::ON_PRE_ACTIVATE_INVENTORY_ITEM_ALT)
+    if g.handled(crate::ext_state::nvse_showoff::ON_PRE_ACTIVATE_INVENTORY_ITEM_ALT)
         && g.world.get(actor).ok().and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.is_equipped(item))
-        && !g.pre_activate_inventory_item_alt(actor, item, 0, true)
+        && !(crate::ext_calls::EXTENDER.pre_activate_inventory_item_alt)(g, actor, item, 0, true)
     {
         return none();
     }
+    take_off(g, actor, item)?;
+    if hide_flag(a, 1) {
+        g.world.lock_equip(actor, item, Some(EquipLock::NoEquip)).map_err(|e| e.to_string())?;
+    }
+    g.sync_actor_effects(actor);
+    none()
+}
+
+/// `actor` takes `item` off, locked on or not, with its events (UnequipItem; a co-op loan
+/// taken back, `crate::coop_loans`). The caller syncs the actor's effects.
+pub(crate) fn take_off(g: &mut Game, actor: FormId, item: FormId) -> Result<(), String> {
     if g.world.equip_lock(actor, item) == Some(EquipLock::NoUnequip) {
         g.world.lock_equip(actor, item, None).map_err(|e| e.to_string())?;
     }
@@ -353,11 +493,7 @@ pub fn unequip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     if actor == FormId::PLAYER_REF {
         g.script_worn.remove(&item);
     }
-    if hide_flag(a, 1) {
-        g.world.lock_equip(actor, item, Some(EquipLock::NoEquip)).map_err(|e| e.to_string())?;
-    }
-    g.sync_actor_effects(actor);
-    none()
+    Ok(())
 }
 
 /// `actor.GetEquipped item`: 1 when the actor has the item equipped; for a form list,
@@ -365,7 +501,17 @@ pub fn unequip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
 /// and weapon equipped once it has been loaded (`fnv_sim::World::outfit`).
 pub fn get_equipped(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let actor = ctx.subject()?;
-    let wanted = items(g, a.form(0)?);
+    let mut wanted = items(g, a.form(0)?);
+    if let Some(hit) = g.coop_perk_hit.filter(|h| ctx.in_condition && h.actor == actor) {
+        if wanted.contains(&hit.weapon) {
+            return yes(true);
+        }
+        // A mixed list can still match armour, but never a different stand-in weapon.
+        wanted.retain(|&i| g.world.resolve_item(i).is_none_or(|f| f.kind != ItemKind::Weapon));
+        if wanted.is_empty() {
+            return yes(false);
+        }
+    }
     // A co-op guest's shot, run as the player's: the weapon it was fired with
     // is what the player has equipped as far as weapons go.
     if let Some(w) = g.shot_for_player.filter(|_| actor == FormId::PLAYER_REF) {
@@ -419,8 +565,9 @@ pub fn remove_me(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         }
     }
     if g.world.item_count(holder, item).unwrap_or(0) == 0 {
-        g.instances.remove(&key);
+        g.scripted_item_removed(key);
     }
+    mark_item_menu_refresh(g);
     g.request_return();
     none()
 }
@@ -434,6 +581,9 @@ impl Game<'_> {
 
 /// The weapon an actor has equipped, if any (including `TempCloneForm` weapons).
 pub fn equipped_weapon(g: &mut Game, actor: FormId) -> Option<FormId> {
+    if let Some(hit) = g.coop_perk_hit.filter(|h| h.actor == actor) {
+        return Some(hit.weapon);
+    }
     let forms = g.world.forms;
     let clones = &g.clones;
     let s = g.world.get(actor).ok()?;
@@ -591,7 +741,10 @@ pub fn remove_all(g: &mut Game, from: FormId, how: &RemoveAll) -> Result<(), Str
 /// leveled list resolves as AddItem, its items at the given condition rather than the
 /// list's own (`World::add_item_at_condition`). A `count` of `0` adds nothing and is a
 /// silent no-op [hypothesis: matching RemoveItem count 0, #1113]; negative counts still
-/// fail with `BadCount`.
+/// fail with `BadCount`. An actor given an item so reviews what it wears as after AddItem
+/// ([`review_equipment`]) [hypothesis: the wiki writes the review for AddItem only; Tale of
+/// Two Wastelands' DLC04NadineToCathDoor package takes Nadine's outfit and gives another
+/// with this function, and no script equips it, observed; #10225].
 pub fn add_item_health_percent(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     // Muted while co-op replays claimed stages, as [`add_item`] is: given live already
     // (`crate::coop_joint`) [design].
@@ -604,8 +757,11 @@ pub fn add_item_health_percent(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Valu
 fn add_item_health_percent_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let to = ctx.subject()?;
     let item = a.form(0)?;
-    let count = a.int(1)?;
+    let (count, grant) = stage_grant(g, ctx, to, item, a.int(1)?);
     if count == 0 {
+        if grant.is_some() {
+            g.item_event(to, item, event::ON_ADD, Some(Value::Ref(to.0)));
+        }
         return none();
     }
     let health = a.num(2)?.clamp(0.0, 1.0) as f32;
@@ -616,13 +772,19 @@ fn add_item_health_percent_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Valu
             g.emit(EventKind::ItemAdded { to, item: i, count: n, silent });
             g.item_event(to, i, event::ON_ADD, Some(Value::Ref(to.0)));
         }
+        review_equipment(g, to);
         mark_item_menu_refresh(g);
         return none();
     }
     let extra = Extra { condition: (health < 1.0).then_some(health), ..Extra::default() };
     g.world.add_item_extra(to, item, count, extra).map_err(|e| e.to_string())?;
+    if let Some(h) = grant {
+        g.coop_rewards.choice.granted(&h);
+        g.coop_story.terminal_grants.push((h, extra));
+    }
     g.emit(EventKind::ItemAdded { to, item, count, silent: hide_flag(a, 3) });
     g.item_event(to, item, event::ON_ADD, Some(Value::Ref(to.0)));
+    review_equipment(g, to);
     mark_item_menu_refresh(g);
     none()
 }
@@ -656,7 +818,7 @@ pub fn set_weapon_health_perc(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value
     // w6d9p2_41_weapon_health_cap_formula: cap(80=98.75,200=99.50,600=99.83,1000=99.90)|mod(-40=10.00,-60=100.00)].
     // [design]: falls back to 0.9983 when base health is missing or <= 1.
     let cap = equipped_weapon(g, actor)
-        .and_then(|w| match crate::nvse::record_value(g, w, "DATA", "health") {
+        .and_then(|w| match crate::live_reads::record_value(g, w, "DATA", "health") {
             Some(fnv_script::vm::XVal::Num(h)) => (h > 1.0).then_some(((h - 1.0) / h) as f32),
             _ => g.world.forms.item(g.unclone(w)).and_then(|i| i.health).filter(|&h| h > 1).map(|h| (h as f32 - 1.0) / h as f32),
         })
@@ -709,11 +871,20 @@ pub fn get_container_inventory_count(g: &mut Game, ctx: &Ctx, _a: &Args) -> Resu
 }
 
 /// `item.SetItemValue value`: the base item's value for every reference [documented:
-/// catalogue summary]; kept with the form changes.
+/// catalogue summary]; kept with the form changes, and the price everything reads
+/// (`World::effective_worth`). A price SetValueAlt or SetBaseItemValue gave the form before
+/// follows it: the session would else bring the older one back at a load [design].
 pub fn set_item_value(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let base = super::base_of(g, r).unwrap_or(r);
-    g.forms.item_values.insert(base, a.int(0)?);
+    let v = a.int(0)?;
+    g.forms.item_values.insert(base, v);
+    g.world.mutate_item_override(base, |ov| ov.value = Some(v.max(0)));
+    let sub = if g.data.sig(g.unclone(base)) == Some(*b"ALCH") { "ENIT" } else { "DATA" };
+    let key = (base, format!("{sub}/value"));
+    if g.field_overrides.get(&key).is_some() {
+        g.field_overrides.insert(key, XVal::Num(f64::from(v)));
+    }
     none()
 }
 

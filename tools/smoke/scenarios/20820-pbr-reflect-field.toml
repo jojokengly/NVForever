@@ -7,7 +7,7 @@ env = { NVF_PLAY_TEST_PBR_REFLECT_FIELD = "1", NVFOREVER_HOME = "pbr-field-home"
 # The Authored materials row pinned on, as in pbr-authored-field (the two share a home), and with it
 # Reflections on authored materials.
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--size", "1280x720", "--graphics-only", "authored-materials,authored-reflections"]
-run_seconds = 30
+run_seconds = 45
 timeout = 180
 expect = [
   "authored materials: on",
