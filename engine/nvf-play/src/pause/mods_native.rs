@@ -701,7 +701,7 @@ pub fn adjust_scroll(scroll: &mut usize, selected: usize, total: usize, visible_
     *scroll = (*scroll).min(max_scroll);
 }
 
-/// Editable submenus for a JSON mod (skips banner-only splash submenus when editable ones exist).
+/// Editable submenus for a JSON mod (skips banner-only splash submenus without images when editable ones exist).
 pub fn editable_json_submenus(jm: &McmJsonMod) -> Vec<(usize, &fnv_game::mcm_json::McmJsonSubmenu)> {
     let editable: Vec<_> = jm
         .submenus
@@ -709,15 +709,54 @@ pub fn editable_json_submenus(jm: &McmJsonMod) -> Vec<(usize, &fnv_game::mcm_jso
         .enumerate()
         .filter(|(_, s)| {
             s.enabled
-                && s.options
-                    .iter()
-                    .any(|o| o.kind != McmOptionType::Header && o.kind != McmOptionType::Spacer)
+                && s.options.iter().any(|o| {
+                    (o.kind != McmOptionType::Header && o.kind != McmOptionType::Spacer)
+                        || o.image.is_some()
+                })
         })
         .collect();
     if editable.is_empty() {
         jm.submenus.iter().enumerate().collect()
     } else {
         editable
+    }
+}
+
+/// Return the index into [`editable_json_submenus`] of the first submenu marked `active`,
+/// falling back to `0` when none is marked active [design].
+pub fn initial_json_submenu_index(jm: &McmJsonMod) -> usize {
+    editable_json_submenus(jm)
+        .iter()
+        .position(|(_, sm)| sm.active)
+        .unwrap_or(0)
+}
+
+/// Whether a JSON option is an untitled image-only header banner rendered above rows [design].
+pub fn is_json_banner_option(opt: &McmJsonOption) -> bool {
+    opt.kind == McmOptionType::Header && opt.title.trim().is_empty() && opt.image.is_some()
+}
+
+/// All non-banner JSON options in submenu order, paired with their raw `sm.options` index [design].
+pub fn visible_json_options(sm: &fnv_game::mcm_json::McmJsonSubmenu) -> Vec<(usize, &McmJsonOption)> {
+    sm.options
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| !is_json_banner_option(o))
+        .collect()
+}
+
+/// Effective visible option row count for a JSON submenu, reserving 3 rows for a banner
+/// image when non-banner options are also present (minimum 3 rows) [design].
+pub fn effective_json_vis_rows(
+    base_vis_rows: usize,
+    sm: &fnv_game::mcm_json::McmJsonSubmenu,
+) -> usize {
+    let has_banner = sm.options.iter().any(is_json_banner_option);
+    let has_rows = sm.options.iter().any(|o| !is_json_banner_option(o));
+    if has_banner && has_rows {
+        base_vis_rows.saturating_sub(3).max(3)
+    } else {
+        base_vis_rows
     }
 }
 
@@ -885,7 +924,8 @@ impl NativeMcmState {
         }
     }
 
-    /// Visible option row count for the currently active mod (1 row fewer when submenu tabs show).
+    /// Visible option row count for the currently active mod (1 row fewer when submenu tabs show,
+    /// and 3 fewer for JSON submenus displaying a banner image alongside option rows).
     pub fn visible_option_rows(&self) -> usize {
         let has_tabs = match self.mods.get(self.selected_mod) {
             Some(ModSource::LegacyMcm { .. }) => self.legacy_snapshot.sub_menus.iter().any(|sm| sm.enabled),
@@ -895,11 +935,21 @@ impl NativeMcmState {
                 .is_some_and(|jm| editable_json_submenus(jm).len() > 1),
             _ => false,
         };
-        if has_tabs {
+        let base = if has_tabs {
             MAX_VISIBLE_ROWS.saturating_sub(1)
         } else {
             MAX_VISIBLE_ROWS
+        };
+        if let Some((_, sm)) = match self.mods.get(self.selected_mod) {
+            Some(ModSource::McmJson { json_index, .. }) => self
+                .json_mods
+                .get(*json_index)
+                .and_then(|jm| active_json_submenu(jm, self.selected_submenu)),
+            _ => None,
+        } {
+            return effective_json_vis_rows(base, sm);
         }
+        base
     }
 
     /// Total option count for the currently selected mod / submenu.
@@ -910,7 +960,7 @@ impl NativeMcmState {
                 .json_mods
                 .get(*json_index)
                 .and_then(|jm| active_json_submenu(jm, self.selected_submenu))
-                .map_or(0, |(_, sm)| sm.options.len()),
+                .map_or(0, |(_, sm)| visible_json_options(sm).len()),
             Some(ModSource::CodeMod { id, .. }) => launch
                 .and_then(|l| l.0.schema_view(id))
                 .map_or(0, |s| s.keys.len()),
@@ -985,7 +1035,16 @@ impl NativeMcmState {
             .and_then(|p| list.iter().position(|m| m == p))
             .unwrap_or(0)
             .min(list.len().saturating_sub(1));
+        let changed = list.get(self.selected_mod) != prev.as_ref();
         self.mods = list;
+        if changed {
+            if let Some(ModSource::McmJson { json_index, .. }) = self.mods.get(self.selected_mod) {
+                self.selected_submenu = self
+                    .json_mods
+                    .get(*json_index)
+                    .map_or(0, initial_json_submenu_index);
+            }
+        }
         let visible_mods = self.filtered_mod_indices();
         let sel_pos = visible_mods
             .iter()
@@ -1123,6 +1182,8 @@ fn format_json_value(opt: &McmJsonOption, val: f64, multi: Option<[f64; 3]>) -> 
             if !opt.strings.is_empty() {
                 let idx = val.round().max(0.0) as usize;
                 opt.strings.get(idx).cloned().unwrap_or_else(|| format!("{idx}"))
+            } else if let Some(s) = &opt.static_string {
+                s.clone()
             } else if opt.kind == McmOptionType::Text {
                 String::new()
             } else {
@@ -1188,7 +1249,13 @@ fn select_mod_at(state: &mut NativeMcmState, idx: usize, game: Option<&mut fnv_g
     state.selected_mod = idx;
     state.selected_option = 0;
     state.option_scroll = 0;
-    state.selected_submenu = 0;
+    state.selected_submenu = match state.mods.get(idx) {
+        Some(ModSource::McmJson { json_index, .. }) => state
+            .json_mods
+            .get(*json_index)
+            .map_or(0, initial_json_submenu_index),
+        _ => 0,
+    };
     let visible_mods = state.filtered_mod_indices();
     let sel_pos = visible_mods.iter().position(|&i| i == idx).unwrap_or(0);
     adjust_scroll(&mut state.mod_scroll, sel_pos, visible_mods.len(), rail_visible_rows());
@@ -1340,7 +1407,8 @@ pub(super) fn activate_selected_option(
         Some(ModSource::McmJson { json_index, .. }) => {
             if let Some(jm) = state.json_mods.get(json_index).cloned() {
                 if let Some((sm_idx, sm)) = active_json_submenu(&jm, state.selected_submenu) {
-                    if let Some(opt) = sm.options.get(state.selected_option) {
+                    let vis_opts = visible_json_options(sm);
+                    if let Some(&(raw_idx, opt)) = vis_opts.get(state.selected_option) {
                         if !opt.enabled {
                             return;
                         }
@@ -1392,7 +1460,7 @@ pub(super) fn activate_selected_option(
                                     &opt.suffix,
                                     &sc,
                                     cur,
-                                    (json_index, sm_idx, state.selected_option),
+                                    (json_index, sm_idx, raw_idx),
                                     opt.explicit_default(),
                                 ) {
                                     state.scale_draft = Some(draft);
@@ -1416,7 +1484,7 @@ pub(super) fn activate_selected_option(
                                 if let Some(draft) = ScaleDraft::try_from_json_multi(
                                     opt,
                                     cur_vals,
-                                    (json_index, sm_idx, state.selected_option),
+                                    (json_index, sm_idx, raw_idx),
                                 ) {
                                     state.scale_draft = Some(draft);
                                     state.focus = NativeMcmFocus::ScaleModal;
@@ -1453,7 +1521,7 @@ pub(super) fn activate_selected_option(
                                     initial_rgb: rgb,
                                     active_channel: 0,
                                     default_rgb,
-                                    json_target: Some((json_index, sm_idx, state.selected_option)),
+                                    json_target: Some((json_index, sm_idx, raw_idx)),
                                     awaiting_init: false,
                                     init_wait_frames: 0,
                                     user_edited: false,
@@ -1481,7 +1549,7 @@ pub(super) fn activate_selected_option(
                                     items,
                                     cursor,
                                     scroll,
-                                    json_target: Some((json_index, sm_idx, state.selected_option)),
+                                    json_target: Some((json_index, sm_idx, raw_idx)),
                                     codemod_target: None,
                                 });
                                 state.focus = NativeMcmFocus::ListModal;
@@ -1515,7 +1583,7 @@ pub(super) fn activate_selected_option(
                                         items,
                                         cursor,
                                         scroll,
-                                        json_target: Some((json_index, sm_idx, state.selected_option)),
+                                        json_target: Some((json_index, sm_idx, raw_idx)),
                                         codemod_target: None,
                                     });
                                     state.focus = NativeMcmFocus::ListModal;
@@ -1534,8 +1602,7 @@ pub(super) fn activate_selected_option(
                                 }
                             }
                             McmOptionType::Keybind => {
-                                state.awaiting_keybind_json =
-                                    Some((json_index, sm_idx, state.selected_option));
+                                state.awaiting_keybind_json = Some((json_index, sm_idx, raw_idx));
                                 state.focus = NativeMcmFocus::KeybindModal;
                             }
                             McmOptionType::Header | McmOptionType::Spacer => {}
@@ -2222,46 +2289,96 @@ pub(super) fn draw(
                         opts_top = top + OPTION_ROW + 6.0;
                     }
                     if let Some((_, sm)) = tabs.get(active_tab) {
-                        if let Some(opt) = sm.options.get(state.selected_option) {
+                        let vis_opts = visible_json_options(sm);
+                        if let Some(&(_, opt)) = vis_opts.get(state.selected_option) {
                             info_line = opt.mouse.clone();
+                        }
+                        // Render a top diagram/banner image when the submenu carries an untitled
+                        // header option with an image (e.g. MCM Extender visual guides & maps).
+                        let banner_opt = sm.options.iter().find(|o| is_json_banner_option(o));
+                        let has_non_banner_rows = !vis_opts.is_empty();
+                        if let Some(img) = banner_opt.and_then(|o| o.image.as_ref()) {
+                            let norm = normalize_interface_picture_path(&img.filename);
+                            if let Some((tex, rect)) = textures.get(&norm).cloned() {
+                                let aspect = if img.width > 1.0 && img.height > 1.0 {
+                                    img.width / img.height
+                                } else {
+                                    6.0
+                                };
+                                let max_h = if has_non_banner_rows { 96.0 } else { 420.0 };
+                                let draw_w = pane_w.min(max_h * aspect);
+                                let draw_h = (draw_w / aspect).min(max_h);
+                                let base_x = pane_left + (pane_w - draw_w) * 0.5;
+                                let max_x = pane_left + (pane_w - draw_w).max(0.0);
+                                let draw_x = (base_x + img.offset_x).clamp(pane_left, max_x);
+                                let max_y = (top + 520.0 - draw_h).max(opts_top);
+                                let off_y = img.offset_y.clamp(-8.0, 12.0);
+                                let draw_y = (opts_top + off_y).clamp(top, max_y);
+                                root.spawn((
+                                    from_middle(draw_x, draw_y, draw_w, draw_h),
+                                    ImageNode { image: tex, rect, ..default() },
+                                    Pickable::IGNORE,
+                                ));
+                                opts_top = (draw_y + draw_h + 8.0).max(opts_top + draw_h + 8.0);
+                            }
                         }
                         let cols = usize::from(sm.columns.clamp(1, 2));
                         let col_gap = 12.0;
                         let col_w = if cols == 2 { (pane_w - col_gap) / 2.0 } else { pane_w };
-                        let vis_slots = vis_opt_rows * cols;
+                        let effective_vis_rows = vis_opt_rows;
+                        let vis_slots = effective_vis_rows * cols;
                         let scroll = if cols == 2 {
-                            let total_rows = sm.options.len().div_ceil(2);
+                            let total_rows = vis_opts.len().div_ceil(2);
                             let scroll_row = (state.option_scroll / 2)
-                                .min(total_rows.saturating_sub(vis_opt_rows));
+                                .min(total_rows.saturating_sub(effective_vis_rows));
                             scroll_row * 2
                         } else {
-                            state.option_scroll.min(sm.options.len().saturating_sub(vis_opt_rows))
+                            state.option_scroll.min(vis_opts.len().saturating_sub(effective_vis_rows))
                         };
-                        for (vis_idx, (i, opt)) in sm
-                            .options
+                        for (drawn_idx, (vis_pos, &(raw_idx, opt))) in vis_opts
                             .iter()
                             .enumerate()
                             .skip(scroll)
                             .take(vis_slots)
                             .enumerate()
                         {
-                            let col = vis_idx % cols;
-                            let row = vis_idx / cols;
+                            let col = drawn_idx % cols;
+                            let row = drawn_idx / cols;
                             let x = pane_left + col as f32 * (col_w + col_gap);
                             let y = opts_top + row as f32 * OPTION_ROW;
-                            let selected = state.focus == NativeMcmFocus::Options && i == state.selected_option;
-                            let val = json_values.iter().find(|(k, _)| *k == i).map_or(0.0, |(_, v)| *v);
-                            let multi = state.active_json_multi.iter().find(|(k, _)| *k == i).map(|(_, v)| *v);
+                            let selected = state.focus == NativeMcmFocus::Options && vis_pos == state.selected_option;
+                            let val = json_values.iter().find(|(k, _)| *k == raw_idx).map_or(0.0, |(_, v)| *v);
+                            let multi = state.active_json_multi.iter().find(|(k, _)| *k == raw_idx).map(|(_, v)| *v);
                             let value = format_json_value(opt, val, multi);
                             let swatch_rgb = (opt.kind == McmOptionType::Color)
                                 .then(|| json_option_rgb(opt, val, multi));
+                            let opt_tex = opt
+                                .image
+                                .as_ref()
+                                .map(|img| normalize_interface_picture_path(&img.filename))
+                                .and_then(|k| textures.get(&k).cloned());
                             let shade = if opt.enabled && !opt.visible_disabled { Shade::Bright } else { Shade::Dim };
                             let indent = f32::from(opt.indent) * 14.0;
+                            let img_shift = if opt_tex.is_some() { 30.0 } else { 0.0 };
                             let val_reserve = if swatch_rgb.is_some() { 116.0 } else { col_w * 0.28 };
-                            let label = fit_text(|t| f.entry.font.width(t), &opt.title, (col_w - val_reserve - indent - 16.0).max(40.0));
-                            root.spawn((Button, NativeMcmButton::OptionRow(i), boxed(from_middle(x, y, col_w, OPTION_ROW), selected)))
+                            let label = fit_text(|t| f.entry.font.width(t), &opt.title, (col_w - val_reserve - indent - img_shift - 16.0).max(40.0));
+                            root.spawn((Button, NativeMcmButton::OptionRow(vis_pos), boxed(from_middle(x, y, col_w, OPTION_ROW), selected)))
                                 .with_children(|r| {
-                                    sm_text(r, &f.entry, &label, 10.0 + indent, BASE, color(shade));
+                                    if let Some((tex, rect)) = opt_tex {
+                                        r.spawn((
+                                            Node {
+                                                position_type: PositionType::Absolute,
+                                                left: u(10.0 + indent),
+                                                top: u((OPTION_ROW - 24.0) / 2.0),
+                                                width: u(24.0),
+                                                height: u(24.0),
+                                                ..default()
+                                            },
+                                            ImageNode { image: tex, rect, ..default() },
+                                            Pickable::IGNORE,
+                                        ));
+                                    }
+                                    sm_text(r, &f.entry, &label, 10.0 + indent + img_shift, BASE, color(shade));
                                     if let Some(rgb) = swatch_rgb {
                                         let vw = f.entry.font.width(&value);
                                         spawn_inline_swatch(r, col_w - vw - 40.0, rgb);
@@ -2930,11 +3047,11 @@ fn active_mod_log_summary(state: &NativeMcmState) -> Option<String> {
             let jm = state.json_mods.get(*json_index)?;
             let (_, sm) = active_json_submenu(jm, state.selected_submenu)?;
             let mut parts = Vec::new();
-            for (i, opt) in sm.options.iter().enumerate().take(6) {
+            for (raw_idx, opt) in visible_json_options(sm).into_iter().take(6) {
                 let val = state
                     .active_json_values
                     .iter()
-                    .find_map(|(idx, v)| (*idx == i).then_some(*v))
+                    .find_map(|(idx, v)| (*idx == raw_idx).then_some(*v))
                     .unwrap_or(0.0);
                 parts.push(format!("{} {:?}={}", opt.id, opt.title, val));
             }
@@ -4155,6 +4272,17 @@ pub(super) fn draw_native_mods_overlay(
                 resolve_tex(img);
             }
         }
+        if let Some(ModSource::McmJson { json_index, .. }) = state.mods.get(state.selected_mod) {
+            if let Some(jm) = state.json_mods.get(*json_index) {
+                if let Some((_, sm)) = active_json_submenu(jm, state.selected_submenu) {
+                    for opt in &sm.options {
+                        if let Some(img) = &opt.image {
+                            resolve_tex(&img.filename);
+                        }
+                    }
+                }
+            }
+        }
     }
     let f = &look.faces;
     let lb = ListBox { left: -560.0, width: 920.0 };
@@ -4986,6 +5114,134 @@ mod tests {
         let (idx1, sm1) = active_json_submenu(&jm, 1).unwrap();
         assert_eq!(idx1, 2);
         assert_eq!(sm1.list_title, "Misc");
+    }
+
+    #[test]
+    fn initial_json_submenu_index_respects_active_flag() {
+        let parse = |body: &str| mcm_json::parse_mcm_json(body, &std::collections::BTreeMap::new()).unwrap();
+
+        let none_active = parse(
+            r#"{
+                "modName": "A",
+                "displayName": "A",
+                "submenus": {
+                    "1": { "listTitle": "First", "enable": 1, "options": { "1": { "title": "O1", "type": 5, "enable": 1 } } },
+                    "2": { "listTitle": "Second", "enable": 1, "options": { "1": { "title": "O2", "type": 5, "enable": 1 } } }
+                }
+            }"#,
+        );
+        assert_eq!(initial_json_submenu_index(&none_active), 0);
+
+        let single_active = parse(
+            r#"{
+                "modName": "B",
+                "displayName": "B",
+                "submenus": {
+                    "1": { "listTitle": "First", "enable": 1, "options": { "1": { "title": "O1", "type": 5, "enable": 1 } } },
+                    "2": { "listTitle": "Second", "enable": 1, "active": 1, "options": { "1": { "title": "O2", "type": 5, "enable": 1 } } }
+                }
+            }"#,
+        );
+        assert_eq!(initial_json_submenu_index(&single_active), 1);
+
+        let multi_active = parse(
+            r#"{
+                "modName": "C",
+                "displayName": "C",
+                "submenus": {
+                    "1": { "listTitle": "First", "enable": 1, "options": { "1": { "title": "O1", "type": 5, "enable": 1 } } },
+                    "2": { "listTitle": "Second", "enable": 1, "active": 1, "options": { "1": { "title": "O2", "type": 5, "enable": 1 } } },
+                    "3": { "listTitle": "Third", "enable": 1, "active": 1, "options": { "1": { "title": "O3", "type": 5, "enable": 1 } } }
+                }
+            }"#,
+        );
+        assert_eq!(initial_json_submenu_index(&multi_active), 1);
+
+        // Selecting a JSON mod switches `selected_submenu` via `initial_json_submenu_index`.
+        let mut st = NativeMcmState::default();
+        st.json_mods.push(single_active);
+        st.rebuild_mod_list(None);
+        assert_eq!(st.selected_submenu, 1);
+        st.selected_submenu = 0;
+        select_mod_at(&mut st, 0, None);
+        assert_eq!(st.selected_submenu, 1);
+    }
+
+    #[test]
+    fn json_banner_filtering_and_scroll_clamping_stay_in_sync() {
+        let mut options = vec![McmJsonOption {
+            id: 1,
+            title: String::new(),
+            mouse: String::new(),
+            kind: McmOptionType::Header,
+            enabled: true,
+            visible_disabled: false,
+            indent: 0,
+            suffix: String::new(),
+            scale: None,
+            scales: vec![],
+            strings: vec![],
+            static_string: None,
+            image: Some(fnv_game::mcm_json::McmJsonImage {
+                filename: "Interface/Demo/Banner.dds".into(),
+                width: 720.0,
+                height: 120.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+            }),
+            vars: vec![],
+            call: None,
+        }];
+        for id in 2..=17 {
+            options.push(McmJsonOption {
+                id,
+                title: format!("Row {id}"),
+                mouse: String::new(),
+                kind: McmOptionType::Toggle,
+                enabled: true,
+                visible_disabled: false,
+                indent: 0,
+                suffix: String::new(),
+                scale: None,
+                scales: vec![],
+                strings: vec![],
+                static_string: None,
+                image: None,
+                vars: vec![],
+                call: None,
+            });
+        }
+        let sm = fnv_game::mcm_json::McmJsonSubmenu {
+            id: 0,
+            list_title: "BannerPage".into(),
+            page_title: "BannerPage".into(),
+            columns: 1,
+            enabled: true,
+            active: false,
+            options,
+        };
+        let vis = visible_json_options(&sm);
+        assert_eq!(vis.len(), 16);
+        assert_eq!(vis[0].0, 1, "raw index 0 banner must be excluded");
+        assert_eq!(effective_json_vis_rows(14, &sm), 11);
+        assert_eq!(effective_json_vis_rows(4, &sm), 3);
+
+        let mut st = NativeMcmState::default();
+        st.json_mods.push(McmJsonMod {
+            mod_name: "BannerMod".into(),
+            display_name: "Banner Mod".into(),
+            description: String::new(),
+            save_file: None,
+            requirements: vec![],
+            submenus: vec![sm],
+        });
+        st.rebuild_mod_list(None);
+        assert_eq!(st.active_option_count(None), 16);
+        assert_eq!(st.visible_option_rows(), 11);
+        st.selected_option = 99;
+        st.clamp_option_cursor(None);
+        assert_eq!(st.selected_option, 15);
+        assert_eq!(st.option_scroll, 5);
     }
 
     #[test]
@@ -6757,6 +7013,8 @@ mod tests {
                 scale: None,
                 scales: vec![],
                 strings: vec![],
+                static_string: None,
+                image: None,
                 vars: vec![],
                 call: None,
             })
@@ -6773,6 +7031,7 @@ mod tests {
                 page_title: "Many".into(),
                 columns: 2,
                 enabled: true,
+                active: false,
                 options: opts,
             }],
         });

@@ -17,18 +17,25 @@ Spec: #8809, [mcm.md](../../spec-notes/mcm.md) (§7.2)
   `submenus`.
 - `requirements[]` entries: `type` (`dll`, `file`, `plugin`, `nvse`), `file`/`name`,
   `version`.
-- `submenus.<id>` keys: `listTitle`, `pageTitle`, `columns`, `enable`, `options`.
+- `submenus.<id>` keys: `listTitle`, `pageTitle`, `columns`, `enable`, `active` (truthy
+  initial/default-selection flag, `[hypothesis]`), `options`.
 - `options.<id>` keys: `title`, `mouse`, `type` (including `6` Action / custom toggle,
   `7` Text, `8` MultiScale, `9` Color inferred by analogy with MCM 1.5 §2.3–§2.4),
   `enable` (including `2` visible-disabled), `indent`, `suffix`, `scale` (`valueMin`,
   `valueMax`, `valueIncrement`, `valueDecimal`), `scales` / `scale1`–`scale3`
-  (conjectured multi-channel scale descriptors), `strings`, `vars` (`form`, `auxVar`,
+  (conjectured multi-channel scale descriptors), `strings`, `string` (static display
+  value string, e.g. for info-only `type == 7` rows, `[hypothesis]`), `image` (string
+  filename shorthand or object `{ filename | path, width, height, offsetX, offsetY }`,
+  `[hypothesis]`), `vars` (`form`, `auxVar`,
   `key`, `configINI`, `iniPath`, `global`, `uiTrait`, `numVar`, `default`), `call`
   (`type`: `udf`/`file`, `value`).
 - Relative-path rules: whether `saveFile`, `iniPath`, and `requirements[].file` allow
   subfolders under their base directory and reject `..`, absolute paths, or drive
-  prefixes (NVForever enforces fail-closed confinement under `mod_files::on_disk` as
-  `[design]`).
+  prefixes, and whether `saveFile` accepts the sibling plugin INI path rule
+  `../NVSE/Plugins/<name>.ini` (`[hypothesis]` for the external mod convention).
+  NVForever enforces fail-closed confinement under `mod_files::on_disk`, permitting
+  `../NVSE/Plugins/<name>.ini` only as a single `.ini` filename segment with a
+  non-empty stem and symlink refusal + `guard_write` on writes (`[design]`).
 
 In a public MCM Extender readme/wiki/release archive and a real JSON-configured mod
 (without reading any DLL source), inspect the directory layout and JSON keys used across

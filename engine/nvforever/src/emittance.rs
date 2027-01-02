@@ -1,8 +1,7 @@
 //! External emittance (docs/spec-notes/world.md §8): references can name an emittance
 //! source (REFR XEMI): a region whose weather's sunlight colour at the current hour (the
 //! weather on screen when the region lists it, else its likeliest one), or a
-//! light's colour times its fade (the tutorials: emittance carries the light's colour and
-//! brightness, level-design.md §2), drives them [hypothesis]. It scales:
+//! light's colour ([`light_source`]), drives them [hypothesis]. It scales:
 //! - shapes whose shader property sets BSShaderFlags bit 29 "External_Emittance": the
 //!   surface colour of unlit shapes (light beams and rays), the emitted light of lit ones
 //!   (glowing windows), where a black emissive colour gives way to the source's;
@@ -39,7 +38,7 @@ pub struct EmittancePlugin;
 impl Plugin for EmittancePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<EmittanceState>()
-            .add_systems(Update, (script_drawn_emittance, update_emittance.after(crate::sky::update_sky).after(crate::lights::sync_script_lights)).chain())
+            .add_systems(Update, (script_drawn_emittance.after(nvf_play::fade::FadeStep), update_emittance.after(crate::sky::update_sky).after(crate::lights::sync_script_lights)).chain())
             .add_systems(Last, release_copies);
     }
 }
@@ -93,8 +92,20 @@ pub(crate) enum RoomRayEmittance {
 enum Source {
     /// A region's weathers by form ID (those that load), and which one shows.
     Weather(RegionEmittance, HashMap<u32, Weather>),
-    /// A light's colour × fade, linear (for materials) and as display values (for lights).
+    /// A light's colour for surfaces (linear, [`light_source`]) and for lights (display values).
     Color(LinearRgba, LinearRgba),
+}
+
+/// What a light hands on as an emittance source. A surface takes its colour alone: in the
+/// original a Freeside street lamp's beam and lit head follow the light's colour, and stay lit
+/// when a test plugin sets its fade to 0 [observed: world.md §8 "A light as the source"]. A light
+/// that names a light still takes colour × fade [hypothesis: not compared].
+fn light_source(colour: [u8; 3], fade: f32) -> Source {
+    let shown = colour.map(|b| f32::from(b) / 255.0 * fade.max(0.0));
+    Source::Color(
+        LinearRgba::rgb(srgb_to_linear(colour[0]), srgb_to_linear(colour[1]), srgb_to_linear(colour[2])),
+        LinearRgba::rgb(shown[0], shown[1], shown[2]),
+    )
 }
 
 /// A light whose colour (display values, lights.rs `display_color`) an emittance source
@@ -130,11 +141,7 @@ impl EmittanceState {
                         r.listed.iter().filter_map(|&f| Some((f, weather(world.lo, world.schema, f)?))).collect();
                     ws.contains_key(&r.best).then_some(Source::Weather(r, ws))
                 }
-                Emittance::Light { color: c, fade } => {
-                    let f = fade.max(0.0);
-                    let shown = c.map(|b| b as f32 / 255.0 * f);
-                    Some(Source::Color(LinearRgba::rgb(srgb_to_linear(c[0]) * f, srgb_to_linear(c[1]) * f, srgb_to_linear(c[2]) * f), LinearRgba::rgb(shown[0], shown[1], shown[2])))
-                }
+                Emittance::Light { color, fade } => Some(light_source(color, fade)),
             })
             .is_some()
     }
@@ -147,12 +154,7 @@ impl EmittanceState {
             if !matches!(source, Some(Source::Color(_, _))) { continue; }
             let Some(original) = fnv_world::lighting::light_data(world.lo, world.schema, form) else { continue };
             let light = game.session_light_data(fnv_sim::FormId(form), original);
-            let fade = light.fade.max(0.0);
-            let shown = light.color.map(|b| b as f32 / 255.0 * fade);
-            *source = Some(Source::Color(
-                LinearRgba::rgb(srgb_to_linear(light.color[0]) * fade, srgb_to_linear(light.color[1]) * fade, srgb_to_linear(light.color[2]) * fade),
-                LinearRgba::rgb(shown[0], shown[1], shown[2]),
-            ));
+            *source = Some(light_source(light.color, light.fade));
         }
         self.hour = None;
     }
@@ -252,19 +254,23 @@ fn release_copies(time: Res<Time<Real>>, mut state: ResMut<EmittanceState>, trim
 }
 
 /// Shapes drawn by scripts (`nvf_play::script_draw`) whose colour an emittance source
-/// drives get their driven material copy, as streamed references do (world.rs).
-fn script_drawn_emittance(
+/// drives get their driven material copy, as streamed references do (world.rs). One that is
+/// fading in already wears the fade's see-through copy: the driven copy is made from its own
+/// material and goes beneath the fade, or the fade would give back the uncoloured one at its
+/// end (the Strip's street lamp beams stayed white [observed, world.md §8]).
+pub(crate) fn script_drawn_emittance(
     mut commands: Commands,
     world: Option<Res<WorldData>>,
     mut state: ResMut<EmittanceState>,
     mut materials: ResMut<Assets<NifMaterial>>,
-    mut shapes: Query<(Entity, &mut MeshMaterial3d<NifMaterial>, &nvf_play::script_draw::WantsEmittance)>,
+    shapes: Query<(Entity, &MeshMaterial3d<NifMaterial>, Option<&nvf_play::fade::Fading>, &nvf_play::script_draw::WantsEmittance)>,
     mut logged: Local<std::collections::HashSet<u32>>,
 ) {
     let Some(world) = world else { return };
-    for (e, mut m, w) in &mut shapes {
-        if let Some(copy) = state.material(&world, &mut materials, &m.0, w.0) {
-            m.0 = copy;
+    for (e, m, fading, w) in &shapes {
+        let own = nvf_play::fade::persistent_material(&m.0, None, fading, None, None);
+        if let Some(copy) = state.material(&world, &mut materials, own, w.0) {
+            nvf_play::fade::queue_followed(&mut commands, e, copy);
             if logged.insert(w.0) {
                 info!("emittance: shapes drawn by scripts take source {:#010x}", w.0);
             }
@@ -682,6 +688,37 @@ mod tests {
         app.world_mut().resource_mut::<SkyState>().hour = 12.0;
         schedule.run(app.world_mut());
         assert_eq!(emissive(&app, &black.2), [0.0; 3], "the region is black by day");
+    }
+
+    /// A light as the source: a surface takes its colour, whatever its fade, and a light that
+    /// names it takes colour × fade.
+    #[test]
+    fn a_lights_fade_scales_the_lights_it_drives_and_no_surface() {
+        use bevy::ecs::system::RunSystemOnce;
+        const COLOUR: [u8; 3] = [200, 120, 60];
+        for fade in [-1.0, 0.0, 0.35, 2.6, 6.0] {
+            let mut app = App::new();
+            let mut materials = Assets::<NifMaterial>::default();
+            let mut state = EmittanceState::default();
+            state.sources.insert(1, Some(light_source(COLOUR, fade)));
+            let mut driven = |unlit| {
+                let copy = materials.add(NifMaterial::default());
+                state.driven.push(Driven { copy: copy.clone(), source: 1, base_color: LinearRgba::WHITE, emissive: LinearRgba::rgb(3.0, 3.0, 3.0), unlit });
+                copy
+            };
+            let (beam, lamp) = (driven(true), driven(false));
+            let light = app.world_mut().spawn((PointLight::default(), LightEmittance { source: 1, color: LinearRgba::WHITE })).id();
+            app.insert_resource(SkyState::default()).insert_resource(state).insert_resource(materials);
+            app.world_mut().run_system_once(update_emittance).unwrap();
+
+            let near = |a: LinearRgba, b: [f32; 3]| [a.red, a.green, a.blue].iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+            let materials = app.world().resource::<Assets<NifMaterial>>();
+            let own = COLOUR.map(srgb_to_linear);
+            assert!(near(materials.get(&beam).unwrap().base.base_color.to_linear(), own), "beam at fade {fade}");
+            assert!(near(materials.get(&lamp).unwrap().base.emissive, own.map(|c| c * 3.0)), "lit lamp at fade {fade}");
+            let shown = app.world().get::<PointLight>(light).unwrap().color.to_linear();
+            assert!(near(shown, COLOUR.map(|b| f32::from(b) / 255.0 * fade.max(0.0))), "light at fade {fade}: {shown:?}");
+        }
     }
 
     #[test]

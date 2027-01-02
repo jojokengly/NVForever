@@ -441,6 +441,8 @@ fn native_mcm_json_rejects_and_guards_out_of_range_var_keys() {
             scale: None,
             scales: Vec::new(),
             strings: Vec::new(),
+            static_string: None,
+            image: None,
             vars: vec![McmJsonVar {
                 form: Some("00000014".into()),
                 aux_var: Some("*_Sample_Direct".into()),

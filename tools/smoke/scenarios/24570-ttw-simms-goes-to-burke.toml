@@ -5,7 +5,7 @@ note = "Needs Tale of Two Wastelands' Data folder in NVF_TTW_DATA. The player is
 areas = ["ai", "quests", "ttw"]
 paths = ["crates/fnv-ai/src/carry.rs", "crates/fnv-ai/src/goal.rs", "crates/fnv-game/src/ai.rs"]
 requires = ["NVF_TTW_DATA"]
-env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_AIDS_FROM_SCRIPTS = "1", NVF_PLAY_TEST_CONSOLE = "4:startquest MS11;4.3:MisterBurkeRef.moveto player;4.6:close;7:LucasSimmsRef.moveto player;7.3:set MS11.battle to 1;7.6:close;8:LucasSimmsRef.evp;8.2:close" }
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_AIDS_FROM_SCRIPTS = "1", NVF_PLAY_TEST_CONSOLE = "4:startquest MS11;4.3:MisterBurkeRef.moveto player;4.6:close;8.5:LucasSimmsRef.moveto player;8.8:set MS11.battle to 1;9.1:close;9.6:LucasSimmsRef.evp;9.8:close" }
 args = ["--data", "{env:NVF_TTW_DATA}", "--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--cell", "MegatonMoriartysSaloon", "--play", "--hour", "12", "--no-voice", "--npc-packages", "all,LucasSimmsRef,MisterBurkeRef"]
 run_seconds = 60
 timeout = 1200

@@ -47,24 +47,27 @@ any asset path that takes `assets/...` (textures, icons, `.kf` clips, audio,
 glTF models), a `game:/...` path instead names a file in the player's own game
 data, read from the game archives and loose `Data` files and never copied into
 the mod. The same segment and extension rules validate both prefixes, and there
-is no new permission. Bone-prop meshes (`anim.attach_prop_to_bone`) stay
-package-only (`assets/...`) as in #7980, and so do the asset paths of
-`world-builder-v04`, `vfx-render-v04` and `dialogue-v04`, which refuse `game:/`
-at every API. An older build refuses a `0.4.1` manifest outright, so a mod using
-`game:/` fails at load there rather than mid-play; a `0.4` or older manifest
-that passes a `game:/` path is refused at the call.
+is no new permission. Bone-prop meshes (`anim.attach_prop_to_bone`) stay package-only (`assets/...`)
+as in #7980, and `dialogue-v04` stays package-only at every API. On `api = "0.4.1"`, `world-builder-v04` and `vfx-render-v04` accept `game:/`
+(`.glb`/`.gltf`/`.nif`) on static chunk visuals and static batch assets (other
+asset paths on those two interfaces remain package-only). An older build refuses a `0.4.1` manifest
+outright, so a mod using `game:/` fails at load there rather than mid-play; a
+`0.4` or older manifest that passes a `game:/` path is refused at the call.
 
 - **Full `Data/`-relative paths.** A `game:/` path is the whole path under
   `Data/`: `game:/meshes/...`, `game:/textures/...`, `game:/sound/...`. The host
   does not prepend `meshes\` (or any folder) to it.
-- **`.nif` scope.** `game:/...nif` loads only in `combat.spawn_projectile`
-  today. Content forms (`content`), `vehicles` and `world.destruct` refuse it
-  with an error that points to a glTF asset and to #8779, where runtime `.nif`
-  loading is tracked; `vfx`, `world-builder`, `ui-menus` and `assets.preload`
-  refuse it with an error that lists the extensions they take.
-  `world.destruct` meshes are `.glb`/`.gltf` under `assets/` or `game:/`; any
-  other path is refused at the call, as the loader could not read it.
-  Existing `assets/...nif` and `meshes\...nif` paths are unchanged.
+- **`.nif` scope (#8779).** On `api = "0.4.1"`, `game:/...nif` loads for
+  `combat.spawn_projectile`, content `WorldObject` forms and model swaps,
+  `vehicles`, `world.destruct` (replacement stages and debris `chunk_asset`,
+  which now draws glTF as well as `.nif`), `vfx` mesh instances, `world-builder`
+  interior shells, door portals, static chunk visuals, and static batches, and
+  `ui-menus` 3D previews. Weapons, armor, consumables, and misc items still
+  refuse `game:/...nif` because nothing draws them yet. A static chunk whose
+  visual is a `.nif` has no collision unless `collision_asset` names a glTF
+  file. Package `assets/...nif` is refused from API `0.4.1` on (accepted with
+  a warning on API `< 0.4.1` for `content` and `vehicles`); legacy bare
+  `meshes\...nif` paths are unchanged.
 - **A missing game file.** `assets.preload` reports `AssetState::Failed` for it.
   Commands that are queued and drained later (audio, vfx, hud, content,
   dialogue, vehicles, `anim.play`, projectiles, radio, cutscenes, destructibles)

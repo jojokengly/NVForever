@@ -732,9 +732,14 @@ pub fn with_asset_api<R>(api: crate::ApiVersion, validate: impl FnOnce() -> R) -
     validate()
 }
 
+/// Returns the manifest API set by [`with_asset_api`], if any.
+pub(crate) fn current_asset_api() -> Option<crate::ApiVersion> {
+    ASSET_API.with(std::cell::Cell::get)
+}
+
 /// [`require_game_asset_api`] against the API set by [`with_asset_api`], if any.
 pub(crate) fn require_scoped_game_asset_api(path: &str) -> Result<(), String> {
-    match ASSET_API.with(std::cell::Cell::get) {
+    match current_asset_api() {
         Some(api) => require_game_asset_api(path, api),
         None => Ok(()),
     }
@@ -1058,8 +1063,23 @@ pub fn validate_post_process_patch(patch: &PostProcessPatch) -> Result<(), Strin
     Ok(())
 }
 
+/// Validates a model asset path that accepts `package_extensions` under
+/// `assets/` and additionally accepts `.nif` under `game:/` (gated on
+/// `api >= 0.4.1` via [`require_scoped_game_asset_api`], #8779).
+pub fn validate_model_asset_path(
+    path: &str,
+    package_extensions: &[&str],
+    allow_procedural: bool,
+    field: &str,
+) -> Result<(), String> {
+    if is_game_asset_path(path) && path.to_ascii_lowercase().ends_with(".nif") {
+        return validate_asset_path(path, &[".nif"], false, field);
+    }
+    validate_asset_path(path, package_extensions, allow_procedural, field)
+}
+
 pub fn validate_mesh_instance_spec(spec: &MeshInstanceSpec) -> Result<(), String> {
-    validate_asset_path(&spec.asset, &[".glb", ".gltf"], true, "asset")?;
+    validate_model_asset_path(&spec.asset, &[".glb", ".gltf"], true, "asset")?;
     validate_transform(spec.transform)?;
     if let Some(tint) = spec.tint {
         validate_rgb(tint, "tint")?;
@@ -1082,16 +1102,32 @@ pub fn validate_vfs_sound_path(raw: &str) -> Result<String, String> {
     if normalized.starts_with('\\') {
         return Err("vfs-path must be a relative game VFS path".into());
     }
-    for segment in normalized.split('\\') {
+    let is_folder = normalized.ends_with('\\');
+    let body = if is_folder {
+        &normalized[..normalized.len() - 1]
+    } else {
+        normalized.as_str()
+    };
+    if body.is_empty() {
+        return Err("vfs-path must not be empty".into());
+    }
+    for segment in body.split('\\') {
         if segment.is_empty() || segment == "." || segment == ".." {
             return Err("vfs-path must not contain empty, '.', or '..' segments".into());
         }
     }
-    let lower = normalized.to_ascii_lowercase();
-    if !(lower.ends_with(".wav") || lower.ends_with(".ogg")) {
-        return Err("vfs-path must end with .wav or .ogg".into());
+    let mut lower = normalized.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("data\\") {
+        if rest.is_empty() {
+            return Err("vfs-path must not be empty after stripping data\\ prefix".into());
+        }
+        lower = rest.to_owned();
     }
-    Ok(lower)
+    if is_folder || lower.ends_with(".wav") || lower.ends_with(".ogg") {
+        Ok(lower)
+    } else {
+        Err("vfs-path must end with .wav, .ogg, or a trailing separator for a sound folder".into())
+    }
 }
 
 pub fn validate_sound_source(source: &SoundSource) -> Result<(), String> {
@@ -1444,6 +1480,10 @@ mod tests {
         for bad_mesh in [
             "assets/../escape.glb",
             "assets/meshes/model.fbx",
+            "assets/meshes/model.nif",
+            "game:/../escape.nif",
+            "game:/meshes/bad\0.nif",
+            "game:/C:/meshes/bad.nif",
             "drive:/meshes/model.glb",
             "meshes/outside_assets.glb",
         ] {
@@ -1462,5 +1502,91 @@ mod tests {
                 "expected rejection for {bad_mesh:?}"
             );
         }
+
+        // #8779: game:/ .nif mesh instances are allowed on api >= 0.4.1 and refused below.
+        let nif_spec = MeshInstanceSpec {
+            asset: "game:/meshes/synthetic_prop.nif".into(),
+            transform: MeshTransform {
+                translation: [0.0; 3],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+            },
+            tint: None,
+            visible: true,
+        };
+        assert!(with_asset_api(crate::ApiVersion::V041, || validate_mesh_instance_spec(&nif_spec)).is_ok());
+        assert!(with_asset_api(crate::ApiVersion::V04, || validate_mesh_instance_spec(&nif_spec))
+            .unwrap_err()
+            .contains("0.4.1"));
+        assert!(with_asset_api(crate::ApiVersion::V041, || {
+            validate_mesh_instance_spec(&MeshInstanceSpec {
+                asset: "game:/../escape.nif".into(),
+                ..nif_spec.clone()
+            })
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn vfs_sound_path_supports_data_prefix_and_folder_banks() {
+        assert_eq!(
+            validate_vfs_sound_path("sound/fx/engine.WAV").unwrap(),
+            "sound\\fx\\engine.wav"
+        );
+        assert_eq!(
+            validate_vfs_sound_path("fx/impact.ogg").unwrap(),
+            "fx\\impact.ogg"
+        );
+        assert_eq!(
+            validate_vfs_sound_path("Data\\Sound\\FX\\Idle.WAV").unwrap(),
+            "sound\\fx\\idle.wav"
+        );
+        assert_eq!(
+            validate_vfs_sound_path("data/fx/horn.ogg").unwrap(),
+            "fx\\horn.ogg"
+        );
+        assert_eq!(
+            validate_vfs_sound_path("sound/fx/bank/").unwrap(),
+            "sound\\fx\\bank\\"
+        );
+        assert_eq!(
+            validate_vfs_sound_path("Data\\Sound\\FX\\Bank\\").unwrap(),
+            "sound\\fx\\bank\\"
+        );
+        assert_eq!(
+            validate_vfs_sound_path("fx\\bank\\").unwrap(),
+            "fx\\bank\\"
+        );
+
+        for bad in [
+            "",
+            "/",
+            "\\",
+            "data\\",
+            "Data/",
+            "\\sound\\a.wav",
+            "/sound/a.wav",
+            "C:\\sound\\a.wav",
+            "sound:a.wav",
+            "sound\\..\\a.wav",
+            "../a.wav",
+            "sound\\..\\bank\\",
+            "sound\\.\\a.wav",
+            "sound\\\\a.wav",
+            "sound//a.wav",
+            "sound\\bank\\\\",
+            "sound\\a.wav\0",
+            "sound\\a\nb.wav",
+            "sound\\a.exe",
+            "sound\\a.txt",
+            "sound\\bare_name",
+        ] {
+            assert!(
+                validate_vfs_sound_path(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        let too_long = format!("sound\\{}.wav", "a".repeat(MAX_ASSET_PATH_BYTES));
+        assert!(validate_vfs_sound_path(&too_long).is_err());
     }
 }

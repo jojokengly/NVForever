@@ -1,0 +1,9 @@
+== creaturedt-aim.log
+RUN 1.406 creaturedt guns 6.48 57.3
+JIP bIgnoreDTDRFix 0 bProjImpactDmgFix 0 bLocalizedDTDR 0
+CHECK 11.390 0 1 37000.0 -117160.0 1 98.9 0 0 20000 2 50000
+DONE 27.015 1
+
+Trooper, 10mm
+  DR 0 DT 0: 4 shots, lost [12.65, 12.65, 12.65, 12.65]
+  DR 30 DT 5: 4 shots, lost [3.85, 3.85, 3.85, 3.85] | DR first 3.85, DT first 5.35 | fits: DR first
