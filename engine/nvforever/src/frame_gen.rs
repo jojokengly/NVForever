@@ -735,7 +735,7 @@ pub(crate) struct PreparedFrameGen {
     /// The UI drawn alone (`fg_ui_layer.rs`) and its view; `None` with `NVF_FG_UI_LAYER=0`.
     ui_layer: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// The pass that draws the UI layer over the generated frame (made the first time).
-    composite: Mutex<Option<crate::fg_ui_layer::Composite>>,
+    composite: Mutex<Option<crate::fg_ui_layer::OverGenerated>>,
     /// The UI layer could not be drawn once (said once; that frame used AMD's HUD-less mode).
     ui_said: AtomicBool,
 }
@@ -983,9 +983,9 @@ fn generate(
     drop(of_view);
     if let Some(layer) = ui_layer {
         let mut composite = fg.composite.lock().unwrap();
-        let composite = composite.get_or_insert_with(|| crate::fg_ui_layer::Composite::new(device.wgpu_device(), FRAME_FORMAT));
-        let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
-        composite.draw(device.wgpu_device(), encoder, layer, &output_view);
+        let composite = composite.get_or_insert_with(|| crate::fg_ui_layer::OverGenerated::new(device.wgpu_device(), FRAME_FORMAT));
+        let (output_view, hudless_view) = (output.create_view(&wgpu::TextureViewDescriptor::default()), hudless.create_view(&wgpu::TextureViewDescriptor::default()));
+        composite.draw(device.wgpu_device(), encoder, layer, target.main_texture_view(), &hudless_view, &output_view);
     }
     fg.history.store(true, Ordering::Relaxed);
     stats.real.fetch_add(1, Ordering::Relaxed);

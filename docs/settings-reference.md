@@ -404,6 +404,26 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
 - Command-line switches: `--no-true-iron-sights`
 - Registered in `engine/nvforever/src/platform_rows.rs`
 
+### `unarmed-zoom`: Empty-hands zoom
+
+- On the page: Hold Aim (right-click) with nothing held in your hands to zoom the camera
+  slightly, as if squinting into the distance.
+- In full: Off by default. On: holding Block / Aim (right-click) while your hands are empty
+  (no weapon drawn, and not blocking with raised fists or a melee weapon) smoothly narrows
+  the camera's field of view by the factor set below, then eases back when released. With
+  the Aiming Draws the Weapon tweak on, holding Aim still draws an equipped weapon and
+  zooms only when unarmed. Does not activate in menus, dialogue, V.A.T.S., free camera or
+  photo mode, and does not count as aiming down iron sights. Not in the original.
+- Registered in `engine/nvf-play/src/aim_zoom.rs`
+
+### `unarmed-zoom-amount`: Empty-hands zoom amount
+
+- On the page: How much holding Aim zooms the camera when your hands are empty (1.10x to
+  2.00x). Needs Empty-hands zoom.
+- A slider: 1.10x to 2.00x optical focal-length zoom in steps of 0.05x; 1.25x by default.
+  Greyed while Empty-hands zoom is off.
+- Registered in `engine/nvf-play/src/aim_zoom.rs`
+
 ### `first-person-body`: Body in first person
 
 - On the page: On: in first person you see your own body and legs when you look down. Off:
@@ -442,6 +462,23 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
   no further. Off by default; real explosions shake the view either way (the Tweaks tab's
   Scale Explosion Shake sizes that shake).
 - Registered in `engine/nvf-play/src/shake.rs`
+
+### `head-bob-walk`: Walking head bob
+
+- On the page: Strength of first-person head bobbing while walking or running (0% off, 100%
+  default, up to 200%). Needs Camera Motion.
+- A slider: 0% to 200% in steps of 10%; 100% by default. Greyed while Global Toggle or
+  Camera Motion (NVF Features) is off.
+- Registered in `engine/nvforever/src/platform_rows.rs`
+
+### `head-bob-sprint`: Sprinting head bob
+
+- On the page: Strength of first-person head bobbing while sprinting (0% off, 100% default,
+  up to 200%). Needs Camera Motion and Sprint.
+- A slider: 0% to 200% in steps of 10%; 100% by default. Scales both the sprinting stride bob
+  and sprinting side camera roll. Greyed while Global Toggle, Camera Motion or Sprint (NVF
+  Features) is off.
+- Registered in `engine/nvforever/src/platform_rows.rs`
 
 ## Gameplay › Dialogue
 
@@ -650,9 +687,9 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
   lines straight and fitting the full horizontal field of view inside the frame with no
   out-of-bounds sampling. The middle of the view looks closer and the top and bottom edges
   are trimmed compared with standard perspective. HUD, menus, the character creator studio,
-  weapon scopes, V.A.T.S. targeting, real terminal screens, the raised Pip-Boy menu, the
-  open console, the in-game editor, and minigame tables (including darts, pool, and poker)
-  stay in standard perspective. Code mods' `world_to_screen` and script `WorldToScreen`
+  weapon scopes, V.A.T.S. targeting, the raised Pip-Boy menu, the open console, the
+  in-game editor, and minigame tables (including darts, pool, and poker) stay in standard
+  perspective. Code mods' `world_to_screen` and script `WorldToScreen`
   still return plain rectilinear coordinates. Not in the original.
 - Registered in `engine/nvforever/src/platform_rows.rs`
 
@@ -683,15 +720,17 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
 
 ### `frame-cap`: Frame rate limit
 
-- On the page: At most this many frames a second (Off: no limit of its own). A lower limit
-  keeps the computer cooler and quieter.
+- On the page: At most this many frames a second (Off: no limit of its own). Pick a preset
+  or type any number (15-1000, or 0 for Off).
 - In full: At most this many frames a second (Off: as many as the computer draws, or the
   display's refresh with vertical sync; with variable refresh the lower of this and its own
-  limit). It counts the frames shown: with frame generation the real frames are this divided
-  by the frames shown for each. With vertical sync a limit at or above the display's refresh
-  is left to vsync. A lower limit keeps the computer cooler and quieter.
-- Shown as a list since the menu overhaul; an older slider number in the INI still loads as
-  the nearest choice.
+  limit). Offers quick presets (Off, 30, 60, 90, 120, 144) and direct numeric input for any
+  exact integer limit from 15 to 1000 fps (or 0 / Off for unlimited). It counts the frames
+  shown: with frame generation the real frames are this divided by the frames shown for
+  each. With vertical sync a limit at or above the display's refresh is left to vsync. A
+  lower limit keeps the computer cooler and quieter.
+- Shown as a list since the menu overhaul, with direct numeric typing for custom caps; an
+  older slider number in the INI still loads as the nearest preset.
 - Registered in `engine/nvforever/src/platform_rows.rs`
 
 ### `physics-rate`: Physics rate
@@ -1957,6 +1996,18 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
 - More: docs/design/graphics-enhanced.md §3.17
 - Registered in `engine/nvforever/src/platform_rows.rs`
 
+### `light-shadows-interior-only`: ALCS interior only
+
+- On the page: On: ALCS casts shadows from lamps, fires and spot lights only indoors,
+  skipping ALCS outdoors for higher frame rate. Off: ALCS casts indoors and outdoors.
+- In full: When ALCS (`light-shadows`) is set to Performance or Quality, turning this on
+  limits ALCS shadow casting, soft edges, contact shadows and caster-grid work to interior
+  cells (`sky::indoors`) and releases active ALCS shadow casters outdoors, saving frame time
+  in exteriors while keeping interior lamp shadows active. Off (the default) keeps ALCS
+  active both indoors and outdoors. Sun and flashlight shadows are unchanged. Greyed while
+  ALCS (experimental) is Off. No quality preset sets this row.
+- Registered in `engine/nvforever/src/platform_rows.rs`
+
 ## Graphics › Lighting and Effects
 
 ### `ambient-occlusion`: Ambient occlusion
@@ -2995,7 +3046,7 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   (docs/design/player-body.md §1.4a.4).
 - Command-line switches: `--sprint`, `--no-sprint`
 - INI-only `[Settings]` tuning keys in `NVForever.ini` (all default to the values above and survive Settings menu saves; `NVF_SPRINT_SPEED` and `NVF_SPRINT_AP_PER_SECOND` environment variables override when set):
-  - `sprint-speed`: base sprint speed multiplier (`1.0`–`3.0`, default `1.45`).
+  - `sprint-speed`: base sprint speed multiplier (`1.0`–`3.0`, default `1.45`; scaled by the in-game `sprint-speed-scale` slider under Tweaks › Movement and Jumping).
   - `sprint-agility-bonus`: percentage points added per Agility point above 5 and subtracted per point below 5 (`0`–`15`, default `0`; effective speed never drops below `1.0`).
   - `sprint-ap-cost`: Action Points spent per second (`0`–`1000`, default `10`; `0` for free sprinting).
   - `sprint-min-ap`: minimum Action Points required to start sprinting when AP drain applies (`0`–`500`, default `0`).
@@ -3064,17 +3115,6 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   so it is the same size at any field of view and aspect. The pointer follows the resized
   screen. Not in the original (#6621).
 - Registered in `engine/nvf-play/src/pipboy/glance.rs`
-
-### `real-terminals`: Use real terminal screens (experimental)
-
-- On the page: On: using a terminal moves the view up to its own screen in the world. Off: a
-  close-up monitor is shown, as in the original.
-- In full: Experimental, off by default. On: the view moves up to the glass of the terminal you
-  use, which shows its live screen, and back to you when you close it. Menus, hacking, sounds
-  and controls are the same. The close-up monitor is still shown from behind the terminal or
-  far to its side, with touch controls, and for a terminal model NVForever does not know (a
-  mod's own). In co-op another player standing before the terminal can block your view of it.
-- Registered in `engine/nvf-play/src/terminal.rs`
 
 ## NVF Features › Visual Only
 
@@ -3304,6 +3344,14 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - On the page: Quick Loot lists each item's value divided by its weight.
 - Greyed while Quick Loot is off. Off by default.
 - Registered in `engine/nvf-play/src/quick_loot.rs`
+
+## Tweaks › Movement and Jumping
+
+### `sprint-speed-scale`: Sprint speed
+
+- On the page: Scales sprint speed from 70% (30% slower) to 100% (default 1.45x run speed); never slows sprint below run speed.
+- In full: Under the Gameplay group in Tweaks. A slider from 70% (30% slower, 1.015x run speed at default) to 100% (default 1.45x run speed) in steps of 1%; 100% by default. Scales the configured base sprint speed (`sprint-speed` INI key, default `1.45`) before Agility bonus and clamps the result to at least `1.0x` run speed. Greyed while Sprint or the Global Toggle is off.
+- Registered in `engine/nvf-play/src/sprint.rs`
 
 ## Tweaks › Prompts and Subtitles
 

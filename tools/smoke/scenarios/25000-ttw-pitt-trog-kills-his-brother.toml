@@ -1,0 +1,15 @@
+[[scenario]]
+name = "ttw-pitt-trog-kills-his-brother"
+source = "issue #5333 (The Pitt, Tale of Two Wastelands: the two brothers in the steelyard just sat there). Each step of the scene ends with a Travel package with Must Complete, and an actor at the end of one goes straight on to the next [observed in the original: job p536, 2027-01-02; docs/spec-notes/packages.md §3]. The player walks into the trigger; the trog attacks the slave, who dies. Before the fix it took 84 s from the trigger to the attack, now 21 s"
+areas = ["ai", "scripts", "combat", "ttw"]
+paths = ["crates/fnv-game/src/ai.rs"]
+requires = ["NVF_TTW_DATA"]
+note = "NVF_TTW_DATA: a Data folder holding Tale of Two Wastelands' masters beside the New Vegas ones; the load order is TTW's own. God mode"
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_LOOK = "3:268:0,7:315:-3", NVF_PLAY_TEST_MOVE = "3:1:0,6:0:0" }
+args = ["--play", "--data", "{env:NVF_TTW_DATA}", "--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "DLC01SteelMillExterior", "--pos=3500,430,12600", "--heading", "268", "--hour", "12", "--no-messages"]
+run_seconds = 70
+order = [[
+  { re = 'script: player entered trigger DLC01FF007TriggerRef', label = "the player walks into the scene's trigger" },
+  { re = 'npc combat: DLC01FF007TrogRef 0x0C00B164 fights DLC01FF007SlaveRef', label = "the trog turns on his brother" },
+  { re = 'ragdoll: actor 0C00B162 at rest at', label = "the brother dies" },
+]]

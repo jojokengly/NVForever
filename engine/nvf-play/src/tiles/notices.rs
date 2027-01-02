@@ -167,6 +167,7 @@ fn make(ui: &mut Ui, piece: &str, template: &str, role: &str) -> Option<TileId> 
     let tile = ui.add_code_tile_from_template(&MemSource::default(), &format!("{HUD}/{piece}"), template, None)?;
     ui.set_trait(tile, "_NVFHudTemplate", Value::Str(template.into()));
     ui.set_trait(tile, ROLE, Value::Str(role.into()));
+    fnv_game::ui_hud::give_box_brightness(ui, tile);
     Some(tile)
 }
 
@@ -519,6 +520,25 @@ mod tests {
 
     fn message(text: &str, strength: f64) -> Notices {
         Notices { message: Some(Message { text: text.into(), icon: "interface\\icons\\message icons\\glow_message_vaultboy_neutral.dds".into(), strength, source: None }), ..Default::default() }
+    }
+
+    /// #11230: a HUD mod's text template is a box round the text, which takes the box's
+    /// `brightness`; the quest texts are as bright as with the game's own template.
+    #[test]
+    fn a_quest_text_in_a_box_is_not_black() {
+        let src = MemSource::default().with(
+            "hud.xml",
+            r#"<menu name="HUDMainMenu"><rect name="QuestReminder"/>
+              <template name="template_justify_left_text"><rect name="justify_left_text">
+                <text name="Words"><brightness><copy src="parent()" trait="brightness"/></brightness></text></rect></template></menu>"#,
+        );
+        let mut ui = Ui::new();
+        ui.load_menu(&src, "hud.xml").unwrap();
+        write(&mut ui, &discovery("Made-up Place", 1.0), &lines);
+        ui.update();
+        for n in 0..2 {
+            assert_eq!(f(&ui, &format!("QuestReminder/justify_left_text:{n}/Words/brightness")), 255.0);
+        }
     }
 
     #[test]

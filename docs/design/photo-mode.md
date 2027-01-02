@@ -142,8 +142,14 @@ A on a controller).
 | Hide the panel | H | Y |
 | Reset the options | R | X |
 | Close | Esc or the Photo Mode binding | B (Start) |
+| Visual Preset Editor / Toggle Visual Preset | the player's bindings (`docs/design/tonemapping-presets.md`) | the player's bindings |
 
-Shift moves the camera three times faster.
+Shift moves the camera three times faster. Opening the **Visual Preset Editor** over Photo
+Mode keeps Photo Mode open and frozen, hides Photo Mode's right-side panel out of the way,
+and frees the cursor while the editor holds input; `Esc` closes the editor first without
+closing Photo Mode on the same frame. **Toggle Visual Preset** toggles A/B against Default
+directly in Photo Mode (suppressing HUD notices while the panel is hidden so before/after
+screenshots stay spotless).
 
 On the **Path** tab (camera paths, below) Up/Down and Left/Right (the D-pad) choose and
 press its rows, and Step repeats while held; Reset does nothing there. During a replay

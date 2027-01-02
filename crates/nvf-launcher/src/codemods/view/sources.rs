@@ -356,7 +356,7 @@ impl Browser {
                 remove_mods: both,
                 dependents: if both { dependents } else { Vec::new() },
             };
-            self.run(home.clone(), ctx.clone(), ini, action);
+            self.run(home.clone(), ctx.clone(), ini, action, self.keep_downloads);
         } else if cancel {
             self.removal = None;
         }

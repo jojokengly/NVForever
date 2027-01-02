@@ -44,7 +44,7 @@ at once), `fnv_game` (`Game::image_modifiers`, the three script functions),
   - Multiply/add pairs: `\x00IAD`..`\x14IAD` multiply and the same number + 0x40 add
     (`@IAD`..`TIAD`); the names are in schemas/fnv/sky.json. The cinematic four are
     0x11 saturation, 0x12, 0x13 and 0x14 brightness; 0x12 is read as contrast average
-    luminance and 0x13 as contrast, the order world.md §6 argues for [hypothesis].
+    luminance and 0x13 as contrast, the order world.md §6 argues for [observed: §11.4].
   - Single lists: `BNAM` blur radius, `VNAM` double vision strength, `RNAM` radial blur
     strength, `SNAM` its ramp up, `UNAM` its start, `NAM1` its ramp down, `NAM2` its down
     start, `WNAM` depth of field strength, `XNAM` its distance, `YNAM` its range, `NAM4`
@@ -547,6 +547,25 @@ Log lines: `eye adaptation: … modifiers +1.00 EV` when a Target LUM change sta
 ends; `eye adaptation: speed S EV/s (Eye Adapt Speed E)` when the speed changes.
 
 
+### 11.4 Contrast, its average luminance and brightness, one at a time [observed]
+
+[observed: original 1.4.0.525 with xNVSE and JIP LN, 2027-01-02, jobs p528 to p531; one still
+view over the runway at 37000, -117160 at noon and at midnight, read from the saves' pictures]
+On a copy of an IMAD made by `TempCloneForm`, one value was changed at a time with
+`SetImageSpaceModTrait`:
+
+- Trait 42 is the contrast's add and trait 40 its average luminance's. At midnight +0.5 on
+  42 turned the curve about shade 60 of 255 (average luminance 0.24), and +0.5 on 40 lowered
+  every shade by 12, which is 0.5 × (1 − 1.1) × 255 for a contrast of 1.1. At noon the same
+  shift was 12 too. Both are what `average + (shade − average) × contrast` gives.
+- Traits 41 and 39 are their multipliers, trait 44 the brightness's add.
+
+NukeSmallISFX (0x0001512D), whose only cinematic keys other than 0 and 1 are on `0x53` and
+`0x54`, fits `0x53` as contrast: at midnight shades of 20, 28 and 40 became 73, 109 and 174 at
+its peak; ours 78, 117 and 166, and 77, 112 and 164 by the formula. At noon the picture's
+average was 249, 244, 232, 157 and 136 at its peak and about 0.13, 0.27, 0.5 and 1 s in (from
+frame counts at 60 a second); ours 248, 246, 232, 164 and 139 (#9776).
+
 ## Live nonanimated trait edits
 
 [documented: GECK wiki SetImageSpaceModTrait,
@@ -565,8 +584,8 @@ session). Follow the existing IMAD getter and decoder: 3–36 map directly to th
 `Hdr` multiply/add pairs (`ScreenModifiers::hdr`, feeding eye adaptation, light glow,
 sunlight dimmer, and emissive fog scale), 37–38 are saturation,
 39–40 are contrast average luminance (`0x12`/`0x52` IAD), 41–42 are contrast
-(`0x13`/`0x53` IAD), and 43–44 are brightness [hypothesis: this trait-to-field order
-is the existing getter's, not a capture of the original setter]. Tint RGBA (47–50) are
+(`0x13`/`0x53` IAD), and 43–44 are brightness [39–42 and 44 observed: §11.4; the rest
+hypothesis: this trait-to-field order is the existing getter's, not a capture of the original setter]. Tint RGBA (47–50) are
 all 0–255: divide each assigned value by 255; the getter reads TNAM alpha ×255 like its
 RGB [observed: original FNV 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 2026-11-20 —
 `GetImageSpaceModTrait` on unchanged non-animated `FalloutNV.esm` IMADs returned

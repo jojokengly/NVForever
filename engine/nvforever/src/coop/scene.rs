@@ -312,9 +312,10 @@ pub(super) fn story_offer(
 
 /// The host's texture swaps a held scene sends, at most [`net::SCENE_SWAPS_MAX`]: by
 /// reference, each one's last calls first. `TextureSwaps` keeps the last call per shape,
-/// so a slideshow's screen, swapped again and again, sends its current slide.
+/// so a slideshow's screen, swapped again and again, sends its current slide. The player's
+/// own are each game's own (`super::story::swap_entries`).
 fn scene_swaps(swaps: &fnv_game::functions::misc::TextureSwaps) -> Vec<(u32, String, String)> {
-    let mut all: Vec<(u32, String, String)> = swaps.by_ref.iter().flat_map(|(r, l)| l.iter().rev().map(move |(s, t)| (r.0, s.clone(), t.clone()))).collect();
+    let mut all: Vec<(u32, String, String)> = swaps.by_ref.iter().filter(|(r, _)| **r != FormId::PLAYER_REF).flat_map(|(r, l)| l.iter().rev().map(move |(s, t)| (r.0, s.clone(), t.clone()))).collect();
     all.truncate(net::SCENE_SWAPS_MAX);
     all
 }
@@ -488,8 +489,9 @@ pub(super) fn share_scene(
             g.script_image_modifiers.remove(&m);
         }
     }
-    // The host's slides: its line scripts swapped them, which this game does not run.
-    for (on, shape, texture) in &view.swaps {
+    // The host's slides: its line scripts swapped them, which this game does not run. Not those
+    // on its own player, which an older host sends too (`super::story`'s `swap_entries`).
+    for (on, shape, texture) in view.swaps.iter().filter(|(on, ..)| FormId(*on) != FormId::PLAYER_REF) {
         if g.texture_swaps.follow_host(FormId(*on), shape.clone(), texture.clone()) {
             info!("co-op: the host's scene: {texture} on {on:#010X} ({shape})");
         }

@@ -4,8 +4,10 @@ pub(crate) use fnv_install::home_lock::checked_metadata as metadata;
 use fnv_install::{guard_write, ini_get, ini_pairs, ini_set, plugins, EngineHome, GameInstall};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{self, Cursor, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 const REGISTRY: &str = "codemod_sources.toml";
 const RECEIPT: &str = ".nvforever-source.json";
@@ -40,8 +42,331 @@ const MAX_COMPONENT: u64 = 32 * 1024 * 1024;
 const MAX_SCRIPT_FILES: usize = 32;
 const MAX_SCRIPT_BYTES: u64 = 128 * 1024;
 const MAX_TOTAL_SCRIPT_BYTES: u64 = 512 * 1024;
-const MAX_EXPANDED: u64 = 64 * 1024 * 1024;
-const MAX_FILES: usize = 1024;
+const MAX_ZIP_RATIO: u64 = 100;
+const MIN_RATIO_FLOOR: u64 = 4 * 1024;
+const LEGACY_MAX_EXPANDED: u64 = 64 * 1024 * 1024;
+const LEGACY_MAX_FILES: usize = 1024;
+const MAX_LARGE_FILES: usize = 100_000;
+const SPACE_HEADROOM: u64 = 64 * 1024 * 1024;
+pub(super) const LARGE_CONFIRM_BYTES: u64 = 256 * 1024 * 1024;
+const KEEP_PREF: &str = "keep-downloads.json";
+const KEPT_DOWNLOADS: &str = "downloads";
+const KEPT_CODEMODS: &str = "codemods";
+const PART_TMP: &str = "part-tmp";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InstallPhase {
+    Checking,
+    Downloading,
+    Verifying,
+    Unpacking,
+}
+
+impl InstallPhase {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Checking => "Checking",
+            Self::Downloading => "Downloading",
+            Self::Verifying => "Verifying",
+            Self::Unpacking => "Unpacking",
+        }
+    }
+}
+
+pub(super) struct InstallProgress {
+    part_index: AtomicUsize,
+    part_count: AtomicUsize,
+    bytes_done: AtomicU64,
+    bytes_total: AtomicU64,
+    phase: Mutex<InstallPhase>,
+}
+
+impl InstallProgress {
+    pub(super) fn new(part_count: usize) -> Self {
+        Self {
+            part_index: AtomicUsize::new(1),
+            part_count: AtomicUsize::new(part_count.max(1)),
+            bytes_done: AtomicU64::new(0),
+            bytes_total: AtomicU64::new(0),
+            phase: Mutex::new(InstallPhase::Checking),
+        }
+    }
+
+    fn set_stage(&self, part_index: usize, phase: InstallPhase, total: u64) {
+        self.set_stage_with_done(part_index, phase, 0, total);
+    }
+
+    fn set_stage_with_done(&self, part_index: usize, phase: InstallPhase, done: u64, total: u64) {
+        self.part_index.store(part_index, Ordering::Relaxed);
+        self.bytes_done.store(done, Ordering::Relaxed);
+        self.bytes_total.store(total, Ordering::Relaxed);
+        if let Ok(mut guard) = self.phase.lock() {
+            *guard = phase;
+        }
+    }
+
+    fn add_bytes(&self, n: u64) {
+        self.bytes_done.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub(super) fn snapshot(&self) -> (InstallPhase, usize, usize, u64, u64) {
+        let phase = self
+            .phase
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(InstallPhase::Checking);
+        (
+            phase,
+            self.part_index.load(Ordering::Relaxed),
+            self.part_count.load(Ordering::Relaxed),
+            self.bytes_done.load(Ordering::Relaxed),
+            self.bytes_total.load(Ordering::Relaxed),
+        )
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct KeepPref {
+    keep_downloads: bool,
+}
+
+pub(super) fn keep_downloads(home: &EngineHome) -> bool {
+    let path = home.root.join(BROWSER).join(KEEP_PREF);
+    read_local(&path, 1024)
+        .ok()
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<KeepPref>(&bytes).ok())
+        .is_some_and(|pref| pref.keep_downloads)
+}
+
+pub(super) fn set_keep_downloads(home: &EngineHome, keep: bool) -> Result<(), String> {
+    let dir = home.root.join(BROWSER);
+    make_dir(&dir).map_err(string)?;
+    let path = dir.join(KEEP_PREF);
+    let body = serde_json::to_vec(&KeepPref {
+        keep_downloads: keep,
+    })
+    .map_err(string)?;
+    write_atomic(&path, &body).map_err(string)
+}
+
+pub(super) fn kept_part_path(home: &EngineHome, id: &str, version: &str, filename: &str) -> PathBuf {
+    home.root
+        .join(KEPT_DOWNLOADS)
+        .join(KEPT_CODEMODS)
+        .join(id)
+        .join(version.replace('+', "_"))
+        .join(filename)
+}
+
+fn existing_ancestor(path: &Path) -> &Path {
+    let mut cur = path;
+    while !cur.exists() {
+        let Some(parent) = cur.parent() else {
+            return Path::new(".");
+        };
+        if parent.as_os_str().is_empty() {
+            return Path::new(".");
+        }
+        cur = parent;
+    }
+    cur
+}
+
+#[cfg(unix)]
+pub(super) fn available_space(path: &Path) -> io::Result<u64> {
+    let dir = existing_ancestor(path);
+    let stat = rustix::fs::statvfs(dir).map_err(io::Error::from)?;
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(super) fn available_space(path: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let dir = existing_ancestor(path);
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut free_bytes: u64 = 0;
+    // SAFETY: `wide` is a valid null-terminated UTF-16 path string and `free_bytes` points to
+    // initialized writable memory for the duration of the call. Null optional outputs are allowed
+    // by GetDiskFreeSpaceExW.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(free_bytes)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn available_space(_path: &Path) -> io::Result<u64> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Free-space check is not supported on this platform.",
+    ))
+}
+
+pub(super) fn required_free_space(
+    home: &EngineHome,
+    repo: &Repo,
+    id: &str,
+    release: &Release,
+    keep_downloads: bool,
+) -> u64 {
+    let download = release.total_download_bytes();
+    let expanded = release.expanded_bytes.unwrap_or(download);
+    if keep_downloads {
+        let already_kept: u64 = release
+            .all_parts(repo)
+            .into_iter()
+            .filter_map(|part| {
+                let p = kept_part_path(home, id, &release.info.version, &part.filename);
+                metadata(&p)
+                    .ok()
+                    .flatten()
+                    .filter(|m| m.is_file() && m.len() == part.size_bytes)
+                    .map(|m| m.len())
+            })
+            .fold(0u64, u64::saturating_add);
+        let remaining_download = download.saturating_sub(already_kept);
+        remaining_download
+            .saturating_add(expanded)
+            .saturating_add(SPACE_HEADROOM)
+    } else {
+        download
+            .max(expanded)
+            .saturating_add(release.largest_part_bytes())
+            .saturating_add(SPACE_HEADROOM)
+    }
+}
+
+pub(super) fn needs_large_confirm(release: &Release) -> bool {
+    let download = release.total_download_bytes();
+    let expanded = release.expanded_bytes.unwrap_or(download);
+    download > LARGE_CONFIRM_BYTES || expanded > LARGE_CONFIRM_BYTES
+}
+
+pub(super) fn check_free_space_with(
+    needed: u64,
+    avail: io::Result<u64>,
+    require_space_check: bool,
+) -> Result<(u64, Option<u64>), String> {
+    match avail {
+        Ok(avail) if avail < needed => Err(format!(
+            "Needs {} free, only {} available.",
+            format_bytes(needed),
+            format_bytes(avail)
+        )),
+        Ok(avail) => Ok((needed, Some(avail))),
+        Err(e) if require_space_check => {
+            Err(format!("Could not check available disk space: {e}"))
+        }
+        Err(_) => Ok((needed, None)),
+    }
+}
+
+pub(super) fn check_free_space(
+    home: &EngineHome,
+    repo: &Repo,
+    id: &str,
+    release: &Release,
+    keep_downloads: bool,
+) -> Result<(u64, Option<u64>), String> {
+    let needed = required_free_space(home, repo, id, release, keep_downloads);
+    check_free_space_with(
+        needed,
+        available_space(&home.root),
+        needs_large_confirm(release),
+    )
+}
+
+fn verify_local_file(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    cancel: &AtomicBool,
+    on_bytes: &mut dyn FnMut(u64),
+) -> Result<Option<File>, String> {
+    let meta = match metadata(path) {
+        Ok(Some(m)) if m.is_file() => m,
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    if meta.len() != expected_size {
+        return Ok(None);
+    }
+    let mut file = File::open(path).map_err(string)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_ERR.into());
+        }
+        let n = file.read(&mut buf).map_err(string)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > expected_size {
+            return Ok(None);
+        }
+        hasher.update(&buf[..n]);
+        on_bytes(n as u64);
+    }
+    if total != expected_size || format!("{:x}", hasher.finalize()) != expected_sha256 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0)).map_err(string)?;
+    Ok(Some(file))
+}
+
+fn move_file(from: &Path, to: &Path, game: Option<&GameInstall>) -> io::Result<()> {
+    guard_write(to, game).map_err(io::Error::other)?;
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Refuse replacing a symlink/reparse point or directory at the destination.
+    if let Some(existing) = metadata(to)? {
+        if !existing.is_file() {
+            return Err(io::Error::other("Expected a regular file at cache destination."));
+        }
+    }
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let parent = to.parent().unwrap_or_else(|| Path::new("."));
+            let name = to.file_name().and_then(|n| n.to_str()).unwrap_or("part");
+            let tmp = parent.join(format!(".{name}.{}.tmp", std::process::id()));
+            let copy_res = (|| -> io::Result<()> {
+                let mut src = File::open(from)?;
+                let mut dst = File::create_new(&tmp)?;
+                io::copy(&mut src, &mut dst)?;
+                dst.sync_all()?;
+                drop(dst);
+                fs::rename(&tmp, to)?;
+                Ok(())
+            })();
+            if copy_res.is_err() {
+                let _ = fs::remove_file(&tmp);
+            } else {
+                let _ = fs::remove_file(from);
+            }
+            copy_res
+        }
+    }
+}
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -438,7 +763,10 @@ impl Receipt {
     /// Whether `release` has the installed version's number but other files.
     pub(super) fn changed(&self, release: &Release) -> bool {
         version::compare(&release.info.version, &self.version).is_some_and(|o| o.is_eq())
-            && self.sha256.as_ref().is_some_and(|h| *h != release.sha256)
+            && self
+                .sha256
+                .as_ref()
+                .is_some_and(|h| *h != release.canonical_hash())
     }
 }
 
@@ -707,21 +1035,146 @@ pub(super) fn install(
     previous: Option<&Receipt>,
     pin: bool,
     needing: &[String],
+    keep_downloads: bool,
+    cancel: &AtomicBool,
+    progress: &Arc<InstallProgress>,
     may_change: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     prepare(repo, id, release)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED_ERR.into());
+    }
     let sums = fetch(repo, repo.asset(&release.tag, SUMS), SUMS, MAX_METADATA)?;
-    // Verify the index and checksum list agree before requesting the package.
-    check_sums(release, &sums)?;
-    let bytes = fetch(
-        repo,
-        release.download_url.clone(),
-        release.file(),
-        release.size_bytes,
-    )?;
-    // The game may have started during the download.
-    may_change()?;
-    install_bytes(home, repo, id, release, previous, pin, needing, &sums, &bytes)
+    // Verify the index and checksum list agree for every part before requesting any package.
+    check_sums(repo, release, &sums)?;
+    let parts = release.all_parts(repo);
+    progress.set_stage(1, InstallPhase::Checking, release.total_download_bytes());
+    // Hold a dedicated codemod-install lock across staging/download/unpack so `lock(home)`
+    // (used for NVForever.ini / Settings saves and the game itself) is not blocked during
+    // multi-GiB downloads.
+    let _install_lock = lock_codemod_install(home)?;
+    let ini = ini_text(home).map_err(string)?;
+    let game = game_install(&ini);
+    guard_write(&home.root, game.as_ref()).map_err(string)?;
+    refuse_data_collision(game.as_ref(), id)?;
+    let state = home.root.join(BROWSER);
+    let root = home.root.join("codemods");
+    make_dir(&root).map_err(string)?;
+    let target = root.join(id);
+    let backup = state.join(format!("previous-{id}"));
+    let stage = state.join("staging");
+    let part_tmp = state.join(PART_TMP);
+    // Clean stale staging/temp directories BEFORE checking free space so leftover files from
+    // a crashed prior install do not cause false out-of-space failures.
+    remove_tree(&stage).map_err(string)?;
+    remove_tree(&part_tmp).map_err(string)?;
+    check_free_space(home, repo, id, release, keep_downloads)?;
+    make_dir(&stage).map_err(string)?;
+    make_dir(&part_tmp).map_err(string)?;
+    let result = (|| {
+        let mut names = BTreeMap::<String, (String, bool, bool)>::new();
+        let mut unpacked_total: u64 = 0;
+        for (idx, part) in parts.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CANCELLED_ERR.into());
+            }
+            may_change()?;
+            let part_num = idx + 1;
+            let kept = kept_part_path(home, id, &release.info.version, &part.filename);
+            progress.set_stage(part_num, InstallPhase::Verifying, part.size_bytes);
+            let verified =
+                verify_local_file(&kept, part.size_bytes, &part.sha256, cancel, &mut |n| {
+                    progress.add_bytes(n);
+                })?;
+            let (mut file, temp_to_remove) = if let Some(handle) = verified {
+                (handle, None)
+            } else {
+                progress.set_stage(part_num, InstallPhase::Downloading, part.size_bytes);
+                let tmp_file = part_tmp.join(&part.filename);
+                fetch_to_file(
+                    repo,
+                    part.url.clone(),
+                    &part.filename,
+                    part.size_bytes,
+                    &part.sha256,
+                    &tmp_file,
+                    cancel,
+                    &mut |n| progress.add_bytes(n),
+                )?;
+                if keep_downloads {
+                    move_file(&tmp_file, &kept, game.as_ref()).map_err(string)?;
+                    let handle = File::open(&kept).map_err(string)?;
+                    (handle, None)
+                } else {
+                    let handle = File::open(&tmp_file).map_err(string)?;
+                    (handle, Some(tmp_file))
+                }
+            };
+            may_change()?;
+            let part_file_len = file.metadata().map_err(string)?.len();
+            if let Some(exp) = release.expanded_bytes {
+                progress.set_stage_with_done(part_num, InstallPhase::Unpacking, unpacked_total, exp);
+            } else {
+                progress.set_stage(part_num, InstallPhase::Unpacking, part.size_bytes);
+            }
+            let unpack_res = unpack_part(
+                &mut file,
+                part_file_len,
+                &stage,
+                &mut names,
+                &mut unpacked_total,
+                release.expanded_bytes,
+                cancel,
+                progress,
+            );
+            drop(file);
+            if let Some(tmp_path) = temp_to_remove {
+                let _ = fs::remove_file(&tmp_path);
+            }
+            unpack_res?;
+        }
+        // The swap is the commit point. A stop during the last unpack still leaves
+        // the previous installation intact.
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_ERR.into());
+        }
+        may_change()?;
+        // Acquire the shared home lock only for the brief commit/swap phase.
+        let _home_lock = lock(home)?;
+        let ini_now = ini_text(home).map_err(string)?;
+        let game_now = game_install(&ini_now);
+        guard_write(&home.root, game_now.as_ref()).map_err(string)?;
+        refuse_data_collision(game_now.as_ref(), id)?;
+        recover_swap(&target, &backup)?;
+        verify_owner(&target, repo, previous)?;
+        if previous.is_some_and(|r| r.pinned) && !pin {
+            return Err("Unpin the installed version before updating.".into());
+        }
+        if previous.is_some_and(|r| r.changed(release)) {
+            return Err("The source changed this package without a new version.".into());
+        }
+        finalize_install(
+            home,
+            game_now.as_ref(),
+            repo,
+            id,
+            release,
+            previous,
+            pin,
+            needing,
+            &stage,
+            &target,
+            &backup,
+            unpacked_total,
+        )
+    })();
+    // After a successful swap the new directory is authoritative. Cleanup can be retried.
+    let _ = remove_tree(&stage);
+    let _ = remove_tree(&part_tmp);
+    if result.is_ok() {
+        let _ = remove_tree(&backup);
+    }
+    result
 }
 
 fn prepare(repo: &Repo, id: &str, release: &Release) -> Result<(), String> {
@@ -730,13 +1183,17 @@ fn prepare(repo: &Repo, id: &str, release: &Release) -> Result<(), String> {
     release.unsupported().map_or(Ok(()), Err)
 }
 
-fn check_sums(release: &Release, sums: &[u8]) -> Result<(), String> {
-    if parse_sums(sums)?.get(release.file()).copied() != Some(&release.sha256) {
-        return Err("SHA256SUMS.txt does not agree with the catalog for this package.".into());
+fn check_sums(repo: &Repo, release: &Release, sums: &[u8]) -> Result<(), String> {
+    let table = parse_sums(sums)?;
+    for part in release.all_parts(repo) {
+        if table.get(part.filename.as_str()).copied() != Some(part.sha256.as_str()) {
+            return Err("SHA256SUMS.txt does not agree with the catalog for this package.".into());
+        }
     }
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn install_bytes(
     home: &EngineHome,
@@ -745,17 +1202,49 @@ fn install_bytes(
     release: &Release,
     previous: Option<&Receipt>,
     pin: bool,
-    // The mods that are on and need this one: switched off with it.
     needing: &[String],
     sums: &[u8],
     bytes: &[u8],
 ) -> Result<(), String> {
+    install_parts_for_test(
+        home,
+        repo,
+        id,
+        release,
+        previous,
+        pin,
+        needing,
+        sums,
+        &[(release.file(), bytes)],
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn install_parts_for_test(
+    home: &EngineHome,
+    repo: &Repo,
+    id: &str,
+    release: &Release,
+    previous: Option<&Receipt>,
+    pin: bool,
+    needing: &[String],
+    sums: &[u8],
+    part_bytes: &[(&str, &[u8])],
+) -> Result<(), String> {
     prepare(repo, id, release)?;
-    check_sums(release, sums)?;
-    if bytes.len() as u64 != release.size_bytes
-        || format!("{:x}", Sha256::digest(bytes)) != release.sha256
-    {
-        return Err("Downloaded archive does not match its declared size and SHA-256.".into());
+    check_sums(repo, release, sums)?;
+    let parts = release.all_parts(repo);
+    if parts.len() != part_bytes.len() {
+        return Err("Downloaded archive part count does not match the catalog.".into());
+    }
+    for (spec, (name, bytes)) in parts.iter().zip(part_bytes.iter()) {
+        if *name != spec.filename
+            || bytes.len() as u64 != spec.size_bytes
+            || format!("{:x}", Sha256::digest(bytes)) != spec.sha256
+        {
+            return Err("Downloaded archive does not match its declared size and SHA-256.".into());
+        }
     }
     let _lock = lock(home)?;
     let ini = ini_text(home).map_err(string)?;
@@ -777,108 +1266,172 @@ fn install_bytes(
     }
 
     let stage = state.join("staging");
+    let part_tmp = state.join(PART_TMP);
     remove_tree(&stage).map_err(string)?;
+    remove_tree(&part_tmp).map_err(string)?;
     make_dir(&stage).map_err(string)?;
+    make_dir(&part_tmp).map_err(string)?;
+    let cancel = AtomicBool::new(false);
+    let progress = InstallProgress::new(parts.len());
     let result = (|| {
-        unpack(bytes, &stage)?;
-        let manifest = read_manifest(&stage)?;
-        if manifest.id != id
-            || manifest.info.compared() != release.info.compared()
-            || manifest.requires() != release.requires
-            || manifest.load.after != release.after
-            || manifest.load.plugins != release.plugins
-        {
-            return Err(
-                "The archive manifest does not match the reviewed catalog metadata.".into(),
+        let mut names = BTreeMap::<String, (String, bool, bool)>::new();
+        let mut unpacked_total: u64 = 0;
+        for (idx, (spec, (_, bytes))) in parts.iter().zip(part_bytes.iter()).enumerate() {
+            let tmp = part_tmp.join(&spec.filename);
+            fs::write(&tmp, bytes).map_err(string)?;
+            let mut file = File::open(&tmp).map_err(string)?;
+            let part_file_len = file.metadata().map_err(string)?.len();
+            progress.set_stage(idx + 1, InstallPhase::Unpacking, spec.size_bytes);
+            let res = unpack_part(
+                &mut file,
+                part_file_len,
+                &stage,
+                &mut names,
+                &mut unpacked_total,
+                release.expanded_bytes,
+                &cancel,
+                &progress,
             );
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            res?;
         }
-        // The catalog already passed kind_valid and the manifest must equal it, so this is the
-        // package's own files against the game's limits (component size, or script sizes).
-        match manifest.info.runtime.as_deref() {
-            None | Some("wasm") => {
-                let component = manifest
-                    .info
-                    .component
-                    .as_deref()
-                    .and_then(component_path)
-                    .ok_or("Component must be a relative .wasm path inside the mod folder.")?;
-                let component = metadata(&stage.join(component))
-                    .map_err(string)?
-                    .filter(fs::Metadata::is_file)
-                    .ok_or("Archive is missing its declared Wasm component.")?;
-                if component.len() > MAX_COMPONENT {
-                    return Err(format!("Wasm component exceeds {MAX_COMPONENT} bytes."));
-                }
-            }
-            Some("luau") | Some("script-host") => {
-                if manifest.info.scripts.len() > MAX_SCRIPT_FILES {
-                    return Err(format!(
-                        "Script code mods list at most {MAX_SCRIPT_FILES} script files."
-                    ));
-                }
-                let mut total: u64 = 0;
-                for script in &manifest.info.scripts {
-                    let path = safe_script_path(script)
-                        .then(|| Path::new(script))
-                        .ok_or("Scripts must be relative .lua or .luau paths inside the mod folder.")?;
-                    let file = metadata(&stage.join(path))
-                        .map_err(string)?
-                        .filter(fs::Metadata::is_file)
-                        .ok_or("Archive is missing a declared script file.")?;
-                    if file.len() > MAX_SCRIPT_BYTES {
-                        return Err(format!(
-                            "Script file {script} exceeds {MAX_SCRIPT_BYTES} bytes."
-                        ));
-                    }
-                    total += file.len();
-                    if total > MAX_TOTAL_SCRIPT_BYTES {
-                        return Err(format!(
-                            "Script files together exceed {MAX_TOTAL_SCRIPT_BYTES} bytes."
-                        ));
-                    }
-                    // The game reads scripts as text.
-                    if std::str::from_utf8(&fs::read(stage.join(path)).map_err(string)?).is_err() {
-                        return Err(format!("Script file {script} is not valid UTF-8."));
-                    }
-                }
-            }
-            Some(other) => {
-                return Err(format!("Unsupported code-mod runtime {other:?}."));
-            }
-        }
-        store_receipt(
+        finalize_install(
+            home,
+            game.as_ref(),
+            repo,
+            id,
+            release,
+            previous,
+            pin,
+            needing,
             &stage,
-            &Receipt {
-                repo: repo.clone(),
-                version: manifest.info.version,
-                pinned: pin,
-                sha256: Some(release.sha256.clone()),
-            },
-        )?;
-        // A manual package can appear while the archive is being unpacked.
-        refuse_data_collision(game.as_ref(), id)?;
-        // Disable before exposing any new bytes, including updates and rollback.
-        let off: Vec<&str> = needing.iter().map(String::as_str).chain([id]).collect();
-        disable_all(home, &off)?;
-        if previous.is_some() {
-            fs::rename(&target, &backup).map_err(string)?;
-        }
-        if let Err(error) = fs::rename(&stage, &target) {
-            if previous.is_some() {
-                fs::rename(&backup, &target).map_err(|restore| {
-                    format!("Install failed: {error}. Previous version could not be restored: {restore}.")
-                })?;
-            }
-            return Err(string(error));
-        }
-        Ok(())
+            &target,
+            &backup,
+            unpacked_total,
+        )
     })();
-    // After a successful swap the new directory is authoritative. Cleanup can be retried.
     let _ = remove_tree(&stage);
+    let _ = remove_tree(&part_tmp);
     if result.is_ok() {
         let _ = remove_tree(&backup);
     }
     result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_install(
+    home: &EngineHome,
+    game: Option<&GameInstall>,
+    repo: &Repo,
+    id: &str,
+    release: &Release,
+    previous: Option<&Receipt>,
+    pin: bool,
+    needing: &[String],
+    stage: &Path,
+    target: &Path,
+    backup: &Path,
+    unpacked_total: u64,
+) -> Result<(), String> {
+    if let Some(expected) = release.expanded_bytes {
+        if unpacked_total != expected {
+            return Err(
+                "Extracted archive size does not match the declared expanded_bytes.".into(),
+            );
+        }
+    }
+    let manifest = read_manifest(stage)?;
+    if manifest.id != id
+        || manifest.info.compared() != release.info.compared()
+        || manifest.requires() != release.requires
+        || manifest.load.after != release.after
+        || manifest.load.plugins != release.plugins
+    {
+        return Err("The archive manifest does not match the reviewed catalog metadata.".into());
+    }
+    // The catalog already passed kind_valid and the manifest must equal it, so this is the
+    // package's own files against the game's limits (component size, or script sizes).
+    match manifest.info.runtime.as_deref() {
+        None | Some("wasm") => {
+            let component = manifest
+                .info
+                .component
+                .as_deref()
+                .and_then(component_path)
+                .ok_or("Component must be a relative .wasm path inside the mod folder.")?;
+            let component = metadata(&stage.join(component))
+                .map_err(string)?
+                .filter(fs::Metadata::is_file)
+                .ok_or("Archive is missing its declared Wasm component.")?;
+            if component.len() > MAX_COMPONENT {
+                return Err(format!("Wasm component exceeds {MAX_COMPONENT} bytes."));
+            }
+        }
+        Some("luau") | Some("script-host") => {
+            if manifest.info.scripts.len() > MAX_SCRIPT_FILES {
+                return Err(format!(
+                    "Script code mods list at most {MAX_SCRIPT_FILES} script files."
+                ));
+            }
+            let mut total: u64 = 0;
+            for script in &manifest.info.scripts {
+                let path = safe_script_path(script)
+                    .then(|| Path::new(script))
+                    .ok_or("Scripts must be relative .lua or .luau paths inside the mod folder.")?;
+                let file = metadata(&stage.join(path))
+                    .map_err(string)?
+                    .filter(fs::Metadata::is_file)
+                    .ok_or("Archive is missing a declared script file.")?;
+                if file.len() > MAX_SCRIPT_BYTES {
+                    return Err(format!(
+                        "Script file {script} exceeds {MAX_SCRIPT_BYTES} bytes."
+                    ));
+                }
+                total += file.len();
+                if total > MAX_TOTAL_SCRIPT_BYTES {
+                    return Err(format!(
+                        "Script files together exceed {MAX_TOTAL_SCRIPT_BYTES} bytes."
+                    ));
+                }
+                // The game reads scripts as text.
+                if std::str::from_utf8(&fs::read(stage.join(path)).map_err(string)?).is_err() {
+                    return Err(format!("Script file {script} is not valid UTF-8."));
+                }
+            }
+        }
+        Some(other) => {
+            return Err(format!("Unsupported code-mod runtime {other:?}."));
+        }
+    }
+    store_receipt(
+        stage,
+        &Receipt {
+            repo: repo.clone(),
+            version: manifest.info.version,
+            pinned: pin,
+            sha256: Some(release.canonical_hash()),
+        },
+    )?;
+    // A manual package can appear while the archive is being unpacked.
+    refuse_data_collision(game, id)?;
+    // Disable before exposing any new bytes, including updates and rollback.
+    let off: Vec<&str> = needing.iter().map(String::as_str).chain([id]).collect();
+    disable_all(home, &off)?;
+    if previous.is_some() {
+        fs::rename(target, backup).map_err(string)?;
+    }
+    if let Err(error) = fs::rename(stage, target) {
+        if previous.is_some() {
+            fs::rename(backup, target).map_err(|restore| {
+                format!(
+                    "Install failed: {error}. Previous version could not be restored: {restore}."
+                )
+            })?;
+        }
+        return Err(string(error));
+    }
+    Ok(())
 }
 
 pub(super) fn set_pin(
@@ -938,8 +1491,14 @@ pub(super) fn recover_pending(home: &EngineHome) -> Result<(), String> {
     if !directory_exists(&state).map_err(string)? {
         return Ok(());
     }
+    // Preserve lock order `install.lock` -> `home.lock` and skip cleanup when another launcher
+    // instance holds `install.lock` for an active download or unpack.
+    let Some(_install_lock) = try_lock_codemod_install(home)? else {
+        return Ok(());
+    };
     let _lock = lock(home)?;
     remove_tree(&state.join("staging")).map_err(string)?;
+    remove_tree(&state.join(PART_TMP)).map_err(string)?;
     let root = home.root.join("codemods");
     if !directory_exists(&root).map_err(string)? {
         return Ok(());
@@ -1216,6 +1775,63 @@ fn take_lock_calls() -> usize {
 /// How long the launcher waits for the game to write its settings (`nvf_play::ini_file`).
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Dedicated lock for concurrent Code Mod staging/downloads so `lock(home)` (`NVForever.ini`)
+/// remains free for launcher Settings saves and game writes during multi-GiB transfers.
+struct InstallLock(File);
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn open_codemod_install_lock(home: &EngineHome) -> Result<File, String> {
+    guard_write(&home.root, None).map_err(string)?;
+    let dir = home.root.join(BROWSER);
+    make_dir(&dir).map_err(string)?;
+    let path = dir.join("install.lock");
+    if metadata(&path).map_err(string)?.is_some_and(|m| !m.is_file()) {
+        return Err("Expected a regular file for the Code Mod install lock.".into());
+    }
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(string)
+}
+
+fn try_lock_codemod_install(home: &EngineHome) -> Result<Option<InstallLock>, String> {
+    let file = open_codemod_install_lock(home)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(InstallLock(file))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(format!("Could not lock the Code Mod installer: {e}"))
+        }
+    }
+}
+
+fn lock_codemod_install(home: &EngineHome) -> Result<InstallLock, String> {
+    let file = open_codemod_install_lock(home)?;
+    let start = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(InstallLock(file)),
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("Could not lock the Code Mod installer: {e}"))
+            }
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() >= LOCK_WAIT => {
+                return Err("Another Code Mod install is already running. Try again when it finishes.".into())
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 /// The home's lock, which the game takes too while it writes its settings (#10911).
 pub(crate) fn lock(home: &EngineHome) -> Result<HomeLock, String> {
     #[cfg(test)]
@@ -1379,56 +1995,68 @@ fn zip_field<const N: usize>(record: &[u8], offset: usize) -> [u8; N] {
         .expect("field fits the checked ZIP record")
 }
 
-fn zip64_directory(bytes: &[u8], footer_start: usize) -> Result<(usize, u64, u64, u64), String> {
-    const LOCATOR_BYTES: usize = 20;
-    const FOOTER_BYTES: usize = 56;
+fn zip64_directory_file(
+    file: &mut File,
+    footer_start: u64,
+) -> Result<(u64, u64, u64, u64), String> {
+    const LOCATOR_BYTES: u64 = 20;
+    const FOOTER_BYTES: u64 = 56;
     let locator_start = footer_start
         .checked_sub(LOCATOR_BYTES)
         .ok_or("Missing ZIP64 locator.")?;
-    let locator = &bytes[locator_start..footer_start];
+    file.seek(SeekFrom::Start(locator_start))
+        .map_err(string)?;
+    let mut locator = [0u8; 20];
+    file.read_exact(&mut locator).map_err(string)?;
     if !locator.starts_with(b"PK\x06\x07")
-        || u32::from_le_bytes(zip_field(locator, 4)) != 0
-        || u32::from_le_bytes(zip_field(locator, 16)) != 1
+        || u32::from_le_bytes(zip_field(&locator, 4)) != 0
+        || u32::from_le_bytes(zip_field(&locator, 16)) != 1
     {
         return Err("Invalid or multi-disk ZIP64 locator.".into());
     }
-    let offset = usize::try_from(u64::from_le_bytes(zip_field(locator, 8))).map_err(string)?;
-    let record = bytes
-        .get(offset..locator_start)
-        .filter(|record| record.len() >= FOOTER_BYTES && record.starts_with(b"PK\x06\x06"))
+    let offset = u64::from_le_bytes(zip_field(&locator, 8));
+    let record_len = locator_start
+        .checked_sub(offset)
+        .filter(|len| *len >= FOOTER_BYTES && *len <= 1024 * 1024)
         .ok_or("Invalid ZIP64 directory footer.")?;
-    let entries = u64::from_le_bytes(zip_field(record, 32));
+    file.seek(SeekFrom::Start(offset)).map_err(string)?;
+    let mut record = vec![0u8; record_len as usize];
+    file.read_exact(&mut record).map_err(string)?;
+    if !record.starts_with(b"PK\x06\x06") {
+        return Err("Invalid ZIP64 directory footer.".into());
+    }
+    let entries = u64::from_le_bytes(zip_field(&record, 32));
     // The stored length omits the signature and length field.
-    if u64::from_le_bytes(zip_field(record, 4)) != (record.len() - 12) as u64
+    if u64::from_le_bytes(zip_field(&record, 4)) != (record.len() - 12) as u64
         || record[16..24] != [0; 8]
-        || u64::from_le_bytes(zip_field(record, 24)) != entries
+        || u64::from_le_bytes(zip_field(&record, 24)) != entries
     {
         return Err("Invalid or multi-disk ZIP64 directory footer.".into());
     }
-    let size = u64::from_le_bytes(zip_field(record, 40));
-    let start = u64::from_le_bytes(zip_field(record, 48));
+    let size = u64::from_le_bytes(zip_field(&record, 40));
+    let start = u64::from_le_bytes(zip_field(&record, 48));
     Ok((offset, start, size, entries))
 }
 
-fn check_central_directory(bytes: &[u8]) -> Result<(usize, usize), String> {
+fn check_central_directory_file(file: &mut File, max_entries: usize) -> Result<(u64, usize), String> {
     const FOOTER_BYTES: usize = 22;
     const HEADER_BYTES: usize = 46;
-    if bytes.len() as u64 > MAX_DOWNLOAD {
-        return Err("ZIP exceeds its download size limit.".into());
-    }
+    let file_len = file.metadata().map_err(string)?.len();
+    let tail_start = file_len.saturating_sub((FOOTER_BYTES + usize::from(u16::MAX)) as u64);
+    let tail_len = (file_len - tail_start) as usize;
+    file.seek(SeekFrom::Start(tail_start)).map_err(string)?;
+    let mut tail_buf = vec![0u8; tail_len];
+    file.read_exact(&mut tail_buf).map_err(string)?;
 
     // Use the last footer signature in the comment window, as the archive reader does.
     // Require its comment to reach EOF and its central directory to abut the footer,
     // so the reader opens the same directory that this check admits.
-    let tail = bytes
-        .len()
-        .saturating_sub(FOOTER_BYTES + usize::from(u16::MAX));
-    let footer_start = tail
-        + bytes[tail..]
-            .windows(4)
-            .rposition(|window| window == b"PK\x05\x06")
-            .ok_or("Missing ZIP directory footer.")?;
-    let footer = &bytes[footer_start..];
+    let rel_footer = tail_buf
+        .windows(4)
+        .rposition(|window| window == b"PK\x05\x06")
+        .ok_or("Missing ZIP directory footer.")?;
+    let footer_start = tail_start + rel_footer as u64;
+    let footer = &tail_buf[rel_footer..];
     if footer.len() < FOOTER_BYTES
         || usize::from(u16::from_le_bytes(zip_field(footer, 20))) != footer.len() - FOOTER_BYTES
         || footer[4..8] != [0; 4]
@@ -1441,7 +2069,7 @@ fn check_central_directory(bytes: &[u8]) -> Result<(usize, usize), String> {
     let size32 = u32::from_le_bytes(zip_field(footer, 12));
     let (end, start, size, declared) =
         if count32 == u16::MAX || start32 == u32::MAX || size32 == u32::MAX {
-            let (end, start, size, entries) = zip64_directory(bytes, footer_start)?;
+            let (end, start, size, entries) = zip64_directory_file(file, footer_start)?;
             if [
                 (u64::from(count32), u64::from(u16::MAX), entries),
                 (u64::from(disk_count), u64::from(u16::MAX), entries),
@@ -1466,35 +2094,41 @@ fn check_central_directory(bytes: &[u8]) -> Result<(usize, usize), String> {
             )
         };
 
-    if !(1..=MAX_FILES as u64).contains(&declared) {
+    if declared == 0 || declared > max_entries as u64 {
         return Err("Archive file count is outside the allowed range.".into());
     }
-    if start.checked_add(size) != Some(end as u64) {
+    if start.checked_add(size) != Some(end) {
         return Err("Invalid ZIP directory offset or size.".into());
     }
-    let start = usize::try_from(start).map_err(string)?;
-    let mut directory = &bytes[start..end];
-    let mut names = BTreeSet::new();
-    while !directory.is_empty() {
-        let header = directory
-            .get(..HEADER_BYTES)
-            .filter(|header| header.starts_with(b"PK\x01\x02"))
-            .ok_or("Invalid ZIP central-directory header.")?;
-        let len = |i| usize::from(u16::from_le_bytes(zip_field(header, i)));
-        let end_name = HEADER_BYTES + len(28);
-        let end_entry = end_name + len(30) + len(32);
-        let name = directory
-            .get(HEADER_BYTES..end_name)
-            .ok_or("Truncated ZIP entry name.")?;
+    file.seek(SeekFrom::Start(start)).map_err(string)?;
+    let mut reader = BufReader::new(file.take(size));
+    let mut consumed: u64 = 0;
+    let mut names = BTreeSet::<Vec<u8>>::new();
+    let mut header = [0u8; HEADER_BYTES];
+    while consumed < size {
+        if size - consumed < HEADER_BYTES as u64 {
+            return Err("Invalid ZIP central-directory header.".into());
+        }
+        reader.read_exact(&mut header).map_err(string)?;
+        if !header.starts_with(b"PK\x01\x02") {
+            return Err("Invalid ZIP central-directory header.".into());
+        }
+        let len = |i| u64::from(u16::from_le_bytes(zip_field(&header, i)));
+        let name_len = len(28);
+        let skip_len = len(30) + len(32);
+        let entry_len = HEADER_BYTES as u64 + name_len + skip_len;
+        if size - consumed < entry_len {
+            return Err("Truncated ZIP directory entry.".into());
+        }
+        let mut name = vec![0u8; name_len as usize];
+        reader.read_exact(&mut name).map_err(string)?;
         if !names.insert(name) {
             return Err("Archive contains duplicate names in its central directory.".into());
         }
-        if names.len() > MAX_FILES {
-            return Err("Archive file count is outside the allowed range.".into());
+        if skip_len > 0 {
+            io::copy(&mut reader.by_ref().take(skip_len), &mut io::sink()).map_err(string)?;
         }
-        directory = directory
-            .get(end_entry..)
-            .ok_or("Truncated ZIP directory entry.")?;
+        consumed += entry_len;
     }
     if names.len() as u64 != declared {
         return Err("Archive file count does not match its central directory.".into());
@@ -1502,17 +2136,50 @@ fn check_central_directory(bytes: &[u8]) -> Result<(usize, usize), String> {
     Ok((start, names.len()))
 }
 
-fn unpack(bytes: &[u8], stage: &Path) -> Result<(), String> {
-    // Duplicate names and excessive counts must fail before ZipArchive allocates its index.
-    let (directory_start, count) = check_central_directory(bytes)?;
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(string)?;
-    if zip.central_directory_start() != directory_start as u64 || zip.len() != count {
+fn check_zip_ratio(uncompressed: u64, compressed: u64) -> Result<(), String> {
+    if uncompressed > MIN_RATIO_FLOOR
+        && u128::from(uncompressed) > u128::from(compressed).saturating_mul(u128::from(MAX_ZIP_RATIO))
+    {
+        return Err("Archive entry exceeds the maximum compression ratio.".into());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unpack_part(
+    file: &mut File,
+    part_file_len: u64,
+    stage: &Path,
+    names: &mut BTreeMap<String, (String, bool, bool)>,
+    unpacked_total: &mut u64,
+    expected_expanded: Option<u64>,
+    cancel: &AtomicBool,
+    progress: &InstallProgress,
+) -> Result<(), String> {
+    let max_files = if expected_expanded.is_some() {
+        MAX_LARGE_FILES
+    } else {
+        LEGACY_MAX_FILES
+    };
+    let remaining_entries = max_files.saturating_sub(names.len());
+    if remaining_entries == 0 {
+        return Err("Archive file count is outside the allowed range.".into());
+    }
+    // Duplicate names and excessive entry counts must fail before ZipArchive allocates its index.
+    let (directory_start, count) = check_central_directory_file(file, remaining_entries)?;
+    file.seek(SeekFrom::Start(0)).map_err(string)?;
+    let mut zip = zip::ZipArchive::new(BufReader::new(file)).map_err(string)?;
+    if zip.central_directory_start() != directory_start || zip.len() != count {
         return Err("The ZIP index does not match its central directory.".into());
     }
-    let mut total = 0;
-    // Track implicit directories as well as entries to catch file/dir and case aliases.
-    let mut names = BTreeMap::<String, (String, bool, bool)>::new();
+    let mut part_compressed_sum: u64 = 0;
+    let mut part_unpacked: u64 = 0;
+    let mut part_entries: u64 = 0;
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     for i in 0..zip.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_ERR.into());
+        }
         let mut entry = zip.by_index(i).map_err(string)?;
         let raw = std::str::from_utf8(entry.name_raw()).map_err(string)?;
         let is_dir = entry.is_dir();
@@ -1548,9 +2215,6 @@ fn unpack(bytes: &[u8], stage: &Path) -> Result<(), String> {
                 return Err("Archive contains duplicate or conflicting paths.".into());
             }
             record.2 |= explicit;
-            if names.len() > MAX_FILES {
-                return Err("Archive has too many paths.".into());
-            }
             let Some((parent, _)) = pending.rsplit_once('/') else {
                 break;
             };
@@ -1558,22 +2222,76 @@ fn unpack(bytes: &[u8], stage: &Path) -> Result<(), String> {
             is_directory = true;
             explicit = false;
         }
+        if names.len() > max_files {
+            return Err("Archive file count is outside the allowed range.".into());
+        }
         let out = stage.join(name);
         if is_dir {
             fs::create_dir_all(out).map_err(string)?;
             continue;
         }
         let size = entry.size();
-        if size > MAX_EXPANDED - total {
-            return Err("Code-mod ZIP exceeds the extracted size limit.".into());
+        let compressed = entry.compressed_size();
+        // Bound spoofable ZIP header `compressed_size` against the real on-disk archive length.
+        part_compressed_sum = part_compressed_sum
+            .checked_add(compressed)
+            .ok_or("Archive compressed size overflowed.")?;
+        if compressed > part_file_len || part_compressed_sum > part_file_len {
+            return Err("Archive entry compressed size exceeds the archive size.".into());
+        }
+        // Only apply compression-ratio guards when `expanded_bytes` is declared; legacy releases
+        // stay bounded by LEGACY_MAX_EXPANDED (64 MiB) and LEGACY_MAX_FILES (1,024) so already
+        // published deflated packages with highly compressible files still install.
+        if expected_expanded.is_some() {
+            check_zip_ratio(size, compressed)?;
+        }
+        let cap = expected_expanded.unwrap_or(LEGACY_MAX_EXPANDED);
+        if size > cap.saturating_sub(*unpacked_total) {
+            let msg = if expected_expanded.is_some() {
+                "Extracted archive size exceeds the declared expanded_bytes."
+            } else {
+                "Extracted archive size exceeds the 64 MiB limit for releases without expanded_bytes."
+            };
+            return Err(msg.into());
+        }
+        part_entries = part_entries.saturating_add(1);
+        part_unpacked = part_unpacked
+            .checked_add(size)
+            .ok_or("Extracted archive size overflowed.")?;
+        if expected_expanded.is_some() {
+            let part_budget = part_file_len
+                .saturating_mul(MAX_ZIP_RATIO)
+                .saturating_add(part_entries.saturating_mul(MIN_RATIO_FLOOR));
+            if part_unpacked > part_budget {
+                return Err("Archive exceeds the maximum compression ratio.".into());
+            }
         }
         fs::create_dir_all(out.parent().ok_or("Invalid archive path.")?).map_err(string)?;
-        let mut file = File::create_new(out).map_err(string)?;
-        let written = io::copy(&mut entry.by_ref().take(size + 1), &mut file).map_err(string)?;
+        let mut dst = File::create_new(out).map_err(string)?;
+        let mut written: u64 = 0;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CANCELLED_ERR.into());
+            }
+            let n = entry.read(&mut buf).map_err(string)?;
+            if n == 0 {
+                break;
+            }
+            written = written
+                .checked_add(n as u64)
+                .ok_or("An archive entry overflowed its size counter.")?;
+            if written > size {
+                return Err("An archive entry did not match its declared size.".into());
+            }
+            dst.write_all(&buf[..n]).map_err(string)?;
+            progress.add_bytes(n as u64);
+        }
         if written != size {
             return Err("An archive entry did not match its declared size.".into());
         }
-        total += written;
+        *unpacked_total = unpacked_total
+            .checked_add(written)
+            .ok_or("Extracted archive size overflowed.")?;
     }
     Ok(())
 }

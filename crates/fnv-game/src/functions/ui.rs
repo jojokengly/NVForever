@@ -242,6 +242,8 @@ pub struct SplatterRequests {
     pub triggers: Vec<SplatterTrigger>,
     /// ClearScreenSplatter calls so far (the engine clears on each new count).
     pub clears: u64,
+    /// ClearScreenBlood commands so far: the blood of the player's hurts goes too.
+    pub blood_clears: u64,
     /// SetScreenSplatterFade: the share of a splat's time after which it starts to
     /// fade, and whether splats fade (`None`: never called, the game settings).
     pub fade: Option<(f32, bool)>,

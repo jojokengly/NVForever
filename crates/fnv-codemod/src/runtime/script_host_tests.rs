@@ -1786,6 +1786,87 @@ end
 }
 
 #[test]
+fn luau_v04_vfs_config_reads_and_lists_and_denies_without_permission() {
+    let base = tempfile::tempdir().unwrap();
+    let overlay = tempfile::tempdir().unwrap();
+    fs::create_dir_all(base.path().join("config/Pack")).unwrap();
+    fs::write(base.path().join("config/Pack/a.ini"), "from=base").unwrap();
+    fs::create_dir_all(overlay.path().join("config/Pack/sub")).unwrap();
+    fs::write(overlay.path().join("config/Pack/a.ini"), "from=overlay").unwrap();
+    fs::write(overlay.path().join("config/Pack/sub/b.ini"), "sub=1").unwrap();
+
+    let mut vfs = fnv_vfs::Vfs::open(base.path(), &[]).unwrap();
+    vfs.add_loose_root(overlay.path());
+    let reader = Arc::new(crate::vfs_config::LayeredVfsConfigHost::new(Arc::new(vfs)));
+
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = forms_package(
+        dir.path(),
+        "0.4",
+        r#""game.read", "save""#,
+        r#"
+function on_init()
+    local text, err = vfs_config.read_text("Pack/a.ini")
+    assert(text == "from=overlay", err and err.message)
+    local files, lerr = vfs_config.list_files("Pack", true)
+    assert(files and #files == 2 and files[1] == "Pack/a.ini" and files[2] == "Pack/sub/b.ini", lerr and lerr.message)
+    local top = assert(vfs_config.list_files())
+    assert(#top == 0)
+    local bad, berr = vfs_config.read_text("../outside.ini")
+    assert(bad == nil and berr.code == "invalid-arg", berr and berr.code)
+    storage.set("ok", "1")
+end
+"#,
+    );
+    let world = WorldFixture::new();
+    let mut h = host();
+    h.set_vfs_config_host(Arc::clone(&reader) as Arc<dyn crate::vfs_config::VfsConfigHost>)
+        .unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut world.game())
+        .unwrap();
+    assert_eq!(h.snapshot()["forms-ui"].storage["ok"], b"1");
+
+    let denied_dir = tempfile::tempdir().unwrap();
+    let denied_pkg = forms_package(
+        denied_dir.path(),
+        "0.4",
+        r#""save""#,
+        r#"
+function on_init()
+    local t, e = vfs_config.read_text("Pack/a.ini")
+    assert(t == nil and e.code == "denied", e and e.code)
+    local l, le = vfs_config.list_files("", true)
+    assert(l == nil and le.code == "denied", le and le.code)
+    storage.set("denied", "1")
+end
+"#,
+    );
+    let mut h = host();
+    h.set_vfs_config_host(Arc::clone(&reader) as Arc<dyn crate::vfs_config::VfsConfigHost>)
+        .unwrap();
+    h.load_package_in_game(&denied_pkg, denied_dir.path(), None, &mut world.game())
+        .unwrap();
+    assert_eq!(h.snapshot()["forms-ui"].storage["denied"], b"1");
+
+    let old_dir = tempfile::tempdir().unwrap();
+    let old_pkg = forms_package(
+        old_dir.path(),
+        "0.3.1",
+        r#""game.read", "save""#,
+        r#"
+function on_init()
+    assert(vfs_config == nil)
+    storage.set("old", "1")
+end
+"#,
+    );
+    let mut h = host();
+    h.load_package_in_game(&old_pkg, old_dir.path(), None, &mut world.game())
+        .unwrap();
+    assert_eq!(h.snapshot()["forms-ui"].storage["old"], b"1");
+}
+
+#[test]
 fn luau_before_v04_keeps_its_forms_and_ui_tables() {
     for api in ["0.1", "0.3.1"] {
         let dir = tempfile::tempdir().unwrap();

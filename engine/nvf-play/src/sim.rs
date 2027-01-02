@@ -13,7 +13,7 @@ use fnv_sim::{FormStore, RefTable, SimConfig, World};
 use fnv_world::WorldIndex;
 
 // The resource and what reads it are in `nvf-base` (#9334), under their old names here.
-pub use nvf_base::sim::{actor_ref, creature_ref, SimState, MIN_DRAWN_SCALE};
+pub use nvf_base::sim::{actor_ref, creature_ref, PlacedTable, SimState, MIN_DRAWN_SCALE};
 
 /// Run condition: a game setting changed at run time (or a load put other changes in place)
 /// since the system last looked, for what is read from the settings into a resource.

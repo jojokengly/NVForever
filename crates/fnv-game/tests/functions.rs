@@ -1547,7 +1547,7 @@ fn films_splatter_and_cell_image_space() {
     );
     call(&mut g, CLEAR, None, &[]);
     assert!(g.ui.splatter.triggers.is_empty());
-    assert_eq!(g.ui.splatter.clears, 1);
+    assert_eq!((g.ui.splatter.clears, g.ui.splatter.blood_clears), (1, 0), "the hurt blood stays");
 
     // SetCellImageSpace: kept in the form changes, so in the save.
     call(&mut g, SET_CELL_IMGS, None, &[r(CELL), r(IMGS)]);

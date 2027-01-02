@@ -348,6 +348,48 @@ AddRecipeInputForm TestRecipe ItemC 2");
 }
 
 #[test]
+fn a_moved_recipe_is_found_where_it_is_now() {
+    let f = fixture();
+    let mut g = game(&f);
+    let listed = |g: &Game| -> Vec<u32> { fnv_game::live_reads::recipes_in_category(g, FormId(RCCT)).iter().map(|r| r.form.0).collect() };
+    assert_eq!(listed(&g), vec![RCPE]);
+    q(&mut g, "SetRecipeSubcategory TestRecipe2 TestCategory");
+    assert_eq!(n(&mut g, "GetRecipeSubcategory TestRecipe2"), f64::from(RCCT));
+    assert_eq!(n(&mut g, "GetRecipeCategory TestRecipe2"), 0.0);
+    let mut both = listed(&g);
+    both.sort();
+    assert_eq!(both, vec![RCPE, RCPE2]);
+    assert_eq!(forms(&mut g, "GetFormRecipes ItemA TestCategory"), vec![RCPE, RCPE2]);
+    // ItemA is no category: the recipe is at no station any more.
+    q(&mut g, "SetRecipeCategory TestRecipe ItemA");
+    assert_eq!(n(&mut g, "GetRecipeCategory TestRecipe"), f64::from(ITEM_A));
+    assert_eq!(listed(&g), vec![RCPE2]);
+    // A form that is no recipe has nothing to change.
+    q(&mut g, "SetRecipeCategory ItemB TestCategory");
+    assert_eq!(n(&mut g, "GetRecipeCategory ItemB"), 0.0);
+}
+
+/// A mod that changes recipes once (GetGameRestarted) keeps them at a load within one process.
+#[test]
+fn changed_recipes_are_kept_at_a_load_within_one_process() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "SetRecipeInputCount TestRecipe ItemA 7
+SetRecipeRequiredSkillLevel TestRecipe2 12
+SetRecipeSubcategory TestRecipe2 TestCategory");
+    // A recipe that names a form of the old game only goes with it.
+    g.other.lutana.recipes.insert(FormId(0xFF00_0001), fnv_game::crafting::RecipeDef { form: FormId(0xFF00_0001), ingredients: vec![(FormId(0xFF00_0002), 1)], ..Default::default() });
+    let session = g.take_session();
+    let mut fresh = game(&f);
+    assert_eq!(n(&mut fresh, "GetRecipeInputCount TestRecipe ItemA"), 2.0);
+    fresh.put_session(session);
+    assert_eq!(n(&mut fresh, "GetRecipeInputCount TestRecipe ItemA"), 7.0);
+    assert_eq!(n(&mut fresh, "GetRecipeRequiredSkillLevel TestRecipe2"), 12.0);
+    assert_eq!(n(&mut fresh, "GetRecipeSubcategory TestRecipe2"), f64::from(RCCT));
+    assert_eq!(fresh.other.lutana.recipes.len(), 2);
+}
+
+#[test]
 fn actor_ai_data_services_and_aggro() {
     let f = fixture();
     let mut g = game(&f);

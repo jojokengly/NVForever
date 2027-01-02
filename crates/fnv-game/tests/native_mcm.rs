@@ -160,6 +160,21 @@ fn fixture() -> Fixture {
     Fixture { data, forms, refs }
 }
 
+/// #11462: the list a mod puts itself on in the start menu's frames is the session's, so a
+/// save read after them leaves it listed, as MCM's own list does.
+#[test]
+fn a_legacy_mod_stays_listed_through_a_load() {
+    let f = fixture();
+    let cfg = GameConfig { native_mcm: true, ..GameConfig::default() };
+    let game = || fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
+    let mut before = game();
+    before.list_edits.insert(SYNTHETIC_MCM_MODS_LIST, vec![FormId(REG_ITEM)]);
+    let mut after = game();
+    after.put_session(before.take_session());
+    assert_eq!(after.list_edits.get(&SYNTHETIC_MCM_MODS_LIST), Some(&vec![FormId(REG_ITEM)]));
+    assert!(fnv_game::mcm_shim::has_registered_legacy_mods(&after));
+}
+
 #[test]
 fn native_mcm_runs_legacy_mod_with_zero_mcm_files() {
     let f = fixture();
@@ -441,6 +456,8 @@ fn native_mcm_json_rejects_and_guards_out_of_range_var_keys() {
             scale: None,
             scales: Vec::new(),
             strings: Vec::new(),
+            static_string: None,
+            image: None,
             vars: vec![McmJsonVar {
                 form: Some("00000014".into()),
                 aux_var: Some("*_Sample_Direct".into()),

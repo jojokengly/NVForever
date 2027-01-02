@@ -18,9 +18,9 @@
 //!
 //! Applied in `imagespace.wesl` only to the 3D world view (never HUD/UI menus), and
 //! automatically bypassed in the character creator studio, weapon scopes, V.A.T.S.
-//! targeting, real terminal screens, while the Pip-Boy menu is raised, while the console
-//! or in-game editor is open, and during minigame tables (darts, pool, poker, etc.) so 2D
-//! overlays and 3D cursor raycasts stay pixel-aligned.
+//! targeting, while the Pip-Boy menu is raised, while the console or in-game editor is
+//! open, and during minigame tables (darts, pool, poker, etc.) so 2D overlays and 3D
+//! cursor raycasts stay pixel-aligned.
 
 use bevy::prelude::*;
 use nvf_play::panini::PaniniWarp;
@@ -54,21 +54,19 @@ impl Default for PaniniSettings {
 /// Effective Panini strength `d` (`0.0..=1.0`) for the current frame [design].
 ///
 /// Returns `0.0` (exact perspective no-op) when disabled or when the 3D view hosts a
-/// mode that relies on unwarped perspective alignment (character creator studio, real
-/// terminal screen, weapon scope, V.A.T.S. targeting, or fully raised Pip-Boy menu).
-/// While the Pip-Boy eases up or down (`pipboy_ease` in `0.0..=1.0`), smoothly fades
-/// the warp out so there is no abrupt jump.
+/// mode that relies on unwarped perspective alignment (character creator studio, weapon
+/// scope, V.A.T.S. targeting, or fully raised Pip-Boy menu). While the Pip-Boy eases up
+/// or down (`pipboy_ease` in `0.0..=1.0`), smoothly fades the warp out so there is no
+/// abrupt jump.
 pub fn effective_strength(
     settings: PaniniSettings,
     in_studio: bool,
     pipboy_ease: f32,
-    terminal_world_screen: bool,
     scoped: bool,
     vats_marking: bool,
 ) -> f32 {
     if !settings.enabled
         || in_studio
-        || terminal_world_screen
         || scoped
         || vats_marking
         || !settings.strength.is_finite()
@@ -90,7 +88,6 @@ pub fn effective_strength_with_overlays(
     settings: PaniniSettings,
     in_studio: bool,
     pipboy_ease: f32,
-    terminal_world_screen: bool,
     scoped: bool,
     vats_marking: bool,
     exact_overlay_open: bool,
@@ -98,7 +95,7 @@ pub fn effective_strength_with_overlays(
     if exact_overlay_open {
         return 0.0;
     }
-    effective_strength(settings, in_studio, pipboy_ease, terminal_world_screen, scoped, vats_marking)
+    effective_strength(settings, in_studio, pipboy_ease, scoped, vats_marking)
 }
 
 /// Packs analytical Panini projection parameters for `ImageSpaceGrade::panini` [design]:
@@ -155,7 +152,6 @@ fn update_panini(
     settings: Res<PaniniSettings>,
     creator: Option<Res<nvf_play::creator::CreatorMenu>>,
     pip: Option<Res<nvf_play::pipboy::PipBoy>>,
-    world_screen: Option<Res<nvf_play::terminal::WorldScreen>>,
     scope: Option<Res<nvf_play::aim_zoom::Scope>>,
     vats: Option<Res<nvf_play::vats_mode::VatsMode>>,
     console: Option<Res<nvf_play::console::Console>>,
@@ -168,7 +164,6 @@ fn update_panini(
     let pipboy = pip_ref
         .filter(|p| p.on_arm() && !p.live)
         .map_or(0.0, |p| crate::player_body::pipboy_ease(p.clip_time));
-    let terminal = world_screen.as_deref().is_some_and(nvf_play::terminal::WorldScreen::on);
     let scoped = scope.as_deref().is_some_and(|s| s.on);
     let vats_active = vats
         .as_deref()
@@ -181,7 +176,6 @@ fn update_panini(
         *settings,
         in_studio,
         pipboy,
-        terminal,
         scoped,
         vats_active,
         exact_overlay_open,
@@ -234,7 +228,7 @@ mod tests {
         let s = PaniniSettings::default();
         assert!(!s.enabled);
         assert_eq!(s.strength, DEFAULT_STRENGTH);
-        let d = effective_strength(s, false, 0.0, false, false, false);
+        let d = effective_strength(s, false, 0.0, false, false);
         assert_eq!(d, 0.0);
         let params = uniform_params(nvf_play::free_cam::vertical_fov(75.0), 21.0 / 9.0, d);
         assert_eq!(params, Vec4::ZERO);
@@ -387,15 +381,14 @@ mod tests {
     #[test]
     fn bypasses_special_camera_modes_and_handles_invalid_inputs() {
         let on = PaniniSettings { enabled: true, strength: 0.8 };
-        assert!((effective_strength(on, false, 0.0, false, false, false) - 0.8).abs() < 1e-6);
-        assert_eq!(effective_strength(on, true, 0.0, false, false, false), 0.0, "studio");
-        assert_eq!(effective_strength(on, false, 1.0, false, false, false), 0.0, "full Pip-Boy");
-        assert!((effective_strength(on, false, 0.5, false, false, false) - 0.4).abs() < 1e-6, "Pip-Boy ease");
-        assert_eq!(effective_strength(on, false, 0.0, true, false, false), 0.0, "real terminal");
-        assert_eq!(effective_strength(on, false, 0.0, false, true, false), 0.0, "weapon scope");
-        assert_eq!(effective_strength(on, false, 0.0, false, false, true), 0.0, "VATS marking");
+        assert!((effective_strength(on, false, 0.0, false, false) - 0.8).abs() < 1e-6);
+        assert_eq!(effective_strength(on, true, 0.0, false, false), 0.0, "studio");
+        assert_eq!(effective_strength(on, false, 1.0, false, false), 0.0, "full Pip-Boy");
+        assert!((effective_strength(on, false, 0.5, false, false) - 0.4).abs() < 1e-6, "Pip-Boy ease");
+        assert_eq!(effective_strength(on, false, 0.0, true, false), 0.0, "weapon scope");
+        assert_eq!(effective_strength(on, false, 0.0, false, true), 0.0, "VATS marking");
 
-        assert_eq!(effective_strength(PaniniSettings { enabled: true, strength: f32::NAN }, false, 0.0, false, false, false), 0.0);
+        assert_eq!(effective_strength(PaniniSettings { enabled: true, strength: f32::NAN }, false, 0.0, false, false), 0.0);
         assert_eq!(uniform_params(f32::NAN, 16.0 / 9.0, 0.5), Vec4::ZERO);
         assert_eq!(uniform_params(1.0, f32::INFINITY, 0.5), Vec4::ZERO);
         assert_eq!(uniform_params(-1.0, 16.0 / 9.0, 0.5), Vec4::ZERO);

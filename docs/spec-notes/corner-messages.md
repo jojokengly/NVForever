@@ -150,7 +150,14 @@ within a pixel in every one of these (§7).
   it here is a guess). Its time counts from when it starts to appear.
 - **No Display Time** [design]. A message without TNAM, or with 0, and every line that
   is not a message record (below) stays 2 seconds, the commonest time in the game's own
-  messages.
+  messages — or the positive duration set via `SetDefaultMessageTime` / `SetDMT`
+  (`ext-lutana.md` §7, #11364). Two FormId-0 lines are exceptions that always stay
+  2 seconds: `MessageEx` without an explicit duration [observed on the original:
+  `SetDefaultMessageTime` applies to game notices such as `AddItem`, not to
+  `MessageEx`, `ext-lutana.md` §7], and the engine's own code-mod lines
+  (`code_mod_show_message`) and refused drivable-encounter lines, which use the
+  same fixed 2 seconds in the headless handler queue as on the live screen
+  [design].
 - **Said twice running** [design]. A message that says exactly what the one before it
   in the queue says is left out, so a script that shows the same message every frame
   does not fill the queue. At most 64 wait; more are left out.

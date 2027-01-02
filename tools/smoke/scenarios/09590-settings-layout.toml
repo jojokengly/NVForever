@@ -21,7 +21,6 @@ expect = [
   "settings layout: weapon-handling -> NVF Features > Gameplay",
   "settings layout: advanced-recoil -> NVF Features > Gameplay",
   "settings layout: sprint -> NVF Features > Gameplay",
-  "settings layout: real-terminals -> NVF Features > Gameplay",
   "settings layout: weapon-inertia -> NVF Features > Visual Only",
   "settings layout: animation-smoothing -> NVF Features > Visual Only",
   "settings layout: camera-motion -> NVF Features > Visual Only",

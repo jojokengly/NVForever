@@ -18,7 +18,8 @@
 //!   material while it is see-through makes its own copy from the material held and puts
 //!   it there ([`follow_rig_materials`]); the fade then draws a see-through copy of the
 //!   rig's own, as it moves, and gives that back (#3919: the Hidden Valley dust storm,
-//!   enabled by its quest with a fade, stood still after it).
+//!   enabled by its quest with a fade, stood still after it). A shape an outside source
+//!   colours gets its driven material the same way ([`queue_followed`]).
 //! - **Out**: the simulation keeps the reference enabled while it fades
 //!   (`fnv_game::functions::refs::FADE_OUT_HOLD`, GetDisabled 0 [observed]); its meshes
 //!   fade to nothing and stay hidden until the hold ends and the simulation disables it
@@ -65,6 +66,11 @@ pub struct RefFade {
     pub fade_in: bool,
 }
 
+/// The systems that start fades and put the see-through copies on. What gives a newly drawn
+/// mesh its own material by its reference (nvforever `emittance.rs`) runs after them.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FadeStep;
+
 pub struct FadePlugin;
 
 impl Plugin for FadePlugin {
@@ -84,6 +90,7 @@ impl Plugin for FadePlugin {
                     .after(crate::activate::sync_visuals)
                     .after(crate::script_draw::sync)
                     .in_set(PlaySet::Sync)
+                    .in_set(FadeStep)
                     .before(nvf_assets::material_anim::bind_rig_materials),
             )
             .add_systems(
@@ -415,6 +422,22 @@ pub fn queue_actor_alpha(commands: &mut Commands, entity: Entity, value: Option<
 /// Queue replacing or refreshing the persistent material underneath `entity`'s [`Fading`].
 pub fn queue_retarget(commands: &mut Commands, entity: Entity, new_original: Handle<NifMaterial>) {
     commands.queue(move |world: &mut World| apply_retarget(world, entity, new_original));
+}
+
+/// Queue `own` as the persistent material of `entity`, for one whose colour goes on changing
+/// while the mesh is see-through (an outside source's, nvforever `emittance.rs`): beneath a
+/// [`Fading`] it is held as an animated model's own is ([`HeldCopy`]), so the see-through copy
+/// is made from it again every frame ([`follow_rig_materials`]) and the mesh gets it at the
+/// end; else it is worn.
+pub fn queue_followed(commands: &mut Commands, entity: Entity, own: Handle<NifMaterial>) {
+    commands.queue(move |world: &mut World| {
+        let copy = world.get::<Fading>(entity).map(|f| f.copy.clone());
+        let Ok(mut e) = world.get_entity_mut(entity) else { return };
+        match copy {
+            Some(copy) => e.insert(HeldCopy { source: own, copy }),
+            None => e.insert(MeshMaterial3d(own)),
+        };
+    });
 }
 
 /// The alpha of a fade `t` seconds in (1 at the end of a fade in, 0 at the end of one out).

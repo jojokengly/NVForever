@@ -10,7 +10,7 @@ from unittest import mock
 import zipfile
 
 import generate_index
-from generate_index import MAX_COMPONENT, generate, validate_catalog, version_requirement
+from generate_index import MAX_COMPONENT, generate, validate_catalog, validate_release, version_requirement
 
 REPO = "Community/CodeMods"
 STAMP = 1796112000
@@ -408,7 +408,13 @@ class GeneratorTests(unittest.TestCase):
         folder = self.mod()
         (folder / "config.toml").write_bytes(b"a" * (1024 * 64 + 1))
         index = self.index(self.generate("ok"))
+        # No artificial 32 MiB cap on size_bytes, but > 32 MiB requires expanded_bytes.
         index["mods"][0]["size_bytes"] = 32 * 1024 * 1024 + 1
+        with self.assertRaisesRegex(ValueError, "expanded_bytes"):
+            validate_catalog(index, REPO)
+        index["mods"][0]["expanded_bytes"] = 32 * 1024 * 1024 + 1
+        validate_catalog(index, REPO)
+        index["mods"][0]["size_bytes"] = 0
         with self.assertRaisesRegex(ValueError, "asset size"):
             validate_catalog(index, REPO)
         valid = [">=1.0, <2", "^0.2.0", "~1.2", "1.2.*", "1.*.*", "*", "1.0.0-alpha.2"]
@@ -449,17 +455,119 @@ class GeneratorTests(unittest.TestCase):
                          "assets/.cache"):
                 self.assertIn(name, printed.getvalue())
 
-    def test_over_expanded_limit_lists_largest_files(self):
+    def test_small_single_part_omits_parts_and_expanded_bytes(self):
+        self.mod()
+        out = self.generate("small")
+        entry = self.index(out)["mods"][0]
+        self.assertNotIn("parts", entry)
+        self.assertNotIn("expanded_bytes", entry)
+
+    def test_over_legacy_expanded_or_file_count_emits_expanded_bytes(self):
         folder = self.mod()
         (folder / "assets").mkdir()
         with (folder / "assets" / "big.glb").open("wb") as stream:
             stream.truncate(1024)
-        with mock.patch.object(generate_index, "MAX_EXPANDED", 512):
-            with self.assertRaises(ValueError) as caught:
-                self.generate("over")
-        self.assertIn("largest files", str(caught.exception))
-        self.assertIn("assets/big.glb", str(caught.exception))
-        self.assertFalse((self.root / "over").exists())
+        with mock.patch.object(generate_index, "LEGACY_MAX_EXPANDED", 512):
+            out = self.generate("over-expanded")
+        entry = self.index(out)["mods"][0]
+        self.assertNotIn("parts", entry)
+        self.assertGreater(entry["expanded_bytes"], 512)
+
+        with mock.patch.object(generate_index, "LEGACY_MAX_FILES", 1):
+            out2 = self.generate("over-files")
+        entry2 = self.index(out2)["mods"][0]
+        self.assertNotIn("parts", entry2)
+        self.assertEqual(entry2["expanded_bytes"], entry["expanded_bytes"])
+
+    def test_expansion_guard_stores_highly_compressible_files(self):
+        assets = self.mod() / "assets"
+        assets.mkdir()
+        (assets / "zeros.bin").write_bytes(bytes(8192))
+        (assets / "small.bin").write_bytes(bytes(4096))
+        out = self.generate("ratio")
+        with zipfile.ZipFile(next(out.glob("*.zip"))) as archive:
+            self.assertEqual(archive.getinfo("assets/zeros.bin").compress_type, zipfile.ZIP_STORED)
+            self.assertEqual(archive.getinfo("assets/small.bin").compress_type, zipfile.ZIP_DEFLATED)
+            self.assertEqual(archive.read("assets/zeros.bin"), bytes(8192))
+
+    def test_oversized_member_includes_zip_overhead_and_leaves_no_partial_release(self):
+        assets = self.mod() / "assets"
+        assets.mkdir()
+        (assets / "zeros.bin").write_bytes(bytes(8192))
+        out = self.root / "oversize"
+        with self.assertRaisesRegex(ValueError, "zeros.bin cannot fit"):
+            generate(self.root, out, REPO, "v1.0.0", STAMP, part_size=8192)
+        self.assertFalse(list(out.glob("*.zip")))
+        with self.assertRaisesRegex(ValueError, "below 2 GiB"):
+            generate(self.root, self.root / "too-large", REPO, "v1.0.0", STAMP, part_size=2**31)
+
+    def test_multipart_split_and_history_detects_part_change(self):
+        import random
+        rng = random.Random(42)
+        folder = self.mod("big-mod", version="1.0.0")
+        assets = folder / "assets"
+        assets.mkdir()
+        # Incompressible blobs so part splitting hits the small --part-size cleanly.
+        blob1 = rng.randbytes(10 * 1024)
+        blob2 = rng.randbytes(10 * 1024)
+        blob3 = rng.randbytes(10 * 1024)
+        (assets / "a.bin").write_bytes(blob1)
+        (assets / "b.bin").write_bytes(blob2)
+        (assets / "c.bin").write_bytes(blob3)
+        out = self.root / "multi"
+        generate(self.root, out, REPO, "v1.0.0", STAMP, part_size=14 * 1024)
+        index = self.index(out)
+        validate_catalog(index, REPO)
+        entry = index["mods"][0]
+        self.assertIn("parts", entry)
+        self.assertIn("expanded_bytes", entry)
+        self.assertGreaterEqual(len(entry["parts"]), 2)
+        self.assertLessEqual(entry["size_bytes"], 14 * 1024)
+        p1_asset = entry["download_url"].rsplit("/", 1)[-1]
+        checksums = (out / "SHA256SUMS.txt").read_text(encoding="ascii")
+        self.assertIn(f"{entry['sha256']}  {p1_asset}\n", checksums)
+        all_names = []
+        total_unpacked = 0
+        with zipfile.ZipFile(out / p1_asset) as archive:
+            self.assertIn("codemod.toml", archive.namelist())
+            for info in archive.infolist():
+                all_names.append(info.filename)
+                total_unpacked += info.file_size
+        for part in entry["parts"]:
+            p_path = out / part["filename"]
+            self.assertTrue(p_path.is_file())
+            self.assertEqual(p_path.stat().st_size, part["size_bytes"])
+            digest = hashlib.sha256(p_path.read_bytes()).hexdigest()
+            self.assertEqual(digest, part["sha256"])
+            self.assertIn(f"{part['sha256']}  {part['filename']}\n", checksums)
+            with zipfile.ZipFile(p_path) as archive:
+                for info in archive.infolist():
+                    all_names.append(info.filename)
+                    total_unpacked += info.file_size
+        self.assertEqual(entry["expanded_bytes"], total_unpacked)
+        self.assertEqual(
+            sorted(all_names),
+            ["assets/a.bin", "assets/b.bin", "assets/c.bin", "codemod.toml", "wasm/mod.wasm"],
+        )
+        # Optional jsonschema check if installed in this environment.
+        try:
+            import jsonschema
+        except ImportError:
+            pass
+        else:
+            schema = json.loads(
+                (Path(__file__).resolve().parents[3] / "schemas/codemod/codemods-index.schema.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            jsonschema.validate(instance=index, schema=schema)
+
+        # Changing Part 2 without bumping version must be rejected.
+        (assets / "c.bin").write_bytes(rng.randbytes(10 * 1024))
+        with self.assertRaisesRegex(ValueError, "version bump"):
+            generate(self.root, self.root / "multi-changed", REPO, "v1.0.1", STAMP,
+                     previous=out / "codemods-index.json", part_size=14 * 1024)
+        self.assertFalse((self.root / "multi-changed").exists())
 
     @staticmethod
     def minimal_png(width=4, height=4):
@@ -711,6 +819,94 @@ class GeneratorTests(unittest.TestCase):
             pass
         else:
             self.refused("regular file")
+
+    def test_validate_release_enforces_parts_limits_and_duplicates(self):
+        repo = "Community/CodeMods"
+        digest = "a" * 64
+        def rel(**overrides):
+            r = {
+                "version": "1.0.0",
+                "name": "Big Mod",
+                "description": "d",
+                "authors": ["a"],
+                "license": "MIT",
+                "api": "0.1",
+                "function_prefix": "big",
+                "kind": "wasm",
+                "permissions": [],
+                "requires": [],
+                "after": [],
+                "plugins": [],
+                "tier": "visual",
+                "tag": "v1.0.0",
+                "download_url": f"https://github.com/{repo}/releases/download/v1.0.0/mod-part1.zip",
+                "sha256": digest,
+                "size_bytes": 1024,
+                "changelog": "",
+            }
+            r.update(overrides)
+            return r
+
+        with self.assertRaises(ValueError):
+            validate_release(rel(parts=[{"filename": ".zip", "sha256": digest, "size_bytes": 10}], expanded_bytes=20), repo)
+        with self.assertRaises(ValueError):
+            validate_release(rel(parts=[{"filename": "p2.zip", "sha256": digest, "size_bytes": 10}]), repo)
+        with self.assertRaises(ValueError):
+            validate_release(rel(size_bytes=33 * 1024 * 1024), repo)
+        with self.assertRaises(ValueError):
+            validate_release(
+                rel(
+                    expanded_bytes=2000,
+                    parts=[{"filename": f"p-{i}.zip", "sha256": digest, "size_bytes": 10} for i in range(129)],
+                ),
+                repo,
+            )
+        # Duplicate part filename across current & previous release in same tag
+        cat = {
+            "schema_version": 1,
+            "source_id": "community",
+            "name": "Community",
+            "repo": repo,
+            "homepage": f"https://github.com/{repo}",
+            "generated_at": "2026-12-31T00:00:00Z",
+            "mods": [
+                {
+                    "id": "big-mod",
+                    **rel(
+                        expanded_bytes=2048,
+                        parts=[{"filename": "shared.zip", "sha256": digest, "size_bytes": 10}],
+                        previous_versions=[
+                            rel(
+                                version="0.9.0",
+                                download_url=f"https://github.com/{repo}/releases/download/v1.0.0/old-p1.zip",
+                                expanded_bytes=2048,
+                                parts=[{"filename": "SHARED.zip", "sha256": digest, "size_bytes": 10}],
+                            )
+                        ],
+                    ),
+                }
+            ],
+        }
+        with self.assertRaises(ValueError):
+            validate_catalog(cat, repo)
+
+    def test_warns_when_single_file_exceeds_engine_read_package_file_limit(self):
+        folder = self.mod("huge-file-mod", version="1.0.0")
+        assets = folder / "assets"
+        assets.mkdir()
+        huge = assets / "oversized.bin"
+        with huge.open("wb") as stream:
+            stream.seek(65 * 1024 * 1024 - 1)
+            stream.write(b"\0")
+        out = self.root / "huge-out"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            generate(self.root, out, REPO, "v1.0.0", STAMP, part_size=80 * 1024 * 1024)
+        self.assertIn("assets/oversized.bin", stderr.getvalue())
+        self.assertIn("64 MiB read-package-file limit", stderr.getvalue())
+        index = self.index(out)
+        validate_catalog(index, REPO)
+        self.assertIn("parts", index["mods"][0])
 
 
 if __name__ == "__main__":

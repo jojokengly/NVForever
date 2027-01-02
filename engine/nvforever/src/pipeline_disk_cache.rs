@@ -105,8 +105,12 @@
 //! `warming` is written while the list is being built from (removed once its pool has built
 //! everything, or the first loading screen came down when there is no list, or at a normal
 //! exit): left there, the run before ended in that window, and the folder is emptied too, so
-//! a bad cache costs a player one crash, not every start. A file that cannot be removed then
-//! (another instance holding it) is read as it is that run, and the folder is left unstamped,
+//! a bad cache costs a player one crash, not every start. It holds its run's process id: the
+//! mark of the run that hands over to this one (a save loaded during play) is no crash while
+//! that run was not seen to end ([`drop_old_runs_mark`]), and a run removes only its own
+//! ([`remove_own_mark`]). Where no run's end can be waited for (macOS, Linux), a crash of the
+//! old run during the hand-over thus goes unnoticed, and costs one more. A file that cannot be
+//! removed then (another instance holding it) is read as it is that run, and the folder is left unstamped,
 //! so the next start empties it again; the file's trailer shows its body is whole, not which
 //! build wrote it (#7549). ([`prepare_dir`].)
 //!
@@ -223,6 +227,30 @@ fn prepare_dir(dir: &Path, build: &str, keep_list: bool) -> (Found, usize, usize
 /// v0.10.0 session, about 660 pipelines asked, 466 not in the list].
 fn keeps_list_across_builds(macos: bool, setting: Option<&str>) -> bool {
     macos && setting.map(str::trim) != Some("0")
+}
+
+/// The process id in the warm-up's mark, if there is one.
+fn mark_owner(mark: &Path) -> Option<u32> {
+    std::fs::read_to_string(mark).ok()?.trim().parse().ok()
+}
+
+/// Before [`prepare_dir`]: take away the mark of the run that hands over to this one, if it was
+/// not seen to end (`handoff::before_gpu` cannot wait for it on macOS and Linux, and gives up
+/// on one that hangs on Windows): it may still be building, and its mark would be taken for a
+/// crash. A run seen to end is not given here, as a normal end removes the mark. Only that very
+/// run's: whether some process with the mark's id lives says nothing, as ids are used again.
+/// Returns whether it was there.
+fn drop_old_runs_mark(dir: &Path, old_run: Option<u32>) -> bool {
+    let mark = dir.join(WARMING_FILE);
+    old_run.is_some() && mark_owner(&mark) == old_run && std::fs::remove_file(&mark).is_ok()
+}
+
+/// Remove the warm-up's mark if it is the run's with this process id: an old run that ends after
+/// the new one has written its own leaves that one there.
+fn remove_own_mark(mark: &Path, pid: u32) {
+    if mark_owner(mark) == Some(pid) {
+        let _ = std::fs::remove_file(mark);
+    }
 }
 
 /// [`prepare_dir`] with the removal given, so a test can make one fail. Returns what was
@@ -411,7 +439,12 @@ fn start_cache_reads(dir: PathBuf, composed: bool, driver_key: Option<String>) -
     })
 }
 
-pub struct PipelineDiskCachePlugin;
+#[derive(Default)]
+pub struct PipelineDiskCachePlugin {
+    /// The process id of the run that hands over to this one (`--handoff`), unless it was seen
+    /// to end (`handoff::old_run_ended`).
+    pub old_run: Option<u32>,
+}
 
 impl Plugin for PipelineDiskCachePlugin {
     fn build(&self, app: &mut App) {
@@ -429,6 +462,9 @@ impl Plugin for PipelineDiskCachePlugin {
         let Some(dir) = cache_dir() else { return };
         let build = this_build();
         let keep_list = keeps_list_across_builds(cfg!(target_os = "macos"), std::env::var("NVF_PIPELINE_KEEP_LIST").ok().as_deref());
+        if drop_old_runs_mark(&dir, self.old_run) {
+            info!("pipeline cache: kept; the run that hands over was still building pipelines from it");
+        }
         let prepared = prepare_dir(&dir, &build, keep_list);
         match &prepared {
             (Found::Kept, ..) => {}
@@ -578,7 +614,7 @@ fn end_warming(mut exit: MessageReader<AppExit>, mut disk: ResMut<DiskCache>) {
     };
     if built || exiting {
         if let Some(mark) = disk.warming.take() {
-            let _ = std::fs::remove_file(mark);
+            remove_own_mark(&mark, std::process::id());
         }
     }
 }
@@ -1201,7 +1237,7 @@ mod tests {
 
     fn wait_for_startup_reads(app: &App) {
         let give_up = Instant::now() + std::time::Duration::from_secs(5);
-        while !PipelineDiskCachePlugin.ready(app) {
+        while !PipelineDiskCachePlugin::default().ready(app) {
             assert!(Instant::now() < give_up, "startup cache worker timed out");
             std::thread::yield_now();
         }
@@ -1267,7 +1303,7 @@ mod tests {
             });
 
             wait_for_startup_reads(&app);
-            PipelineDiskCachePlugin.finish(&mut app);
+            PipelineDiskCachePlugin::default().finish(&mut app);
             assert!(!app.world().contains_resource::<StartupCache>());
             let composed = &app.world().resource::<DiskCache>().composed.as_ref().unwrap().0;
             assert_eq!(composed.len(), usize::from(!corrupt));
@@ -1355,7 +1391,7 @@ mod tests {
                 assert_eq!(driver.data.as_deref(), (!corrupt).then_some(body.as_slice()));
             }
             let validation = device.wgpu_device().push_error_scope(wgpu::ErrorFilter::Validation);
-            PipelineDiskCachePlugin.finish(&mut app);
+            PipelineDiskCachePlugin::default().finish(&mut app);
             assert!(block_on(validation.pop()).is_none(), "pipeline cache creation must validate");
             assert!(!app.world().contains_resource::<StartupCache>());
             let disk = app.world().resource::<DiskCache>();
@@ -1511,6 +1547,36 @@ mod tests {
         assert!(!due(10, 10, Some(60.0), Some(60.0)), "nothing new asked for");
         assert!(!due(11, 10, Some(60.0), Some(MIN_GAP_SECS - 1.0)), "too soon after the last");
         assert!(due(11, 10, Some(QUIET_SECS), Some(MIN_GAP_SECS)));
+    }
+
+    #[test]
+    fn the_mark_of_the_run_that_hands_over_is_no_crash_and_a_run_removes_only_its_own() {
+        let dir = std::env::temp_dir().join(format!("nvf-pipeline-cache-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mark, me) = (dir.join(WARMING_FILE), std::process::id());
+        let old = me + 1;
+        // No mark yet.
+        assert!(!drop_old_runs_mark(&dir, Some(old)));
+        prepare_dir(&dir, "0.10.2", false);
+        std::fs::write(dir.join(LIST_FILE), b"list").unwrap();
+        // The old run is still building while it hands over: the cache stays.
+        std::fs::write(&mark, old.to_string()).unwrap();
+        assert!(drop_old_runs_mark(&dir, Some(old)));
+        assert_eq!(prepare_dir(&dir, "0.10.2", false), (Found::Kept, 0, 0));
+        assert!(dir.join(LIST_FILE).is_file());
+        // The old run ends after this one wrote its mark: it stays until this one removes it.
+        remove_own_mark(&mark, old);
+        assert_eq!(mark_owner(&mark), Some(me));
+        remove_own_mark(&mark, me);
+        assert!(!mark.exists());
+        // Another run's mark, no hand-over, or a mark without an id: a crash, as before.
+        for (text, old_run) in [((old + 1).to_string(), Some(old)), (old.to_string(), None), (String::new(), None), (String::new(), Some(old))] {
+            std::fs::write(dir.join(LIST_FILE), b"list").unwrap();
+            std::fs::write(&mark, &text).unwrap();
+            assert!(!drop_old_runs_mark(&dir, old_run), "{text:?} {old_run:?}");
+            assert_eq!(prepare_dir(&dir, "0.10.2", false), (Found::Warming, 1, 0), "{text:?} {old_run:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -66,7 +66,7 @@ The upper-case hex and the dropped leading zeros come from the observed keys.
 
 | Function | Origin | Arguments | Returns | Behaviour | Observed |
 |---|---|---|---|---|---|
-| LNGetName | LU | form (optional; else the calling reference) | string | the full name of a reference or base form, any named type; unlike GetName it sees names set with SetRefName [documented: LNGetName] | Doc Mitchell = "Doc Mitchell"; the Prospector Saloon cell = "Prospector Saloon" [observed: lngetname.*] |
+| LNGetName | LU | form (optional; else the calling reference) | string | the full name of a reference or base form, any named type; unlike GetName it sees names set with SetRefName [documented: LNGetName] | Doc Mitchell = "Doc Mitchell"; the Prospector Saloon cell = "Prospector Saloon" [observed: lngetname.*]; a text in place of a form = "" and the script goes on [observed: #11418] |
 | GetFormDescription | JIP | base form | string_var | the Description text of a note, perk, message, terminal, weapon mod, challenge, loading screen … [documented: GetFormDescription] | perk Action Boy: 84 characters; an NPC (no description): "" [observed: formdesc.*] |
 | GetObjectiveText | JIP | quest, objective index | string_var | the objective's display text [documented: GetObjectiveText] | VCG02 objective 30: 28 characters; objective 9999: "" [observed: objective.*] |
 | GetBodyPartName | JIP | body-part data, part 0–14 | string_var | the name of a part. Parts: 0 torso, 1–2 head, 3–4 left arm, 5–6 right arm, 7–9 left leg, 10–12 right leg, 13 brain, 14 weapon [documented: GetBodyPartName] | NVGecko part 0 = "Torso"; part 14 = "" [observed: bodypart.*] |

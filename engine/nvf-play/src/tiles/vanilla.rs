@@ -469,8 +469,8 @@ pub fn subtitles_visibility(hide: Hide) -> Visibility {
 /// What [`write_corners`] writes, in the corner pieces' units.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Corner {
-    /// "HP"'s left and top; the right ends and tops of "AP", "CND" and the ammo counter
-    /// (right-justified copies).
+    /// The right ends and tops of "HP", "AP", "CND" and the ammo counter (right-justified
+    /// copies).
     pub hp: (f64, f64),
     pub ap: (f64, f64),
     pub cnd: (f64, f64),
@@ -542,7 +542,7 @@ pub const CONDITION_FILL_ZOOM: f64 = 100.0 * 20.0 / 11.0;
 
 /// Write what the tile-drawn corners need beyond T4's writes, before scripts, only while
 /// the HUD is a tile menu [design: ui-tile-tree.md §4.1]:
-/// - the corner labels' copies (`HitPoints/justify_left_text`,
+/// - the corner labels' copies (`HitPoints/justify_right_text`,
 ///   `ActionPoints/justify_right_text:0`-`:2`, "CND", the ammo counter, "AP") where the
 ///   hand-built HUD sets its labels, and `ActionPoints/right_bracket` where it draws its
 ///   bracket [design: hud.rs `label_places`, the captures give none of these places,
@@ -567,7 +567,7 @@ pub const CONDITION_FILL_ZOOM: f64 = 100.0 * 20.0 / 11.0;
 ///   weapon's condition, as the hand-built HUD hides its row [design].
 pub fn write_corners(ui: &mut Ui, c: &Corner) {
     for (path, (x, y)) in [
-        ("HitPoints/justify_left_text", c.hp),
+        ("HitPoints/justify_right_text", c.hp),
         ("ActionPoints/justify_right_text:0", c.cnd),
         ("ActionPoints/justify_right_text:1", c.ammo),
         ("ActionPoints/justify_right_text:2", c.ap),
@@ -837,7 +837,6 @@ mod tests {
         let src = MemSource::default().with(
             "hud.xml",
             r#"<menu name="HUDMainMenu"><rect name="HitPoints"/><rect name="ActionPoints"><x>1150</x><y>803</y></rect><image name="CNDArrows"/><text name="AmmoTypeLabel"/>
-              <template name="template_justify_left_text"><text name="justify_left_text"><x>0</x></text></template>
               <template name="template_justify_right_text"><text name="justify_right_text"><x>0</x></text></template>
               <template name="template_meter"><image name="meter"><tile>&true;</tile></image></template>
               <template name="template_meter_background"><image name="MeterBackground"/></template>
@@ -846,7 +845,7 @@ mod tests {
         let mut ui = Ui::new();
         ui.load_menu(&src, "hud.xml").unwrap();
         for (at, template) in [
-            ("HUDMainMenu/HitPoints", "template_justify_left_text"),
+            ("HUDMainMenu/HitPoints", "template_justify_right_text"),
             ("HUDMainMenu/HitPoints", "template_meter"),
             ("HUDMainMenu/ActionPoints", "template_meter_background"),
             ("HUDMainMenu/ActionPoints", "template_meter"),
@@ -857,7 +856,7 @@ mod tests {
         ] {
             ui.add_code_tile_from_template(&src, at, template, None).unwrap();
         }
-        let mut c = Corner { hp: (23.0, 10.0), ap: (315.0, 10.0), cnd: (79.0, 83.0), ammo: (317.0, 83.0), right_bracket: RIGHT_BRACKET_X, ammo_label: String::new(), condition_shift: 0.0, condition: true };
+        let mut c = Corner { hp: (53.0, 10.0), ap: (315.0, 10.0), cnd: (79.0, 83.0), ammo: (317.0, 83.0), right_bracket: RIGHT_BRACKET_X, ammo_label: String::new(), condition_shift: 0.0, condition: true };
         write_corners(&mut ui, &c);
         let f = |ui: &Ui, p: &str| ui.get_float(&format!("HUDMainMenu/{p}")).unwrap();
         // No abbreviation: the condition row at its captured places; the condition fill's
@@ -881,7 +880,7 @@ mod tests {
         write_corners(&mut ui, &c);
         // The health bar's ticks at the meters' brightness (T12d).
         assert_eq!(f(&ui, "HitPoints/meter/brightness"), 175.0);
-        assert_eq!((f(&ui, "HitPoints/justify_left_text/x"), f(&ui, "HitPoints/justify_left_text/y")), (23.0, 10.0));
+        assert_eq!((f(&ui, "HitPoints/justify_right_text/x"), f(&ui, "HitPoints/justify_right_text/y")), (53.0, 10.0));
         assert_eq!(f(&ui, "ActionPoints/justify_right_text:0/x"), 79.0);
         assert_eq!(f(&ui, "ActionPoints/justify_right_text:1/x"), 317.0);
         assert_eq!(f(&ui, "ActionPoints/justify_right_text:2/x"), 315.0);

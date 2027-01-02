@@ -463,7 +463,13 @@ pub fn effects_with_corner_clear(events: &[Event], skip: &BTreeSet<usize>, clear
                 if !buttons.is_empty() || ctx.is_message_box(*message) {
                     out.push(ScriptEffect::MessageBox(BoxMessage { message: message.0, text, buttons: buttons.clone(), hidden: hidden.clone() }));
                 } else if !text.trim().is_empty() {
-                    let (icon, seconds) = ctx.message_look(*message);
+                    // `MessageEx` (FormId 0) always uses 2 s (`CORNER_SECONDS`), ignoring
+                    // `SetDefaultMessageTime` [observed: FNV 1.4.0.525, 2027-01-02].
+                    let (icon, seconds) = if message.0 == 0 {
+                        (None, Some(fnv_game::ext_state::nvse_hud::CORNER_SECONDS as f32))
+                    } else {
+                        ctx.message_look(*message)
+                    };
                     push_notify(&mut out, i, Note { text, icon, seconds, already_queued: true, source: Note::message_source(message.0) });
                 }
             }
@@ -1331,7 +1337,7 @@ mod tests {
             vec![
                 ScriptEffect::MessageBox(BoxMessage { message: 0xBB, text: "Box survives".into(), buttons: vec![], hidden: vec![] }),
                 ScriptEffect::Quest(QuestNotice::Completed("Dust on the Boots".into())),
-                ScriptEffect::Notify(Note { text: "after clear".into(), already_queued: true, ..Note::default() }),
+                ScriptEffect::Notify(Note { text: "after clear".into(), seconds: Some(2.0), already_queued: true, ..Note::default() }),
                 ScriptEffect::ItemAddedSound(CAPS),
                 ScriptEffect::Notify("form 15169 added".into()),
             ]

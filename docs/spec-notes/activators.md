@@ -733,7 +733,7 @@ controller type, with the models, bases and references whose sequences have one:
 
   Activate on either trap opens its message box and does not drink. At 45° the trap under
   water keeps its prompt to 176 units from the eye, the bottle to 166, where the water's takes
-  over: farther than our reach of 150 (#11018)]. For a body or a container under water, and
+  over: farther than the reach of 150, which counts to the near edge (physics.md §6.3)]. For a body or a container under water, and
   beside a large activator standing in it, the same rule is a [hypothesis: observer check
   [10996-body-and-large-activator-in-water](../handoff/observer-checks/10996-body-and-large-activator-in-water.md)].
   Under the surface, a thing that only shows its name and a hostile actor yield to the

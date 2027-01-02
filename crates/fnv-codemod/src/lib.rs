@@ -37,6 +37,7 @@ pub mod surface_weather;
 mod plan;
 mod runtime;
 mod ui_files;
+pub mod vfs_config;
 
 pub use cache::{CacheTrust, KEY_FILE, MAX_CACHE_BYTES};
 pub use config::{ConfigKey, ConfigSchema, ConfigValue, ConfigWidget};

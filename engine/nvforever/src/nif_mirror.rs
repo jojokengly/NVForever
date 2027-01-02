@@ -532,6 +532,8 @@ fn material_table(data: &GameData, model: &str) -> HashMap<String, [f32; 9]> {
 /// (`changed == 7`) below `1.0` onto an `AlphaMode::Opaque` shape, promote it to
 /// `AlphaMode::Blend` and record `promoted_opaque` so resetting alpha to `>= 1.0` restores
 /// `AlphaMode::Opaque` without altering pre-existing `Mask`/`Blend` modes [hypothesis, #6760].
+/// A shape that is not drawn by its stored alpha of 0 (`extension.unseen`, #8838) is blended in
+/// place of opaque from the start, and is given back the same way.
 fn set_material(m: &mut NifMaterial, v: &[f32; 9], changed: usize, promoted_opaque: &mut bool) {
     nvf_assets::authored::set_legacy_specular_tint(m, Color::linear_rgb(v[0], v[1], v[2]), changed < 3);
     // Live material values can already contain display-adjusted emission.
@@ -552,8 +554,9 @@ fn set_material(m: &mut NifMaterial, v: &[f32; 9], changed: usize, promoted_opaq
                 *promoted_opaque = true;
                 nvf_assets::authored::recheck_height(m);
             }
-        } else if *promoted_opaque {
+        } else if *promoted_opaque || m.extension.unseen {
             m.base.alpha_mode = AlphaMode::Opaque;
+            m.extension.unseen = false;
             *promoted_opaque = false;
         }
     }
@@ -3042,6 +3045,16 @@ mod tests {
         assert_eq!(opaque.base.alpha_mode, AlphaMode::Opaque);
         assert_eq!(opaque.base.base_color.alpha(), 1.0);
         assert!(!promoted);
+
+        // A shape not drawn by its stored alpha (#8838) starts blended: a part of it shows at a
+        // part of the alpha, and it is drawn opaque at the whole.
+        let mut unseen = nvf_assets::nif_material(StandardMaterial { base_color: Color::NONE, alpha_mode: AlphaMode::Blend, ..default() });
+        unseen.extension.unseen = true;
+        let mut shown = false;
+        set_material(&mut unseen, &emissive_only, 7, &mut shown);
+        assert_eq!((unseen.base.alpha_mode, unseen.base.base_color.alpha()), (AlphaMode::Blend, 0.4));
+        set_material(&mut unseen, &full_opaque, 7, &mut shown);
+        assert!(unseen.base.alpha_mode == AlphaMode::Opaque && !unseen.extension.unseen);
 
         // Pre-existing Mask, Blend, and Add modes are preserved across < 1.0 and >= 1.0 edits.
         for initial_mode in [AlphaMode::Mask(0.5), AlphaMode::Blend, AlphaMode::Add] {

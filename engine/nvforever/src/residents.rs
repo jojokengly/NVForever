@@ -2502,13 +2502,16 @@ impl Residents {
         self.core.ai.agents.contains_key(&FormId(reference))
     }
 
-    /// Resolve the named actors and, without `--play` (`shared` false), build the game
-    /// state the package choice runs in.
+    /// [`Residents::build_with_refs`] over a table of its own.
+    #[cfg(test)]
     pub fn build(world: &WorldData, names: &[String], clock: Clock, walk_speed: f32, shared: bool) -> Result<Residents, String> {
         let refs: &'static RefTable = Box::leak(Box::new(RefTable::from_index(world.lo, world.schema, world.index)));
         Self::build_with_refs(world, names, clock, walk_speed, shared, refs)
     }
 
+    /// Resolve the named actors and, without `--play` (`shared` false), build the game
+    /// state the package choice runs in. `refs`: the table of `world`'s placed references;
+    /// with `--play` the simulation plays over the same one (`nvf_play::sim::PlacedTable`).
     pub(crate) fn build_with_refs(world: &WorldData, names: &[String], clock: Clock, walk_speed: f32, shared: bool, refs: &'static RefTable) -> Result<Residents, String> {
         let t0 = std::time::Instant::now();
         let mut all = false;

@@ -576,7 +576,7 @@ impl HudTiles<'_> {
         let condition_shift = vanilla::condition_shift(&abbrev, f64::from(fonts.hud_width(&abbrev)));
         let ammo_label = if shown.ammo_label { abbrev } else { String::new() };
         vanilla::Corner {
-            hp: top(labels[0], 0.0),
+            hp: top((crate::hud::HP_LABEL_END, labels[0].1), 0.0),
             ap: top(labels[1], shift),
             cnd: top(labels[2], shift),
             ammo: top(labels[3], shift),

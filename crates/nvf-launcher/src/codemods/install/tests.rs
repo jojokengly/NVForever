@@ -1,5 +1,6 @@
 use super::*;
 use crate::codemods::needs::switched_on;
+use std::io::Cursor;
 use zip::write::SimpleFileOptions;
 
 struct Home(EngineHome);
@@ -111,6 +112,8 @@ fn fixture_release(repo: &Repo, toml: &str, bytes: &[u8]) -> (Release, String) {
             download_url,
             sha256,
             size_bytes: bytes.len() as u64,
+            expanded_bytes: None,
+            parts: Vec::new(),
             changelog: "Fixture release".into(),
         },
         sums,
@@ -549,7 +552,11 @@ fn script_files_are_held_to_the_games_sizes_and_encoding() {
             archive.write_all(toml.as_bytes()).unwrap();
             for (name, data) in files {
                 archive
-                    .start_file(name.as_str(), SimpleFileOptions::default())
+                    .start_file(
+                        name.as_str(),
+                        SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Stored),
+                    )
                     .unwrap();
                 archive.write_all(data).unwrap();
             }
@@ -632,37 +639,94 @@ fn zip_rejects_unsafe_paths_links_case_aliases_and_special_files() {
         .contains("conflicting paths"));
 }
 
+fn write_temp_zip(bytes: &[u8]) -> (Home, File) {
+    let tmp = Home::new();
+    let path = tmp.0.root.join("test.zip");
+    fs::write(&path, bytes).unwrap();
+    let file = File::open(&path).unwrap();
+    (tmp, file)
+}
+
+fn check_central_directory(bytes: &[u8]) -> Result<(u64, usize), String> {
+    let (_tmp, mut file) = write_temp_zip(bytes);
+    check_central_directory_file(&mut file, MAX_LARGE_FILES)
+}
+
+fn unpack_with_expanded(
+    bytes: &[u8],
+    stage: &Path,
+    expected_expanded: Option<u64>,
+) -> Result<(), String> {
+    let (_tmp, mut file) = write_temp_zip(bytes);
+    let mut names = BTreeMap::new();
+    let mut total = 0u64;
+    let cancel = AtomicBool::new(false);
+    let progress = InstallProgress::new(1);
+    unpack_part(
+        &mut file,
+        bytes.len() as u64,
+        stage,
+        &mut names,
+        &mut total,
+        expected_expanded,
+        &cancel,
+        &progress,
+    )
+}
+
+fn unpack(bytes: &[u8], stage: &Path) -> Result<(), String> {
+    unpack_with_expanded(bytes, stage, None)
+}
+
 #[test]
-fn zip_rejects_excess_file_count_and_extracted_size() {
+fn zip_allows_many_files_and_rejects_ratio_bomb_above_floor() {
     let home = Home::new();
     let many = zip(|archive| {
-        for i in 0..=MAX_FILES {
+        for i in 0..1030 {
             archive
                 .start_file(format!("file-{i}"), SimpleFileOptions::default())
                 .unwrap();
         }
     });
-    assert!(unpack(&many, &home.0.root)
-        .unwrap_err()
-        .contains("file count"));
+    // Legacy release without `expanded_bytes` still enforces the 1,024-file cap.
+    assert!(unpack(&many, &home.0.root).unwrap_err().contains("file count"));
+    // Release declaring `expanded_bytes` allows >1,024 files up to MAX_LARGE_FILES.
+    let (_tmp, mut file) = write_temp_zip(&many);
+    let mut names = BTreeMap::new();
+    let mut total = 0u64;
+    let cancel = AtomicBool::new(false);
+    let progress = InstallProgress::new(1);
+    unpack_part(
+        &mut file,
+        many.len() as u64,
+        &home.0.root,
+        &mut names,
+        &mut total,
+        Some(64 * 1024 * 1024),
+        &cancel,
+        &progress,
+    )
+    .unwrap();
+    assert!(home.0.root.join("file-1029").is_file());
 
+    // Declared uncompressed size > 4 KiB with > 100x ratio must be rejected before writing.
+    let bomb_stage = Home::new();
     let mut oversized = zip(|archive| {
         archive
             .start_file("bomb", SimpleFileOptions::default())
             .unwrap();
         archive.write_all(b"small").unwrap();
     });
-    // The central directory declares the expanded size. Reject it before writing the file.
     let offset = oversized
         .windows(4)
         .position(|b| b == b"PK\x01\x02")
         .unwrap()
         + 24;
-    oversized[offset..offset + 4].copy_from_slice(&((MAX_EXPANDED + 1) as u32).to_le_bytes());
-    assert!(unpack(&oversized, &home.0.root)
+    oversized[offset..offset + 4].copy_from_slice(&(100_000u32).to_le_bytes());
+    assert!(unpack_with_expanded(&oversized, &bomb_stage.0.root, Some(100_000))
         .unwrap_err()
-        .contains("size limit"));
-    assert_eq!(fs::read_dir(&home.0.root).unwrap().count(), 0);
+        .contains("compression ratio"));
+    assert_eq!(fs::read_dir(&bomb_stage.0.root).unwrap().count(), 0);
 }
 
 #[test]
@@ -849,7 +913,7 @@ fn rejects_raw_duplicate_zip_names_before_extraction() {
 fn rejects_a_zip_that_understates_its_raw_entry_count() {
     let home = Home::new();
     let mut bytes = zip(|writer| {
-        for i in 0..=MAX_FILES {
+        for i in 0..10 {
             writer
                 .start_file(format!("entry-{i}"), SimpleFileOptions::default())
                 .unwrap();
@@ -857,8 +921,6 @@ fn rejects_a_zip_that_understates_its_raw_entry_count() {
     });
     let end = bytes.len() - 22;
     assert_eq!(&bytes[end..end + 4], b"PK\x05\x06");
-    let error = check_central_directory(&bytes).unwrap_err();
-    assert!(error.contains("file count"), "{error}");
     bytes[end + 8..end + 12].copy_from_slice(&[1, 0, 1, 0]);
     let error = check_central_directory(&bytes).unwrap_err();
     assert!(error.contains("file count"), "{error}");
@@ -868,7 +930,7 @@ fn rejects_a_zip_that_understates_its_raw_entry_count() {
 }
 
 #[test]
-fn validates_a_zip64_footer_and_bounds_its_count_before_indexing() {
+fn validates_a_zip64_footer_and_checks_declared_count_before_indexing() {
     let home = Home::new();
     let mut bytes = fixture_zip(&fixture_toml("1.0.0"));
     let record_offset = bytes.len() - 22;
@@ -893,14 +955,14 @@ fn validates_a_zip64_footer_and_bounds_its_count_before_indexing() {
 
     assert_eq!(
         check_central_directory(&bytes).unwrap(),
-        (directory_start as usize, 2)
+        (u64::from(directory_start), 2)
     );
     unpack(&bytes, &home.0.root).unwrap();
     assert_eq!(fs::read(home.0.root.join("mod.wasm")).unwrap(), WASM);
 
-    let excessive = (MAX_FILES as u64 + 1).to_le_bytes();
+    let mismatched = 99u64.to_le_bytes();
     for offset in [24, 32] {
-        bytes[record_offset + offset..record_offset + offset + 8].copy_from_slice(&excessive);
+        bytes[record_offset + offset..record_offset + offset + 8].copy_from_slice(&mismatched);
     }
     assert!(check_central_directory(&bytes)
         .unwrap_err()
@@ -1008,15 +1070,15 @@ fn oversized_component_cannot_replace_the_installed_version() {
     fs::write(home.switches(), ini).unwrap();
 
     let update = fixture_toml("2.0.0");
-    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let bytes = zip_with_component(&update, "mod.wasm", options, |archive| {
         for _ in 0..MAX_COMPONENT / 65536 {
             archive.write_all(&[0; 65536]).unwrap();
         }
         archive.write_all(&[0]).unwrap();
     });
-    let (release, sums) = fixture_release(&repo, &update, &bytes);
-    assert!(release.size_bytes < MAX_DOWNLOAD);
+    let (mut release, sums) = fixture_release(&repo, &update, &bytes);
+    release.expanded_bytes = Some(MAX_COMPONENT + 1 + update.len() as u64);
     let error = install_bytes(
         &home.0,
         &repo,
@@ -1328,4 +1390,513 @@ fn picture_cache_verifies_self_heals_prunes_and_sweeps_tmps() {
     fs::write(&fresh_tmp, b"in progress").unwrap();
     sweep_stale_picture_tmps(&home.0);
     assert!(fresh_tmp.exists());
+}
+
+#[test]
+fn multipart_install_writes_canonical_hash_and_detects_part_changes() {
+    let home = Home::new();
+    let repo = Repo("Community/CodeMods".into());
+    let toml = fixture_toml("1.0.0");
+    let part1 = fixture_zip(&toml);
+    let part2_data = b"asset-payload-part2";
+    let part2 = zip(|archive| {
+        archive
+            .start_file("assets/data.bin", SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(part2_data).unwrap();
+    });
+    let part2_name = "test-mod-1.0.0.part2.zip";
+    let part2_hash = sha256_hex(&part2);
+    let (mut release, mut sums) = fixture_release(&repo, &toml, &part1);
+    release.expanded_bytes = Some((toml.len() + WASM.len() + part2_data.len()) as u64);
+    release.parts.push(Part {
+        filename: part2_name.into(),
+        sha256: part2_hash.clone(),
+        size_bytes: part2.len() as u64,
+    });
+    sums.push_str(&format!("{part2_hash}  {part2_name}\n"));
+
+    install_parts_for_test(
+        &home.0,
+        &repo,
+        "test-mod",
+        &release,
+        None,
+        false,
+        &[],
+        sums.as_bytes(),
+        &[(release.file(), &part1), (part2_name, &part2)],
+    )
+    .unwrap();
+    let target = home.0.root.join("codemods/test-mod");
+    assert_eq!(fs::read(target.join("mod.wasm")).unwrap(), WASM);
+    assert_eq!(fs::read(target.join("assets/data.bin")).unwrap(), part2_data);
+
+    let saved = receipt(&target).unwrap().unwrap();
+    assert_eq!(saved.sha256.as_deref(), Some(release.canonical_hash().as_str()));
+    assert!(!saved.changed(&release));
+
+    // Mutating Part 2 hash changes canonical_hash and triggers changed().
+    let mut changed_release = release.clone();
+    changed_release.parts[0].sha256 = "f".repeat(64);
+    assert!(saved.changed(&changed_release));
+}
+
+#[test]
+fn multipart_rejects_cross_part_collision_and_expanded_bytes_mismatch() {
+    let home = Home::new();
+    let repo = Repo("Community/CodeMods".into());
+    let toml = fixture_toml("1.0.0");
+    let part1 = fixture_zip(&toml);
+    let part2_collision = zip(|archive| {
+        archive
+            .start_file("MOD.WASM", SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(WASM).unwrap();
+    });
+    let part2_name = "test-mod-1.0.0.part2.zip";
+    let p2_hash = sha256_hex(&part2_collision);
+    let (mut release, mut sums) = fixture_release(&repo, &toml, &part1);
+    release.expanded_bytes = Some((toml.len() + 2 * WASM.len()) as u64);
+    release.parts.push(Part {
+        filename: part2_name.into(),
+        sha256: p2_hash.clone(),
+        size_bytes: part2_collision.len() as u64,
+    });
+    sums.push_str(&format!("{p2_hash}  {part2_name}\n"));
+    let err = install_parts_for_test(
+        &home.0,
+        &repo,
+        "test-mod",
+        &release,
+        None,
+        false,
+        &[],
+        sums.as_bytes(),
+        &[(release.file(), &part1), (part2_name, &part2_collision)],
+    )
+    .unwrap_err();
+    assert!(err.contains("conflicting paths"), "{err}");
+
+    // Mismatched expanded_bytes (both too low and too high) must fail.
+    let (mut low_release, low_sums) = fixture_release(&repo, &toml, &part1);
+    low_release.expanded_bytes = Some((toml.len() + WASM.len() - 1) as u64);
+    let err = install_bytes(
+        &home.0,
+        &repo,
+        "test-mod",
+        &low_release,
+        None,
+        false,
+        &[],
+        low_sums.as_bytes(),
+        &part1,
+    )
+    .unwrap_err();
+    assert!(err.contains("expanded_bytes"), "{err}");
+
+    let (mut high_release, high_sums) = fixture_release(&repo, &toml, &part1);
+    high_release.expanded_bytes = Some((toml.len() + WASM.len() + 1) as u64);
+    let err = install_bytes(
+        &home.0,
+        &repo,
+        "test-mod",
+        &high_release,
+        None,
+        false,
+        &[],
+        high_sums.as_bytes(),
+        &part1,
+    )
+    .unwrap_err();
+    assert!(err.contains("expanded_bytes"), "{err}");
+}
+
+#[test]
+fn zip_ratio_check_allows_small_entries_under_floor_and_rejects_large_bombs() {
+    let home = Home::new();
+    // 4 KiB exactly of zeros compresses hugely (>100x) but is within the 4 KiB floor.
+    let small_ok = zip(|archive| {
+        archive
+            .start_file(
+                "tiny.txt",
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        archive.write_all(&vec![0u8; 4096]).unwrap();
+    });
+    unpack(&small_ok, &home.0.root).unwrap();
+    assert_eq!(fs::read(home.0.root.join("tiny.txt")).unwrap().len(), 4096);
+
+    // 1 MiB of zeros compresses > 100x and exceeds the 4 KiB floor -> rejected when
+    // `expanded_bytes` is declared.
+    let bomb = zip(|archive| {
+        archive
+            .start_file(
+                "bomb.bin",
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        archive.write_all(&vec![0u8; 1024 * 1024]).unwrap();
+    });
+    let err = unpack_with_expanded(&bomb, &Home::new().0.root, Some(1024 * 1024)).unwrap_err();
+    assert!(err.contains("compression ratio"), "{err}");
+    // Legacy packages without `expanded_bytes` keep the 64 MiB / 1,024-file bounds instead.
+    let legacy_ok = Home::new();
+    unpack(&bomb, &legacy_ok.0.root).unwrap();
+    assert_eq!(
+        fs::read(legacy_ok.0.root.join("bomb.bin")).unwrap().len(),
+        1024 * 1024
+    );
+}
+
+#[test]
+fn free_space_formula_and_available_space_smoke_test() {
+    let home = Home::new();
+    let repo = Repo("Community/CodeMods".into());
+    let toml = fixture_toml("1.0.0");
+    let part1 = fixture_zip(&toml);
+    let (mut release, _) = fixture_release(&repo, &toml, &part1);
+    release.size_bytes = 100 * 1024 * 1024;
+    release.expanded_bytes = Some(200 * 1024 * 1024);
+    release.parts.push(Part {
+        filename: "test-mod-1.0.0.part2.zip".into(),
+        sha256: "a".repeat(64),
+        size_bytes: 50 * 1024 * 1024,
+    });
+    // keep_downloads = false: max(150, 200) + 100 + 64 = 364 MiB
+    let off_need = required_free_space(&home.0, &repo, "test-mod", &release, false);
+    assert_eq!(off_need, 364 * 1024 * 1024);
+    // keep_downloads = true: 150 + 200 + 64 = 414 MiB
+    let on_need = required_free_space(&home.0, &repo, "test-mod", &release, true);
+    assert_eq!(on_need, 414 * 1024 * 1024);
+
+    // available_space returns a real non-zero value on this host.
+    let avail = available_space(&home.0.root).unwrap();
+    assert!(avail > 0);
+}
+
+#[test]
+fn keep_downloads_preference_and_local_reuse_verification() {
+    let home = Home::new();
+    assert!(!keep_downloads(&home.0));
+    set_keep_downloads(&home.0, true).unwrap();
+    assert!(keep_downloads(&home.0));
+    set_keep_downloads(&home.0, false).unwrap();
+    assert!(!keep_downloads(&home.0));
+
+    let payload = b"verified-part-content";
+    let expected_hash = sha256_hex(payload);
+    let kept = kept_part_path(&home.0, "test-mod", "1.0.0+build1", "test-mod-1.0.0_build1.zip");
+    assert!(kept.starts_with(home.0.root.join("downloads/codemods/test-mod/1.0.0_build1")));
+    fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    fs::write(&kept, payload).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let mut counted = 0u64;
+    assert!(verify_local_file(&kept, payload.len() as u64, &expected_hash, &cancel, &mut |n| {
+        counted += n;
+    })
+    .unwrap()
+    .is_some());
+    assert_eq!(counted, payload.len() as u64);
+
+    // Corrupted local file returns Ok(None) so installer falls back to downloading.
+    fs::write(&kept, b"corrupted-part-conten").unwrap();
+    assert!(verify_local_file(&kept, payload.len() as u64, &expected_hash, &cancel, &mut |_| {})
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn cancel_flag_aborts_unpack_and_leaves_no_partial_install() {
+    let home = Home::new();
+    let bytes = fixture_zip(&fixture_toml("1.0.0"));
+    let (_tmp, mut file) = write_temp_zip(&bytes);
+    let mut names = BTreeMap::new();
+    let mut total = 0u64;
+    let cancel = AtomicBool::new(true);
+    let progress = InstallProgress::new(1);
+    let err = unpack_part(
+        &mut file,
+        bytes.len() as u64,
+        &home.0.root,
+        &mut names,
+        &mut total,
+        None,
+        &cancel,
+        &progress,
+    )
+    .unwrap_err();
+    assert_eq!(err, CANCELLED_ERR);
+    assert_eq!(fs::read_dir(&home.0.root).unwrap().count(), 0);
+}
+
+#[cfg(feature = "dev-source")]
+#[test]
+fn dev_source_keep_downloads_saves_and_reuses_and_off_cleans_temp() {
+    let _env = DEV_SOURCE_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let home = Home::new();
+    let src_dir = Home::new();
+    let repo = Repo("Community/CodeMods".into());
+    let repo_dir = src_dir.0.root.join("Community/CodeMods");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let toml = fixture_toml("1.0.0");
+    let part1 = fixture_zip(&toml);
+    let (release, sums) = fixture_release(&repo, &toml, &part1);
+    fs::write(repo_dir.join(SUMS), sums.as_bytes()).unwrap();
+    fs::write(repo_dir.join(release.file()), &part1).unwrap();
+
+    // Note: mutate env only in this single test scope via restoration.
+    let prev_env = std::env::var_os("NVF_LAUNCHER_CODEMODS_DIR");
+    std::env::set_var("NVF_LAUNCHER_CODEMODS_DIR", &src_dir.0.root);
+
+    let cancel = AtomicBool::new(false);
+    let progress = Arc::new(InstallProgress::new(1));
+    let res = install(
+        &home.0,
+        &repo,
+        "test-mod",
+        &release,
+        None,
+        false,
+        &[],
+        true,
+        &cancel,
+        &progress,
+        &|| Ok(()),
+    );
+    assert!(res.is_ok(), "{res:?}");
+    let kept = kept_part_path(&home.0, "test-mod", "1.0.0", release.file());
+    assert!(kept.is_file());
+    assert!(!home.0.root.join(BROWSER).join(PART_TMP).exists());
+
+    // Delete source zip and reinstall: must succeed by reusing the kept local part!
+    fs::remove_file(repo_dir.join(release.file())).unwrap();
+    fs::remove_dir_all(home.0.root.join("codemods/test-mod")).unwrap();
+    let res2 = install(
+        &home.0,
+        &repo,
+        "test-mod",
+        &release,
+        None,
+        false,
+        &[],
+        false,
+        &cancel,
+        &progress,
+        &|| Ok(()),
+    );
+    assert!(res2.is_ok(), "{res2:?}");
+    assert!(!home.0.root.join(BROWSER).join(PART_TMP).exists());
+
+    match prev_env {
+        Some(v) => std::env::set_var("NVF_LAUNCHER_CODEMODS_DIR", v),
+        None => std::env::remove_var("NVF_LAUNCHER_CODEMODS_DIR"),
+    }
+}
+
+#[test]
+#[ignore = "writes and unpacks a 1 GiB temporary zip; run manually for streaming timing"]
+fn streaming_unpack_1gib_end_to_end_timing() {
+    use std::time::Instant;
+    let total_size: u64 = 1024 * 1024 * 1024;
+    let chunk = vec![0xA5u8; 1024 * 1024];
+    let tmp = Home::new();
+    let zip_path = tmp.0.root.join("one-gib.zip");
+    let start_build = Instant::now();
+    {
+        let out = File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(out);
+        writer
+            .start_file(
+                "assets/one-gib.bin",
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        for _ in 0..(total_size / chunk.len() as u64) {
+            writer.write_all(&chunk).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let build_ms = start_build.elapsed().as_millis();
+
+    let stage = Home::new();
+    let mut file = File::open(&zip_path).unwrap();
+    let mut names = BTreeMap::new();
+    let mut unpacked_total = 0u64;
+    let cancel = AtomicBool::new(false);
+    let progress = InstallProgress::new(1);
+    let start_unpack = Instant::now();
+    unpack_part(
+        &mut file,
+        total_size,
+        &stage.0.root,
+        &mut names,
+        &mut unpacked_total,
+        Some(total_size),
+        &cancel,
+        &progress,
+    )
+    .unwrap();
+    let unpack_ms = start_unpack.elapsed().as_millis();
+    assert_eq!(unpacked_total, total_size);
+    eprintln!("1 GiB timing: build={build_ms} ms, stream_unpack={unpack_ms} ms");
+}
+
+#[test]
+fn central_directory_rejects_declared_count_above_limit() {
+    let bytes = zip(|archive| {
+        for i in 0..5 {
+            archive
+                .start_file(format!("f-{i}"), SimpleFileOptions::default())
+                .unwrap();
+        }
+    });
+    let (_tmp, mut file) = write_temp_zip(&bytes);
+    let err = check_central_directory_file(&mut file, 4).unwrap_err();
+    assert!(err.contains("file count"), "{err}");
+    assert_eq!(check_central_directory_file(&mut file, 5).unwrap().1, 5);
+}
+
+#[test]
+fn unpack_rejects_spoofed_compressed_size_exceeding_file_length() {
+    let home = Home::new();
+    let mut bytes = zip(|archive| {
+        archive
+            .start_file("a.txt", SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(b"hello").unwrap();
+    });
+    // Rewrite compressed_size in the local file header and central directory to exceed bytes.len().
+    let bogus = (bytes.len() as u32 + 10_000).to_le_bytes();
+    if let Some(pos) = bytes.windows(4).position(|w| w == b"PK\x03\x04") {
+        bytes[pos + 18..pos + 22].copy_from_slice(&bogus);
+    }
+    if let Some(pos) = bytes.windows(4).position(|w| w == b"PK\x01\x02") {
+        bytes[pos + 20..pos + 24].copy_from_slice(&bogus);
+    }
+    let err = unpack(&bytes, &home.0.root).unwrap_err();
+    assert!(!err.is_empty(), "spoofed compressed_size must be rejected");
+}
+
+#[cfg(unix)]
+#[test]
+fn move_file_refuses_symlink_destination() {
+    let home = Home::new();
+    let src = home.0.root.join("src.zip");
+    let target = home.0.root.join("target.zip");
+    let link = home.0.root.join("link.zip");
+    fs::write(&src, b"new").unwrap();
+    fs::write(&target, b"old").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(move_file(&src, &link, None).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"old");
+}
+
+#[test]
+fn legacy_deflated_highly_compressible_package_installs_without_expanded_bytes() {
+    let home = Home::new();
+    let repo = Repo("Community/CodeMods".into());
+    let toml = fixture_toml("1.0.0");
+    let zeros = vec![0u8; 1024 * 1024];
+    let bytes = zip(|archive| {
+        archive
+            .start_file("codemod.toml", SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(toml.as_bytes()).unwrap();
+        archive
+            .start_file("mod.wasm", SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(WASM).unwrap();
+        archive
+            .start_file(
+                "assets/blank.dds",
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        archive.write_all(&zeros).unwrap();
+    });
+    let (release, sums) = fixture_release(&repo, &toml, &bytes);
+    assert_eq!(release.expanded_bytes, None);
+    install_bytes(
+        &home.0,
+        &repo,
+        "test-mod",
+        &release,
+        None,
+        false,
+        &[],
+        sums.as_bytes(),
+        &bytes,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(home.0.root.join("codemods/test-mod/assets/blank.dds")).unwrap(),
+        zeros
+    );
+
+    // Legacy packages exceeding 64 MiB expanded are still refused.
+    let too_big = zip(|archive| {
+        archive
+            .start_file(
+                "huge.bin",
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..65 {
+            archive.write_all(&chunk).unwrap();
+        }
+    });
+    let err = unpack(&too_big, &Home::new().0.root).unwrap_err();
+    assert!(err.contains("64 MiB limit"), "{err}");
+}
+
+#[test]
+fn recover_pending_skips_cleanup_while_install_lock_is_held() {
+    let home = Home::new();
+    let state = home.0.root.join(BROWSER);
+    let stage = state.join("staging");
+    let part_tmp = state.join(PART_TMP);
+    fs::create_dir_all(&stage).unwrap();
+    fs::create_dir_all(&part_tmp).unwrap();
+    fs::write(stage.join("partial"), b"in-progress").unwrap();
+    fs::write(part_tmp.join("p1.zip"), b"downloading").unwrap();
+
+    let guard = lock_codemod_install(&home.0).unwrap();
+    recover_pending(&home.0).unwrap();
+    assert!(stage.join("partial").is_file());
+    assert!(part_tmp.join("p1.zip").is_file());
+
+    drop(guard);
+    recover_pending(&home.0).unwrap();
+    assert!(!stage.exists());
+    assert!(!part_tmp.exists());
+}
+
+#[test]
+fn unreadable_free_space_only_blocks_packages_over_confirm_threshold() {
+    let err_small = check_free_space_with(
+        1024,
+        Err(io::Error::new(io::ErrorKind::Unsupported, "nope")),
+        false,
+    );
+    assert_eq!(err_small.unwrap(), (1024, None));
+
+    let err_large = check_free_space_with(
+        LARGE_CONFIRM_BYTES + 1,
+        Err(io::Error::new(io::ErrorKind::Unsupported, "nope")),
+        true,
+    );
+    assert!(err_large
+        .unwrap_err()
+        .contains("Could not check available disk space"));
+
+    assert!(check_free_space_with(1024, Ok(512), false)
+        .unwrap_err()
+        .contains("Needs"));
+    assert!(check_free_space_with(LARGE_CONFIRM_BYTES + 1, Ok(512), true)
+        .unwrap_err()
+        .contains("Needs"));
 }

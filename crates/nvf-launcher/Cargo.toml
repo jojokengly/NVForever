@@ -24,7 +24,8 @@ mobile = ["dep:zip", "dep:tar", "dep:flate2"]
 dev-source = []
 
 # #4592: unsafe code only where the launcher calls Win32 (display.rs `monitors`, dlss.rs
-# `gpu_names`, gpu.rs `adapters`, protocol.rs `set_value`, archive_tools.rs `registry_text`, each allowed there), and every unsafe block says why it is sound.
+# `gpu_names`, gpu.rs `adapters`, protocol.rs `set_value`, archive_tools.rs `registry_text`,
+# codemods/install.rs `available_space`, each allowed there), and every unsafe block says why it is sound.
 [lints.rust]
 unsafe_code = "deny"
 
@@ -97,11 +98,12 @@ winit = { version = "0.30", default-features = false, optional = true }
 # Win32_Devices_DeviceAndDriverInstallation: the display adapters for the GPU row (src/gpu.rs, #6636).
 # #8454: Win32_System_Registry and Win32_Security expose RegCreateKeyExW for per-user links;
 # #10482: RegGetValueW finds where 7-Zip and WinRAR are installed (src/archive_tools.rs).
-windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading"], optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading"], optional = true }
 
 # The AppImage's update (src/update/appimage.rs, #9864): whether its folder can be written to
 # (access), how much room it has (statvfs) before anything is downloaded, O_NOFOLLOW on temp-file
 # creation/chmod, and kill_process_group when try_out times out; all safe calls.
+# Also used for free disk space checks before downloading large code-mod packages (#8481).
 # The version winit and trash already bring, from the one without RUSTSEC-2026-0486 on.
 # Apache-2.0/MIT.
 [target.'cfg(unix)'.dependencies]

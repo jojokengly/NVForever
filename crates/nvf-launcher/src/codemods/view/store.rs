@@ -1226,6 +1226,17 @@ fn inspect_release(
         release.info.authors.join(", "),
         release.info.license
     ));
+    let download = release.total_download_bytes();
+    let part_count = 1 + release.parts.len();
+    let mut size_line = if part_count > 1 {
+        format!("Download: {} ({part_count} parts)", format_bytes(download))
+    } else {
+        format!("Download: {}", format_bytes(download))
+    };
+    if let Some(expanded) = release.expanded_bytes {
+        size_line.push_str(&format!(" · Unpacked: {}", format_bytes(expanded)));
+    }
+    ui.colored_label(theme::p().weak, size_line);
     if let Some(reason) = release.unsupported() {
         ui.colored_label(theme::p().bad, reason);
     }

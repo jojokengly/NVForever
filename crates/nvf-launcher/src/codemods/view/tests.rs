@@ -1428,12 +1428,12 @@ fn uninstalling_a_needed_mod_turns_off_those_that_need_it() {
 
     // Refused while the game runs, both when asked for and on the worker.
     browser.set_running(true);
-    browser.run(home.clone(), egui::Context::default(), "", uninstall());
+    browser.run(home.clone(), egui::Context::default(), "", uninstall(), false);
     assert!(browser.operation.is_none() && switches(&home).contains("top-mod=1"));
-    let refused = apply(&home, "", uninstall(), &|| Err("running".into()));
+    let refused = apply(&home, "", uninstall(), false, None, None, &|| Err("running".into()));
     assert!(refused.is_err() && home.root.join("codemods/dep-mod").exists());
 
-    apply(&home, "", uninstall(), &|| Ok(())).unwrap();
+    apply(&home, "", uninstall(), false, None, None, &|| Ok(())).unwrap();
     assert!(!home.root.join("codemods/dep-mod").exists());
     assert!(switches(&home).contains("top-mod=0"), "{}", switches(&home));
 }
@@ -1457,7 +1457,7 @@ fn a_refused_install_leaves_the_copy_that_is_on_alone() {
         pin: false,
     };
     drop(browser);
-    let result = apply(&home, "", action, &|| Ok(()));
+    let result = apply(&home, "", action, false, None, None, &|| Ok(()));
     assert!(result.is_err());
     assert_eq!(switches(&home), written);
 }
@@ -1624,7 +1624,7 @@ mod local_update {
         let (_source, catalog) = source(&["config"]);
         let (_temp, home, _browser, _window, receipt) = both_on();
         let written = switches(&home);
-        let result = apply(&home, "", update(&catalog, receipt), &|| Err(toggle::RUNNING.into()));
+        let result = apply(&home, "", update(&catalog, receipt), false, None, None, &|| Err(toggle::RUNNING.into()));
         assert_eq!(result.err().as_deref(), Some(toggle::RUNNING));
         assert_eq!(version(&home), "1.0.0");
         assert_eq!(switches(&home), written);
@@ -1634,7 +1634,7 @@ mod local_update {
     fn an_update_keeps_a_mod_and_what_needs_it_on() {
         let (_source, catalog) = source(&["config"]);
         let (_temp, home, _browser, _window, receipt) = both_on();
-        let done = apply(&home, "", update(&catalog, receipt), &|| Ok(())).unwrap();
+        let done = apply(&home, "", update(&catalog, receipt), false, None, None, &|| Ok(())).unwrap();
         assert_eq!(done.note, "Installed Made-up mod 000 2.0.0.");
         assert_eq!(done.review, None);
         assert_eq!(version(&home), "2.0.0");
@@ -1646,7 +1646,7 @@ mod local_update {
     fn an_update_asking_more_offers_to_review_and_turn_on() {
         let (_source, catalog) = source(&["config", "save"]);
         let (_temp, home, mut browser, mut window, receipt) = both_on();
-        browser.run(home.clone(), egui::Context::default(), "", update(&catalog, receipt));
+        browser.run(home.clone(), egui::Context::default(), "", update(&catalog, receipt), false);
         while browser.operation.is_some() {
             std::thread::sleep(std::time::Duration::from_millis(10));
             window.frame(&mut browser, &home, Vec::new());
@@ -1969,7 +1969,7 @@ fn keep_mods_removes_only_the_source() {
         remove_mods: false,
         dependents: Vec::new(),
     };
-    let done = apply(&home, "", action, &|| Ok(())).unwrap();
+    let done = apply(&home, "", action, false, None, None, &|| Ok(())).unwrap();
     assert!(done.sources_changed);
     assert_eq!(install::sources(&home).unwrap().len(), 1);
     assert!(home.root.join("codemods/dep-mod").exists());
@@ -1991,13 +1991,13 @@ fn remove_mods_too_removes_them_and_turns_off_what_needed_them() {
         dependents,
     };
     // The mods changed since the list was shown: nothing is removed.
-    assert!(apply(&home, "", action(Vec::new()), &|| Ok(())).is_err());
+    assert!(apply(&home, "", action(Vec::new()), false, None, None, &|| Ok(())).is_err());
     assert!(home.root.join("codemods/dep-mod").exists() && install::sources(&home).unwrap().len() == 2);
     // A game runs: nothing is removed.
-    assert!(apply(&home, "", action(dependents.clone()), &|| Err("running".into())).is_err());
+    assert!(apply(&home, "", action(dependents.clone()), false, None, None, &|| Err("running".into())).is_err());
     assert!(home.root.join("codemods/dep-mod").exists());
 
-    apply(&home, "", action(dependents), &|| Ok(())).unwrap();
+    apply(&home, "", action(dependents), false, None, None, &|| Ok(())).unwrap();
     assert!(!home.root.join("codemods/dep-mod").exists());
     assert!(home.root.join("codemods/top-mod").exists(), "the other source's mod stays");
     assert!(switches(&home).contains("top-mod=0"), "{}", switches(&home));
@@ -2456,4 +2456,26 @@ fn details_and_turn_on_show_tags_unrecognized_count_and_author_reasons() {
     let words = window.settle(&mut browser, &home);
     assert!(has(&words, "Has settings"), "{words:?}");
     assert!(!has(&words, "Author says:"), "{words:?}");
+}
+
+#[test]
+fn stopping_waits_for_the_worker_even_when_the_store_is_closed() {
+    let (send, receive) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut browser = Browser {
+        operation: Some(receive),
+        install_progress: Some(Arc::new(install::InstallProgress::new(2))),
+        install_cancel: Some(Arc::clone(&cancel)),
+        ..Browser::default()
+    };
+    assert!(browser.install_running());
+    assert!(browser.install_summary().is_some());
+    browser.stop_install();
+    assert!(cancel.load(Ordering::Relaxed));
+    assert!(!browser.poll_background());
+    assert!(browser.install_running());
+    send.send(Err("Cancelled".into())).unwrap();
+    assert!(browser.poll_background());
+    assert!(!browser.install_running());
+    assert!(browser.install_summary().is_none());
 }

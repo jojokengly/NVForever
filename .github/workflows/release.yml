@@ -155,7 +155,7 @@ jobs:
           if [ "$SIGNED" = "true" ]; then note=windows-signed.md; else note=windows-unsigned.md; fi
           { cat "tools/release/notes/${TAG}.md"; echo; cat "tools/release/notes-footer/$note"; } > "$RUNNER_TEMP/notes.md"
           echo "Release notes end with tools/release/notes-footer/$note"
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           tag_name: ${{ env.TAG }}
           target_commitish: ${{ github.sha }}
