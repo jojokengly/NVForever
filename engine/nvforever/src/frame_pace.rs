@@ -92,6 +92,12 @@ use std::time::{Duration, Instant};
 /// The frame-rate caps the settings page offers (0: none).
 pub const CAPS: [u32; 6] = [0, 30, 60, 90, 120, 144];
 
+/// The lowest and highest custom frame-rate caps accepted by the settings row (0: none) [design].
+#[cfg(test)]
+pub const MIN_CAP: u32 = nvf_play::settings_layout::menu::FRAME_CAP_MIN;
+#[cfg(test)]
+pub const MAX_CAP: u32 = nvf_play::settings_layout::menu::FRAME_CAP_MAX;
+
 /// How frames meet the display's refresh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DisplaySync {
@@ -1060,5 +1066,12 @@ mod tests {
             app.update();
         }
         assert!(!held(&app), "exclusive full screen again");
+    }
+
+    #[test]
+    fn frame_cap_presets_and_bounds_match_shared_layout() {
+        assert_eq!(CAPS, nvf_play::settings_layout::menu::FRAME_CAP_PRESETS);
+        assert_eq!(MIN_CAP, 15);
+        assert_eq!(MAX_CAP, 1000);
     }
 }

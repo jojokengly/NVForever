@@ -404,6 +404,26 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
 - Command-line switches: `--no-true-iron-sights`
 - Registered in `engine/nvforever/src/platform_rows.rs`
 
+### `unarmed-zoom`: Empty-hands zoom
+
+- On the page: Hold Aim (right-click) with nothing held in your hands to zoom the camera
+  slightly, as if squinting into the distance.
+- In full: Off by default. On: holding Block / Aim (right-click) while your hands are empty
+  (no weapon drawn, and not blocking with raised fists or a melee weapon) smoothly narrows
+  the camera's field of view by the factor set below, then eases back when released. With
+  the Aiming Draws the Weapon tweak on, holding Aim still draws an equipped weapon and
+  zooms only when unarmed. Does not activate in menus, dialogue, V.A.T.S., free camera or
+  photo mode, and does not count as aiming down iron sights. Not in the original.
+- Registered in `engine/nvf-play/src/aim_zoom.rs`
+
+### `unarmed-zoom-amount`: Empty-hands zoom amount
+
+- On the page: How much holding Aim zooms the camera when your hands are empty (1.10x to
+  2.00x). Needs Empty-hands zoom.
+- A slider: 1.10x to 2.00x optical focal-length zoom in steps of 0.05x; 1.25x by default.
+  Greyed while Empty-hands zoom is off.
+- Registered in `engine/nvf-play/src/aim_zoom.rs`
+
 ### `first-person-body`: Body in first person
 
 - On the page: On: in first person you see your own body and legs when you look down. Off:
@@ -674,15 +694,17 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
 
 ### `frame-cap`: Frame rate limit
 
-- On the page: At most this many frames a second (Off: no limit of its own). A lower limit
-  keeps the computer cooler and quieter.
+- On the page: At most this many frames a second (Off: no limit of its own). Pick a preset
+  or type any number (15-1000, or 0 for Off).
 - In full: At most this many frames a second (Off: as many as the computer draws, or the
   display's refresh with vertical sync; with variable refresh the lower of this and its own
-  limit). It counts the frames shown: with frame generation the real frames are this divided
-  by the frames shown for each. With vertical sync a limit at or above the display's refresh
-  is left to vsync. A lower limit keeps the computer cooler and quieter.
-- Shown as a list since the menu overhaul; an older slider number in the INI still loads as
-  the nearest choice.
+  limit). Offers quick presets (Off, 30, 60, 90, 120, 144) and direct numeric input for any
+  exact integer limit from 15 to 1000 fps (or 0 / Off for unlimited). It counts the frames
+  shown: with frame generation the real frames are this divided by the frames shown for
+  each. With vertical sync a limit at or above the display's refresh is left to vsync. A
+  lower limit keeps the computer cooler and quieter.
+- Shown as a list since the menu overhaul, with direct numeric typing for custom caps; an
+  older slider number in the INI still loads as the nearest preset.
 - Registered in `engine/nvforever/src/platform_rows.rs`
 
 ### `physics-rate`: Physics rate
@@ -3067,17 +3089,6 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   so it is the same size at any field of view and aspect. The pointer follows the resized
   screen. Not in the original (#6621).
 - Registered in `engine/nvf-play/src/pipboy/glance.rs`
-
-### `real-terminals`: Use real terminal screens (experimental)
-
-- On the page: On: using a terminal moves the view up to its own screen in the world. Off: a
-  close-up monitor is shown, as in the original.
-- In full: Experimental, off by default. On: the view moves up to the glass of the terminal you
-  use, which shows its live screen, and back to you when you close it. Menus, hacking, sounds
-  and controls are the same. The close-up monitor is still shown from behind the terminal or
-  far to its side, with touch controls, and for a terminal model NVForever does not know (a
-  mod's own). In co-op another player standing before the terminal can block your view of it.
-- Registered in `engine/nvf-play/src/terminal.rs`
 
 ## NVF Features › Visual Only
 

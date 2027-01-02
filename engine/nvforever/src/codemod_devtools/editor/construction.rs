@@ -344,6 +344,24 @@ impl Live {
         }
         Ok(result)
     }
+    fn link(&self, owner: &str, dst: Option<String>, at: Pose) -> Result<Edit, String> {
+        let (_, src, p) = self
+            .door
+            .as_ref()
+            .filter(|(id, ..)| id == owner)
+            .ok_or("Mark an entrance first")?;
+        if src == &dst {
+            return Err("Choose a different room or exterior".into());
+        }
+        Ok(Edit::Door(
+            src.clone(),
+            *p,
+            dst,
+            at.pos,
+            at.rot[2].to_degrees(),
+            self.prompt.clone(),
+        ))
+    }
 }
 
 impl Tool {
@@ -404,7 +422,7 @@ impl Tool {
             ui.text_edit_singleline(&mut l.prompt);
             if ui.add_enabled(l.door.as_ref().is_some_and(|(id,..)|id==owner),egui::Button::new("Link arrival here")).clicked(){l.action=Some(Action::Link)}
             ui.separator();
-            ui.label("Exterior sculpt · generated surface and collider. Lowering cannot cut through base terrain.");
+            ui.label("Exterior sculpt · generated surface and collider. Patches apply by coordinates across all exterior worldspaces; lowering cannot cut through base terrain.");
             ui.add(egui::Slider::new(&mut l.radius,16.0..=1024.).text("Brush radius / nav half-width"));
             ui.add(egui::Slider::new(&mut l.delta,1.0..=256.).text("Raise / lower amount"));
             ui.horizontal_wrapped(|ui|{
@@ -478,25 +496,7 @@ impl Tool {
                 l.door = Some((owner.into(), cell()?, at.pos));
                 return Ok(Some("Entrance marked".into()));
             }
-            Action::Link => {
-                let (_, src, p) = l
-                    .door
-                    .as_ref()
-                    .filter(|(id, ..)| id == owner)
-                    .ok_or("Mark an entrance first")?;
-                let dst = cell()?;
-                if src == &dst {
-                    return Err("Choose a different room or exterior".into());
-                }
-                Edit::Door(
-                    src.clone(),
-                    *p,
-                    dst,
-                    at.pos,
-                    at.rot[2].to_degrees(),
-                    l.prompt.clone(),
-                )
-            }
+            Action::Link => l.link(owner, cell()?, at)?,
             Action::Copy => {
                 let record = room()?;
                 let s = record.spec;
@@ -723,5 +723,37 @@ mod tests {
             .is_err());
         tool.edits = (0..=MAX_EDITS).map(|_| (owner.into(), patch())).collect();
         assert!(tool.jobs(owner).is_err());
+    }
+
+    #[test]
+    fn linked_door_stores_camera_heading_degrees() {
+        let live = Live {
+            door: Some(("live-layout".into(), None, [10., 20., 30.])),
+            ..Live::default()
+        };
+
+        for (heading_deg, pitch) in [(90.0_f32, 0.0_f32), (135.0, 0.35), (270.0, -0.25)] {
+            let flight = Transform::from_translation(Vec3::new(0., 64., 0.))
+                .with_rotation(nvf_play::space::look_rotation(
+                    heading_deg.to_radians(),
+                    pitch,
+                ));
+            let at = cursor_pose(&flight);
+            let edit = live
+                .link("live-layout", Some("forge_build_0".into()), at)
+                .unwrap();
+            let Edit::Door(_, _, _, _, yaw, _) = edit else {
+                panic!("expected linked door edit");
+            };
+            assert!(
+                (yaw - heading_deg).abs() < 0.01,
+                "expected linked door arrival yaw {heading_deg}°, got {yaw}°"
+            );
+            let cmd = edit.command(1).unwrap();
+            assert!(
+                cmd.contains(&format!("dst_yaw={yaw}")),
+                "generated portal command must carry camera heading: {cmd}"
+            );
+        }
     }
 }

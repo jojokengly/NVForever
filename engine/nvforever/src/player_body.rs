@@ -7067,12 +7067,10 @@ fn show_rigs(body: &mut Body, commands: &mut Commands, visibility: &mut Query<&m
 /// Apply the conversation's visibility to the arms and weapon together, after both
 /// activation and NPC packages have run. `show_rigs` still drives the rig root's
 /// visibility for the current pose and camera.
-fn sync_dialogue_rig_visibility(body: Res<PlayerBody>, script: Option<Res<ScriptState>>, terminal: Option<Res<nvf_play::terminal::WorldScreen>>, mut visibility: Query<&mut Visibility>) {
+fn sync_dialogue_rig_visibility(body: Res<PlayerBody>, script: Option<Res<ScriptState>>, mut visibility: Query<&mut Visibility>) {
     let Some([lens, _]) = body.body.as_ref().and_then(|b| b.first.as_ref()).and_then(|f| f.lens) else { return };
     let Ok(mut visible) = visibility.get_mut(lens) else { return };
-    let talking = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.dialogue.is_some())
-        // [design] The arms would stand before a terminal used on its own screen.
-        || terminal.is_some_and(|t| t.on());
+    let talking = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.dialogue.is_some());
     if visible.set_if_neq(if talking { Visibility::Hidden } else { Visibility::Inherited }) {
         debug!("player body: dialogue {} first-person rig (weapon {:?})", if talking { "hides" } else { "releases" }, body.motion.hands.phase);
     }
