@@ -29,7 +29,7 @@
 //!   indicator and the breath meter's ticks (`crate::hud_breath`, which draws its word in
 //!   the sharp font), and the VATS screen's brackets, queue divider and arrows
 //!   ([`VatsDecoration`], drawn by `crate::tiles::draw`). The Vault Boy pictures and the item
-//!   icons stay the game's.
+//!   icons stay the game's, except the Sharp-mode Ammo Swap icon ([`Decoration::AmmoSwap`]).
 //! - **Drawn at the screen's own pixels**: each shape is drawn on the CPU into an image as
 //!   many pixels across as its box covers on the screen ([`hud_scale`]), sampled texel for
 //!   pixel, its design pixels laid on the screen's by one rule ([`Pen`]): an edge at
@@ -677,10 +677,14 @@ pub enum Decoration {
     /// `crate::hud_breath`), turned 22.5 degrees each clockwise from the top (`Tick16`), in
     /// the meter's box [`BREATH_MARGIN`] larger all round.
     BreathTick(u8),
+    /// The Ammo Swap hotkey icon (`hot_keys_icon_ammoswap.dds`), drawn on a transparent
+    /// background as two opposing diagonal cartridges with opposing swap arrows between them
+    /// (`crate::weapon_wheel::draw`, `crate::pipboy::hotkey_panel`) [design].
+    AmmoSwap,
 }
 
 impl Decoration {
-    pub const ALL: [Decoration; 29] = [
+    pub const ALL: [Decoration; 30] = [
         Decoration::LeftBracket,
         Decoration::RightBracket,
         Decoration::EnemyBracket,
@@ -710,6 +714,7 @@ impl Decoration {
         Decoration::Grenade,
         Decoration::BreathTick(16),
         Decoration::BreathTick(3),
+        Decoration::AmmoSwap,
     ];
 
     /// The shape, in its picture's box, as drawn at 960 lines and 100% (a pixel a unit).
@@ -799,6 +804,7 @@ impl Decoration {
             }
             Decoration::Grenade => grenade(p),
             Decoration::BreathTick(n) => breath_tick(p, n),
+            Decoration::AmmoSwap => ammo_swap(),
         }
     }
 }
@@ -1180,6 +1186,76 @@ fn breath_tick(p: Pen, n: u8) -> Shape {
     in_pixels(size, vec![poly(&tick).as_drawn()], p.s)
 }
 
+/// The Ammo Swap icon's box, interface units: a 96-unit square with transparent margins
+/// for the dark glow, scaled cleanly for the weapon wheel and Pip-Boy hotkey panel
+/// [design].
+pub const AMMO_SWAP_BOX: f32 = 96.0;
+
+/// The Ammo Swap icon: two detailed opposing cartridges angled at 45 degrees (rim,
+/// extractor groove, straight case body, bottleneck shoulder, case neck, and a smooth
+/// ogive projectile separated by a narrow gap) with two opposing right-angled swap arrows
+/// nestled in the channel between them, on a transparent background with room for the
+/// dark glow [design].
+fn ammo_swap() -> Shape {
+    // Casing half-profile: rim, extractor groove, straight body, shoulder, neck.
+    const CASING: [(f32, f32); 8] = [
+        (-26.5, 7.8),
+        (-23.8, 7.8),
+        (-23.3, 5.5),
+        (-20.7, 5.5),
+        (-20.2, 7.6),
+        (3.0, 7.6),
+        (7.8, 5.6),
+        (10.4, 5.6),
+    ];
+    const STEPS: usize = 10;
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    let c = AMMO_SWAP_BOX * 0.5;
+    // `(u, v)` rotated 45 degrees in box units: `u` up-right along the cartridges,
+    // `v` down-right across the channel between them.
+    let to_box = |u: f32, v: f32| (c + (u + v) * inv_sqrt2, c + (-u + v) * inv_sqrt2);
+    let cartridge = |v_center: f32, dir_u: f32| -> [Part; 2] {
+        let pt = |a: f32, b: f32| to_box(dir_u * a, v_center + dir_u * b);
+        let mut casing = Vec::with_capacity(CASING.len() * 2);
+        casing.extend(CASING.iter().map(|&(a, b)| pt(a, b)));
+        casing.extend(CASING.iter().rev().map(|&(a, b)| pt(a, -b)));
+        // Smooth ogive projectile separated by a 2.1-unit gap from the case mouth.
+        let (a0, a1, w0) = (12.5, 27.5, 5.4);
+        let mut half = Vec::with_capacity(STEPS + 1);
+        for i in 0..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let a = a0 + (a1 - a0) * t;
+            let b = if i == STEPS { 0.0 } else { w0 * (1.0 - t.powf(1.85)).max(0.0).sqrt() };
+            half.push((a, b));
+        }
+        let mut bullet = Vec::with_capacity(STEPS * 2 + 1);
+        bullet.extend(half.iter().map(|&(a, b)| pt(a, b)));
+        bullet.extend(half[..STEPS].iter().rev().map(|&(a, b)| pt(a, -b)));
+        [poly(&casing).as_drawn(), poly(&bullet).as_drawn()]
+    };
+    let arrow = |u_center: f32, dir_v: f32| -> Part {
+        let pt = |v_local: f32, u_local: f32| to_box(u_center + u_local, dir_v * v_local);
+        let (shaft_hw, head_hw, tail_v, neck_v) = (2.3, 6.6, -9.8, 3.4);
+        let tip_v = neck_v + head_hw;
+        poly(&[
+            pt(tail_v, -shaft_hw),
+            pt(neck_v, -shaft_hw),
+            pt(neck_v, -head_hw),
+            pt(tip_v, 0.0),
+            pt(neck_v, head_hw),
+            pt(neck_v, shaft_hw),
+            pt(tail_v, shaft_hw),
+        ])
+        .as_drawn()
+    };
+    let mut parts = Vec::with_capacity(6);
+    parts.extend(cartridge(-21.5, 1.0));
+    parts.extend(cartridge(21.5, -1.0));
+    parts.push(arrow(9.2, -1.0));
+    parts.push(arrow(-9.2, 1.0));
+    Shape::new(Vec2::splat(AMMO_SWAP_BOX), parts)
+}
+
 /// The corner message's bracket's line's end, units across its picture (its upright's outer
 /// side 34 design pixels in, [`CORNER_W`] on): where its text wraps while Sharp
 /// (`crate::corner_messages`) [design: "Yes, wrap at the line"].
@@ -1456,15 +1532,38 @@ impl VectorPictures {
     }
 }
 
-/// `kind`'s picture at `scale`, sampled texel for pixel; the grenade indicator's linearly,
-/// as its mark turns to point at the grenade and a turned picture sampled nearest has
-/// jagged edges [design: the vector HUD's scaling review].
+/// `kind`'s picture at `scale`, sampled texel for pixel; the grenade indicator's and
+/// Ammo Swap icon's linearly, as the grenade mark turns to point at the grenade and Ammo
+/// Swap is drawn at differing box sizes across the weapon wheel and Pip-Boy hotkey panel
+/// [design: the vector HUD's scaling review].
 fn decoration_image(kind: Decoration, scale: f32) -> Image {
     let mut picture = image(&kind.shape_at(scale), scale);
-    if kind == Decoration::Grenade {
+    if matches!(kind, Decoration::Grenade | Decoration::AmmoSwap) {
         picture.sampler = ImageSampler::linear();
     }
     picture
+}
+
+/// Whether the interface texture `path` (under `textures/`, e.g.
+/// `Interface\Icons\typeicons\hot_keys_icon_ammoswap.dds`) is overridden by a loose file
+/// or a non-vanilla archive, matching `crate::tiles::vanilla::TileMenus::detect_mod_xml_overrides_by`
+/// [design]. When `true`, the player's modded texture is kept instead of swapping in a
+/// built-in vector [`Decoration`].
+pub fn is_modded_texture(path: &str, data: Option<&nvf_assets::GameData>) -> bool {
+    let Some(data) = data else { return false };
+    let trimmed = path.trim().trim_start_matches(['\\', '/']).to_ascii_lowercase();
+    let vfs_path = if trimmed.starts_with("textures\\") || trimmed.starts_with("textures/") {
+        trimmed
+    } else {
+        format!("textures\\{trimmed}")
+    };
+    is_modded_source(data.vfs.source_of(&vfs_path))
+}
+
+/// Whether a VFS source name (`"loose"` or an archive file name) comes from a mod rather
+/// than a base/DLC game archive [design].
+pub(crate) fn is_modded_source(source: Option<&str>) -> bool {
+    source.is_some_and(|s| s == "loose" || !fnv_vfs::is_game_archive(s))
 }
 
 /// The view a [`Decor`] is drawn for: the HUD's pixels a unit ([`hud_scale`]), the view's
@@ -1499,6 +1598,11 @@ pub struct Decor {
 impl Decor {
     pub fn new(kind: Decoration) -> Decor {
         Decor { kind, original: None, size: None, drawn: None, countered: false }
+    }
+
+    /// Which [`Decoration`] this node swaps in while Sharp.
+    pub fn kind(&self) -> Decoration {
+        self.kind
     }
 }
 
@@ -1537,18 +1641,28 @@ fn swap(decor: &mut Decor, picture: &mut ImageNode, node: &mut Node, transform: 
     let size = *decor.size.get_or_insert((node.width, node.height));
     let mut counter = None;
     if sharp {
-        picture.image = pictures.get(decor.kind, view.scale * k, images);
+        // `AmmoSwap` is drawn in both the weapon wheel (`menu_scale`) and the Pip-Boy
+        // hotkey panel (`PipBoyScreen`), so rasterize it at no less than the full view
+        // scale (even when HUD scale < 100%) and leave its layout box alone [design].
+        let draw_scale = if decor.kind == Decoration::AmmoSwap {
+            (view.height / 960.0).max(view.scale).max(0.1)
+        } else {
+            view.scale * k
+        };
+        picture.image = pictures.get(decor.kind, draw_scale, images);
         picture.rect = None;
-        let texels = images.get(&picture.image).map(|i| i.size());
-        if k != 1.0 {
-            counter = texels.and_then(|t| countered_box(size, t, view, k));
-            if let Some(c) = counter {
-                node.width = Val::Px(c.size.x / view.scale_factor);
-                node.height = Val::Px(c.size.y / view.scale_factor);
+        if decor.kind != Decoration::AmmoSwap {
+            let texels = images.get(&picture.image).map(|i| i.size());
+            if k != 1.0 {
+                counter = texels.and_then(|t| countered_box(size, t, view, k));
+                if let Some(c) = counter {
+                    node.width = Val::Px(c.size.x / view.scale_factor);
+                    node.height = Val::Px(c.size.y / view.scale_factor);
+                }
+            } else if let Some((w, h)) = texels.and_then(|t| whole_pixel_size(size, t, view)) {
+                node.width = w;
+                node.height = h;
             }
-        } else if let Some((w, h)) = texels.and_then(|t| whole_pixel_size(size, t, view)) {
-            node.width = w;
-            node.height = h;
         }
     } else {
         picture.image = original.0;
@@ -2222,6 +2336,7 @@ mod tests {
             (Decoration::QuestBoxOpen, Vec2::splat(26.0)),
             (Decoration::Grenade, GRENADE_BOX),
             (Decoration::BreathTick(1), Vec2::splat(64.0 + 2.0 * BREATH_MARGIN)),
+            (Decoration::AmmoSwap, Vec2::splat(AMMO_SWAP_BOX)),
         ];
         for scale in [hud_scale_at(1080.0, 0.5), hud_scale_at(1440.0, 0.5), view.scale, hud_scale_at(2160.0, 1.0)] {
             for (d, size) in boxes {
@@ -2822,6 +2937,78 @@ mod tests {
             assert_eq!(r[1].1 - r[1].0, p.len(1.0) as usize, "scale {s}: the handle {r:?}");
             assert_eq!(r[2].0 - r[1].1, p.len(1.0) as usize, "scale {s}: the handle's gap {r:?}");
         }
+    }
+
+    #[test]
+    fn ammo_swap_icon_has_transparent_corners_and_scales_cleanly() {
+        let shape = Decoration::AmmoSwap.shape();
+        assert_eq!(shape.size, Vec2::splat(AMMO_SWAP_BOX));
+        assert!(shape.glow, "AmmoSwap carries the Sharp dark glow");
+        assert_eq!(shape.parts.len(), 6, "two casings, two projectiles, two opposing arrows");
+        for part in &shape.parts {
+            match &part.form {
+                Form::Poly(pts) => {
+                    assert!(pts.len() >= 3);
+                    for p in pts {
+                        assert!(
+                            (0.0..=AMMO_SWAP_BOX).contains(&p.x) && (0.0..=AMMO_SWAP_BOX).contains(&p.y),
+                            "vertex {p} outside AmmoSwap box"
+                        );
+                    }
+                }
+                Form::Rect(_) => panic!("AmmoSwap parts are smooth polygons"),
+            }
+        }
+        for scale in [1.0f32, 2.0, 3.0] {
+            let m = ink(&Decoration::AmmoSwap.shape_at(scale), scale);
+            let side = (AMMO_SWAP_BOX * scale).round() as usize;
+            assert_eq!((m.width, m.height), (side, side));
+            assert!(m.alpha.iter().any(|&a| a > 0.9), "scale {scale}: solid foreground ink");
+            assert!(m.alpha.iter().any(|&a| a > 0.0 && a < 1.0), "scale {scale}: anti-aliased slanted edges");
+            // Transparent corners in both ink and glowed RGBA (no solid square background).
+            let (w, h, rgba) = draw(&Decoration::AmmoSwap.shape_at(scale), scale);
+            assert_eq!((w, h), (side, side));
+            for (cx, cy) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+                assert_eq!(m.at(cx, cy), 0.0, "scale {scale}: corner ({cx}, {cy}) must have no ink");
+                assert_eq!(rgba[(cy * w + cx) * 4 + 3], 0, "scale {scale}: corner ({cx}, {cy}) must be transparent");
+            }
+            // Exact 180-degree rotational symmetry between the opposing cartridges and arrows.
+            for y in 0..h {
+                for x in 0..w {
+                    let diff = (m.at(x, y) - m.at(w - 1 - x, h - 1 - y)).abs();
+                    assert!(diff <= 1.0 / 16.0 + 1e-4, "scale {scale}: asymmetry at ({x}, {y}): {diff}");
+                }
+            }
+        }
+        // Linear sampler, full-view rasterization even at 50% HUD scale, and layout box preserved.
+        let mut images = Assets::<Image>::default();
+        let mut pictures = VectorPictures::default();
+        let original = images.add(Image::default());
+        let mut decor = Decor::new(Decoration::AmmoSwap);
+        let mut node = ImageNode::new(original.clone());
+        let view = DecorView { scale: hud_scale_at(2160.0, 0.5), height: 2160.0, scale_factor: 1.5 };
+        let spawned = Node { width: Val::Vh(50.0 / 9.6), height: Val::Vh(50.0 / 9.6), ..default() };
+        let mut box_ = spawned.clone();
+        let mut turn = UiTransform::IDENTITY;
+        swap(&mut decor, &mut node, &mut box_, &mut turn, (true, 1.0), view, &mut pictures, &mut images);
+        assert_ne!(node.image, original);
+        let img = images.get(&node.image).unwrap();
+        assert_eq!(img.sampler, ImageSampler::linear());
+        assert_eq!((img.width(), img.height()), (216, 216), "full 4K scale (96 * 2.25) even at 50% HUD scale");
+        assert_eq!((box_.width, box_.height), (spawned.width, spawned.height), "layout box left untouched");
+        swap(&mut decor, &mut node, &mut box_, &mut turn, (false, 1.0), view, &mut pictures, &mut images);
+        assert_eq!(node.image, original, "Original mode restores the game texture");
+    }
+
+    #[test]
+    fn modded_texture_source_distinguishes_vanilla_archives_from_mods() {
+        assert!(!is_modded_source(None));
+        assert!(!is_modded_source(Some("Fallout - Textures.bsa")));
+        assert!(!is_modded_source(Some("Fallout - Textures2.bsa")));
+        assert!(!is_modded_source(Some("Update.bsa")));
+        assert!(!is_modded_source(Some("DeadMoney - Main.bsa")));
+        assert!(is_modded_source(Some("loose")));
+        assert!(is_modded_source(Some("CustomIcons.bsa")));
     }
 }
 

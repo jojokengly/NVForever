@@ -16,7 +16,7 @@ fn stick_scene() -> (App, Entity) {
     app.insert_resource(LockpickScreen(Some(Session {
         reference: FormId(7), practice: true, name: "Stick lock".into(),
         game: Picking::new(rules::Level::VeryEasy, 100.0, 2, 0.5, Settings::default()),
-        status: None, opened: -ENTER_SECONDS, pin_clip: PinClip::In, pin_since: -PIN_IN_SECONDS, ended: None, help: None,
+        status: None, opened: 1.0, pin_clip: PinClip::In, pin_since: 1.0, ended: None, help: None,
         words: Words { skill: "Skill".into(), picks: "Pins".into(), level: "Level".into(), exit: "Leave".into(), force_hint: "F".into(), exit_hint: "E".into() },
         leaving: None, moved: 0.0, aid_torque_until: None,
     })));
@@ -99,7 +99,7 @@ fn a_stick_pushed_as_the_menu_opens_waits_to_be_let_go() {
     // A new menu (another lock) opens with the stick already pushed.
     stick_axis(&mut app, pad, GamepadAxis::RightStickX, 1.0);
     app.update();
-    app.world_mut().resource_mut::<LockpickScreen>().0.as_mut().unwrap().opened = -2.0 * ENTER_SECONDS;
+    app.world_mut().resource_mut::<LockpickScreen>().0.as_mut().unwrap().opened = 2.0;
     let start = stick_pin(&app);
     for _ in 0..5 {
         app.update();

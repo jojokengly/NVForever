@@ -91,13 +91,6 @@ pub const MENU_LOCKPICK: u16 = fnv_game::game::menus::LOCKPICK;
 pub const MOUSE_DEGREES: f32 = 0.3;
 /// Degrees a second the arrow keys turn the pin [design].
 pub const KEY_DEGREES: f32 = 90.0;
-/// Seconds the lock and the pin take to come in as the menu opens: the lock model's
-/// `Forward` [observed: `lockinterface01.nif`, lockpicking.md §2.1]. Until then the pin does
-/// not turn [hypothesis: a player's memory of the original] and torque does nothing [design].
-pub const ENTER_SECONDS: f32 = 1.33;
-/// Seconds a new pin takes to go in after one broke: the pin model's `Forward` [observed:
-/// `bobbypin01.nif`, lockpicking.md §2.1]. The same holds until then as while the menu opens.
-pub const PIN_IN_SECONDS: f32 = 1.0;
 /// After the lock opened or broke: seconds until the menu starts to
 /// leave [design: long enough to see the lock turned and read the line].
 pub const END_SECONDS: f32 = 1.5;
@@ -273,12 +266,6 @@ impl Session {
     pub fn force_label(&self) -> String {
         // [observed: "Force Lock [15%]", the owner's screenshots as noted 2026-10-11]
         trf("Force Lock [{chance}%]", &[("chance", &format!("{:.0}", self.game.force_chance()))])
-    }
-
-    /// Whether the lock and the pin are still coming in ([`ENTER_SECONDS`]), or a new pin
-    /// after one broke ([`PIN_IN_SECONDS`]).
-    fn entering(&self, now: f32) -> bool {
-        now - self.opened < ENTER_SECONDS || (self.pin_clip == PinClip::In && now - self.pin_since < PIN_IN_SECONDS)
     }
 
     /// How much of the menu is drawn: 1, down to 0 as it leaves.
@@ -737,7 +724,6 @@ fn apply(
     for &cmd in input.read() {
         let Some(s) = screen.0.as_mut() else { return };
         let target = (!s.practice).then_some(s.reference);
-        let entering = s.entering(now);
         let g = &mut s.game;
         match cmd {
             LockpickInput::CloseHelp => {
@@ -766,7 +752,6 @@ fn apply(
             }
             // The help box is on top of the menu until it is closed.
             _ if s.ended.is_some() || s.help.is_some() => {}
-            LockpickInput::Turn(_) if entering => {}
             LockpickInput::Turn(d) => turn_pin(g, &mut s.moved, d),
             LockpickInput::Pin(a) => {
                 g.set_pin(a);
@@ -916,7 +901,6 @@ fn step(
         // The right trigger (`stick`), off the Android build.
         physical || aid || pad.is_some_and(|p| p.torque)
     };
-    let torque = torque && !s.entering(now);
     let strained = s.game.stopped;
     let reference = s.reference;
     let events = s.game.step(dt, torque);
@@ -1143,68 +1127,6 @@ End"#,
             let game = &app.world().resource::<ScriptState>().rt.as_ref().unwrap().game;
             assert_eq!(game.mod_data["actions"].1, XVal::Num(expected));
         }
-    }
-
-    /// While the lock and the pin come in, neither the mouse nor the torque does anything;
-    /// torque held through it starts once they are in.
-    #[test]
-    fn the_pin_and_the_lock_wait_for_the_opening() {
-        let (mut app, _) = stick_scene();
-        let at = stick_pin(&app);
-        let now = app.world().resource::<Time>().elapsed_secs();
-        app.world_mut().resource_mut::<LockpickScreen>().0.as_mut().unwrap().opened = now;
-        app.world_mut().write_message(LockpickInput::Torque(60.0));
-        app.world_mut().write_message(LockpickInput::Turn(20.0));
-        app.update();
-        let session = |app: &App| app.world().resource::<LockpickScreen>().0.as_ref().unwrap().game.clone();
-        assert_eq!(stick_pin(&app), at, "the pin stays while it comes in");
-        assert!(!session(&app).torque, "no torque while the lock comes in");
-
-        // The lock is in: the torque still held takes hold, and without it the pin turns.
-        app.world_mut().resource_mut::<LockpickScreen>().0.as_mut().unwrap().opened -= ENTER_SECONDS;
-        app.update();
-        assert!(session(&app).torque);
-        app.world_mut().resource_mut::<LockpickScreen>().0.as_mut().unwrap().aid_torque_until = None;
-        app.update();
-        app.world_mut().write_message(LockpickInput::Turn(20.0));
-        app.update();
-        assert_eq!(stick_pin(&app), at + 20.0);
-    }
-
-    /// The pin that follows a broken one waits the same way: until it is in, the mouse does
-    /// not turn it and torque held since the break does not wear it.
-    #[test]
-    fn a_new_pin_waits_until_it_is_in() {
-        let (mut app, _) = stick_scene();
-        let at = stick_pin(&app);
-        {
-            let mut screen = app.world_mut().resource_mut::<LockpickScreen>();
-            let s = screen.0.as_mut().unwrap();
-            // A pin just broke, and the time until the next is all but over.
-            s.game.phase = Phase::PinBroken { since: s.game.settings.new_pin_seconds };
-            s.pin_clip = PinClip::Break;
-        }
-        app.world_mut().write_message(LockpickInput::Torque(60.0));
-        app.update();
-        let session = |app: &App| app.world().resource::<LockpickScreen>().0.as_ref().unwrap().game.clone();
-        let clip = |app: &App| app.world().resource::<LockpickScreen>().0.as_ref().unwrap().pin_clip;
-        assert_eq!((session(&app).phase, clip(&app)), (Phase::Picking, PinClip::In), "the new pin starts to go in");
-        app.world_mut().write_message(LockpickInput::Turn(20.0));
-        app.update();
-        app.update();
-        assert_eq!(stick_pin(&app), at, "the new pin stays while it goes in");
-        assert!(!session(&app).torque, "held torque waits for the new pin");
-        assert_eq!(session(&app).health, fnv_game::lockpick::PIN_HEALTH, "and does not wear it");
-
-        // It is in: the torque still held takes hold, and without it the pin turns.
-        app.world_mut().resource_mut::<LockpickScreen>().0.as_mut().unwrap().pin_since -= PIN_IN_SECONDS;
-        app.update();
-        assert!(session(&app).torque);
-        app.world_mut().resource_mut::<LockpickScreen>().0.as_mut().unwrap().aid_torque_until = None;
-        app.update();
-        app.world_mut().write_message(LockpickInput::Turn(20.0));
-        app.update();
-        assert_eq!(stick_pin(&app), at + 20.0);
     }
 
     include!("lockpick/input_union_tests.rs");

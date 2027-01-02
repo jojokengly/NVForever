@@ -901,10 +901,9 @@ fn grab_cursor(
     mut wanted_before: Local<Option<(bool, bool)>>,
     switches: Option<Res<crate::script_switches::ScriptSwitches>>,
     pad_pointer: Option<Res<crate::pad::pointer::PadPointer>>,
-    (glance, modals, terminal): (
+    (glance, modals): (
         Option<Res<crate::pipboy::glance::Glance>>,
         Option<Res<crate::codemod_hooks::CodemodModalHooks>>,
-        crate::terminal::PointerWait,
     ),
     #[cfg(target_os = "ios")] mut ios_capture: ResMut<IosMouseCapture>,
 ) {
@@ -973,8 +972,6 @@ fn grab_cursor(
     let message_box = tweaks.as_ref().is_some_and(|t| t.no_pointer_in_message_box) && panel.is_some_and(|p| p.view.is_some()) && window.focused && !driven;
     let message_box = message_box || (tweaks.as_ref().is_some_and(|t| t.no_pointer_in_dialogue) && talk.is_some_and(|t| t.view.is_some()) && window.focused && !driven);
     let visible = (cfg!(target_os = "android") || (!grab && (wanted || driven || !window.focused || hud_cursor) && !over_lock.is_some_and(|o| o.0))) && !message_box;
-    // Nor is it shown before the view has come to a terminal's own screen.
-    let visible = visible && !(terminal.waits() && window.focused && !driven);
     if !cfg!(target_os = "android") && (cursor.grab_mode != mode || cursor.visible != visible) {
         cursor.grab_mode = mode;
         cursor.visible = visible;
@@ -3045,32 +3042,6 @@ fn log_status(time: Res<Time>, phys: Res<PhysState>, player: Res<Player>, mut st
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The pointer of a terminal used on its own screen shows once the view is there; the
-    /// monitor's shows at once, and an unfocused window leaves the desktop's alone.
-    #[test]
-    fn a_terminals_pointer_shows_once_the_view_is_at_its_screen() {
-        use crate::terminal::{Page, Session, TerminalScreen, WorldScreen, WorldScreenState};
-        use fnv_sim::FormId;
-        let mut app = App::new();
-        app.insert_resource(State::new(PlayState::Menu)).insert_resource(crate::script_draw::tests::play_over(&[])).add_systems(Update, grab_cursor);
-        let id = app.world_mut().spawn((PrimaryWindow, Window { focused: true, ..default() }, CursorOptions::default())).id();
-        let mut shown = |open: bool, screen: WorldScreen, focused: bool| {
-            let page = Page::LockedOut(Default::default());
-            app.insert_resource(TerminalScreen(open.then_some(Session { reference: FormId(1), base: FormId(2), page }))).insert_resource(screen);
-            app.world_mut().get_mut::<Window>(id).unwrap().focused = focused;
-            app.update();
-            app.world().get::<CursorOptions>(id).unwrap().visible
-        };
-        let real = |state, there| WorldScreen { enabled: true, state, there };
-        assert!(!shown(true, real(WorldScreenState::Undecided, false), true), "just opened");
-        assert!(!shown(true, real(WorldScreenState::On, false), true), "on the way");
-        assert!(shown(true, real(WorldScreenState::On, true), true), "there");
-        assert!(shown(true, real(WorldScreenState::On, false), false), "another window has the focus");
-        assert!(shown(true, real(WorldScreenState::Off, false), true), "the monitor");
-        assert!(shown(false, real(WorldScreenState::Undecided, false), true), "another menu");
-        assert!(shown(true, WorldScreen::default(), true), "the setting is off");
-    }
 
     /// The swim jump reads the load order's `fJumpSwimmingMult`, a run-time change before
     /// the plugins' value, and the built-in 2 without either (#7377 gap 5); the sync puts
