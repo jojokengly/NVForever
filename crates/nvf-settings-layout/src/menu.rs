@@ -218,6 +218,82 @@ pub fn typed_percent(text: &str) -> Option<f32> {
     typed_number(text).map(|v| v / 100.0)
 }
 
+/// The lowest and highest custom frame-rate caps accepted by the Frame Rate Limit row
+/// (0 / `"Off"` means unlimited) [design].
+pub const FRAME_CAP_MIN: u32 = 15;
+pub const FRAME_CAP_MAX: u32 = 1000;
+
+/// The preset frame-rate caps offered by the Frame Rate Limit list (0 is Off; matches
+/// `frame_pace::CAPS`).
+pub const FRAME_CAP_PRESETS: [u32; 6] = [0, 30, 60, 90, 120, 144];
+
+/// Format a frame-rate cap as the settings page and `NVForever.ini` keep it: `"Off"` for 0,
+/// else the integer FPS (`"60"`, `"138"`).
+pub fn format_frame_cap(cap: u32) -> String {
+    if cap == 0 {
+        "Off".to_string()
+    } else {
+        cap.to_string()
+    }
+}
+
+/// Parse a direct frame-rate cap entered by the player [design]:
+/// - `"Off"` (any case) or `"0"` -> `Some(0)` (unlimited).
+/// - Legacy float slider parts containing `.` in `0.0..=1.0` (`"0.00"`, `"0.20"`, `"0.4"`,
+///   `"0.60"`, `"0.80"`, `"1.00"`) -> nearest preset in [`FRAME_CAP_PRESETS`].
+/// - Any positive integer (with an optional trailing `"fps"`, any case) -> clamped to
+///   [`FRAME_CAP_MIN`]..=[`FRAME_CAP_MAX`] (so typed `"1"` clamps to `15`).
+/// - Anything else (empty, negative, non-numeric, out-of-range float) -> `None`.
+///
+/// For values read from `NVForever.ini`, use [`parse_stored_frame_cap`] so legacy
+/// normalized slider max `"1"` decodes as `144` FPS.
+pub fn parse_frame_cap(text: &str) -> Option<u32> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.eq_ignore_ascii_case("off") {
+        return Some(0);
+    }
+    let num = t
+        .len()
+        .checked_sub(3)
+        .filter(|&i| t.is_char_boundary(i) && t[i..].eq_ignore_ascii_case("fps"))
+        .map_or(t, |i| t[..i].trim_end());
+    if num.is_empty() {
+        return None;
+    }
+    if num.contains('.') {
+        let v = num.parse::<f32>().ok()?;
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return None;
+        }
+        let n = FRAME_CAP_PRESETS.len() - 1;
+        let idx = ((v * n as f32).round() as usize).min(n);
+        return Some(FRAME_CAP_PRESETS[idx]);
+    }
+    if !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let cap = num.parse::<u32>().unwrap_or(FRAME_CAP_MAX);
+    if cap == 0 {
+        Some(0)
+    } else {
+        Some(cap.clamp(FRAME_CAP_MIN, FRAME_CAP_MAX))
+    }
+}
+
+/// Decode a frame-rate cap stored in `NVForever.ini` [design]:
+/// - Exact legacy normalized slider maximum `"1"` -> `Some(144)` (last preset in
+///   [`FRAME_CAP_PRESETS`]).
+/// - Everything else delegates to [`parse_frame_cap`].
+pub fn parse_stored_frame_cap(stored: &str) -> Option<u32> {
+    if stored.trim() == "1" {
+        return FRAME_CAP_PRESETS.last().copied();
+    }
+    parse_frame_cap(stored)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +434,46 @@ mod tests {
         assert_eq!(typed_percent("35%"), Some(0.35));
         assert_eq!(typed_percent("hi"), None);
         assert_eq!(typed_number_in("Level 3"), Some(3.0));
+    }
+
+    #[test]
+    fn frame_cap_parsing_accepts_custom_integers_off_and_legacy_slider_parts() {
+        assert_eq!(parse_frame_cap("Off"), Some(0));
+        assert_eq!(parse_frame_cap(" off "), Some(0));
+        assert_eq!(parse_frame_cap("0"), Some(0));
+        assert_eq!(parse_frame_cap("00"), Some(0));
+        assert_eq!(parse_frame_cap("72"), Some(72));
+        assert_eq!(parse_frame_cap("138"), Some(138));
+        assert_eq!(parse_frame_cap(" 165 fps "), Some(165));
+        assert_eq!(parse_frame_cap("240FPS"), Some(240));
+        assert_eq!(parse_frame_cap("15"), Some(FRAME_CAP_MIN));
+        assert_eq!(parse_frame_cap("1000"), Some(FRAME_CAP_MAX));
+        // Out-of-range positive integers clamp cleanly.
+        assert_eq!(parse_frame_cap("5"), Some(FRAME_CAP_MIN));
+        assert_eq!(parse_frame_cap("1"), Some(FRAME_CAP_MIN));
+        assert_eq!(parse_frame_cap("9999"), Some(FRAME_CAP_MAX));
+        assert_eq!(parse_frame_cap("999999999999"), Some(FRAME_CAP_MAX));
+        // Legacy slider float values from older INIs still load identically.
+        assert_eq!(parse_frame_cap("0.00"), Some(0));
+        assert_eq!(parse_frame_cap("0.20"), Some(30));
+        assert_eq!(parse_frame_cap("0.4"), Some(60));
+        assert_eq!(parse_frame_cap("0.60"), Some(90));
+        assert_eq!(parse_frame_cap("0.80"), Some(120));
+        assert_eq!(parse_frame_cap("1.00"), Some(144));
+        // Stored decoding keeps legacy normalized max "1" as 144 while typed "1" clamps to 15.
+        assert_eq!(parse_stored_frame_cap("1"), Some(144));
+        assert_eq!(parse_stored_frame_cap(" 1 "), Some(144));
+        assert_eq!(parse_stored_frame_cap("1 fps"), Some(FRAME_CAP_MIN));
+        assert_eq!(parse_stored_frame_cap("138"), Some(138));
+        assert_eq!(parse_stored_frame_cap("0.4"), Some(60));
+        assert_eq!(parse_stored_frame_cap("Off"), Some(0));
+        assert_eq!(parse_stored_frame_cap("0"), Some(0));
+        // Invalid values (empty, negative, non-numeric, out-of-range float, multi-byte) rejected.
+        for bad in ["", "   ", "abc", "-10", "+60", "138abc", "fps", "-0.2", "1.5", "60°", "абв"] {
+            assert_eq!(parse_frame_cap(bad), None, "{bad:?}");
+        }
+        assert_eq!(format_frame_cap(0), "Off");
+        assert_eq!(format_frame_cap(138), "138");
     }
 
     #[test]

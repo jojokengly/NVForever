@@ -29,6 +29,15 @@
 //!   Sensitivity scales the mouse's and the right stick's turn by the zoom's own eased share
 //!   ([`AimZoom::share`], `crate::player::aim_scale`): the chosen speed at the full zoom
 //!   (down the sights, or a scope up), the unzoomed look with no zoom, in step between.
+//! - **Empty-hands zoom ("squint")** [design]: optional, off by default
+//!   ([`EmptyHandZoomSettings`], `unarmed-zoom` and `unarmed-zoom-amount` under Gameplay ›
+//!   Camera). Holding Block / Aim while nothing is held in hand (`!control.weapon_out`,
+//!   `!anim.ready`, not drawing/holstering) smoothly narrows the vertical FOV to an optical
+//!   focal-length zoom ([`squint_fov`]) over [`ZOOM_SECONDS`] and eases back on release.
+//!   Never sets [`AimZoom::aimed`], [`AimZoom::blend`], [`AimZoom::sight`], [`Scope`], or
+//!   `AnimState::iron_sights`; yields to drawn weapons, raised fists, menus, dialogue,
+//!   V.A.T.S., free cam, photo mode, and the Aiming Draws the Weapon tweak when a weapon is
+//!   equipped.
 
 use bevy::prelude::*;
 
@@ -40,6 +49,53 @@ use fnv_sim::FormId;
 
 /// Seconds from the unzoomed view to the full zoom and back [design: not captured].
 pub const ZOOM_SECONDS: f32 = 0.25;
+
+/// Empty-hands squint zoom factor bounds, step and default [design].
+pub const EMPTY_HAND_ZOOM_MIN: f32 = 1.10;
+pub const EMPTY_HAND_ZOOM_MAX: f32 = 2.00;
+pub const EMPTY_HAND_ZOOM_STEP: f32 = 0.05;
+pub const EMPTY_HAND_ZOOM_DEFAULT: f32 = 1.25;
+const EMPTY_HAND_ZOOM_CHOICES: usize = 19;
+/// Narrowest vertical field of view (radians) empty-hands squint zoom allows [design].
+const MIN_SQUINT_VFOV: f32 = 5.0 * std::f32::consts::PI / 180.0;
+
+/// Settings for empty-hands zoom ("squint"), off by default (Gameplay › Camera) [design].
+#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+pub struct EmptyHandZoomSettings {
+    /// `unarmed-zoom`: hold Aim (right-click) with empty hands to zoom in slightly.
+    pub enabled: bool,
+    /// `unarmed-zoom-amount`: optical focal-length zoom factor (1.10x to 2.00x; default 1.25x).
+    pub zoom_factor: f32,
+}
+
+impl Default for EmptyHandZoomSettings {
+    fn default() -> Self {
+        Self { enabled: false, zoom_factor: EMPTY_HAND_ZOOM_DEFAULT }
+    }
+}
+
+/// Target vertical field of view (radians) for an optical focal-length zoom of `factor`
+/// from unzoomed vertical FOV `base` (radians): `2 * atan(tan(base / 2) / factor)` [design].
+pub fn squint_fov(base: f32, factor: f32) -> f32 {
+    if !base.is_finite() || base <= 1e-4 || base >= std::f32::consts::PI - 1e-4 {
+        return base;
+    }
+    let factor = if factor.is_finite() {
+        factor.clamp(EMPTY_HAND_ZOOM_MIN, EMPTY_HAND_ZOOM_MAX)
+    } else {
+        EMPTY_HAND_ZOOM_DEFAULT
+    };
+    let target = 2.0 * ((base * 0.5).tan() / factor).atan();
+    target.clamp(MIN_SQUINT_VFOV.min(base), base)
+}
+
+fn empty_hand_zoom_at(part: f32) -> f32 {
+    crate::control::stop_value(part, EMPTY_HAND_ZOOM_MIN, EMPTY_HAND_ZOOM_STEP, EMPTY_HAND_ZOOM_CHOICES)
+}
+
+fn empty_hand_zoom_part(factor: f32) -> f32 {
+    crate::control::stop_part(factor, EMPTY_HAND_ZOOM_MIN, EMPTY_HAND_ZOOM_STEP, EMPTY_HAND_ZOOM_CHOICES)
+}
 
 /// How far the view is zoomed in, and the angles it moves between.
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq)]
@@ -77,6 +133,14 @@ pub struct AimZoom {
     /// a code mod draws it blends smoothly toward the full `sight` FOV over the zoom so
     /// sensitivity does not jump when the scope comes up (including across Scope Delay).
     sensitivity_fov: Option<f32>,
+    /// Empty-hands squint zoom progress: 0 unzoomed, 1 full squint [design].
+    squint_blend: f32,
+    /// Whether empty-hands squint zoom is actively held this frame [design].
+    squinting: bool,
+    /// Target vertical FOV (radians) for empty-hands squint zoom, held while easing out.
+    squint_fov: Option<f32>,
+    /// Full empty-hands squint zoom has been logged.
+    squint_told: bool,
 }
 
 /// While a code mod draws the scope itself (`suppress_vanilla_scope`,
@@ -108,20 +172,36 @@ impl AimZoom {
         zoom_share(self.blend)
     }
 
+    /// Whether empty-hands squint zoom is actively held.
+    pub fn squinting(&self) -> bool {
+        self.squinting
+    }
+
+    /// How far the view is zoomed for an empty-hands squint, eased (0 unzoomed, 1 full squint).
+    pub fn squint_share(&self) -> f32 {
+        zoom_share(self.squint_blend)
+    }
+
     /// Angular sensitivity multiplier matching dead-center pixel velocity to unzoomed hipfire
     /// (Monitor Distance 0%): `tan(current_vfov / 2) / tan(base_vfov / 2)`.
     ///
     /// Follows `sensitivity_fov` (which matches `applied` for iron sights, scopes,
-    /// `no_sight_zoom`, and `scope_wheel_zoom`, and blends smoothly toward the full
-    /// `sight` FOV across the zoom for scopes a code mod draws).
+    /// `no_sight_zoom`, `scope_wheel_zoom`, and empty-hands squint zoom, and blends smoothly
+    /// toward the full `sight` FOV across the zoom for scopes a code mod draws).
     pub fn pixel_velocity_scale(&self) -> f32 {
-        if self.blend <= 0.0 {
+        if self.blend <= 0.0 && self.squint_blend <= 0.0 {
             return 1.0;
         }
         let Some(base) = self.base.filter(|&b| b.is_finite() && b > 1e-4 && b < std::f32::consts::PI - 1e-4) else {
             return 1.0;
         };
-        let current = self.sensitivity_fov.or(self.applied).or_else(|| self.sight.map(|s| zoomed_fov(base, s, self.blend)));
+        let current = self.sensitivity_fov.or(self.applied).or_else(|| {
+            if self.blend > 0.0 {
+                self.sight.map(|s| zoomed_fov(base, s, self.blend))
+            } else {
+                self.squint_fov.map(|s| zoomed_fov(base, s, self.squint_blend))
+            }
+        });
         let Some(fov) = current.filter(|&f| f.is_finite() && f > 1e-4 && f < std::f32::consts::PI - 1e-4) else {
             return 1.0;
         };
@@ -236,7 +316,41 @@ pub struct AimZoomPlugin;
 
 impl Plugin for AimZoomPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<AimZoom>().init_resource::<TrueSights>().init_resource::<Scope>().init_resource::<LensSway>().add_systems(Update, zoom.in_set(PlaySet::Sync));
+        app.init_resource::<AimZoom>()
+            .init_resource::<EmptyHandZoomSettings>()
+            .init_resource::<TrueSights>()
+            .init_resource::<Scope>()
+            .init_resource::<LensSway>()
+            .add_systems(Update, zoom.in_set(PlaySet::Sync));
+        let group = crate::pause::GROUP_MENUS;
+        crate::settings::add_setting(
+            app,
+            crate::settings::Setting {
+                key: "unarmed-zoom",
+                group,
+                label: "Empty-hands zoom",
+                note: "Hold Aim (right-click) with nothing held in your hands to zoom the camera slightly, as if squinting into the distance.",
+                switches: "",
+                get: |w| w.resource::<EmptyHandZoomSettings>().enabled,
+                set: |w, on| w.resource_mut::<EmptyHandZoomSettings>().enabled = on,
+                slider: None,
+            },
+        );
+        crate::settings::add_setting(
+            app,
+            crate::settings::Setting::slider(
+                "unarmed-zoom-amount",
+                group,
+                "Empty-hands zoom amount",
+                "How much holding Aim zooms the camera when your hands are empty (1.10x to 2.00x). Needs Empty-hands zoom.",
+                crate::settings::Slider::choice(
+                    EMPTY_HAND_ZOOM_CHOICES,
+                    |w| empty_hand_zoom_part(w.resource::<EmptyHandZoomSettings>().zoom_factor),
+                    |w, v| w.resource_mut::<EmptyHandZoomSettings>().zoom_factor = empty_hand_zoom_at(v),
+                    |v| format!("{:.2}x", empty_hand_zoom_at(v)),
+                ),
+            ),
+        );
     }
 }
 
@@ -254,7 +368,7 @@ pub fn zoom(
     talk: Option<Res<crate::dialogue_zoom::DialogueZoom>>,
     inertia: Option<Res<crate::inertia::MovementInertia>>,
     mut cams: Query<&mut Projection, With<PlayerCamera>>,
-    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    (tweaks, empty_zoom): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<EmptyHandZoomSettings>>),
     (consumed, fx): (Option<Res<crate::codemod_hooks::ControlConsumeState>>, Option<Res<crate::codemod_hooks::CodemodFxHooks>>),
     scroll: Option<Res<bevy::input::mouse::AccumulatedMouseScroll>>,
 ) {
@@ -329,6 +443,29 @@ pub fn zoom(
     // a share of whichever time the zoom takes (the game's, or Weapon Handling's).
     let scope_time = if scoped.is_some() { tweaks.as_ref().map_or(1.0, |t| t.scope_zoom_time).max(0.1) } else { 1.0 };
     let was = z.blend;
+    let was_squint = z.squint_blend;
+    // Empty-hands squint zoom [design]: active only when enabled, in normal gameplay,
+    // holding Block/Aim with nothing drawn or in hand, and not deferred to Aiming Draws the
+    // Weapon for an equipped weapon. Never sets `AimZoom::aimed`, `blend`, `sight`, or `Scope`.
+    let draw_takes_block = tweaks.as_ref().is_some_and(|t| t.aiming_draws_weapon)
+        && combat.as_deref().is_some_and(Combat::has_equipped_weapon);
+    let want_squint = empty_zoom.as_deref().is_some_and(|s| s.enabled)
+        && playing
+        && !vats.as_deref().is_some_and(crate::vats_mode::VatsMode::holds_input)
+        && control.portrait.is_none()
+        && !control.scene_cam
+        && !control.knockdown_cam
+        && !control.wheel
+        && control.aiming
+        && !control.weapon_out
+        && !anim.ready
+        && !anim.drawing
+        && !anim.holstering
+        && !draw_takes_block;
+    if let Some(base) = z.base.filter(|_| want_squint) {
+        z.squint_fov = Some(squint_fov(base, empty_zoom.as_deref().map_or(EMPTY_HAND_ZOOM_DEFAULT, |s| s.zoom_factor)));
+    }
+    z.squinting = want_squint;
     // With smooth weapon animations the zoom runs along the settling curve over the aim's
     // times; without, straight over ZOOM_SECONDS and eased by `zoomed_fov`.
     // Smooth weapon animations switched on or off part-way through a zoom: the other way
@@ -361,6 +498,8 @@ pub fn zoom(
     }
     if !held {
         z.settled_on = settled.is_some();
+        let squint_step = time.delta_secs().min(0.25) / ZOOM_SECONDS;
+        z.squint_blend = if want_squint { (z.squint_blend + squint_step).min(1.0) } else { (z.squint_blend - squint_step).max(0.0) };
     }
     // The player's tweak holds the scope back a while after it would come up [design:
     // docs/design/tweaks.md].
@@ -383,41 +522,78 @@ pub fn zoom(
         }
         *scope = scoped;
     }
-    if was == 0.0 && z.blend == 0.0 {
+    let aim_active = was > 0.0 || z.blend > 0.0;
+    let squint_active = was_squint > 0.0 || z.squint_blend > 0.0;
+    if !aim_active && !squint_active {
         return;
     }
-    let (Some(base), Some(target)) = (z.base, z.sight) else { return };
-    let goal = base + (target - base) * z.main;
-    let fov = match settled {
-        Some(v) => base + (goal - base) * v,
-        None => zoomed_fov(base, goal, z.blend),
+    let Some(base) = z.base else { return };
+    let aim_fov = z.sight.filter(|_| aim_active).map(|target| {
+        let goal = base + (target - base) * z.main;
+        match settled {
+            Some(v) => base + (goal - base) * v,
+            None => zoomed_fov(base, goal, z.blend),
+        }
+    });
+    let squint_cur = z.squint_fov.filter(|_| squint_active).map(|target| zoomed_fov(base, target, z.squint_blend));
+    let Some(fov) = (match (aim_fov, squint_cur) {
+        (Some(a), Some(s)) if z.squint_blend > 0.0 && a <= base => Some(a.min(s)),
+        (Some(a), _) => Some(a),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    }) else {
+        return;
     };
     if let Projection::Perspective(p) = &mut *proj {
         p.fov = fov;
     }
     z.applied = Some(fov);
-    z.sensitivity_fov = Some(if z.main == 0.0 {
-        base
-    } else if z.main == 1.0 {
-        fov
-    } else {
-        match settled {
-            Some(v) => base + (target - base) * v,
-            None => zoomed_fov(base, target, z.blend),
+    z.sensitivity_fov = match (aim_active, z.sight) {
+        (true, Some(target)) if z.blend > 0.0 => Some(if z.main == 0.0 {
+            base
+        } else if z.main == 1.0 {
+            fov
+        } else {
+            match settled {
+                Some(v) => base + (target - base) * v,
+                None => zoomed_fov(base, target, z.blend),
+            }
+        }),
+        _ if z.squint_blend > 0.0 => Some(fov),
+        _ => None,
+    };
+    if aim_active {
+        if z.blend == 1.0 && !z.told {
+            z.told = true;
+            if let (Some((w, deg)), Some(target)) = (sight, z.sight) {
+                let edid = combat.as_deref().and_then(|c| c.forms.weapons.get(&w)).and_then(|ws| ws.edid.as_deref()).unwrap_or("?");
+                info!("aim zoom: {edid} ({w}) sight FOV {deg:.1}° (vertical {:.1}°, unzoomed {:.1}°)", target.to_degrees(), base.to_degrees());
+            }
+        } else if z.blend == 0.0 {
+            z.told = false;
+            z.sight = None;
+            z.main = 1.0;
+            if z.squint_blend == 0.0 {
+                z.sensitivity_fov = None;
+            }
+            info!("aim zoom: back to the unzoomed view (vertical {:.1}°)", base.to_degrees());
         }
-    });
-    if z.blend == 1.0 && !z.told {
-        z.told = true;
-        if let Some((w, deg)) = sight {
-            let edid = combat.as_deref().and_then(|c| c.forms.weapons.get(&w)).and_then(|ws| ws.edid.as_deref()).unwrap_or("?");
-            info!("aim zoom: {edid} ({w}) sight FOV {deg:.1}° (vertical {:.1}°, unzoomed {:.1}°)", target.to_degrees(), base.to_degrees());
+    }
+    if squint_active {
+        if z.squint_blend == 1.0 && !z.squint_told {
+            z.squint_told = true;
+            if let Some(target) = z.squint_fov {
+                let factor = empty_zoom.as_deref().map_or(EMPTY_HAND_ZOOM_DEFAULT, |s| s.zoom_factor);
+                info!("empty-hands zoom: {factor:.2}x (vertical {:.1}°, unzoomed {:.1}°)", target.to_degrees(), base.to_degrees());
+            }
+        } else if z.squint_blend == 0.0 {
+            z.squint_told = false;
+            z.squint_fov = None;
+            if z.blend == 0.0 {
+                z.sensitivity_fov = None;
+            }
+            info!("empty-hands zoom: back to the unzoomed view (vertical {:.1}°)", base.to_degrees());
         }
-    } else if z.blend == 0.0 {
-        z.told = false;
-        z.sight = None;
-        z.main = 1.0;
-        z.sensitivity_fov = None;
-        info!("aim zoom: back to the unzoomed view (vertical {:.1}°)", base.to_degrees());
     }
 }
 
@@ -782,5 +958,255 @@ mod tests {
         assert!(app.world().resource::<Scope>().on);
         let scale_with_scope = app.world().resource::<AimZoom>().pixel_velocity_scale();
         assert!((scale_with_scope - scale_during_delay).abs() < 1e-6);
+    }
+
+    fn squint_app_in_state(state: PlayState, settings: EmptyHandZoomSettings, combat: Combat) -> (App, Entity) {
+        let base = vertical_fov(75.0);
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .insert_state(state)
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(50)))
+            .init_resource::<AimZoom>()
+            .init_resource::<Scope>()
+            .insert_resource(settings)
+            .insert_resource(combat)
+            .insert_resource(WeaponAnim::default())
+            .insert_resource(PlayerControl { weapon_out: false, aiming: true, ..default() })
+            .add_systems(Update, zoom);
+        let cam = app.world_mut().spawn((PlayerCamera, Projection::Perspective(PerspectiveProjection { fov: base, ..default() }))).id();
+        (app, cam)
+    }
+
+    fn squint_app(settings: EmptyHandZoomSettings, combat: Combat) -> (App, Entity) {
+        squint_app_in_state(PlayState::Playing, settings, combat)
+    }
+
+    fn camera_fov(app: &App, cam: Entity) -> f32 {
+        let Projection::Perspective(p) = app.world().get::<Projection>(cam).unwrap() else { panic!() };
+        p.fov
+    }
+
+    #[test]
+    fn empty_hand_zoom_is_disabled_by_default_and_leaves_fov_unchanged() {
+        let base = vertical_fov(75.0);
+        let settings = EmptyHandZoomSettings::default();
+        assert!(!settings.enabled);
+        assert_eq!(settings.zoom_factor, EMPTY_HAND_ZOOM_DEFAULT);
+
+        let (mut app, cam) = squint_app(settings, Combat::for_test_unarmed(FormId(3)));
+        for _ in 0..10 {
+            app.update();
+        }
+        assert_eq!(camera_fov(&app, cam), base);
+        let z = app.world().resource::<AimZoom>();
+        assert!(!z.squinting());
+        assert_eq!(z.squint_share(), 0.0);
+        assert!(!z.aimed);
+        assert_eq!(z.blend, 0.0);
+        assert_eq!(z.pixel_velocity_scale(), 1.0);
+    }
+
+    #[test]
+    fn empty_hand_zoom_smoothly_zooms_in_and_returns_without_faking_iron_sights() {
+        let base = vertical_fov(75.0);
+        let expected = squint_fov(base, EMPTY_HAND_ZOOM_DEFAULT);
+        let (mut app, cam) = squint_app(
+            EmptyHandZoomSettings { enabled: true, zoom_factor: EMPTY_HAND_ZOOM_DEFAULT },
+            Combat::for_test_unarmed(FormId(3)),
+        );
+
+        // Frame 1 initializes Bevy's clock; frame 2 steps 50 ms into the smooth zoom.
+        app.update();
+        app.update();
+        let mid_fov = camera_fov(&app, cam);
+        assert!(mid_fov < base && mid_fov > expected, "mid_fov={mid_fov} base={base} expected={expected}");
+        {
+            let z = app.world().resource::<AimZoom>();
+            assert!(z.squinting());
+            assert!(z.squint_share() > 0.0 && z.squint_share() < 1.0);
+            // Must never fake weapon ADS, iron sights, scope, or AnimState.iron_sights.
+            assert!(!z.aimed);
+            assert_eq!(z.blend, 0.0);
+            assert_eq!(z.share(), 0.0);
+            assert!(z.sight.is_none());
+            assert!(z.aimed_view().is_none());
+            assert!(!app.world().resource::<Scope>().on);
+            assert!(!app.world().resource::<Combat>().player_sights_up(
+                app.world().resource::<WeaponAnim>(),
+                app.world().resource::<PlayerControl>().aiming,
+            ));
+            let expected_scale = (mid_fov * 0.5).tan() / (base * 0.5).tan();
+            assert!((z.pixel_velocity_scale() - expected_scale).abs() < 1e-6);
+        }
+
+        // Complete zoom in over ZOOM_SECONDS.
+        for _ in 0..8 {
+            app.update();
+        }
+        assert!((camera_fov(&app, cam) - expected).abs() < 1e-5);
+        assert_eq!(app.world().resource::<AimZoom>().squint_share(), 1.0);
+        let full_scale = app.world().resource::<AimZoom>().pixel_velocity_scale();
+        assert!((full_scale - 1.0 / EMPTY_HAND_ZOOM_DEFAULT).abs() < 1e-5);
+
+        // Release Block: smoothly eases back to unzoomed FOV.
+        app.world_mut().resource_mut::<PlayerControl>().aiming = false;
+        app.update();
+        let back_mid = camera_fov(&app, cam);
+        assert!(back_mid > expected && back_mid < base, "back_mid={back_mid}");
+        assert!(!app.world().resource::<AimZoom>().squinting());
+        for _ in 0..10 {
+            app.update();
+        }
+        assert!((camera_fov(&app, cam) - base).abs() < 1e-6);
+        assert_eq!(app.world().resource::<AimZoom>().squint_share(), 0.0);
+        assert_eq!(app.world().resource::<AimZoom>().pixel_velocity_scale(), 1.0);
+    }
+
+    #[test]
+    fn empty_hand_zoom_scales_with_configured_zoom_factor_and_slider_round_trips() {
+        let base = vertical_fov(75.0);
+        let mut reached = Vec::new();
+        for factor in [1.10_f32, 1.25, 2.00] {
+            let (mut app, cam) = squint_app(
+                EmptyHandZoomSettings { enabled: true, zoom_factor: factor },
+                Combat::for_test_unarmed(FormId(3)),
+            );
+            for _ in 0..10 {
+                app.update();
+            }
+            let fov = camera_fov(&app, cam);
+            assert!((fov - squint_fov(base, factor)).abs() < 1e-5, "factor {factor}: {fov}");
+            reached.push(fov);
+        }
+        assert!(reached[2] < reached[1] && reached[1] < reached[0] && reached[0] < base, "{reached:?}");
+
+        // Every stop of the 1.10x..2.00x slider round-trips cleanly.
+        for i in 0..EMPTY_HAND_ZOOM_CHOICES {
+            let factor = EMPTY_HAND_ZOOM_MIN + EMPTY_HAND_ZOOM_STEP * i as f32;
+            let got = empty_hand_zoom_at(empty_hand_zoom_part(factor));
+            assert!((got - factor).abs() < 1e-5, "stop {i}: {got} vs {factor}");
+        }
+    }
+
+    #[test]
+    fn empty_hand_zoom_is_blocked_by_drawn_weapons_fists_menus_dialogue_vats_and_aim_draws_tweak() {
+        use crate::vats_mode::{Phase, VatsMode};
+        let base = vertical_fov(75.0);
+        let enabled = EmptyHandZoomSettings { enabled: true, zoom_factor: 1.50 };
+
+        // Drawn gun: normal ADS zoom runs, not squint zoom.
+        let (mut gun_app, _) = squint_app(enabled, Combat::for_test_sighted_gun(FormId(7), 55.0));
+        gun_app.world_mut().resource_mut::<PlayerControl>().weapon_out = true;
+        gun_app.world_mut().resource_mut::<WeaponAnim>().ready = true;
+        for _ in 0..4 {
+            gun_app.update();
+        }
+        assert!(gun_app.world().resource::<AimZoom>().aimed);
+        assert!(!gun_app.world().resource::<AimZoom>().squinting());
+        assert_eq!(gun_app.world().resource::<AimZoom>().squint_share(), 0.0);
+
+        // Raised unarmed fists: blocking takes precedence, no squint zoom.
+        let (mut fists_app, fists_cam) = squint_app(enabled, Combat::for_test_unarmed(FormId(3)));
+        fists_app.world_mut().resource_mut::<PlayerControl>().weapon_out = true;
+        fists_app.world_mut().resource_mut::<WeaponAnim>().ready = true;
+        for _ in 0..6 {
+            fists_app.update();
+        }
+        assert!(!fists_app.world().resource::<AimZoom>().squinting());
+        assert_eq!(camera_fov(&fists_app, fists_cam), base);
+
+        // Drawn melee weapon: blocking takes precedence, no squint zoom.
+        let (mut melee_app, melee_cam) = squint_app(enabled, Combat::for_test_melee(FormId(9)));
+        melee_app.world_mut().resource_mut::<PlayerControl>().weapon_out = true;
+        melee_app.world_mut().resource_mut::<WeaponAnim>().ready = true;
+        for _ in 0..6 {
+            melee_app.update();
+        }
+        assert!(!melee_app.world().resource::<AimZoom>().squinting());
+        assert_eq!(camera_fov(&melee_app, melee_cam), base);
+
+        // Holstered equipped weapon + aiming_draws_weapon tweak: draw takes precedence, no squint.
+        let (mut draw_app, draw_cam) = squint_app(enabled, Combat::for_test_sighted_gun(FormId(7), 55.0));
+        draw_app.insert_resource(crate::tweaks::TweakSettings { aiming_draws_weapon: true, ..default() });
+        for _ in 0..6 {
+            draw_app.update();
+        }
+        assert!(!draw_app.world().resource::<AimZoom>().squinting());
+        assert_eq!(camera_fov(&draw_app, draw_cam), base);
+
+        // Holstered equipped weapon WITHOUT aiming_draws_weapon: empty hands DO squint cleanly.
+        let (mut holstered_app, holstered_cam) = squint_app(enabled, Combat::for_test_sighted_gun(FormId(7), 55.0));
+        for _ in 0..8 {
+            holstered_app.update();
+        }
+        assert!(holstered_app.world().resource::<AimZoom>().squinting());
+        assert!(!holstered_app.world().resource::<AimZoom>().aimed);
+        assert!((camera_fov(&holstered_app, holstered_cam) - squint_fov(base, 1.50)).abs() < 1e-5);
+
+        // Non-playing states (Menu / Pip-Boy, Dialogue, Loading), VATS, FreeCam, PhotoMode,
+        // and draw/holster transitions do not squint.
+        for state in [PlayState::Menu, PlayState::Dialogue, PlayState::Loading] {
+            let (mut menu_app, menu_cam) = squint_app_in_state(state, enabled, Combat::for_test_unarmed(FormId(3)));
+            for _ in 0..6 {
+                menu_app.update();
+            }
+            assert!(!menu_app.world().resource::<AimZoom>().squinting(), "{state:?}");
+            assert_eq!(camera_fov(&menu_app, menu_cam), base, "{state:?}");
+        }
+
+        let (mut vats_app, vats_cam) = squint_app(enabled, Combat::for_test_unarmed(FormId(3)));
+        vats_app.insert_resource(VatsMode::for_test_dead_eye(Phase::Marking));
+        for _ in 0..6 {
+            vats_app.update();
+        }
+        assert!(!vats_app.world().resource::<AimZoom>().squinting());
+        assert_eq!(camera_fov(&vats_app, vats_cam), base);
+
+        let (mut free_app, free_cam) = squint_app(enabled, Combat::for_test_unarmed(FormId(3)));
+        let mut fc = FreeCam::default();
+        fc.on = true;
+        free_app.insert_resource(fc);
+        for _ in 0..6 {
+            free_app.update();
+        }
+        assert!(!free_app.world().resource::<AimZoom>().squinting());
+        assert_eq!(camera_fov(&free_app, free_cam), base);
+
+        let (mut photo_app, photo_cam) = squint_app(enabled, Combat::for_test_unarmed(FormId(3)));
+        photo_app.insert_resource(crate::camera_hooks::PhotoModeState { on: true, ..default() });
+        for _ in 0..6 {
+            photo_app.update();
+        }
+        assert!(!photo_app.world().resource::<AimZoom>().squinting());
+        assert_eq!(camera_fov(&photo_app, photo_cam), base);
+
+        let (mut draw_anim_app, draw_anim_cam) = squint_app(enabled, Combat::for_test_unarmed(FormId(3)));
+        draw_anim_app.world_mut().resource_mut::<WeaponAnim>().drawing = true;
+        for _ in 0..6 {
+            draw_anim_app.update();
+        }
+        assert!(!draw_anim_app.world().resource::<AimZoom>().squinting());
+        assert_eq!(camera_fov(&draw_anim_app, draw_anim_cam), base);
+    }
+
+    #[test]
+    fn empty_hand_zoom_registers_settings_rows_within_budgets() {
+        let mut app = App::new();
+        app.add_plugins(AimZoomPlugin);
+        let settings = app.world().resource::<crate::settings::Settings>();
+        let toggle_idx = settings.index("unarmed-zoom").expect("unarmed-zoom registered");
+        let amount_idx = settings.index("unarmed-zoom-amount").expect("unarmed-zoom-amount registered");
+        let toggle = &settings.list()[toggle_idx];
+        let amount = &settings.list()[amount_idx];
+
+        assert_eq!(toggle.label, "Empty-hands zoom");
+        assert_eq!(amount.label, "Empty-hands zoom amount");
+        assert_eq!(crate::settings::note_over_budget(toggle.note), None);
+        assert_eq!(crate::settings::note_over_budget(amount.note), None);
+        assert!(!crate::settings::few_step_slider(amount));
+        assert!(!(toggle.get)(app.world()));
+        let slider = amount.slider.as_ref().expect("slider");
+        assert_eq!(crate::settings::slider_values(slider), EMPTY_HAND_ZOOM_CHOICES);
+        assert_eq!(slider.text((slider.get)(app.world())), "1.25x");
     }
 }
