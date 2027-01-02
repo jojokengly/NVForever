@@ -190,6 +190,41 @@ pub fn register(app: &mut App) {
         );
         nvf_play::settings::set_older_key(app, "camera-motion", "head-bob");
         nvf_play::settings::set_older_split(app, "head-bob", |v| vec![("camera-motion", v.to_string())]);
+        // First-person walking/running and sprinting head bob strength sliders [design]:
+        // placed in Gameplay › Camera (nvf_settings_layout::SECTIONS), greyed while Camera
+        // Motion (or Sprint, for sprinting) is off (NEEDS).
+        add_setting(
+            app,
+            Setting::slider(
+                "head-bob-walk",
+                GROUP_MENUS,
+                "Walking head bob",
+                "Strength of first-person head bobbing while walking or running (0% off, 100% default, up to 200%). Needs Camera Motion.",
+                Slider {
+                    get: |w| crate::head_bob::HeadBobStrength::part(w.resource::<PlayerBody>().head_bob_strength.walk),
+                    set: |w, v| w.resource_mut::<PlayerBody>().head_bob_strength.walk = crate::head_bob::HeadBobStrength::from_part(v),
+                    min: 0.0,
+                    step: 0.05,
+                    shown: Some(|v| format!("{:.0}%", v * 200.0)),
+                },
+            ),
+        );
+        add_setting(
+            app,
+            Setting::slider(
+                "head-bob-sprint",
+                GROUP_MENUS,
+                "Sprinting head bob",
+                "Strength of first-person head bobbing while sprinting (0% off, 100% default, up to 200%). Needs Camera Motion and Sprint.",
+                Slider {
+                    get: |w| crate::head_bob::HeadBobStrength::part(w.resource::<PlayerBody>().head_bob_strength.sprint),
+                    set: |w, v| w.resource_mut::<PlayerBody>().head_bob_strength.sprint = crate::head_bob::HeadBobStrength::from_part(v),
+                    min: 0.0,
+                    step: 0.05,
+                    shown: Some(|v| format!("{:.0}%", v * 200.0)),
+                },
+            ),
+        );
         register_third_motion(app);
         add_setting(
             app,
@@ -1524,6 +1559,25 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
             ask_keep: false,
         },
     );
+    add_setting(
+        app,
+        Setting {
+            key: crate::light_shadows::INTERIOR_ONLY_KEY,
+            group: GROUP_GRAPHICS,
+            label: "ALCS interior only",
+            note: LIGHT_SHADOWS_INTERIOR_ONLY_NOTE,
+            switches: "",
+            get: |w| w.get_resource::<crate::light_shadows::LightShadows>().is_some_and(|l| l.interior_only),
+            set: |w, on| {
+                if let Some(mut l) = w.get_resource_mut::<crate::light_shadows::LightShadows>() {
+                    l.interior_only = on;
+                } else {
+                    w.insert_resource(crate::light_shadows::LightShadows { choice: 0, interior_only: on });
+                }
+            },
+            slider: None,
+        },
+    );
     nvf_play::settings::set_disabled_status(app, "anti-aliasing", |w| crate::upscaler::temporal_active(w).then_some("Off (upscaling active)"));
     // Frame generation: Off, FSR 3.1 or DLSS (#2317), each choice dimmed with its reason; the
     // INI's old on/off still reads. Then DLSS's frames per real frame.
@@ -2690,6 +2744,9 @@ fn take_shadow_resolution(w: &mut World, text: &str) -> bool {
 /// name since 2026-11-19, once Lamp shadows; the INI key stays `light-shadows`).
 const LIGHT_SHADOWS_NOTE: &str = "ALCS (All Lights Cast Shadows): lamps, fires and spot lights cast shadows in the shadow distance; Performance casts fewer. Costs frame rate. Not in the original.";
 
+/// The ALCS interior only row's note (light_shadows.rs).
+const LIGHT_SHADOWS_INTERIOR_ONLY_NOTE: &str = "On: ALCS casts shadows from lamps, fires and spot lights only indoors, skipping ALCS outdoors for higher frame rate. Off: ALCS casts indoors and outdoors.";
+
 fn light_shadows_chosen(w: &World) -> String {
     let choice = w.get_resource::<crate::light_shadows::LightShadows>().map_or(0, |l| l.choice);
     crate::light_shadows::CHOICES[choice.min(crate::light_shadows::CHOICES.len() - 1)].to_string()
@@ -2700,7 +2757,11 @@ fn take_light_shadows(w: &mut World, text: &str) -> bool {
     let names: Vec<String> = crate::light_shadows::CHOICES.iter().map(|c| c.to_string()).collect();
     match nvf_play::settings::choice_of(text, &names, |v| choice_index(v, crate::light_shadows::CHOICES.len())) {
         Some(i) => {
-            w.insert_resource(crate::light_shadows::LightShadows { choice: i });
+            if let Some(mut s) = w.get_resource_mut::<crate::light_shadows::LightShadows>() {
+                s.choice = i;
+            } else {
+                w.insert_resource(crate::light_shadows::LightShadows { choice: i, interior_only: false });
+            }
             true
         }
         None => false,
@@ -4159,6 +4220,7 @@ dlss-model=Preset K
             ("shadow-filter", &["--graphics-only"]),
             ("shadow-resolution", &[]),
             ("light-shadows", &["--light-shadows"]),
+            (crate::light_shadows::INTERIOR_ONLY_KEY, &[]),
             (FRAME_GENERATION_KEY, &["--frame-generation"]),
             (FRAMES_KEY, &[]),
             ("latency-reduction", &["--latency-reduction"]),
@@ -4276,6 +4338,38 @@ dlss-model=Preset K
         assert!(app.world().resource::<SkyState>().no_interior_sun_shadows);
         assert!((s.get)(app.world()));
         (s.set)(app.world_mut(), false);
+        assert!(!(s.get)(app.world()));
+    }
+
+    #[test]
+    fn alcs_interior_only_is_off_by_default_greyed_when_alcs_off_and_preserved_across_modes() {
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let mut app = rows_app();
+        app.world_mut().insert_resource(crate::light_shadows::LightShadows::of(crate::light_shadows::LightShadowMode::Off));
+        let alcs = row(&app, "light-shadows");
+        let i = row(&app, crate::light_shadows::INTERIOR_ONLY_KEY);
+        let s = app.world().resource::<Settings>().list()[i];
+        assert_eq!((s.group, s.label, s.switches), (GROUP_GRAPHICS, "ALCS interior only", ""));
+        assert!(LIGHT_SHADOWS_INTERIOR_ONLY_NOTE.chars().count() <= 200);
+        assert_eq!(nvf_play::settings::note_over_budget(LIGHT_SHADOWS_INTERIOR_ONLY_NOTE), None);
+        assert!(!(s.get)(app.world()), "off at the start");
+        assert!(app.world().resource::<Settings>().disabled_status(app.world(), i).is_some(), "greyed while ALCS is Off");
+
+        assert!(nvf_play::settings::pick(app.world_mut(), alcs, "Performance"));
+        assert_eq!(app.world().resource::<Settings>().disabled_status(app.world(), i), None, "editable on Performance");
+        (s.set)(app.world_mut(), true);
+        assert!(app.world().resource::<crate::light_shadows::LightShadows>().interior_only);
+        assert!((s.get)(app.world()));
+
+        assert!(nvf_play::settings::pick(app.world_mut(), alcs, "Quality"));
+        assert_eq!(app.world().resource::<Settings>().disabled_status(app.world(), i), None, "editable on Quality");
+        assert!(app.world().resource::<crate::light_shadows::LightShadows>().interior_only);
+        assert!(nvf_play::settings::pick(app.world_mut(), alcs, "Off"));
+        assert!(app.world().resource::<crate::light_shadows::LightShadows>().interior_only);
+        assert!(app.world().resource::<Settings>().disabled_status(app.world(), i).is_some(), "greyed again when ALCS is Off");
+
+        (s.set)(app.world_mut(), false);
+        assert!(!app.world().resource::<crate::light_shadows::LightShadows>().interior_only);
         assert!(!(s.get)(app.world()));
     }
 
