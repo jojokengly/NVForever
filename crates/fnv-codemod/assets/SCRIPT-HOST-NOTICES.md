@@ -5,6 +5,11 @@ NVForever ships one unified `wasm32-wasip2` script-host component serving API ve
 
 - `luau_host.wasm`: corresponding source: [the Luau Script Host guest](../luau-host/) (`mlua 0.12.3`, `luau0-src 0.24.1+luau748`, `wit-bindgen 0.64.0`)
 
+The bundled `luau_host.wasm` is 3,088,686 bytes, SHA-256
+`1b4613a16d5a7ea87b53c2a94a56bbcee93e696a4cb28225f3c26eb834ad27bb`.
+The build records and link maps below describe earlier binaries. In the
+audit, "shipped guest" refers to the binary distributed at the time.
+
 Each guest package's `Cargo.lock` pins its exact dependency tree. This file
 records third-party notices for components in the locked host dependency
 graphs and candidate toolchain runtime inputs. It separates three scopes
@@ -27,7 +32,7 @@ that must not be conflated:
 The Luau C++ sources were compiled for the target by the target compiler
 and archive commands in the verified build logs, against the SDK sysroot.
 
-The bundled API 0.5 `luau_host.wasm` was built on Linux (`codemod-wasm` CI,
+The prior API 0.5 `luau_host.wasm` was built on Linux (`codemod-wasm` CI,
 Ubuntu 24.04.5 LTS, runner image `ubuntu24` `20261129.29.1`) for
 `wasm32-wasip2` with Rust 1.100.1 (`20ddd0171`) and WASI SDK 34.0 (`wasi-libc`
 `2e6fb9d8ee0c`, LLVM/Clang `23.1.0-wasi-sdk` `895aa2c896ad`) from the unchanged
