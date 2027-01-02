@@ -1330,7 +1330,7 @@ mod tests {
             spec: DestructibleSpec {
                 max_hp: 100.0,
                 stages: vec![FractureStage {
-                    hp_threshold: 0.5,
+                    hp_threshold: 50.0,
                     replacement_asset: Some("assets/rubble.glb".into()),
                     sound_asset: None,
                     vfx_id: None,
@@ -1389,6 +1389,18 @@ mod tests {
         app.update();
         app.update();
 
+        assert!(
+            app.world()
+                .resource::<CodemodDestructAssets>()
+                .is_hidden_original(destroyed),
+            "destruct system must record the destroyed mod object in hidden_originals"
+        );
+        assert!(
+            !app.world()
+                .resource::<CodemodDestructAssets>()
+                .is_hidden_original(intact),
+            "undestroyed sibling must not be in hidden_originals"
+        );
         assert_eq!(
             *app.world().get::<Visibility>(destroyed).unwrap(),
             Visibility::Hidden,
