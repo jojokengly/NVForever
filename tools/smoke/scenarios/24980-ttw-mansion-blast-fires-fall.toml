@@ -1,0 +1,19 @@
+[[scenario]]
+name = "ttw-mansion-blast-fires-fall"
+source = "issue #8302 (Point Lookout, Tale of Two Wastelands: Calvert Mansion blows up as the player comes back to it). The branches the blast tears off (DLC04HavokBranches01REF, dlc04havokbranchbunch01.nif) are five loose bodies carrying nine add-on nodes of one name; their fires stayed in the air where the file has the branches, now they ride on the drawn nodes (particles::ride_addons). Also held here: the player is thrown down and gets up, and the damaged greenhouse plays the sequence that makes its glass and frame glow"
+areas = ["particles", "effects", "physics", "scripts", "ttw"]
+paths = ["engine/nvforever/src/particles.rs", "engine/nvforever/src/wrecks.rs", "engine/nvforever/src/player_knockdown.rs", "engine/nvforever/src/object_anims.rs", "engine/nvf-play/src/script_draw.rs"]
+requires = ["NVF_TTW_DATA"]
+note = "NVF_TTW_DATA: a Data folder holding Tale of Two Wastelands' masters beside the New Vegas ones; the load order is TTW's own. God mode. The quest is set to the stage at which the grounds' trigger blows the mansion up, then the player walks into it"
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "3:startquest DLC04MQ04;3.1:setstage DLC04MQ04 100;3.5:close", NVF_PLAY_TEST_LOOK = "5:180:3,22:180:25", NVF_PLAY_TEST_MOVE = "6:1:0,8.5:0:0", NVF_PLAY_TEST_GOTO = "21.9:16900:-7300:0", NVF_PLAY_TEST_SHOTS = "26:ttw_blast_fires.png" }
+args = ["--play", "--data", "{env:NVF_TTW_DATA}", "--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "DLC4Pointlookout", "--pos=16852,-5350,300", "--heading", "180", "--hour", "12", "--no-messages"]
+run_seconds = 30
+manual = "ttw_blast_fires.png: no ball of fire hangs in the sky at the upper left; the fires are on the ruins and the fallen branches"
+order = [[
+  { re = 'script: player entered trigger 0x0E005A2E', label = "the player walks into the grounds' trigger" },
+  { re = 'particles: 0E012D0E \S*dlc04havokbranchbunch01\.nif: 9 add-on node\(s\) move with the drawn nodes', label = "the branches' nine fires ride on the branches" },
+  { re = 'player knockdown: the player falls \(pushed', label = "the blast throws the player down" },
+  { re = 'player knockdown: the player is up', label = "and they get up" },
+  { re = 'playgroup: DLC04MansionAviary01dREF plays Forward', label = "the damaged greenhouse glows" },
+]]
+expect = [{ re = 'wrecks: 0E012D0E \S*dlc04havokbranchbunch01\.nif: 5 parts fall \(5 moving', label = "the five branches fall" }]
