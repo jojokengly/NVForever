@@ -29,6 +29,7 @@ impl Plugin for PresetEditorPlugin {
                 Update,
                 (toggle, apply_intents.run_if(has_intents))
                     .chain()
+                    .before(nvf_play::PlaySet::Input)
                     .before(crate::tool_panel::attach)
                     .before(crate::imagespace::update_grade)
                     .before(crate::sky_follows_game)
@@ -72,8 +73,10 @@ fn drop_clean_draft(p: &mut impl std::ops::DerefMut<Target = TonePresets>) {
 // no free camera; the HUD stays.
 //
 // Photo Mode's binding (read through its own `PhotoInput`) opens nothing while the editor holds
-// the controls or a panel text field has the keys (`photo_mode::PhotoInput`); the editor
-// still refuses to open while photo mode is on, and photo mode taking the screen closes it.
+// the controls or a panel text field has the keys (`photo_mode::PhotoInput`). The editor may
+// open over Photo Mode (keeping Photo Mode frozen and taking the cursor/controls while open,
+// with Esc closing the editor first and returning to Photo Mode); if Photo Mode exits while the
+// editor is open, the editor closes cleanly while keeping any dirty draft [design].
 
 /// What holds the screen, as the editor's open test sees it.
 #[derive(SystemParam)]
@@ -94,8 +97,8 @@ struct Screen<'w> {
 }
 
 /// Why the editor may not have the screen now, and whether a refused press says so on
-/// screen: only in the world, for what the player may not see at once (a fight, photo
-/// mode, a camera of its own), and not while a text field has the keys [our choice].
+/// screen: only in the world (or over Photo Mode), not for what the player may not see at
+/// once (a fight, a camera of its own, a menu), and not while a text field has the keys [our choice].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Taken {
     why: &'static str,
@@ -103,11 +106,23 @@ struct Taken {
 }
 
 impl Screen<'_> {
+    fn photo_on(&self) -> bool {
+        self.photo.as_deref().is_some_and(|p| p.on)
+    }
+
+    fn photo_holds_view(&self) -> bool {
+        self.photo.as_deref().is_some_and(|p| p.holds_view())
+    }
+
     /// What has the screen instead of the editor, or `None`: it may be open.
     fn taken_by(&self, live: &LiveTool) -> Option<Taken> {
         let quiet = |why| Some(Taken { why, tell: false });
         let told = |why| Some(Taken { why, tell: !self.capture.as_deref().is_some_and(|c| c.0) });
-        if self.state.as_deref().is_none_or(|s| *s.get() != PlayState::Playing) {
+        let photo_on = self.photo_on();
+        // Solo Photo Mode holds the world via `PlayState::Menu`; co-op Photo Mode stays in
+        // `PlayState::Playing`. Menus/pause/console/loading are still rejected below.
+        let in_world = self.state.as_deref().is_some_and(|s| *s.get() == PlayState::Playing || (photo_on && *s.get() == PlayState::Menu));
+        if !in_world {
             quiet("not in the world: a conversation, a menu or a loading screen")
         } else if self.console.as_deref().is_some_and(|c| c.open) {
             quiet("the console")
@@ -121,8 +136,8 @@ impl Screen<'_> {
             quiet("the Pip-Boy glance")
         } else if self.free_cam.as_deref().is_some_and(|f| f.on) || self.kill_cam.as_deref().is_some_and(|k| k.active()) {
             told("a camera of its own")
-        } else if self.photo.as_deref().is_some_and(|p| p.on) {
-            told("photo mode")
+        } else if self.photo.as_deref().is_some_and(|p| p.on && (p.choosing_folder() || p.is_capturing() || p.path_play.is_some())) {
+            quiet("photo mode")
         } else if self.combat.as_deref().is_some_and(|c| c.fighting) {
             told("a fight")
         } else if live.who().is_some_and(|w| w != WHO) {
@@ -171,8 +186,9 @@ fn toggle(
     mut live: ResMut<LiveTool>,
     mut panel: ResMut<ToolPanel>,
     mut notes: Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
+    mut opened_in_photo: Local<bool>,
 ) {
-    if (!editor.open || sky.as_deref().is_some_and(|s| s.interior.is_some())) && sky.as_deref().is_some_and(SkyState::is_previewing_hour) {
+    if (!editor.open || screen.photo_holds_view() || sky.as_deref().is_some_and(|s| s.interior.is_some())) && sky.as_deref().is_some_and(SkyState::is_previewing_hour) {
         clear_preview(sky.as_deref_mut());
     }
     let pressed = input.just_pressed(Control::VisualPresetEditor);
@@ -194,6 +210,7 @@ fn toggle(
     let taken = screen.taken_by(&live);
     let active = presets.as_deref().map_or("", |p| p.active.as_str());
     if !editor.open {
+        *opened_in_photo = false;
         if !(pressed || asked_open) {
             return;
         }
@@ -205,8 +222,19 @@ fn toggle(
             }
             return;
         }
+        *opened_in_photo = screen.photo_on();
         open_editor(&mut editor, &mut live, &mut panel);
         info!("visual preset editor: open (active {active})");
+        return;
+    }
+    if *opened_in_photo && !screen.photo_on() {
+        if let Some(p) = presets.as_mut() {
+            drop_clean_draft(p);
+        }
+        let kept = if presets.as_deref().is_some_and(|p| p.draft.is_some()) { "; the draft is kept" } else { "" };
+        info!("visual preset editor: closed (photo mode closed){kept}");
+        close_editor(&mut editor, &mut live, &mut panel, sky.as_deref_mut());
+        *opened_in_photo = false;
         return;
     }
     if let Some(Taken { why, .. }) = taken {
@@ -216,6 +244,7 @@ fn toggle(
         let kept = if presets.as_deref().is_some_and(|p| p.draft.is_some()) { "; the draft is kept" } else { "" };
         info!("visual preset editor: closed ({why} took the screen){kept}");
         close_editor(&mut editor, &mut live, &mut panel, sky.as_deref_mut());
+        *opened_in_photo = false;
         return;
     }
     if esc && editor.modal != Modal::None {
@@ -233,6 +262,7 @@ fn toggle(
         drop_clean_draft(p);
     }
     close_editor(&mut editor, &mut live, &mut panel, sky.as_deref_mut());
+    *opened_in_photo = false;
     info!("visual preset editor: closed");
 }
 
@@ -434,6 +464,12 @@ fn apply(world: &mut World, intent: Intent) {
             }
         }
         Intent::PreviewHour { hour, log } => {
+            if world.get_resource::<nvf_play_photo::photo_mode::PhotoMode>().is_some_and(|p| p.holds_view()) {
+                if log {
+                    info!("visual preset editor: preview hour ignored (co-op photo mode holds the view)");
+                }
+                return;
+            }
             let Some(mut sky) = world.get_resource_mut::<SkyState>() else { return };
             if sky.interior.is_some() {
                 if log {
@@ -464,17 +500,22 @@ fn draw(
     mut editor: ResMut<PresetEditor>,
     presets: Option<Res<TonePresets>>,
     sky: Option<Res<SkyState>>,
+    photo: Option<Res<nvf_play_photo::photo_mode::PhotoMode>>,
 ) -> Result {
     let Some(presets) = presets else { return Ok(()) };
     if !tool.ready() {
         return Ok(());
     }
     let ctx = contexts.ctx_mut()?;
-    let preview = sky.as_deref().map(|s| PreviewHour {
-        hour: s.hour,
-        outdoors: s.interior.is_none(),
-        active: s.is_previewing_hour(),
-    });
+    let preview = if photo.as_deref().is_some_and(|p| p.holds_view()) {
+        None
+    } else {
+        sky.as_deref().map(|s| PreviewHour {
+            hour: s.hour,
+            outdoors: s.interior.is_none(),
+            active: s.is_previewing_hour(),
+        })
+    };
     ui(ctx, &mut editor, &presets, crate::lights::linear_tonemap_active(), preview);
     Ok(())
 }
@@ -815,5 +856,112 @@ mod tests {
         ask(&mut app, Intent::PreviewHour { hour: 18.0, log: true });
         assert!(!app.world().resource::<SkyState>().is_previewing_hour());
         assert_eq!(app.world().resource::<SkyState>().hour, 12.5);
+    }
+
+    #[test]
+    fn editor_opens_and_closes_over_photo_mode_without_losing_photo_mode() {
+        let mut app = app();
+        let mut sky = SkyState::default();
+        sky.hour = 14.0;
+        sky.clock_running = true;
+        app.insert_resource(sky);
+        // Solo Photo Mode holds the world via PlayState::Menu.
+        app.insert_resource(State::new(PlayState::Menu));
+        let mut photo = nvf_play_photo::photo_mode::PhotoMode::default();
+        photo.on = true;
+        photo.active = true;
+        app.insert_resource(photo);
+
+        press(&mut app, KeyCode::F10);
+        assert!(open(&app), "editor opens over solo Photo Mode");
+        assert!(app.world().resource::<LiveTool>().is_open());
+        assert!(app.world().resource::<ToolPanel>().open);
+        assert!(app.world().resource::<nvf_play_photo::photo_mode::PhotoMode>().on);
+
+        // Live edits and outdoor Preview Hour work inside solo Photo Mode.
+        edit_exposure(&mut app, 0.85);
+        ask(&mut app, Intent::PreviewHour { hour: 19.5, log: false });
+        assert_eq!(app.world().resource::<TonePresets>().active_preset_ref().exposure, 0.85);
+        assert_eq!(app.world().resource::<SkyState>().hour, 19.5);
+
+        // Esc with dirty edits asks before closing; Discard closes only the editor, restores
+        // Preview Hour, holds LiveTool through the closing frame (so Photo Mode does not close
+        // on the same Esc), and leaves Photo Mode open.
+        press(&mut app, KeyCode::Escape);
+        assert!(open(&app) && app.world().resource::<PresetEditor>().modal == Modal::CloseAsk);
+        ask(&mut app, Intent::Discard);
+        assert!(!open(&app));
+        assert!(!app.world().resource::<ToolPanel>().open);
+        assert!(app.world().resource::<LiveTool>().holds(), "closing frame keeps hold for Photo Mode Esc precedence");
+        assert!(app.world().resource::<nvf_play_photo::photo_mode::PhotoMode>().on);
+        assert!(!app.world().resource::<SkyState>().is_previewing_hour());
+        assert_eq!(app.world().resource::<SkyState>().hour, 14.0);
+
+        // Next frame releases the hold; clean Esc closes only the editor and holds LiveTool for that frame.
+        app.update();
+        assert!(!app.world().resource::<LiveTool>().holds());
+        press(&mut app, KeyCode::F10);
+        assert!(open(&app));
+        press(&mut app, KeyCode::Escape);
+        assert!(!open(&app));
+        assert!(app.world().resource::<LiveTool>().holds());
+        assert!(app.world().resource::<nvf_play_photo::photo_mode::PhotoMode>().on);
+
+        // If Photo Mode closes while the editor is open, the editor closes cleanly, restores
+        // Preview Hour, and preserves any dirty draft.
+        app.update();
+        press(&mut app, KeyCode::F10);
+        edit_exposure(&mut app, -0.4);
+        ask(&mut app, Intent::PreviewHour { hour: 6.5, log: false });
+        app.world_mut().resource_mut::<nvf_play_photo::photo_mode::PhotoMode>().on = false;
+        app.insert_resource(State::new(PlayState::Playing));
+        app.update();
+        assert!(!open(&app), "exiting Photo Mode closes an editor opened inside it");
+        assert!(!app.world().resource::<ToolPanel>().open);
+        assert!(!app.world().resource::<LiveTool>().is_open());
+        assert!(!app.world().resource::<SkyState>().is_previewing_hour());
+        assert_eq!(app.world().resource::<SkyState>().hour, 14.0);
+        assert!(app.world().resource::<TonePresets>().is_dirty(), "dirty draft is preserved");
+    }
+
+    #[test]
+    fn photo_mode_still_respects_blocked_states_and_coop_view_hold() {
+        let mut app = app();
+        let mut sky = SkyState::default();
+        sky.hour = 11.0;
+        app.insert_resource(sky);
+
+        // PlayState::Menu without Photo Mode stays blocked.
+        app.insert_resource(State::new(PlayState::Menu));
+        press(&mut app, KeyCode::F10);
+        assert!(!open(&app));
+
+        // Photo Mode + pause menu, console, or combat stays blocked.
+        let mut photo = nvf_play_photo::photo_mode::PhotoMode::default();
+        photo.on = true;
+        photo.active = true;
+        app.insert_resource(photo);
+        app.insert_resource(nvf_play::pause::Paused(true));
+        press(&mut app, KeyCode::F10);
+        assert!(!open(&app), "pause menu still blocks over Photo Mode");
+        app.insert_resource(nvf_play::pause::Paused(false));
+        app.insert_resource(nvf_play::after_combat::AfterCombat { fighting: true, quiet: 0.0 });
+        press(&mut app, KeyCode::F10);
+        assert!(!open(&app), "combat still blocks over Photo Mode");
+        app.insert_resource(nvf_play::after_combat::AfterCombat::default());
+
+        // Co-op Photo Mode allows opening the editor and editing presets, while ignoring
+        // Preview Hour because co-op Photo Mode freezes the sky view.
+        app.insert_resource(State::new(PlayState::Playing));
+        let mut photo = nvf_play_photo::photo_mode::PhotoMode::default();
+        photo.on = true;
+        photo.active = true;
+        photo.coop = true;
+        app.insert_resource(photo);
+        press(&mut app, KeyCode::F10);
+        assert!(open(&app), "editor opens over co-op Photo Mode");
+        ask(&mut app, Intent::PreviewHour { hour: 20.0, log: true });
+        assert!(!app.world().resource::<SkyState>().is_previewing_hour());
+        assert_eq!(app.world().resource::<SkyState>().hour, 11.0);
     }
 }

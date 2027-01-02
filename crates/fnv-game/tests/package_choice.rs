@@ -2045,9 +2045,31 @@ fn must_reach_location_holds_against_a_failed_condition_until_evaluate_package()
     assert_eq!(g.evaluate_package(k), Some(id(P_DEFAULT)));
 }
 
+/// At the end of a Travel package with Must Complete an actor looks for another all the time
+/// too, and under way the flag holds [observed: job p536, #5333].
+#[test]
+fn a_finished_must_complete_travel_looks_for_a_package_at_once() {
+    let f = fixture();
+    let e = id(REF_E);
+    let mut g = game(&f, Some(fnv_game::ai::PACKAGE_INTERVAL));
+    set(&mut g, G_SWITCH, 1.0);
+    g.frames(2);
+    assert_eq!(g.extra[&e].current_package, Some(id(P_MUST)));
+    set(&mut g, G_SWITCH, 0.0);
+    g.frames(60 * 23);
+    assert_eq!(g.extra[&e].current_package, Some(id(P_MUST)), "held under way, past a turn");
+    let ended = g.time;
+    g.package_goal_met(e);
+    while g.extra[&e].current_package == Some(id(P_MUST)) && g.time < ended + 60.0 {
+        g.tick();
+    }
+    assert!(g.time - ended < 0.3, "{}", g.time - ended);
+    assert_eq!(g.extra[&e].current_package, Some(id(P_DEFAULT)));
+}
+
 /// At the end of a Travel package with Must Reach Location an actor looks for another all the
 /// time; at the end of one without the flag it waits for its turn, and under way the flag holds
-/// [observed: jobs p380 to p384, #11069; hypothesis: that the flag is what decides].
+/// [observed: jobs p380 to p384, #11069, and p536, #5333: the flag decides].
 #[test]
 fn a_finished_must_reach_travel_looks_for_a_package_at_once() {
     let f = fixture();
@@ -2101,6 +2123,32 @@ fn a_finished_must_reach_travel_with_a_random_package_in_the_list_waits_for_its_
         g.tick();
     }
     assert!((19.5..=20.5).contains(&(g.time - began)), "{}", g.time - began);
+}
+
+/// A random package that another of its conditions rules out rolls nothing, and holds nobody
+/// to their turn (The Pitt's steelyard slave has one for his corpse, #5333).
+#[test]
+fn a_random_package_ruled_out_by_another_condition_does_not_hold_its_actor_to_the_turn() {
+    let mut f = fixture();
+    let p = id(REF_P);
+    // P_COND's condition: the switch is on.
+    let switch = f.data.package_defs[&id(P_COND)].conditions.clone();
+    f.data.package_defs.get_mut(&id(P_RANDOM)).unwrap().conditions.extend(switch);
+    let mut g = game(&f, Some(fnv_game::ai::PACKAGE_INTERVAL));
+    set(&mut g, G_SWITCH, 1.0);
+    g.frames(2);
+    assert_eq!(g.extra[&p].current_package, Some(id(P_TRAVEL_REACH)));
+    g.package_goal_met(p);
+    g.frames(60 * 3);
+    // Off: the walk's condition fails and the random one cannot be rolled for.
+    set(&mut g, G_SWITCH, 0.0);
+    let changed = g.time;
+    while g.extra[&p].current_package == Some(id(P_TRAVEL_REACH)) && g.time < changed + 60.0 {
+        g.tick();
+    }
+    // The turn it was given while the roll still counted comes first.
+    assert!(g.time - changed < 20.0, "{}", g.time - changed);
+    assert_eq!(g.extra[&p].current_package, Some(id(P_DEFAULT)));
 }
 
 /// Still on its way, the same package does not change; nor does one given up, which would

@@ -306,7 +306,11 @@ without running external `.gek` scripts. No extender DLL or source code was cons
   `MCM/Translations/<mod>.ini`.
 - **`[hypothesis]` items (observer check 8809-mcm-extender-json-schema):** discovery path
   `Data/MCM/*.json`; JSON schema keys (`modName`, `displayName`, `description`,
-  `saveFile`, `requirements` (`dll`/`file`/`plugin`/`nvse`), `submenus`, `options`,
+  `saveFile` (including the sibling plugin INI prefix `../NVSE/Plugins/<name>.ini`),
+  `requirements` (`dll`/`file`/`plugin`/`nvse`), `submenus` (including truthy `active`
+  default-selection flag), `options` (including `string` static display value for
+  info-only `type == 7` rows and `image` as a string filename shorthand or object with
+  `filename`/`path`, `width`, `height`, `offsetX`, `offsetY`),
   `scale` (`valueMin`/`valueMax`/`valueIncrement`/`valueDecimal`), `strings`, `vars`
   (`form`/`auxVar`/`key`/`configINI`/`iniPath`/`global`/`uiTrait`/`numVar`/`default`),
   `call` (`udf`/`file`)). Because this check asks about an extender's JSON file format
@@ -321,7 +325,10 @@ without running external `.gek` scripts. No extender DLL or source code was cons
   for mod-supplied `saveFile`, `iniPath`, and `requirements[].file` (reusing
   `mod_files::on_disk`, refusing `..`, `.`, absolute/UNC paths, drive prefixes, alternate
   data streams, NUL bytes, Windows device names, and trailing dots/spaces; an unsafe
-  `iniPath` fails closed rather than falling back to `saveFile`); conservative `dll`/`nvse`
+  `iniPath` fails closed rather than falling back to `saveFile`; the sibling plugin INI
+  prefix `../NVSE/Plugins/<name>.ini` is allowed only as a single `.ini` filename segment
+  with a non-empty stem under `<parent>/NVSE/Plugins`, refusing nested paths, non-INI
+  extensions, any other `..` escape, and symlinked root/target components on write); conservative `dll`/`nvse`
   requirement resolution against NVForever's actual supported extender list and xNVSE
   `6.4.9` version (unknown DLLs or newer NVSE versions return `false`); in-memory `IniCache`
   to avoid per-frame INI disk re-reads; all mod INI writes routed to NVForever's own home

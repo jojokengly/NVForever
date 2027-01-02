@@ -439,10 +439,12 @@ fn sync_world_builder_visuals(
     location: Option<Res<Location>>,
     mut phys: Option<ResMut<PhysState>>,
     mut state: ResMut<WorldBuilderVisuals>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    nif_ctx: crate::codemod_content::CodemodNifCtx,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut images: ResMut<Assets<Image>>,
-    (mut pbr_materials, mut asset_cache, mut inverse_bindposes): crate::codemod_gltf_pbr::CodemodGltfCacheParams,
+    (mut pbr_materials, mut asset_cache): (
+        Option<ResMut<Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>>,
+        Option<ResMut<crate::codemod_gltf_pbr::CodemodAssetCache>>,
+    ),
     prep_pool: Option<Res<crate::codemod_gltf_prep::CodemodAssetPrepPool>>,
     mut pcm_assets: Option<ResMut<Assets<PcmSound>>>,
     mut destruct_assets: Option<ResMut<crate::codemod_destruct::CodemodDestructAssets>>,
@@ -450,6 +452,7 @@ fn sync_world_builder_visuals(
     let (Some(p3b), Some(p2a)) = (p3b, p2a) else {
         return;
     };
+    let mut assets = nif_ctx.into_assets();
     let current_interior = location.as_deref().and_then(|l| l.interior);
     let (vis_gen, portals) = p3b.snapshot_portals();
     if vis_gen == state.last_visual_gen && current_interior == state.last_interior {
@@ -494,6 +497,28 @@ fn sync_world_builder_visuals(
         if let Some(cell) = p3b.interior_cell_by_form(int_id) {
             current_cell_key = Some((cell.owner.mod_id.to_string(), cell.spec.cell_key.clone()));
             let root = if let Some(ref shell) = cell.spec.shell_asset {
+                if crate::codemod_content::is_nif_asset_path(shell) {
+                    match crate::codemod_content::spawn_game_nif(
+                        &mut commands,
+                        &mut assets,
+                        shell,
+                        Transform::IDENTITY,
+                        Visibility::Visible,
+                        None,
+                    ) {
+                        Ok((e, _)) => {
+                            commands
+                                .entity(e)
+                                .insert(crate::place_layers::InCurrentPlace);
+                            e
+                        }
+                        Err(err) => {
+                            warn!("world-builder: failed to load interior shell NIF {shell:?}: {err}");
+                            p3b.report_load_failed(cell.token);
+                            return;
+                        }
+                    }
+                } else {
                 let cache_key = crate::codemod_gltf_pbr::AssetCacheKey {
                     mod_id: cell.owner.mod_id.to_string(),
                     asset_path: shell.clone(),
@@ -551,9 +576,10 @@ fn sync_world_builder_visuals(
                                         }
                                     }
                                 }
-                                if let Some(ref mut ibps) = inverse_bindposes {
+                                let (meshes, images, inverse_bindposes) = assets.split_for_gltf();
+                                if let Some(ibps) = inverse_bindposes {
                                     let entry = match crate::codemod_gltf::insert_parsed_into_cache(
-                                        cache, cache_key, asset.upload_bytes(), asset, &mut meshes, &mut materials, pbr_mats, &mut images, ibps,
+                                        cache, cache_key, asset.upload_bytes(), asset, meshes, &mut materials, pbr_mats, images, ibps,
                                     ) {
                                         Ok(entry) => entry,
                                         Err(err) => {
@@ -574,10 +600,10 @@ fn sync_world_builder_visuals(
                                 } else {
                                     spawn_parsed_gltf_named_pbr(
                                         &mut commands,
-                                        &mut meshes,
+                                        meshes,
                                         &mut materials,
                                         Some(pbr_mats),
-                                        &mut images,
+                                        images,
                                         asset,
                                         Transform::IDENTITY,
                                         Visibility::Visible,
@@ -616,12 +642,13 @@ fn sync_world_builder_visuals(
                                     }
                                 }
                             }
+                            let (meshes, images, _) = assets.split_for_gltf();
                             spawn_parsed_gltf_named_pbr(
                                 &mut commands,
-                                &mut meshes,
+                                meshes,
                                 &mut materials,
                                 pbr_materials.as_deref_mut(),
-                                &mut images,
+                                images,
                                 asset,
                                 Transform::IDENTITY,
                                 Visibility::Visible,
@@ -634,6 +661,7 @@ fn sync_world_builder_visuals(
                             return;
                         }
                     }
+                }
                 }
             } else {
                 commands
@@ -724,27 +752,50 @@ fn sync_world_builder_visuals(
             continue;
         };
         let pos = nvf_play::space::to_bevy(portal.spec.src_pos);
-        match load_and_spawn_gltf(
-            &mut commands,
-            &p2a,
-            &portal.owner.mod_id,
-            visual,
-            None,
-            Transform::from_translation(pos),
-            Visibility::Visible,
-            asset_cache.as_deref_mut(),
-            &mut meshes,
-            &mut materials,
-            pbr_materials.as_deref_mut(),
-            &mut images,
-            inverse_bindposes.as_deref_mut(),
-        ) {
-            Ok((root, _)) => {
-                state.spawned_portal_roots.push(root);
+        if crate::codemod_content::is_nif_asset_path(visual) {
+            match crate::codemod_content::spawn_game_nif(
+                &mut commands,
+                &mut assets,
+                visual,
+                Transform::from_translation(pos),
+                Visibility::Visible,
+                None,
+            ) {
+                Ok((root, _)) => {
+                    commands
+                        .entity(root)
+                        .insert(crate::place_layers::InCurrentPlace);
+                    state.spawned_portal_roots.push(root);
+                }
+                Err(err) => {
+                    warn!("world-builder: failed to load portal visual NIF {visual:?}: {err}");
+                    p3b.report_load_failed(portal.token);
+                }
             }
-            Err(err) => {
-                warn!("world-builder: failed to load portal visual {visual:?}: {err}");
-                p3b.report_load_failed(portal.token);
+        } else {
+            let (meshes, images, inverse_bindposes) = assets.split_for_gltf();
+            match load_and_spawn_gltf(
+                &mut commands,
+                &p2a,
+                &portal.owner.mod_id,
+                visual,
+                None,
+                Transform::from_translation(pos),
+                Visibility::Visible,
+                asset_cache.as_deref_mut(),
+                meshes,
+                &mut materials,
+                pbr_materials.as_deref_mut(),
+                images,
+                inverse_bindposes,
+            ) {
+                Ok((root, _)) => {
+                    state.spawned_portal_roots.push(root);
+                }
+                Err(err) => {
+                    warn!("world-builder: failed to load portal visual {visual:?}: {err}");
+                    p3b.report_load_failed(portal.token);
+                }
             }
         }
     }
@@ -934,6 +985,15 @@ struct LiveV04Chunk {
     spec: nvf_codemods::codemods::host_api::phase4c_world::StaticChunkSpec,
     entity: Option<Entity>,
     collider_id: Option<u32>,
+    /// Remembers a failed visual `.nif` asset path so missing DLC models are not
+    /// retried and warned every frame while inside `stream_radius`.
+    failed_visual_asset: Option<String>,
+}
+
+impl LiveV04Chunk {
+    fn should_skip_failed_visual(&self) -> bool {
+        self.failed_visual_asset.as_deref() == Some(self.spec.visual_asset.as_str())
+    }
 }
 
 struct LiveV04Heightfield {
@@ -1175,24 +1235,21 @@ fn sync_world_v04_streaming_and_lighting(
     mut phys: Option<ResMut<PhysState>>,
     (player, location): (Option<Res<Player>>, Option<Res<Location>>),
     mut sky: Option<ResMut<crate::sky::SkyState>>,
-    (compressed_support, budget): (
-        Option<Res<bevy::image::CompressedImageFormatSupport>>,
-        Option<Res<crate::codemod_gltf::CodeModAssetBudget>>,
-    ),
-    mut meshes: ResMut<Assets<Mesh>>,
+    budget: Option<Res<crate::codemod_gltf::CodeModAssetBudget>>,
+    nif_ctx: crate::codemod_content::CodemodNifCtx,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut pbr_materials: Option<ResMut<Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>>,
-    mut images: ResMut<Assets<Image>>,
     mut runtime: ResMut<WorldV04Runtime>,
     mut batch_vis: Query<&mut Visibility>,
 ) {
     let Some(p4c) = p4c else { return };
+    let mut assets = nif_ctx.into_assets();
 
     // 1. Sync real GPU compressed-texture capabilities for `vfx-render-v04::texture-capabilities`.
     {
         use bevy::image::CompressedImageFormats;
-        let formats = compressed_support
-            .as_deref()
+        let formats = assets
+            .formats()
             .map(|s| s.0)
             .unwrap_or(CompressedImageFormats::NONE);
         let max_dim = budget.as_deref().map_or(2048, |b| b.max_texture_dim);
@@ -1233,6 +1290,7 @@ fn sync_world_v04_streaming_and_lighting(
                         spec,
                         entity: None,
                         collider_id: None,
+                        failed_visual_asset: None,
                     },
                 );
             }
@@ -1258,7 +1316,7 @@ fn sync_world_v04_streaming_and_lighting(
                     }
                 }
                 let (mesh, phys_verts, phys_tris) = build_heightfield_mesh_and_tris(&spec);
-                let mesh_h = meshes.add(mesh);
+                let mesh_h = assets.meshes_mut().add(mesh);
                 let mat_h = materials.add(StandardMaterial {
                     base_color: Color::srgb(0.46, 0.42, 0.34),
                     perceptual_roughness: 0.92,
@@ -1330,13 +1388,35 @@ fn sync_world_v04_streaming_and_lighting(
                     sum[1] += inst.position[1];
                     sum[2] += inst.position[2];
                     let xform = game_to_bevy_transform(inst.position, inst.rotation_deg, inst.scale);
-                    if let Ok(parsed) = load_mod_gltf(limits, p2a_ref, &owner.mod_id, &spec.asset, None) {
+                    if crate::codemod_content::is_nif_asset_path(&spec.asset) {
+                        match crate::codemod_content::spawn_game_nif(
+                            &mut commands,
+                            &mut assets,
+                            &spec.asset,
+                            xform,
+                            Visibility::Visible,
+                            None,
+                        ) {
+                            Ok((child, _)) => {
+                                commands.entity(root).add_child(child);
+                                spawned_any = true;
+                            }
+                            Err(err) => {
+                                warn!(
+                                    "world-builder: failed to load batch NIF {:?}: {err}",
+                                    spec.asset
+                                );
+                                break;
+                            }
+                        }
+                    } else if let Ok(parsed) = load_mod_gltf(limits, p2a_ref, &owner.mod_id, &spec.asset, None) {
+                        let (meshes, images, _) = assets.split_for_gltf();
                         let child = spawn_parsed_gltf_named_pbr(
                             &mut commands,
-                            &mut meshes,
+                            meshes,
                             &mut materials,
                             pbr_materials.as_deref_mut(),
-                            &mut images,
+                            images,
                             parsed,
                             xform,
                             Visibility::Visible,
@@ -1445,7 +1525,7 @@ fn sync_world_v04_streaming_and_lighting(
     let mut nearest_chunk: Option<(f32, String)> = None;
     let chunk_tokens: Vec<_> = runtime.chunks.keys().copied().collect();
     for token in chunk_tokens {
-        let (owner_mod, spec, is_loaded, existing_entity, existing_collider) = {
+        let (owner_mod, spec, is_loaded, existing_entity, existing_collider, skip_failed_nif) = {
             let Some(c) = runtime.chunks.get(&token) else {
                 continue;
             };
@@ -1455,6 +1535,7 @@ fn sync_world_v04_streaming_and_lighting(
                 c.entity.is_some(),
                 c.entity,
                 c.collider_id,
+                c.should_skip_failed_visual(),
             )
         };
         let place_matches =
@@ -1467,42 +1548,81 @@ fn sync_world_v04_streaming_and_lighting(
             if nearest_chunk.as_ref().is_none_or(|(d, _)| dist < *d) {
                 nearest_chunk = Some((dist, spec.chunk_key.clone()));
             }
-            if !is_loaded {
+            if !is_loaded && !skip_failed_nif {
                 if let Some(p2a_ref) = p2a.as_deref() {
                     let xform =
                         game_to_bevy_transform(spec.position, spec.rotation_deg, spec.scale);
                     let limits = budget.as_deref().copied().unwrap_or_default();
-                    if let Ok((entity, _)) = load_and_spawn_gltf(
-                        &mut commands,
-                        p2a_ref,
-                        &owner_mod,
-                        &spec.visual_asset,
-                        None,
-                        xform,
-                        Visibility::Visible,
-                        None,
-                        &mut meshes,
-                        &mut materials,
-                        pbr_materials.as_deref_mut(),
-                        &mut images,
-                        None,
-                    ) {
-                        let col_asset = spec.collision_asset.as_deref().unwrap_or(&spec.visual_asset);
-                        let collider_id = if let (Some(p), Ok(parsed_col)) = (
-                            phys.as_deref_mut(),
-                            load_mod_gltf(limits, p2a_ref, &owner_mod, col_asset, None),
+                    let spawned_chunk = if crate::codemod_content::is_nif_asset_path(&spec.visual_asset) {
+                        match crate::codemod_content::spawn_game_nif(
+                            &mut commands,
+                            &mut assets,
+                            &spec.visual_asset,
+                            xform,
+                            Visibility::Visible,
+                            None,
                         ) {
-                            let (verts, tris) = extract_all_collision_tris(
-                                &parsed_col,
-                                spec.position,
-                                spec.rotation_deg,
-                                spec.scale,
-                            );
-                            if !tris.is_empty() {
-                                let cid = runtime.alloc_chunk_collider();
-                                p.world.add_static_trimesh(cid, &verts, &tris);
-                                p.world.update_queries();
-                                Some(cid)
+                            Ok((e, _)) => {
+                                if let Some(c) = runtime.chunks.get_mut(&token) {
+                                    c.failed_visual_asset = None;
+                                }
+                                commands
+                                    .entity(e)
+                                    .insert(crate::place_layers::InCurrentPlace);
+                                Some(e)
+                            }
+                            Err(err) => {
+                                if let Some(c) = runtime.chunks.get_mut(&token) {
+                                    c.failed_visual_asset = Some(spec.visual_asset.clone());
+                                }
+                                warn!(
+                                    "world-builder: failed to load chunk visual NIF {:?}: {err}",
+                                    spec.visual_asset
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        let (meshes, images, _) = assets.split_for_gltf();
+                        load_and_spawn_gltf(
+                            &mut commands,
+                            p2a_ref,
+                            &owner_mod,
+                            &spec.visual_asset,
+                            None,
+                            xform,
+                            Visibility::Visible,
+                            None,
+                            meshes,
+                            &mut materials,
+                            pbr_materials.as_deref_mut(),
+                            images,
+                            None,
+                        )
+                        .ok()
+                        .map(|(e, _)| e)
+                    };
+                    if let Some(entity) = spawned_chunk {
+                        let col_asset = spec.collision_asset.as_deref().unwrap_or(&spec.visual_asset);
+                        let collider_id = if !crate::codemod_content::is_nif_asset_path(col_asset) {
+                            if let (Some(p), Ok(parsed_col)) = (
+                                phys.as_deref_mut(),
+                                load_mod_gltf(limits, p2a_ref, &owner_mod, col_asset, None),
+                            ) {
+                                let (verts, tris) = extract_all_collision_tris(
+                                    &parsed_col,
+                                    spec.position,
+                                    spec.rotation_deg,
+                                    spec.scale,
+                                );
+                                if !tris.is_empty() {
+                                    let cid = runtime.alloc_chunk_collider();
+                                    p.world.add_static_trimesh(cid, &verts, &tris);
+                                    p.world.update_queries();
+                                    Some(cid)
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
@@ -2325,5 +2445,126 @@ mod tests {
             );
             assert!(rt.chunks[&t(11)].entity.is_some(), "ws_b chunk must stream");
         }
+    }
+
+    #[test]
+    fn missing_nif_shell_and_portal_spawn_no_placeholder_and_report_failure() {
+        use nvf_codemods::codemods::host_api::phase3b::DoorPortalSpec;
+
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "wb-nif-missing",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let cell_tok = HandleToken::new(301).unwrap();
+        let portal_tok = HandleToken::new(302).unwrap();
+        let mut cell = make_cell("missing_nif_cell");
+        cell.shell_asset = Some("game:/meshes/missing_dlc_test.nif".into());
+        let p3b = Phase3bBridge::new();
+        p3b.apply_actions(&[
+            Phase3bAction::Command {
+                owner: owner.clone(),
+                command: Phase3bCommand::DefineInteriorCell {
+                    token: cell_tok,
+                    spec: cell,
+                },
+            },
+            Phase3bAction::Command {
+                owner,
+                command: Phase3bCommand::RegisterDoorPortal {
+                    token: portal_tok,
+                    spec: DoorPortalSpec {
+                        portal_key: "missing_door".into(),
+                        src_cell: None,
+                        src_pos: [0.0; 3],
+                        src_radius: 64.0,
+                        src_ref: None,
+                        dst_cell: Some("missing_nif_cell".into()),
+                        dst_pos: [0.0; 3],
+                        dst_yaw: 0.0,
+                        prompt_text: "Enter".into(),
+                        visual_asset: Some("game:/meshes/missing_dlc_test.nif".into()),
+                    },
+                },
+            },
+        ]);
+
+        let mut app = App::new();
+        app.insert_resource(p3b.clone())
+            .insert_resource(Phase2aBridge::default())
+            .insert_resource(Location {
+                world: 0x000D_A726,
+                interior: None,
+            })
+            .init_resource::<WorldBuilderVisuals>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .add_systems(Update, sync_world_builder_visuals);
+        app.update();
+
+        let mesh_count = app
+            .world_mut()
+            .query::<&Mesh3d>()
+            .iter(app.world())
+            .count();
+        assert_eq!(mesh_count, 0, "missing portal NIF must not spawn a placeholder");
+        let vis = app.world().resource::<WorldBuilderVisuals>();
+        assert!(vis.spawned_portal_roots.is_empty());
+
+        let cell_id = p3b
+            .snapshot_interiors()
+            .1
+            .iter()
+            .find(|c| c.spec.cell_key == "missing_nif_cell")
+            .unwrap()
+            .form_id;
+        *app.world_mut().resource_mut::<Location>() = Location {
+            world: 0x000D_A726,
+            interior: Some(cell_id),
+        };
+        app.update();
+
+        let vis = app.world().resource::<WorldBuilderVisuals>();
+        assert!(vis.spawned_interior_root.is_none());
+        let mesh_count = app
+            .world_mut()
+            .query::<&Mesh3d>()
+            .iter(app.world())
+            .count();
+        assert_eq!(mesh_count, 0, "missing shell NIF must not spawn a placeholder");
+    }
+
+    #[test]
+    fn chunk_remembers_failed_visual_nif_until_spec_changes() {
+        use nvf_codemods::codemods::host_api::modifiers::InstanceGeneration;
+        use nvf_codemods::codemods::host_api::phase4c_world::StaticChunkSpec;
+
+        let spec = StaticChunkSpec {
+            world_key: "w".into(),
+            cell_key: "c".into(),
+            chunk_key: "k".into(),
+            placement_key: "p".into(),
+            visual_asset: "game:/meshes/missing_a.nif".into(),
+            collision_asset: None,
+            position: [0.0; 3],
+            rotation_deg: [0.0; 3],
+            scale: 1.0,
+            stream_radius: 500.0,
+        };
+        let mut chunk = LiveV04Chunk {
+            owner_mod: "m".into(),
+            owner_gen: InstanceGeneration::default(),
+            spec,
+            entity: None,
+            collider_id: None,
+            failed_visual_asset: None,
+        };
+        assert!(!chunk.should_skip_failed_visual());
+        chunk.failed_visual_asset = Some(chunk.spec.visual_asset.clone());
+        assert!(chunk.should_skip_failed_visual());
+        chunk.spec.visual_asset = "game:/meshes/missing_b.nif".into();
+        assert!(!chunk.should_skip_failed_visual());
     }
 }

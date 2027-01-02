@@ -1,0 +1,16 @@
+[[scenario]]
+name = "model-lights-run-time"
+source = "#11416; docs/spec-notes/model-lights.md section 2: a light a script enables after its cell was loaded follows its model"
+note = "The floodlight of Freeside's south gate (VFSSouthGateFloodlightREF 0011A1F9) starts disabled. The console enables it, disables it and enables it again, then plays Forward, which sinks the light 7,471 units in 23 s: the ground goes dark because the light follows the second model drawn for it. Ground level, red [observed in NVForever, 2027-01-02]: 89 with it off, 142 with it on, 100 after 8 s of Forward; a light left at its reference stays as bright as when it came on."
+areas = ["renderer"]
+paths = ["engine/nvforever/src/lights.rs", "engine/nvf-play/src/script_draw.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "8:0011A1F9.enable;close;10:0011A1F9.disable;close;12:0011A1F9.enable;close;15:0011A1F9.playgroup forward 1;close", NVF_PLAY_TEST_SHOT_LEVELS = "1", NVF_PLAY_TEST_SHOTS = "7:floodlight_off.png,14.5:floodlight_on.png,23:floodlight_sunk.png" }
+args = ["--world", "FreesideWorld", "--play", "--pos=-6300,-9950,1625", "--heading", "0", "--pitch", "0", "--no-voice", "--no-messages", "--size", "1280x720"]
+run_seconds = 25
+manual = "floodlight_on.png: the ground before the gate brightly lit; floodlight_off.png and floodlight_sunk.png: not"
+expect = [
+  { re = "model lights: 0x0011A1F9 follows the model a script's Enable drew", count = 2, label = "the light follows its model after each Enable" },
+  { text = "playgroup: VFSSouthGateFloodlightREF plays Forward", label = "the light's model plays its sequence" },
+  { re = 'floodlight_on\.png: levels top \([^)]*\), ground \((?P<n>[\d.]+),', range = [122, 175], label = "switched on again, it lights the ground" },
+  { re = 'floodlight_sunk\.png: levels top \([^)]*\), ground \((?P<n>[\d.]+),', range = [75, 115], label = "it goes down with its model" },
+]
