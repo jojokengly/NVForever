@@ -24,6 +24,68 @@
 
 use super::menus::Tiled;
 use fnv_ui::{TileId, Ui, Value};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
+/// A row key that can be indexed in one pass without changing the row models: most use
+/// their [`Hash`] impl; keys carrying a float `Extra` hash its fields explicitly.
+pub trait ReconcileKey: PartialEq + Clone {
+    fn hash_into<H: Hasher>(&self, state: &mut H);
+
+    fn reconcile_hash(&self) -> u64 {
+        let mut state = std::collections::hash_map::DefaultHasher::new();
+        self.hash_into(&mut state);
+        state.finish()
+    }
+}
+
+macro_rules! impl_reconcile_key_hash {
+    ($($ty:ty),* $(,)?) => {
+        $(impl ReconcileKey for $ty {
+            fn hash_into<H: Hasher>(&self, state: &mut H) {
+                std::hash::Hash::hash(self, state);
+            }
+        })*
+    };
+}
+
+impl_reconcile_key_hash!(u8, u32, usize, bool, fnv_sim::FormId, crate::menu::model::RowKey);
+
+impl ReconcileKey for fnv_sim::inventory::Extra {
+    fn hash_into<H: Hasher>(&self, state: &mut H) {
+        let condition = self.condition.map(|c| if c == 0.0 { 0.0f32.to_bits() } else { c.to_bits() });
+        condition.hash(state);
+        self.owner.hash(state);
+        self.equipped.hash(state);
+        self.mods.hash(state);
+        self.live.hash(state);
+        self.magazine.hash(state);
+    }
+}
+
+impl<T: ReconcileKey> ReconcileKey for Option<T> {
+    fn hash_into<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        if let Some(value) = self {
+            value.hash_into(state);
+        }
+    }
+}
+
+impl<A: ReconcileKey, B: ReconcileKey> ReconcileKey for (A, B) {
+    fn hash_into<H: Hasher>(&self, state: &mut H) {
+        self.0.hash_into(state);
+        self.1.hash_into(state);
+    }
+}
+
+impl<A: ReconcileKey, B: ReconcileKey, C: ReconcileKey> ReconcileKey for (A, B, C) {
+    fn hash_into<H: Hasher>(&self, state: &mut H) {
+        self.0.hash_into(state);
+        self.1.hash_into(state);
+        self.2.hash_into(state);
+    }
+}
 
 /// The scrollbar's and the row's names [documented: list_box.xml, scrollbar_vert.xml].
 pub const SCROLLBAR: &str = "lb_scrollbar";
@@ -78,26 +140,80 @@ pub struct Wanted<'a, K> {
 /// (the click on it is then on a dead tile), a new key gets a tile from `template` under
 /// `list`. `listindex` is written [documented: the template's `visible`]. Returns false when
 /// a tile could not be made.
-pub fn reconcile<K: PartialEq + Clone>(ui: &mut Ui, list: &str, template: &str, rows: &mut Vec<RowTile<K>>, wanted: &[Wanted<'_, K>]) -> bool {
+pub fn reconcile<K: ReconcileKey>(ui: &mut Ui, list: &str, template: &str, rows: &mut Vec<RowTile<K>>, wanted: &[Wanted<'_, K>]) -> bool {
     reconcile_at(ui, list, template, rows, wanted, 0)
 }
 
-pub(super) fn reconcile_at<K: PartialEq + Clone>(
+pub(super) fn reconcile_at<K: ReconcileKey>(
     ui: &mut Ui, list: &str, template: &str, rows: &mut Vec<RowTile<K>>, wanted: &[Wanted<'_, K>], start: usize,
 ) -> bool {
-    let mut had = std::mem::take(rows);
-    had.retain(|r| ui.is_live(r.tile));
+    // Steady frame: the same live rows in the same order need no index, allocation or
+    // template work, only their list positions kept in step.
+    if rows.len() == wanted.len() && rows.iter().zip(wanted).all(|(row, want)| row.key == *want.key && ui.is_live(row.tile)) {
+        for (i, row) in rows.iter().enumerate() {
+            ui.set_trait(row.tile, "listindex", Value::Num((start + i) as f64));
+        }
+        return true;
+    }
+    let mut had: Vec<Option<RowTile<K>>> = std::mem::take(rows).into_iter().filter(|r| ui.is_live(r.tile)).map(Some).collect();
+    // Head of each hash's FIFO chain; equal hashes are walked and compared by key, so
+    // collisions stay correct and no row allocates its own queue.
+    let mut next_same: Vec<Option<usize>> = vec![None; had.len()];
+    let mut by_hash: HashMap<u64, usize> = HashMap::with_capacity(had.len());
+    for index in (0..had.len()).rev() {
+        if let Some(row) = &had[index] {
+            let next = by_hash.insert(row.key.reconcile_hash(), index);
+            next_same[index] = next;
+        }
+    }
     let list_id = find_or_resolve(ui, list);
+    let mem = fnv_ui::MemSource::default();
+    let mut compiled: Option<fnv_ui::CompiledTemplate> = None;
+    let mut compile_checked = false;
     let mut ok = true;
     for (i, w) in wanted.iter().enumerate() {
-        let row = match had.iter().position(|r| r.key == *w.key) {
-            Some(at) => had.remove(at),
+        let hash = w.key.reconcile_hash();
+        let mut existing = None;
+        let mut previous = None;
+        let mut cursor = by_hash.get(&hash).copied();
+        while let Some(at) = cursor {
+            if had[at].as_ref().is_some_and(|row| row.key == *w.key) {
+                let next = next_same[at];
+                match (previous, next) {
+                    (Some(prev), _) => next_same[prev] = next,
+                    (None, Some(next)) => {
+                        by_hash.insert(hash, next);
+                    }
+                    (None, None) => {
+                        by_hash.remove(&hash);
+                    }
+                }
+                existing = Some(at);
+                break;
+            }
+            previous = Some(at);
+            cursor = next_same[at];
+        }
+        let row = match existing {
+            Some(at) => had[at].take().expect("a queued row index is used once"),
             None => {
-                // The template's includes were spliced in when the file was read, so no
-                // files are needed to make a row (`super::menus::write_message`).
-                let Some(tile) = list_id.and_then(|parent| {
-                    ui.add_code_tile_from_template_under(&fnv_ui::MemSource::default(), parent, template, Some(w.name))
-                }) else {
+                let Some(parent) = list_id else {
+                    ok = false;
+                    continue;
+                };
+                // Compile the row template once for this reconcile pass: every new row then
+                // clones its parsed traits and tile shape instead of re-walking the XML.
+                if !compile_checked {
+                    compile_checked = true;
+                    compiled = ui.compile_template_under(&mem, parent, template);
+                }
+                let made = match compiled.as_ref() {
+                    Some(compiled) => ui.add_compiled_template_under(parent, compiled, Some(w.name), fnv_ui::Origin::Code),
+                    // A template with a deferred include (rare) keeps the direct path, which
+                    // can still read its source.
+                    None => ui.add_code_tile_from_template_under(&mem, parent, template, Some(w.name)),
+                };
+                let Some(tile) = made else {
                     ok = false;
                     continue;
                 };
@@ -108,7 +224,7 @@ pub(super) fn reconcile_at<K: PartialEq + Clone>(
         ui.set_trait(row.tile, "listindex", Value::Num((start + i) as f64));
         rows.push(row);
     }
-    for r in had {
+    for r in had.into_iter().flatten() {
         ui.unload_tile(r.tile);
     }
     ok
@@ -241,8 +357,10 @@ pub fn write_value(ui: &mut Ui, list: TileId, value: f64) {
 
 /// [`write_value`] on a scrollbar by its own tile: a bar that is no list's `lb_scrollbar`.
 pub fn write_bar_value(ui: &mut Ui, bar: TileId, value: f64) {
-    ui.set_trait(bar, "_current_value", Value::Num(value));
-    ui.set_trait(bar, "_SetInCode", Value::Num(1.0));
+    // A drag expression can settle after these writes. Keep both through
+    // that update while the marker still receives its pointer inputs.
+    ui.set_trait_for_update(bar, "_current_value", Value::Num(value));
+    ui.set_trait_for_update(bar, "_SetInCode", Value::Num(1.0));
 }
 
 /// Write the highlight: `selected` the row's top and height before the scroll, none hiding it
@@ -335,9 +453,50 @@ pub fn marker_grab_on(ui: &Ui, menu: TileId, owner: TileId, bar: TileId, pointer
     Some(Drag { menu, list: owner, bar, top: placed.top - num(ui, marker, "y"), grab: pointer_y - placed.top })
 }
 
+/// A press beside a scrollbar's marker, within the bar's own width, is a press on the marker:
+/// added to `report`'s clicks as the pointer's (#10129). The marker's picture is 6 units wide in a
+/// bar of 32 (`crate::menu::look`), about 4 pixels at 1280x720 and fewer on the Pip-Boy's screen,
+/// and the page areas stand above and below it only, so a press a few pixels off it did nothing
+/// [design: the hand-built Pip-Boy list's bar takes the marker by its whole width too,
+/// `crate::pipboy::scrollbar`]. A press on anything else, but what the bar stands in, stays that.
+pub(super) fn press_beside_marker(ui: &Ui, menus: &[TileId], input: &fnv_ui::input::Input, report: &mut fnv_ui::input::Report) {
+    use fnv_ui::input::{By, Click};
+    let Some(at) = input.at.filter(|_| input.press) else { return };
+    let hit = report.clicks.iter().rev().find(|c| matches!(c.by, By::Pointer)).map(|c| c.tile);
+    let Some(marker) = menus.iter().rev().find_map(|&m| marker_beside(ui, m, at)) else { return };
+    let mut above = ui.tile(marker).parent;
+    while above.is_some() && above != hit {
+        above = above.and_then(|t| ui.tile(t).parent);
+    }
+    if hit.is_none() || above == hit {
+        report.clicks.push(Click { tile: marker, id: None, by: By::Pointer, stamp: 0 });
+    }
+}
+
+/// The marker under `menu` whose height `at` stands in, within its bar's width (as wide as the
+/// widest of its pieces): of a bar shown, with somewhere to scroll.
+fn marker_beside(ui: &Ui, menu: TileId, (x, y): (f64, f64)) -> Option<TileId> {
+    let mut stack = vec![menu];
+    while let Some(t) = stack.pop() {
+        if !ui.is_live(t) || ui.tile(t).get("visible").is_some_and(|v| !v.truthy()) {
+            continue;
+        }
+        stack.extend(ui.tile(t).children.iter().copied());
+        let Some(marker) = child(ui, t, MARKER).filter(|_| num(ui, t, "_number_of_items") > num(ui, t, "_number_of_visible_items")) else { continue };
+        let placed = |tile| super::layout::tile_box(ui, tile, &|_, _, _| (0.0, 0.0), true).map(|b| b.rect);
+        let Some(own) = placed(marker).filter(|r| r.height > 0.0 && (r.top..r.top + r.height).contains(&y)) else { continue };
+        let pieces = [UP, DOWN, PAGE_UP, PAGE_DOWN].into_iter().filter_map(|name| child(ui, t, name)).filter_map(placed).filter(|r| r.width > 0.0);
+        let (left, right) = pieces.fold((own.left, own.left + own.width), |(l, r), p| (l.min(p.left), r.max(p.left + p.width)));
+        if (left..right).contains(&x) && fnv_ui::input::shown(ui, marker) {
+            return Some(marker);
+        }
+    }
+    None
+}
+
 /// The value for the pointer at `pointer_y` with the marker held: the marker's place over the
-/// file's `_step_height`, whole values [documented: scrollbar_vert.xml's `_drag_value`; design:
-/// the marker's own drag traits are not built, as the wait menu's slider].
+/// file's `_step_height`, whole values [documented: scrollbar_vert.xml's `_drag_value`].
+/// [design] The list uses its own grab for the command. XML receives drag traits separately.
 pub fn value_under(ui: &Ui, drag: Drag, pointer_y: f64) -> Option<f64> {
     let bar = drag.bar;
     if !ui.is_live(bar) {
@@ -1172,6 +1331,42 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_reuses_duplicate_keys_in_fifo_order_and_unloads_removed_rows() {
+        let (mut ui, _) = menu();
+        let mut rows = Vec::new();
+        sync(&mut ui, &mut rows, &[1, 1, 2]);
+        let (first, second, third) = (rows[0].tile, rows[1].tile, rows[2].tile);
+        assert_ne!(first, second, "each duplicate key gets its own row tile");
+        sync(&mut ui, &mut rows, &[2, 1]);
+        assert_eq!((rows[0].tile, rows[1].tile), (third, first), "first matching row of a duplicate key is reused");
+        assert!(!ui.is_live(second), "the unused duplicate row is unloaded");
+        sync(&mut ui, &mut rows, &[1, 1, 2]);
+        assert_eq!(rows[0].tile, first);
+        assert_eq!(rows[2].tile, third);
+        assert_ne!(rows[1].tile, first);
+        assert_ne!(rows[1].tile, third);
+        assert_eq!(ui.tile(rows[1].tile).name, "Item 1");
+        assert_eq!(rows.iter().map(|r| ui.tile(r.tile).get("listindex").map(Value::num)).collect::<Vec<_>>(), [Some(0.0), Some(1.0), Some(2.0)]);
+    }
+
+    #[test]
+    fn compiled_row_template_keeps_expression_traits_on_every_row() {
+        let xml = XML.replace(
+            r#"<text name="ListItemText"/>"#,
+            r#"<text name="ListItemText"><x><copy src="me()" trait="_y"/><add>7</add></x></text>"#,
+        );
+        let mut ui = Ui::new();
+        ui.load_menu(&MemSource::default().with("m.xml", &xml), "m.xml").unwrap();
+        ui.update();
+        let mut rows = Vec::new();
+        sync(&mut ui, &mut rows, &[1, 2]);
+        ui.update();
+        for row in &rows {
+            assert_eq!(child(&ui, row.tile, "ListItemText").and_then(|text| ui.tile(text).get("x")).map(Value::num), Some(7.0));
+        }
+    }
+
+    #[test]
     fn removed_row_click_is_ignored() {
         // A queued click holds a row's tile: when its item is gone the tile is not live, even
         // when a later row takes its slot.
@@ -1317,6 +1512,47 @@ mod tests {
         ui.set_trait(down, "clicked", Value::Num(1.0));
         ui.update();
         assert_eq!(value_shown(&ui, list), Some(1.0), "the layout's own, no model write");
+    }
+
+    /// #10129: the marker is a narrow strip in the middle of its bar. A press beside it at its
+    /// height, within the bar, is the marker's; one at another height, past the bar's side, on a
+    /// row or on a piece, one of a list that fits, and a frame without a press are not.
+    #[test]
+    fn a_press_beside_the_marker_within_the_bar_holds_the_marker() {
+        use fnv_ui::input::{By, Click, Input, Report};
+        let xml = XML
+            .replace("<image name=\"scrollbar_vert_down\"/>", "<image name=\"scrollbar_vert_down\"><y>280</y><width>32</width><height>16</height></image>")
+            .replace("<image name=\"scrollbar_vert_marker\">", "<image name=\"scrollbar_vert_marker\"><x>12</x>");
+        let mut ui = Ui::new();
+        ui.load_menu(&MemSource::default().with("m.xml", &xml), "m.xml").unwrap();
+        ui.update();
+        let (list, menu) = (ui.find_tile(LIST).unwrap(), ui.menu("M").unwrap());
+        let bar = child(&ui, list, SCROLLBAR).unwrap();
+        let (marker, down) = (child(&ui, bar, MARKER).unwrap(), child(&ui, bar, DOWN).unwrap());
+        write_counts(&mut ui, list, &Counts { items: 11.0, visible: 1.0, delta: Some(57.0) }, OWN_DELTA);
+        write_value(&mut ui, list, 2.0);
+        ui.update();
+        // The panel stands 40 in; the marker two steps down, 20 high.
+        let y = BAR_TOP + 2.0 * STEP + 5.0;
+        let held = |ui: &Ui, at: (f64, f64), press: bool, on: Option<TileId>| {
+            let mut report = Report { clicks: on.map(|tile| Click { tile, id: None, by: By::Pointer, stamp: 0 }).into_iter().collect(), ..Default::default() };
+            press_beside_marker(ui, &[menu], &Input { at: Some(at), press, ..Default::default() }, &mut report);
+            report.clicks.last().is_some_and(|c| c.tile == marker && c.by == By::Pointer)
+        };
+        assert!(held(&ui, (43.0, y), true, None), "left of the strip");
+        assert!(held(&ui, (69.0, y), true, None), "right of it");
+        assert!(held(&ui, (43.0, y), true, Some(list)), "the list the bar stands in is no control");
+        assert!(!held(&ui, (43.0, y), false, None), "no press");
+        assert!(!held(&ui, (39.0, y), true, None) && !held(&ui, (73.0, y), true, None), "past the bar's sides");
+        assert!(!held(&ui, (43.0, BAR_TOP + 2.0 * STEP - 3.0), true, None), "above the marker");
+        assert!(!held(&ui, (43.0, BAR_TOP + 2.0 * STEP + 23.0), true, None), "below it");
+        assert!(!held(&ui, (43.0, y), true, Some(down)), "a press on another piece stays that piece's");
+        // The drag it starts moves as one from the strip itself.
+        let drag = marker_grab(&ui, menu, list, y).unwrap();
+        assert_eq!(value_under(&ui, drag, y + STEP), Some(3.0));
+        write_counts(&mut ui, list, &Counts { items: 1.0, visible: 1.0, delta: None }, OWN_DELTA);
+        ui.update();
+        assert!(!held(&ui, (43.0, y), true, None), "a list that fits");
     }
 
     #[test]

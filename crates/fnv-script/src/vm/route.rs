@@ -24,6 +24,7 @@
 //! those matches: the source's outer arms, and what each stage takes for every catalogue
 //! name.
 
+use crate::table::FunctionTable;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::OnceLock;
@@ -195,12 +196,64 @@ pub(super) fn route(lname: &str) -> Stage {
     r
 }
 
+/// Whose function a name is, by the catalogue's origin, as far as `ext_function` asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Origin {
+    Anh,
+    Itr,
+    /// JIP LN's and lutana's (`JIP`, `LU`).
+    Jip,
+    /// Any other, or a name the table does not list.
+    Other,
+}
+
+impl Origin {
+    /// The origin of `lname` (lower case) in `table`.
+    fn of(lname: &str, table: &FunctionTable) -> Origin {
+        match table.unnumbered.get(lname).map_or("", |u| u.origin.as_str()) {
+            "Anh" => Origin::Anh,
+            "ITR" => Origin::Itr,
+            "JIP" | "LU" => Origin::Jip,
+            _ => Origin::Other,
+        }
+    }
+}
+
+/// A function called by name, looked up once for the decoded call that names it
+/// ([`crate::ir::CallCache`]).
+#[derive(Debug)]
+pub(crate) struct NamedCall {
+    /// The name in lower case.
+    pub(super) name: Box<str>,
+    /// [`route`]'s answer for it.
+    pub(super) stages: Stage,
+    origin: Origin,
+    /// The [`FunctionTable::id`] of the table `origin` was read from.
+    table: u64,
+}
+
+impl NamedCall {
+    pub(super) fn new(name: &str, table: &FunctionTable) -> NamedCall {
+        let name = name.to_ascii_lowercase().into_boxed_str();
+        NamedCall { stages: route(&name), origin: Origin::of(&name, table), table: table.id(), name }
+    }
+
+    /// The function's origin in `table`: the one kept, or looked up when the call runs with
+    /// another table than it first did.
+    pub(super) fn origin(&self, table: &FunctionTable) -> Origin {
+        if self.table == table.id() {
+            self.origin
+        } else {
+            Origin::of(&self.name, table)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{format_at, formatted_at, out_params, ArgValue, Host, RunOpts, Value, Vm};
     use super::*;
     use crate::ir::{FuncId, RefIndex, VarRef, XCall};
-    use crate::table::FunctionTable;
     use std::collections::BTreeSet;
 
     /// A host that answers nothing: enough for a stage to say whether a name is its own.
@@ -253,7 +306,7 @@ mod tests {
     /// Whether the stage takes the name: anything but `Ok(None)` for a call without
     /// arguments (an error about the missing argument is the stage's own; a panic too).
     fn takes(table: &FunctionTable, stage: Probed, name: &str) -> bool {
-        let call = XCall { on: None, func: FuncId::Name(name.to_string()), args: Vec::new() };
+        let call = XCall { on: None, func: FuncId::Name(name.to_string()), args: Vec::new(), cache: Default::default() };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut host = Probe;
             let mut vm = Vm::new(table, &mut host, RunOpts::default());
@@ -336,6 +389,35 @@ mod tests {
         assert_eq!(arm_names(vm, "fn string_function(", "_ => return Ok(None),"), set(STRING_NAMES), "string_function");
         assert_eq!(arm_names(jip, "fn jip_function(", "_ => self.jip_store_function(n, c),"), set(JIP_FUNCTION_NAMES), "jip_function");
         assert_eq!(arm_names(vm, "ext-route: the own arms begin", "ext-route: the own arms end"), set(OWN_ARM_NAMES), "own match");
+    }
+
+    /// What a call keeps is what looking its name up gives, for every name in any case, and
+    /// an origin kept from one table is not used with another.
+    #[test]
+    fn a_kept_name_answers_as_a_lookup_does() {
+        let table = table();
+        let empty = FunctionTable::default();
+        let mut other = table.clone();
+        for u in other.unnumbered.values_mut() {
+            u.origin = match u.origin.as_str() {
+                "JIP" => "ITR".into(),
+                "ITR" => "Anh".into(),
+                _ => "JIP".into(),
+            };
+        }
+        let mut kinds = BTreeSet::new();
+        for n in &names(&table) {
+            for spelled in [n.clone(), n.to_ascii_uppercase()] {
+                let kept = NamedCall::new(&spelled, &table);
+                assert_eq!(&*kept.name, n.as_str());
+                assert_eq!(kept.stages, route(n), "{n:?}");
+                for t in [&table, &other, &empty, &table] {
+                    assert_eq!(kept.origin(t), Origin::of(n, t), "{n:?}");
+                }
+                kinds.insert(format!("{:?}", kept.origin(&table)));
+            }
+        }
+        assert_eq!(kinds.len(), 4, "{kinds:?}");
     }
 
     /// Names no stage builds take no stage; an `ar_…` name the own match only.

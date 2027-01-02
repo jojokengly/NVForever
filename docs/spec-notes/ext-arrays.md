@@ -348,3 +348,7 @@ of aborting the script with `VmError::Type`: `Ar_Find` returns `Ar_BadNumericInd
 (`-99999.0`), `Ar_Erase` (full, single key, or slice) returns `0`, and `Ar_Unique` returns
 `Ar_Null`. Non-zero non-array values (strings, non-zero numbers, refs) still raise
 `VmError::Type`.
+
+### Top-15 Real-Mod Review Live Observation (`ar_Unique`, 2026-12-28)
+
+- **`ar_Unique` across List, Map, StringMap, nested arrays, and `Ar_Null`** [observed 2026-12-28, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 5.28 (528)` + `ShowOffNVSE 1.84 (184)` + `SUP NVSE 8.55 (855)` + `ClimateControl 1.0`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (`harness.py emit`), catalog `tools/capture/nvse/catalogs/review_grad_top15_real_mods_20261228.json`; no DLL, PDB, or third-party source consulted, probe `t15_02_ar_unique`: `PROBE|t15_02_ar_unique|list(sz=3)|map(t=Map,sz=2,k10=1,k20=1,k30=0)|smap(t=StringMap,sz=2,k1=1,k2=0,k3=1)|nest(sz=2)|null(sz=-1)`]: confirms `ar_Unique` preserves `Map` and `StringMap` kinds and first-occurrence keys with case-insensitive string matching, compares nested arrays by array identity/ID (`[aN1, aN2, aN1]` -> size `2`), and returns `Ar_Null` (`ar_Size == -1`) on `Ar_Null`, matching NVForever (`crates/fnv-script/src/vm.rs`).

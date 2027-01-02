@@ -1,0 +1,96 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "w4_flst_temp_clone_20261229",
+  "description": "Wave 4 console probe verifying TempCloneForm on FLST copies source members, isolates post-clone edits, and expands in AssignKeyword.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "JohnnyGuitarNVSE": "528"
+  },
+  "batches": [
+    {
+      "id": "w4_flst_temp_clone",
+      "title": "Wave 4: TempCloneForm FLST member inheritance and edit isolation",
+      "extender": "xNVSE / JIP LN NVSE",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "w4_flst_nonempty",
+          "bucket": "form_list_clones",
+          "extender": "xNVSE / JIP LN NVSE",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": false,
+          "mutates_state": true,
+          "requires_fixture": null,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-console-generic.md",
+          "spec_line": 151,
+          "functions_tested": [
+            "TempCloneForm",
+            "ListGetCount",
+            "ListGetNthForm",
+            "ListGetFormIndex",
+            "IsRefInList",
+            "ListAddForm",
+            "ListRemoveForm",
+            "AssignKeyword"
+          ],
+          "claim": "TempCloneForm on an FLST copies current source members, isolates post-clone ListAddForm/ListRemoveForm edits on both source and clone, and expands in AssignKeyword.",
+          "expected": "Record inherited count, nth members, index, IsRefInList, isolated add/remove counts, and AssignKeyword propagation.",
+          "script_lines": [
+            "ref rSrc = GetFormFromMod \"FalloutNV.esm\" \"020427\"",
+            "ref rA = GetFormFromMod \"FalloutNV.esm\" \"F\"",
+            "ref rB = GetFormFromMod \"FalloutNV.esm\" \"15169\"",
+            "ref rC = GetFormFromMod \"FalloutNV.esm\" \"15164\"",
+            "ref rD = GetFormFromMod \"FalloutNV.esm\" \"4241\"",
+            "ListClear rSrc",
+            "ListAddForm rSrc rA -2 0",
+            "ListAddForm rSrc rB -2 0",
+            "int iSrc0 = ListGetCount rSrc",
+            "ref rCl = TempCloneForm rSrc 0",
+            "int iCl0 = ListGetCount rCl",
+            "int iSame0 = ((ListGetNthForm rCl 0) == rA)",
+            "int iSame1 = ((ListGetNthForm rCl 1) == rB)",
+            "int iIdxB = ListGetFormIndex rCl rB",
+            "int iInA = IsRefInList rCl rA",
+            "int iAddCl = ListAddForm rCl rC -2 0",
+            "int iCl1 = ListGetCount rCl",
+            "int iSrc1 = ListGetCount rSrc",
+            "int iRemCl = ListRemoveForm rCl rA",
+            "int iCl2 = ListGetCount rCl",
+            "int iSrc2 = ListGetCount rSrc",
+            "int iAddSrc = ListAddForm rSrc rD -2 0",
+            "int iSrc3 = ListGetCount rSrc",
+            "int iCl3 = ListGetCount rCl",
+            "int iClHasD = ListGetFormIndex rCl rD",
+            "AssignKeyword rCl \"w4_flst2_kw\"",
+            "int iKwA = HasKeyword rA \"w4_flst2_kw\"",
+            "int iKwB = HasKeyword rB \"w4_flst2_kw\"",
+            "int iKwC = HasKeyword rC \"w4_flst2_kw\"",
+            "int iKwD = HasKeyword rD \"w4_flst2_kw\"",
+            "PrintToConsole \"PROBE|w4_flst_nonempty|src0=%g|cl0=%g|s0=%g|s1=%g|idxB=%g|inA=%g|cl1=%g|src1=%g|rem=%g|cl2=%g|src2=%g|clHasD=%g\" iSrc0 iCl0 iSame0 iSame1 iIdxB iInA iCl1 iSrc1 iRemCl iCl2 iSrc2 iClHasD",
+            "PrintToConsole \"PROBE|w4_flst_nonempty_kw|src3=%g|cl3=%g|kwA=%g|kwB=%g|kwC=%g|kwD=%g\" iSrc3 iCl3 iKwA iKwB iKwC iKwD"
+          ]
+        }
+      ]
+    }
+  ]
+}

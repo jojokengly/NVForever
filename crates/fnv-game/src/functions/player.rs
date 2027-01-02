@@ -11,15 +11,25 @@ pub fn reward_xp(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if g.coop_replaying {
         return none();
     }
+    // A lesson the other player had first: this XP went to every player there (`crate::lessons`).
+    if g.lesson_paid() {
+        return none();
+    }
     let n = a.num(0)?.trunc();
     // The revision's XP given back: the experience was never taken (`crate::revision`).
     if crate::revision::keeps(ctx, FormId::PLAYER_REF, || format!("the experience ({n} XP not given again)")) {
         return none();
     }
+    let challenge = matches!(ctx.inst, Some(crate::game::InstKey::Challenge { .. }));
+    // [design] The host shares positive gains from scripts the item sets off.
+    // The item's own XP, challenge rewards and losses still belong to this player.
+    if n > 0.0 && !challenge && g.coop_rewards.choice.unit.as_ref().is_some_and(|item| *item != ctx.unit) {
+        return none();
+    }
     crate::experience::award(g, crate::experience::Source::Script, n);
     // For co-op guests: part of a completed quest's reward, or script XP of its own
     // (`crate::coop_rewards`). A challenge's reward is the host's own.
-    if !matches!(ctx.inst, Some(crate::game::InstKey::Challenge { .. })) {
+    if !challenge {
         g.coop_rewards.gain(g.frame, n, 0);
     }
     none()
@@ -36,18 +46,27 @@ pub fn reward_xp(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// and mine and trap scripts ask `ActionRef.HasPerk LightStep` and `Self.HasPerk
 /// Stonewall` of NPCs; hypothesis: an NPC's perk has no level-up side (no Quest + Stage
 /// effects run for it), and the forTeammates flag means nothing on an NPC].
+///
+/// On a co-op host another player's actor also holds, for a script that asks, the perks that
+/// player's game told of ([`Game::coop_has_perk`]) [design]. A condition counts them only
+/// while that player's own hit is tested for a knockdown: an effect that depends on the perk
+/// could else count twice, on the actor here and on the player in its own game [hypothesis].
 pub fn has_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject_or_player();
     let perk = a.form(0)?;
+    if ctx.in_condition && g.coop_perk_hit.is_some_and(|h| h.actor == r) {
+        return yes(g.coop_has_perk(r, perk));
+    }
     if r != FormId::PLAYER_REF {
-        return yes(g.held_perks(r).iter().any(|&(p, _)| p == perk));
+        let told = !ctx.in_condition && g.coop_has_perk(r, perk);
+        return yes(told || g.held_perks(r).iter().any(|&(p, _)| p == perk));
     }
     if a.num_or(1, 0.0) != 0.0 {
         return yes(g.player.teammate_perks.contains(&perk));
     }
-    // A co-op host's perk-trigger script run on another player's behalf: that player's
-    // character's perks (`crate::coop`, the trigger notes). Random encounters stay the
-    // host's.
+    // A co-op host's trigger script run on another player's behalf: that player's
+    // character's perks (`crate::coop`, the trigger notes). Blocks nobody walks into (a
+    // random encounter's GameMode) ask the host's.
     if let Some(p) = g.coop_acting.filter(|p| g.is_coop_actor(*p)) {
         return yes(g.coop_has_perk(p, perk));
     }
@@ -64,7 +83,7 @@ pub fn add_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject_or_player();
     let perk = a.form(0)?;
     if r != FormId::PLAYER_REF {
-        let max = g.data.perks.get(&perk).map_or(1, |p| p.ranks.max(1));
+        let max = g.data.perk(perk).map_or(1, |p| p.ranks.max(1));
         let rank = g.extra.entry(r).or_default().perks.entry(perk).or_default();
         if *rank < max {
             *rank += 1;
@@ -85,14 +104,23 @@ pub fn add_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         return rank_value(1);
     }
     let before = g.player.perks.get(&perk).copied().unwrap_or(0);
+    // A replayed stage's perk this character got live and still has (`crate::coop_joint`).
+    let replayed = g.coop_source.filter(|_| g.coop_replaying);
+    if replayed.is_some_and(|s| !g.player.claims.replay_perk(s, perk, before)) {
+        return rank_value(before);
+    }
     crate::perks::gain_rank(g, perk);
     let after = g.player.perks.get(&perk).copied().unwrap_or(0);
     if after != before {
+        if let Some(s) = replayed {
+            g.player.claims.perk_replayed(s, perk, after);
+        }
+        g.party_perk_changed(perk);
         if g.story_counts(ctx) {
             g.coop_story.record_perk(perk, before);
             tracing::info!("co-op story: {} gave the player perk {}", ctx.unit, g.data.name(perk));
         }
-        g.perk_event(perk, true, before, after);
+        (crate::ext_calls::EXTENDER.perk_event)(g, perk, true, before, after);
     }
     rank_value(after)
 }
@@ -121,11 +149,12 @@ pub fn remove_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         g.player.teammate_perks.remove(&perk);
     } else if let Some(before) = g.player.perks.remove(&perk) {
         g.player.perk_order.retain(|&p| p != perk);
+        g.party_perk_changed(perk);
         if g.story_counts(ctx) {
             g.coop_story.record_perk(perk, before);
             tracing::info!("co-op story: {} took perk {} from the player", ctx.unit, g.data.name(perk));
         }
-        g.perk_event(perk, false, 0, 0);
+        (crate::ext_calls::EXTENDER.perk_event)(g, perk, false, 0, 0);
     }
     none()
 }
@@ -265,7 +294,7 @@ pub fn get_level(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
 /// `RemoveNote note`: the player no longer has it, carried or added.
 pub fn remove_note(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let note = a.form(0)?;
-    g.player.notes.remove(&note);
+    g.player.remove_note(note);
     let carried = g.world.item_count(FormId::PLAYER_REF, note).unwrap_or(0);
     if carried > 0 {
         let _ = g.world.remove_item(FormId::PLAYER_REF, note, carried);
@@ -315,13 +344,13 @@ pub fn set_hardcore(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String>
 pub fn show_map(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let m = a.form(0)?;
     g.player.map_markers.insert(m);
-    if g.marker_flag_override(m, crate::nvse_lu2::MARKER_VISIBLE) == Some(false) {
-        g.clear_marker_flag_override(m, crate::nvse_lu2::MARKER_VISIBLE);
+    if g.marker_flag_override(m, crate::ext_state::nvse_lu2::MARKER_VISIBLE) == Some(false) {
+        g.clear_marker_flag_override(m, crate::ext_state::nvse_lu2::MARKER_VISIBLE);
     }
     if a.num_or(1, 0.0) != 0.0 {
         g.player.travel_markers.insert(m);
-        if g.marker_flag_override(m, crate::nvse_lu2::MARKER_TRAVEL) == Some(false) {
-            g.clear_marker_flag_override(m, crate::nvse_lu2::MARKER_TRAVEL);
+        if g.marker_flag_override(m, crate::ext_state::nvse_lu2::MARKER_TRAVEL) == Some(false) {
+            g.clear_marker_flag_override(m, crate::ext_state::nvse_lu2::MARKER_TRAVEL);
         }
     }
     none()
@@ -338,7 +367,10 @@ impl Game<'_> {
     /// The map markers the player has found (the engine's discovery, kept in its save
     /// too): they are on the map and fast-travel targets.
     pub fn set_found_markers(&mut self, found: impl IntoIterator<Item = FormId>) {
+        let code = crate::misc_stats::LOCATIONS_DISCOVERED;
+        let before = self.misc_stat(code);
         self.player.found_markers = found.into_iter().collect();
+        self.notify_misc_stat(code, before);
     }
 }
 
@@ -355,9 +387,9 @@ impl Game<'_> {
 pub fn get_map_marker_visible(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let flags = g.marker_flags(r);
-    let hidden = flags.is_some_and(|f| f & crate::nvse_lu2::MARKER_HIDDEN != 0);
-    let visible_flag = flags.is_some_and(|f| f & crate::nvse_lu2::MARKER_VISIBLE != 0);
-    let script_visible = g.marker_flag_override(r, crate::nvse_lu2::MARKER_VISIBLE);
+    let hidden = flags.is_some_and(|f| f & crate::ext_state::nvse_lu2::MARKER_HIDDEN != 0);
+    let visible_flag = flags.is_some_and(|f| f & crate::ext_state::nvse_lu2::MARKER_VISIBLE != 0);
+    let script_visible = g.marker_flag_override(r, crate::ext_state::nvse_lu2::MARKER_VISIBLE);
     let found = g.player.found_markers.contains(&r);
     let shown = g.map_marker_shown(r, hidden);
     let visible = match script_visible {
@@ -424,7 +456,7 @@ pub fn get_pc_misc_stat(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, Str
 }
 
 pub fn mod_pc_misc_stat(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
-    *g.player.misc_stats.entry(a.code(0)?).or_default() += a.num(1)?;
+    g.add_misc_stat(a.code(0)?, a.num(1)?);
     none()
 }
 
@@ -537,7 +569,7 @@ pub fn set_pc_can_use_power_armor(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<
 pub fn refuse_power_armor(g: &mut Game) -> Option<FormId> {
     // SetMessageDisabled keeps it from showing (`crate::nvse_jip6`).
     let m = g.data.by_edid("PowerArmorMessage").filter(|&m| !g.message_disabled(m))?;
-    let text = g.data.messages.get(&m).and_then(|d| d.text.clone());
+    let text = g.message_text(m).map(std::borrow::Cow::into_owned);
     g.emit(crate::trace::EventKind::MessageShown { message: m, text, buttons: Vec::new(), hidden: Vec::new() });
     g.show_box(m);
     Some(m)

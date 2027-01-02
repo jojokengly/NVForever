@@ -1,0 +1,31 @@
+[package]
+name = "nvf-touch"
+description = "Touch controls and posed Pip-Boy input for NVForever"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+test-support = []
+
+[dependencies]
+bevy.workspace = true
+nvf-play.workspace = true
+fnv-game.workspace = true
+fnv-sim.workspace = true
+fnv-install.workspace = true
+serde_json = "1"
+# Owned SVG touch icons at actual physical UI dimensions; already locked, BSD-3-Clause.
+# No runtime XML parser or PNG encoder. See docs/design/android-svg-icons.md.
+tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", "simd"] }
+
+[dev-dependencies]
+fnv-util.workspace = true
+fnv-combat.workspace = true
+fnv-esm.workspace = true
+fnv-phys.workspace = true
+fnv-world.workspace = true
+nvf-play = { workspace = true, features = ["test-support", "report-test-support", "test-fixtures", "dev-aids"] }
+bevy_winit = { version = "=0.20.1", features = ["cursor-test-support"] }
+uuid = { version = "1", features = ["v4"] }

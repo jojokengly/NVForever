@@ -1,4 +1,4 @@
-# Session light edits at placed-light and emittance consumers
+# Session light edits for placed lights, attached lights and emittance
 
 ## Contract
 
@@ -16,6 +16,20 @@ requirement, not that this mod causes reported pause accumulation or overbrightn
 fields. A revision marks light changes; renderer consumers read those same fields
 when the revision changes or a new placed-light instance is created. There is no
 second script command implementation or separate mutable light-value store.
+
+## Script attachments
+
+[design] `AttachLight` reads session traits before the first frame and keeps
+the original LIGH record on the child node for later revisions. Attached
+lights share the placed light rules for radius, color, fade, flags and spot
+angles. They have no placed reference radius offset or model dimmer.
+A zero radius removes the emitter but keeps the child, its local transform
+and its shadow source so a subsequent edit can restore emission.
+
+[verification] `attached_light_tracks_edits_before_and_after_attachment`
+exercises pre-attachment edits, a zero radius and relighting with a new
+radius, red channel and fade. Original-game offset space and lifetime
+across reloads remain open.
 
 ## Render consumers
 

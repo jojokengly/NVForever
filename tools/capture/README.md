@@ -481,7 +481,16 @@ compares the folder listing; any change is listed under `saves_changed` and in t
 problems, and the exit code is 3. It never restores anything into the Saves folder: that
 is the owner's to do. Avoid jobs that reach scripted autosaves. The default console lines
 for loading and quitting (`load <save>`, `qqq`) worked on the owner's install
-(xnvse-capture.md §6); `--menu-console` / `--quit-console` change them. The read-only
+(xnvse-capture.md §6); `--menu-console` / `--quit-console` change them. `--launcher` starts
+the game through a mod manager (Mod Organizer 2: `--launcher=<MO2>/ModOrganizer.exe
+--launcher=-p --launcher=<profile> --launcher=run --launcher=<game>/nvse_loader.exe`, with
+the profile's saves folder as `--saves-dir`), and `--save` may be left out when
+`--menu-console` lines load a game. A job starts only after a save has loaded: `coc <cell>`
+alone brings up a world but no job runs, and `save` in the same list wrote no file [observed:
+2026-12-24]. Tried with a Tale of Two Wastelands profile that day: started that way, a copy of a
+save made without it loaded and its job ran (Fallout3.esm at index 10, TaleOfTwoWastelands.esm at
+16); `coc Vault87a` from there ended the game, cause not found. Such captures need a save made
+with it. The read-only
 trial, to check a new setup:
 ```
 python tools/capture/capture_run.py --game "<FNV folder>" --save nvftest tools/capture/jobs/aa_auto_trial.steps.json
@@ -570,7 +579,9 @@ python tools/capture/damage_parity.py rule <dir>/nvforever.rows.json
 ```
 - `rule` judges one side's rows alone, each hit by its own DT and DR, against the rule
   measured in the original (docs/spec-notes/damage-armour.md) with the weapons' `figures`
-  of the matrix, and lists the body part multiplier each part showed. It is the check
+  of the matrix, and lists the body part multiplier each part showed. The rule takes DR off
+  before DT; add `--dt-first` for rows recorded with JIP LN's default patches and for those
+  of 2026-11-21. It is the check
   to trust where `compare` says "the target's dt differs": leveled outfits dress the same
   record differently from one spawn to the next, in both games.
 - The original's shots are `player.FireWeapon` with the equipped weapon and its hits are
@@ -780,6 +791,77 @@ those three both from the top-level root and from the menu's root, and checks th
 page's own example (`RadiationMeter/radiation_text/depth`: -50, then 0) when the tree has
 that tile. `--no-inherited` leaves them out.
 
+## The casino Luck measurement (`casino_luck/`)
+
+Plays slots, blackjack and roulette in the original by script and counts the wins at each Luck
+(docs/spec-notes/casino-luck.md §2), with a small run anyone with the game can repeat:
+[casino_luck/README.md](casino_luck/README.md).
+
+## A radio station's conversations (`radio_conversations/`)
+
+Asks two of the original's stations for conversations and reads how far they get with nobody
+listening, on the Pip-Boy, beside a radio in the world, and with the station disabled in a line
+(docs/spec-notes/radio.md §5): [radio_conversations/README.md](radio_conversations/README.md).
+
+## Reputation titles on screen (`reputation_titles/`)
+
+Shows the original's box for each of the 16 pairs of fame and infamy level
+(docs/spec-notes/reputation.md §3): [reputation_titles/README.md](reputation_titles/README.md).
+
+## The companion wheel's buttons (`companion_wheel/`)
+
+Presses the wheel's buttons on three companions in the original and reads their variables after
+each press (docs/spec-notes/companion-wheel.md §4):
+[companion_wheel/README.md](companion_wheel/README.md).
+
+## Creatures' hits, guns and armor (`creature_dt/`)
+
+Lets creatures and an armed NCR trooper hit a player who stands still, at set DT, DR and difficulty
+or in real armor, and logs the Health each hit takes and the time between blows, in the original and
+in NVForever (docs/spec-notes/combat-rules.md §10.2):
+[creature_dt/README.md](creature_dt/README.md).
+
+## Blood on the screen when the player is hurt (`hurt_blood/`)
+
+Lets creatures, a gun, an explosion and a fall hurt a player who looks at the empty sky, and counts
+and fits the blood splats in the window's pictures (docs/spec-notes/screen-splatter.md §6):
+[hurt_blood/README.md](hurt_blood/README.md).
+
+## The camera while a gun fires (`camera_recoil/`)
+
+Fires the original's guns by script and reads, frame by frame, the player's aim and where a point
+ahead is drawn (docs/spec-notes/combat-rules.md §3), and reads the same turn from the animation
+clips: [camera_recoil/README.md](camera_recoil/README.md).
+
+## How long a console toggle lasts (`console_toggles/`)
+
+Types the original's console toggles before and after a load, the main menu and a restart, and
+keeps what its console prints (docs/spec-notes/console-toggles.md):
+[console_toggles/README.md](console_toggles/README.md).
+
+## The plugin that types the console lines (`luck_driver/`)
+
+The source of the small xNVSE plugin that runs a file of console lines in the original, how to
+build it, and what it touches in the game: [luck_driver/README.md](luck_driver/README.md).
+
+## Menu text: alignment, dimming and zoom (`menu_text_probe.py`)
+
+What the original does with a message box's `justify`, with a `brightness` or `alpha` whose
+operators begin without a `<copy>`, and with a text's `zoom`, with and without UIO. It puts
+texts of its own into a copy of the game, reads their traits with `GetUIFloat` and takes the
+files out again. How to run it is in its docstring; `menu_text/original.txt` holds what it
+printed for the original on 2026-12-30.
+
+## The menus' own words (`menu_words/`)
+
+The menus and crosshair prompts whose words `docs/spec-notes/screen-strings-observed.md` still
+lacked, one screenshot each: [menu_words/README.md](menu_words/README.md).
+
+## End scripts of radio lines (`radio_end_scripts/`)
+
+Whether the original runs them, tried on two stations without a clear answer (#11136):
+[radio_end_scripts/README.md](radio_end_scripts/README.md).
+
 ## NVSE / extender black-box probe harness (`nvse/`)
 
 `tools/capture/nvse/` contains a strictly read-only clean-room black-box
@@ -817,6 +899,56 @@ staging/collection helper, stdlib binary parser/differ, 3 declarative A/B campai
 27-assertion verifier, and offline synthetic tests (run live `con_Save` captures only
 in an isolated staging copy per §10); see [`tools/capture/nvse_cosave/README.md`](nvse_cosave/README.md).
 
+## Mod parity captures (`mod_capture.py` + `mod-jobs/`)
+
+`tools/capture/mod_capture.py` generates and runs clean-room original-game
+mod-behaviour capture jobs (`fnv.capture.steps/1` + `fnv.capture.auto/1`) using
+committed templates in `tools/capture/mod-jobs/` (such as `pipboy_parity.steps.json`
+and `extender_versions.steps.json`) or declarative scenario TOMLs:
+
+```
+python tools/capture/mod_capture.py job --scenario <scenario.toml> --id <scenario_id> --out <private-dir>/<id>.steps.json
+python tools/capture/mod_capture.py run --staging-game-dir <isolated-fnv-staging-copy> --profile-dir <isolated-profile-dir> --capture-dll <path/to/nvf_capture.dll> --job <private-dir>/<id>.steps.json --load-save <save> --use-nvse-loader --out <private-dir>/runs
+python tools/capture/mod_capture.py compare --orig <private-dir>/runs/<run>/nvfcap/out/<job>.<timestamp>.jsonl --cand <private-dir>/nvf.log --out <private-dir>/diff.json
+```
+
+Safety guards (per §10):
+- Every writing command (`job`, `run`, `compare --out`) unconditionally refuses any path
+  inside a git repository.
+- `run` requires both an isolated staging copy containing a `.nvf_staging_copy` marker
+  file and an explicit isolated `--profile-dir` (wired into the child process's
+  `LOCALAPPDATA`/`APPDATA`/`USERPROFILE`/`HOME` environment, refusing any overlap with
+  real `%LOCALAPPDATA%\FalloutNV` or `Documents\My Games\FalloutNV`).
+- **Windows Known Folder preflight check & limitation:** On Windows, hosts with custom
+  Shell Folder / OneDrive redirection can cause `SHGetKnownFolderPath` to ignore
+  `USERPROFILE` and resolve `Documents` or `LocalAppData` outside `--profile-dir`.
+  Before allocating a run directory, writing overrides, or launching the game, `run`
+  executes a lightweight child probe querying `SHGetKnownFolderPath` for
+  `FOLDERID_Documents` and `FOLDERID_LocalAppData` under the isolated child environment
+  and fails closed (exit `2`) if either path resolves outside `--profile-dir` or if the
+  probe fails. On redirected hosts, use an isolated local account or VM whose Known
+  Folders resolve inside `--profile-dir`. Start the game directly or via the staged
+  xNVSE loader. Mod managers can redirect writes to another profile.
+- Keep writable staging and profile paths free of junctions, symlinks and hardlinked
+  files. The tool checks each existing component before creating missing directories.
+- `run` requires `--load-save <save>` (the capture plugin only starts jobs after a save
+  loads), validates that each job's `"name"` matches `<name>.steps.json`, tracks the
+  staging copy's own `FalloutNV.exe` via verified OS process handles (no PID-reuse race),
+  terminates via the verified handle on timeout, waits for confirmed exit before
+  restoring configs/removing `nvf_capture.dll` (preserving recovery backups without
+  destructive restoration if exit cannot be confirmed or process observation fails),
+  allocates a unique `run-<utc>-<pid>` folder without deleting prior runs, verifies
+  byte-for-byte restoration of both config overrides and moved plugin/INI backups via
+  `SafeConfigBackup`, propagates nonzero exit codes, and fails if no JSONL output was
+  produced. Both `run` and `compare` require each plugin `.jsonl` to end with an
+  `end` record and reject malformed records, aborted jobs and step errors.
+- `pipboy_parity` and generated jobs with `--screenshot-prefix` use the plugin's
+  `screenshot` step. Keep the game window in front on an unlocked desktop.
+  `run` checks the recorded PNGs under `<out>/<run>/nvfcap/shots/`. Review the
+  images there separately. Comparison covers query results and plain probe logs.
+- `compare` preserves repeated probe keys as ordered value lists and fails (exit `2`)
+  when the original capture file contains zero records.
+
 ## Tests
 
 ```
@@ -834,3 +966,8 @@ object, bhkRigidBody vs bhkRigidBodyT, every supported shape (box, sphere, capsu
 vertices, multi-sphere, list, transform, convex transform, MOPP over packed strips with
 sub-parts, NiTriStrips shape), phantoms, and each skip reason. No game data is needed or
 used.
+
+## Armor on a hit relayed in co-op (`coop_dr_dt/`)
+
+Whether DR or DT comes off first on a guest the host's NPC hits, checked in NVForever with two games
+on one PC: [coop_dr_dt/README.md](coop_dr_dt/README.md).

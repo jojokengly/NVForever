@@ -1,0 +1,73 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "fix-get-current-script-compile-script-20261229",
+  "description": "Clean-room live FNV 1.4.0.525 probe for GetCurrentScript inside runtime-compiled CompileScript UDFs and nested UDFs.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "jip_nvse.dll": "57.30"
+  },
+  "batches": [
+    {
+      "id": "fix_get_current_script_compile_script_20261229",
+      "title": "GetCurrentScript in CompileScript UDFs",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "fix_gcs_01_getcurrentscript",
+          "bucket": "runtime_script",
+          "extender": "xNVSE 6.4.9 + JIP LN 57.30",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": null,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/runtime-script-origin.md",
+          "spec_line": 49,
+          "functions_tested": [
+            "GetCurrentScript"
+          ],
+          "claim": "Verify GetCurrentScript inside runtime-compiled CompileScript UDFs and nested UDFs.",
+          "expected": "Both outer and nested CompileScript UDFs return their own non-zero SCPT (type 17) FormID.",
+          "script_lines": [
+            "ref rCur = GetCurrentScript",
+            "int iCurZ = (rCur == 0)",
+            "int iCurTy = GetType rCur",
+            "ref rSub = CompileScript \"nvseprobe_s_fix_gcs_01_sub.gek\"",
+            "ref rSubCur = Call rSub",
+            "int iSubZ = (rSubCur == 0)",
+            "int iSubEq = (rSubCur == rSub)",
+            "int iSubTy = GetType rSubCur",
+            "int iDiff = (rCur != rSubCur)",
+            "PrintToConsole \"PROBE|fix_gcs_01_getcurrentscript|cur(z=%.0f,ty=%.0f)|sub(z=%.0f,eq=%.0f,ty=%.0f,diff=%.0f)\" iCurZ iCurTy iSubZ iSubEq iSubTy iDiff"
+          ],
+          "helper_scripts": {
+            "nvseprobe_s_fix_gcs_01_sub.gek": [
+              "begin Function {}",
+              "ref rS = GetCurrentScript",
+              "SetFunctionValue rS"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

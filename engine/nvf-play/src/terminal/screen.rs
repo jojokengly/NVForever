@@ -355,6 +355,11 @@ pub struct Soft {
 /// and keep their advances, so the letters stand where they did and lines keep their
 /// widths. `None` when a glyph lies outside the texture or will not fit.
 pub fn soften(font: &Font, alpha: &[f32], w: usize, h: usize, sigma: f32, bend: impl Fn(f32) -> f32) -> Option<Soft> {
+    soften_dyn(font, alpha, w, h, sigma, &bend)
+}
+
+#[inline(never)]
+fn soften_dyn(font: &Font, alpha: &[f32], w: usize, h: usize, sigma: f32, bend: &dyn Fn(f32) -> f32) -> Option<Soft> {
     const ACROSS: usize = 512;
     let pad = SOFT_PAD;
     if alpha.len() != w * h {
@@ -1053,7 +1058,7 @@ mod tests {
 
     #[test]
     fn an_image_note_shows_its_xnam_picture_and_a_text_note_its_text() {
-        let image = NoteDef { name: Some("The settlement of Megaton".into()), kind: 2, texture: Some("Interface\\Notes\\CG04ReconNote.dds".into()), ..Default::default() };
+        let image = NoteDef { name: Some("The settlement of Millford".into()), kind: 2, texture: Some("Interface\\Notes\\CG04ReconNote.dds".into()), ..Default::default() };
         assert_eq!(note_picture(Some(&image)).as_deref(), Some("textures\\interface\\notes\\cg04reconnote.dds"));
         let text = NoteDef { name: Some("Log".into()), kind: 1, text: Some("Day one.\r\nDay two.".into()), ..Default::default() };
         assert_eq!(note_picture(Some(&text)), None);
@@ -1610,7 +1615,7 @@ mod tests {
         let forms = fnv_sim::FormStore::build(&lo, &schema);
         let refs = fnv_sim::RefTable::build(&lo, &schema);
         let data = fnv_game::GameData::build(&lo, &schema, fnv_script::FunctionTable::load(&functions).unwrap(), &json, &refs);
-        let game = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let game = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
 
         let font = plain_font(LINE, CHAR);
         let faces = Faces {

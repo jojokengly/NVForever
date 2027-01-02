@@ -220,42 +220,101 @@ impl Page {
     /// The page's title at the screen's top left: its setting's text when the load order
     /// defines it (`labels`, #1443), else the setting's name in capitals [design: headings
     /// in capitals are NVForever's choice, the words the settings' names, #2984; the
-    /// built-in table's `sInventoryItems` and `sData` follow these, #2212].
+    /// built-in table's `sInventoryItems` and `sData` follow these, #2212], in the language
+    /// chosen for NVForever's own words (#6511).
     pub fn title(self) -> &'static str {
-        use labels::label;
-        match self {
-            Page::Stats => label("sStats", "STATS"),
-            Page::Items => label("sInventoryItems", "ITEMS"),
-            Page::Data => label("sData", "DATA"),
+        let (setting, ours) = self.title_word();
+        labels::word(setting, ours)
+    }
+
+    /// The DATA page's co-op Social tab's number (`data::SOCIAL`): after the five the original
+    /// has, so their numbers stay; it is shown after Quests ([`Page::order`]) [design, #6648].
+    pub const SOCIAL_TAB: usize = 5;
+
+    /// The page's tab numbers, left to right as the tab line shows them: in a co-op session
+    /// the DATA page has its Social tab after Quests [design, #6648], else the five as they are.
+    pub fn order(self, social: bool) -> &'static [usize] {
+        if self == Page::Data && social {
+            &[0, 1, 2, Self::SOCIAL_TAB, 3, 4]
+        } else {
+            &[0, 1, 2, 3, 4]
         }
+    }
+
+    /// Tab `tab`'s word ([`Page::tabs`], the Social tab's own), "?" for no such tab.
+    pub fn tab_name(self, tab: usize) -> &'static str {
+        if self == Page::Data && tab == Self::SOCIAL_TAB {
+            return fnv_util::words::tr("Social");
+        }
+        self.tabs().get(tab).copied().unwrap_or("?")
     }
 
     /// The page's tabs, left to right: each one's setting's text when the load order
     /// defines it (`labels`, #1443), else the words of the setting's name [design, #2984;
-    /// "S.P.E.C.I.A.L." as the data's own text spells it, #1740].
+    /// "S.P.E.C.I.A.L." as the data's own text spells it, #1740], in the language chosen for
+    /// NVForever's own words (#6511).
     pub fn tabs(self) -> [&'static str; 5] {
-        use labels::label;
+        self.tab_words().map(|(setting, ours)| labels::word(setting, ours))
+    }
+
+    /// The page and its tab `tab` for the log ("ITEMS Weapons"): in English whatever the
+    /// screen shows.
+    pub fn log_name(self, tab: usize) -> String {
+        format!("{} {}", self.log_title(), self.log_tab(tab))
+    }
+
+    /// The page's title where Bevy's own font draws it (the glance's and the touch screen's
+    /// page buttons): the setting's text, else English, as that font has no other letters.
+    pub fn title_latin(self) -> &'static str {
+        let (setting, ours) = self.title_word();
+        labels::label(setting, ours)
+    }
+
+    /// The page for the log, in English.
+    pub fn log_title(self) -> &'static str {
+        self.title_word().1
+    }
+
+    /// Its tab `tab` for the log.
+    pub fn log_tab(self, tab: usize) -> &'static str {
+        if self == Page::Data && tab == Self::SOCIAL_TAB {
+            return "Social";
+        }
+        self.tab_words().get(tab).map_or("?", |w| w.1)
+    }
+
+    /// The title's setting, and NVForever's own word.
+    pub(crate) fn title_word(self) -> (&'static str, &'static str) {
+        match self {
+            Page::Stats => ("sStats", "STATS"),
+            Page::Items => ("sInventoryItems", "ITEMS"),
+            Page::Data => ("sData", "DATA"),
+        }
+    }
+
+    /// The tabs' settings, and NVForever's own words.
+    pub(crate) fn tab_words(self) -> [(&'static str, &'static str); 5] {
         match self {
             Page::Stats => [
-                label("sStatsStatus", "Status"),
-                label("sStatsSpecial", "S.P.E.C.I.A.L."),
-                label("sStatsSkills", "Skills"),
-                label("sStatsPerks", "Perks"),
-                label("sStatsGeneral", "General"),
+                ("sStatsStatus", "Status"),
+                ("sStatsSpecial", "S.P.E.C.I.A.L."),
+                ("sStatsSkills", "Skills"),
+                ("sStatsPerks", "Perks"),
+                ("sStatsGeneral", "General"),
             ],
             Page::Items => [
-                label("sInventoryWeapons", "Weapons"),
-                label("sInventoryApparel", "Apparel"),
-                label("sInventoryAid", "Aid"),
-                label("sInventoryMisc", "Misc"),
-                label("sInventoryAmmo", "Ammo"),
+                ("sInventoryWeapons", "Weapons"),
+                ("sInventoryApparel", "Apparel"),
+                ("sInventoryAid", "Aid"),
+                ("sInventoryMisc", "Misc"),
+                ("sInventoryAmmo", "Ammo"),
             ],
             Page::Data => [
-                label("sLocalMapTabText", "Local Map"),
-                label("sWorldMapTabText", "World Map"),
-                label("sQuestsTabText", "Quests"),
-                label("sMiscTabText", "Misc"),
-                label("sCommsTabText", "Radio"),
+                ("sLocalMapTabText", "Local Map"),
+                ("sWorldMapTabText", "World Map"),
+                ("sQuestsTabText", "Quests"),
+                ("sMiscTabText", "Misc"),
+                ("sCommsTabText", "Radio"),
             ],
         }
     }
@@ -305,13 +364,25 @@ pub const SETTING_KEY: &str = "UsePipBoy";
 const PIPBOY_GLOVE: u32 = 0x0002_5B83;
 const PIPBOY: u32 = 0x0001_5038;
 
-/// The frame the menus use: the screen when the setting says so or no Pip-Boy is worn.
-pub fn frame_for(on_screen: bool, wears_pipboy: bool) -> Frame {
-    if on_screen || !wears_pipboy {
+/// The frame the menus use: the screen when the setting says so, no Pip-Boy is worn or
+/// furniture holds the player. Seated or lying down the view is the body's own and the
+/// first-person arms are neither posed nor drawn (nvforever `player_body.rs`), so the device
+/// has nothing to come up on: raised all the same, it waited out its clip (and, the first time,
+/// the hold for the arm's pipelines) with nothing to see [design, #10435; the glance stays down
+/// for the same reason, `glance::allowed`].
+pub fn frame_for(on_screen: bool, wears_pipboy: bool, held: bool) -> Frame {
+    if on_screen || !wears_pipboy || held {
         Frame::Screen
     } else {
         Frame::Device
     }
+}
+
+/// Whether furniture has the player (getting on, on it, getting off) or a code mod's vehicle
+/// seats them ([`frame_for`]). Not `PlayerSeat::hold` alone: the player's idle scenes set it
+/// too, with the first-person arms drawn (nvforever `player_body.rs`).
+fn held(seat: Option<&crate::furniture::PlayerSeat>) -> bool {
+    seat.is_some_and(|s| s.on.is_some() || s.seated)
 }
 
 /// The Pip-Boy's body slot among an armour's biped flags [documented: ARMO BMDT; the same
@@ -365,8 +436,10 @@ pub struct PipBoy {
     pub page: Page,
     /// Where the menus are shown while up.
     pub frame: Frame,
-    /// Each page's tab (0 to 4).
+    /// Each page's tab (0 to 4; the DATA page's Social tab is [`Page::SOCIAL_TAB`]).
     pub tabs: [usize; 3],
+    /// A co-op session is on: the DATA page shows its Social tab ([`Page::order`]).
+    pub social: bool,
     /// The view before the Pip-Boy came up, given back when it is down.
     saved_pov: Option<Pov>,
     /// The tab of the tab line under the pointer ([`frame::hover_boxes`]).
@@ -401,6 +474,19 @@ pub struct Warming {
 }
 
 impl PipBoy {
+    /// The session began or ended: the DATA page's Social tab comes or goes, and a Pip-Boy
+    /// left on it moves to Quests.
+    pub fn set_social(&mut self, on: bool) {
+        if self.social == on {
+            return;
+        }
+        self.social = on;
+        let data = Page::Data.index();
+        if !on && self.tabs[data] == Page::SOCIAL_TAB {
+            self.tabs[data] = data::QUESTS;
+        }
+    }
+
     /// Whether a direct arm gesture owns the clip clock and pose.
     pub fn manual_pose(&self) -> bool {
         self.manual_pose
@@ -522,12 +608,21 @@ impl PipBoy {
 
     /// Show a page, or step a page's tab.
     pub fn apply(&mut self, input: PipBoyInput) {
+        let (page, tab) = self.target(input);
+        self.page = page;
+        self.tabs[page.index()] = tab;
+    }
+
+    /// The page and tab `input` leads to: a tab the page shows (one past them is the last),
+    /// a step along the tab line as it is shown ([`Page::order`]).
+    pub fn target(&self, input: PipBoyInput) -> (Page, usize) {
+        let order = self.page.order(self.social);
         match input {
-            PipBoyInput::Page(p) => self.page = p,
-            PipBoyInput::Tab(t) => self.tabs[self.page.index()] = t.min(4),
+            PipBoyInput::Page(p) => (p, self.tabs[p.index()]),
+            PipBoyInput::Tab(t) => (self.page, if order.contains(&t) { t } else { t.min(4) }),
             PipBoyInput::StepTab(by) => {
-                let t = &mut self.tabs[self.page.index()];
-                *t = (*t as i32 + by).rem_euclid(5) as usize;
+                let at = order.iter().position(|&t| t == self.tab()).unwrap_or(0) as i32;
+                (self.page, order[(at + by).rem_euclid(order.len() as i32) as usize])
             }
         }
     }
@@ -543,6 +638,11 @@ pub enum PipBoyInput {
     /// The next (1) or previous (-1) tab, round the ends.
     StepTab(i32),
 }
+
+/// Set by the first-person model binding before the UI draws. An unbacked
+/// display needs the actual canvas coverage, including its scanlines.
+#[derive(Resource, Default, PartialEq)]
+pub struct TransmittingDisplay(pub bool);
 
 /// The image the menus are drawn into, and where it is shown.
 #[derive(Resource)]
@@ -658,9 +758,11 @@ impl KeysTaken {
 /// when an app has captured navigation or stops responding.
 #[allow(clippy::too_many_arguments)]
 fn route_app_input(
-    bridge: Option<Res<crate::codemod_p3c::Phase3cBridge>>,
+    bridge: Option<Res<crate::codemod_hooks::CodemodFxHooks>>,
     pip: Res<PipBoy>,
-    keys: crate::pad::PageKeys,
+    // `TakingKeys`, not `PageKeys`: this system writes `KeysTaken`, which `PageKeys` reads
+    // (#8999); both in one system is a Bevy access conflict that panics at start-up.
+    keys: crate::pad::TakingKeys,
     scroll: Option<Res<bevy::input::mouse::AccumulatedMouseScroll>>,
     mut taken: ResMut<KeysTaken>,
     mut script: ResMut<crate::script::ScriptState>,
@@ -679,8 +781,7 @@ fn route_app_input(
         taken.take();
         return;
     }
-    let Some(host) = rt.codemods.as_ref().and_then(|s| s.host.clone()) else { return };
-    let Ok(mut host) = host.try_lock() else { return };
+    if !rt.codemods.as_ref().is_some_and(|s| s.is_host_active()) { return }
     taken.hold_for_message();
     let wheel = scroll.as_ref().map_or(0.0, |s| s.delta.y);
     let inputs = [
@@ -694,11 +795,13 @@ fn route_app_input(
         (keys.any_just_pressed([PageUp, KeyQ]), "prev-tab"),
         (keys.any_just_pressed([PageDown, KeyR]), "next-tab"),
     ];
+    let Some(mut mods) = rt.codemods.take() else { return };
     for (pressed, action) in inputs {
         if pressed && bridge.captured_owner(true).as_ref() == Some(&owner) {
-            crate::script::with_world(rt, &mut sim, |rt| host.pipboy_input(&mut rt.game, &owner, action));
+            crate::script::with_world(rt, &mut sim, |rt| mods.pipboy_input(&mut rt.game, &owner, action));
         }
     }
+    rt.codemods = Some(mods);
 }
 
 /// [design, #2553] First runs once per frame, before any Update key handler.
@@ -741,14 +844,15 @@ impl Plugin for PipBoyPlugin {
             .init_resource::<data::travel::WeatherHold>()
             .init_resource::<data::WaveScope>()
             .init_resource::<script_toggle::UnshownHold>()
+            .init_resource::<script_toggle::ScriptTab>()
             .add_systems(Startup, setup_screen)
             .add_systems(Update, route_app_input.before(crate::menu::MenuSystems)
-                .before(PlaySet::Input).before(PointerSet).before(PlaySet::Ui).run_if(crate::codemods::host_active))
-            .add_systems(First, clear_keys_taken)
+                .before(PlaySet::Input).before(PointerSet).before(PlaySet::Ui).run_if(crate::codemod_hooks::host_active))
+            .add_systems(First, (clear_keys_taken, script_toggle::turn_script_tab))
             // Before the menus open this frame's requests (`crate::menu::open_menus`).
             // The scripts' requests in the frame they were made, before the menus act on
             // them: unordered, it could run before the scripts and act a frame late (#6113).
-            .add_systems(Update, script_toggle::scripts_toggle.after(crate::script::run_scripts).after(PlaySet::Scripts).before(crate::menu::MenuSystems))
+            .add_systems(Update, (script_toggle::note_script_tab, script_toggle::scripts_toggle).after(crate::script::run_scripts).after(PlaySet::Scripts).before(crate::menu::MenuSystems))
             .add_systems(Update, sync_pipboy_lowering_before_scripts.in_set(crate::ScriptStep::PipBoy).before(crate::script::run_scripts))
             .add_systems(Update, hotkey_panel::controller.after(PlaySet::Physics).before(crate::tiles::inventory_menu::feed).before(PlaySet::Activation))
             .add_systems(
@@ -786,10 +890,12 @@ impl Plugin for PipBoyPlugin {
             // The glance (`glance`): it gives way before the full Pip-Boy follows the
             // menus; what it holds back is known before the frame's input is read.
             .add_systems(Update, glance::hold_controls.before(PlaySet::Input))
+            .add_systems(Update, follow_session.before(PlaySet::Ui))
             .add_systems(Update, ((glance::update, glance::lower_on_events, glance::refresh_inventory).chain().after(crate::menu::MenuSystems).before(follow_menu), glance::tab_keys.run_if(takes_keys).before(apply_input), glance::page_buttons.run_if(takes_keys).before(apply_input), glance::mirror.after(advance)).in_set(PlaySet::Ui));
         glance::setup(app);
         test_aid::setup(app);
         crate::save::add_save_hook(app, data::CUSTOM_MARKER_SAVE_HOOK);
+        crate::save::add_save_hook(app, data::QUEST_ORDER_SAVE_HOOK);
         crate::settings::add_setting(
             app,
             crate::settings::Setting {
@@ -817,8 +923,8 @@ pub fn pipboy_open(pip: Res<PipBoy>) -> bool {
 /// menu's (`crate::tiles::stats_menu::StatsTiles::modal`,
 /// `crate::tiles::repair_menu::RepairTiles::modal`, `crate::tiles::inventory_menu::InventoryTiles::modal`,
 /// `crate::tiles::map_menu::MapTiles::modal`, `crate::tiles::item_mod_menu::ItemModTiles::modal`). A question box over the DATA page (fast travel's,
-/// Place Marker's) holds none of them, whichever drawing shows it: Tab and Esc close the Pip-Boy
-/// and the box with it, as they always did; the box over the page drawn from its tiles holds only
+/// Place Marker's) holds none of them, whichever drawing shows it: Tab closes the Pip-Boy and the
+/// box with it, as it always did, and Esc opens the pause menu over both ([`esc_pauses`]); the box over the page drawn from its tiles holds only
 /// the tile input (`crate::tiles::map_menu::MapTiles::popup_owns`).
 pub(crate) fn takes_keys(script: Option<Res<crate::script::ScriptState>>, tiles: Option<Res<crate::tiles::stats_menu::StatsTiles>>, repair_tiles: Option<Res<crate::tiles::repair_menu::RepairTiles>>, inventory: Option<Res<crate::tiles::inventory_menu::InventoryTiles>>, map: Option<Res<crate::tiles::map_menu::MapTiles>>, item_mod: Option<Res<crate::tiles::item_mod_menu::ItemModTiles>>, taken: Option<Res<KeysTaken>>) -> bool {
     !taken.is_some_and(|t| t.held_for_message())
@@ -864,13 +970,14 @@ fn report_menu(
     // to Code Mods without pausing gameplay or firing script menu handlers.
     if let Some(mods) = rt.codemods.as_mut() {
         let page = (pip.live && pip.open()).then(|| menu_code(pip.page, repair.is_open(), modding.is_open()));
-        if page != mods.live_pipboy_page {
-            for (code, open) in [(mods.live_pipboy_page, false), (page, true)] {
+        let prev = mods.live_pipboy_page();
+        if page != prev {
+            for (code, open) in [(prev, false), (page, true)] {
                 if let Some(code) = code {
                     rt.game.queue_code_mod_event(fnv_game::code_mod::Event::Menu { code, open });
                 }
             }
-            mods.live_pipboy_page = page;
+            mods.set_live_pipboy_page(page);
         }
     }
     if !pip.opening() || pip.live {
@@ -959,6 +1066,9 @@ fn sync_pipboy_lowering_before_scripts(
 #[cfg(test)]
 mod mode_transition_tests;
 
+#[cfg(test)]
+mod objective_after_load_tests;
+
 pub mod script_toggle;
 
 /// ResetPipboyManager (`fnv_game::functions::ui::reset_pipboy_manager`): the Pip-Boy's
@@ -990,7 +1100,7 @@ fn reset_manager(
         }
         on
     });
-    info!("pipboy: manager reset (ResetPipboyManager): page {} tab {}{}", pip.page.title(), pip.page.tabs()[pip.tab()], if lit { ", light off" } else { "" });
+    info!("pipboy: manager reset (ResetPipboyManager): page {} tab {}{}", pip.page.log_title(), pip.page.log_tab(pip.tab()), if lit { ", light off" } else { "" });
 }
 
 /// The reset's page half: the default page and first tabs when the Pip-Boy is down; while it is up the
@@ -1043,7 +1153,7 @@ fn setup_screen(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 
 /// The Pip-Boy is up while the player's inventory is open, and in first person (on the
 /// arm; the screen menu leaves the view alone).
-fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>, tweaks: Option<Res<crate::tweaks::TweakSettings>>) {
+fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>, tweaks: Option<Res<crate::tweaks::TweakSettings>>, seat: Option<Res<crate::furniture::PlayerSeat>>) {
     if pip.manual_pose { return; }
     let inventory = active.0.as_ref().is_some_and(|m| m.mode == Mode::Inventory);
     if inventory && !matches!(pip.phase, Phase::Raising | Phase::Up) {
@@ -1057,12 +1167,13 @@ fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: Re
                 pip.page = page;
                 pip.tabs[page.index()] = tab;
             }
-            pip.frame = frame_for(!use_pipboy.on, sim.as_deref().is_some_and(wears_pipboy));
-            info!("pipboy: frame {:?}", pip.frame);
+            let held = held(seat.as_deref());
+            pip.frame = frame_for(!use_pipboy.on, sim.as_deref().is_some_and(wears_pipboy), held);
+            info!("pipboy: frame {:?}{}", pip.frame, if held { " (furniture holds the player)" } else { "" });
             if pip.frame == Frame::Device && !keeps_view(&pip, &control) {
                 pip.saved_pov = Some(control.pov);
             }
-            info!("pipboy: up, page {} tab {}", pip.page.title(), pip.page.tabs()[pip.tab()]);
+            info!("pipboy: up, page {} tab {}", pip.page.log_title(), pip.page.log_tab(pip.tab()));
             if keeps_view(&pip, &control) {
                 info!("pipboy glance: third person kept: the body raises its arm, the screen small in the corner");
             }
@@ -1087,15 +1198,15 @@ pub fn keeps_view(pip: &PipBoy, control: &PlayerControl) -> bool {
     pip.live && control.pov == Pov::Third
 }
 
-/// While the menus are up, follow the setting and the Pip-Boy being put on or taken off
-/// (ITEMS > Apparel): to the screen menu, the view goes back to what it was and the arm
+/// While the menus are up, follow the setting, the Pip-Boy being put on or taken off
+/// (ITEMS > Apparel) and furniture taking or leaving the player: to the screen menu, the view goes back to what it was and the arm
 /// is gone; to a warm device, the arm is up at once. A cold device raises from the
 /// bottom so the hidden hold can precede it [design: nvforever/pipboy_arm.rs, #1803].
-fn follow_frame(mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>) {
+fn follow_frame(mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>, seat: Option<Res<crate::furniture::PlayerSeat>>) {
     if pip.phase != Phase::Up {
         return;
     }
-    let want = frame_for(!use_pipboy.on, sim.as_deref().is_some_and(wears_pipboy));
+    let want = frame_for(!use_pipboy.on, sim.as_deref().is_some_and(wears_pipboy), held(seat.as_deref()));
     if want == pip.frame {
         return;
     }
@@ -1216,7 +1327,7 @@ fn advance(time: crate::pause::AidTime, mut pip: ResMut<PipBoy>, mut control: Re
 /// The screen camera draws only while the Pip-Boy shows; in the screen menu onto a clear
 /// image, so the menus lie on the shade behind them and not on a black box; on the device
 /// onto the screen's undercoat (`device_screen.rs`).
-fn camera_on(pip: Res<PipBoy>, screen: Option<Res<PipBoyScreen>>, fx: Res<device_screen::ScreenFx>, mut cams: Query<&mut Camera>) {
+fn camera_on(pip: Res<PipBoy>, screen: Option<Res<PipBoyScreen>>, transmitting: Option<Res<TransmittingDisplay>>, fx: Res<device_screen::ScreenFx>, mut cams: Query<&mut Camera>) {
     let Some(screen) = screen else { return };
     let on = pip.shown();
     if let Ok(mut c) = cams.get_mut(screen.camera) {
@@ -1228,7 +1339,7 @@ fn camera_on(pip: Res<PipBoy>, screen: Option<Res<PipBoyScreen>>, fx: Res<device
         }
         let clear = if !pip.shown() {
             Color::BLACK
-        } else if pip.frame == Frame::Screen {
+        } else if pip.frame == Frame::Screen || (screen.on_model && transmitting.is_some_and(|t| t.0)) {
             Color::NONE
         } else {
             device_screen::undercoat(fx.kept)
@@ -1239,15 +1350,16 @@ fn camera_on(pip: Res<PipBoy>, screen: Option<Res<PipBoyScreen>>, fx: Res<device
     }
 }
 
-/// Keys of the Pip-Boy: Tab, Esc and E close it; F1–F3 the pages; A/D and Left/Right
-/// the tabs; none while the menus' "How many?" prompt is open. The ITEMS page's own keys
-/// are in [`items`].
+/// Keys of the Pip-Boy: Tab closes it (the live Pip-Boy: the glance's key, `glance`), and
+/// so does a controller's B; Esc and Start open the pause menu over it ([`esc_pauses`]);
+/// F1–F3 the pages; A/D and Left/Right the tabs; none while the menus' "How many?" prompt
+/// is open. The ITEMS page's own keys are in [`items`].
 pub(crate) fn close_keys(
     keys: crate::pad::PageKeys,
     prompt: Res<crate::menu::PromptKeys>,
     active: Res<crate::menu::ActiveMenu>,
-    (pip, repair, modding): (Res<PipBoy>, Res<repair::PipRepair>, Res<item_mod::PipItemMod>),
-    taken: Res<KeysTaken>,
+    (pip, repair, modding, stats): (Res<PipBoy>, Res<repair::PipRepair>, Res<item_mod::PipItemMod>, Option<Res<stats::StatsView>>),
+    (taken, pad, script_tab): (Res<KeysTaken>, Option<Res<crate::pad::MenuKeys>>, Option<Res<script_toggle::ScriptTab>>),
     mut menu: MessageWriter<crate::menu::MenuInput>,
 ) {
     let keys = keys.snapshot();
@@ -1259,15 +1371,65 @@ pub(crate) fn close_keys(
     // Esc goes back from the repair list (`repair`) and the mod menu (`item_mod`), Tab
     // still puts the Pip-Boy away.
     // Tab on the live Pip-Boy makes it the full one (`glance::update`), it does not close it.
-    if (keys.just_pressed(Tab) && !pip.live) || (keys.just_pressed(Escape) && !repair.is_open() && !modding.is_open()) {
+    // Esc elsewhere opens the pause menu over the Pip-Boy (`crate::pause`, [`esc_pauses`]);
+    // a controller's B, which presses Esc in menus, still puts it away (#8986) [design].
+    let back = keys.just_pressed(Escape) && pad.is_some_and(|p| p.esc_is_back());
+    // In STATS' limb mode B goes back to the body first (#10068, `stats::prepare`).
+    let back = back && !choosing_limb(&pip, stats.as_deref());
+    // Nor does a Tab a script tapped while the Pip-Boy was down (`script_toggle`, #10998).
+    let tab = keys.just_pressed(Tab) && !pip.live && !script_tab.is_some_and(|t| t.opens());
+    if tab || (back && !repair.is_open() && !modding.is_open()) {
         menu.write(crate::menu::MenuInput(crate::menu::model::Command::Close));
     }
+}
+
+/// Whether a controller is choosing among the limbs on the page shown ([`stats::StatsView`]).
+fn choosing_limb(pip: &PipBoy, stats: Option<&stats::StatsView>) -> bool {
+    pip.page == Page::Stats && pip.tab() == 0 && stats.is_some_and(|s| s.choosing_limb())
+}
+
+/// What [`esc_pauses`] reads.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct EscPauses<'w> {
+    active: Option<Res<'w, ActiveMenu>>,
+    pip: Option<Res<'w, PipBoy>>,
+    paused: Option<Res<'w, crate::pause::Paused>>,
+    repair: Option<Res<'w, repair::PipRepair>>,
+    modding: Option<Res<'w, item_mod::PipItemMod>>,
+    prompt: Option<Res<'w, crate::menu::PromptKeys>>,
+    taken: Option<Res<'w, KeysTaken>>,
+    pad: Option<Res<'w, crate::pad::MenuKeys>>,
+}
+
+/// Whether Esc (a controller's Start) opens the pause menu over the Pip-Boy, full or live,
+/// which stays open under it and is back as it was on Continue (`crate::pause`, #8986: an
+/// owner request; what the original does is not checked [hypothesis],
+/// docs/handoff/observer-checks/8986-pipboy-esc-pause.md). Not while the repair list or the
+/// mod menu is open (Esc goes back a step there), nor while "How many?", a box over the
+/// Pip-Boy or the page's own list has the keys ([`takes_keys`], read with this), nor for a
+/// controller's B, which puts the Pip-Boy away ([`close_keys`]).
+pub(crate) fn esc_pauses(input: EscPauses) -> bool {
+    let Some(pip) = input.pip.as_deref() else { return false };
+    let Some(active) = input.active.as_deref() else { return false };
+    active.0.as_ref().is_some_and(|m| m.mode == Mode::Inventory)
+        && pip.opening()
+        && !input.paused.is_some_and(|p| p.0)
+        && !input.repair.is_some_and(|r| r.is_open())
+        && !input.modding.is_some_and(|m| m.is_open())
+        && !input.prompt.is_some_and(|p| p.held(active))
+        && !input.taken.is_some_and(|t| t.taken())
+        && !input.pad.is_some_and(|p| p.esc_is_back())
 }
 
 pub(crate) fn keys(keys: crate::pad::PageKeys, prompt: Res<crate::menu::PromptKeys>, active: Res<ActiveMenu>, pip: Res<PipBoy>, stats: Option<Res<stats::StatsView>>, taken: Res<KeysTaken>, mut out: MessageWriter<PipBoyInput>) {
     let keys = keys.snapshot();
     use KeyCode::*;
     if taken.taken() || prompt.held(&active) || keys.any_just_pressed([Tab, Escape]) {
+        return;
+    }
+    // The tabs are dim and the stick is the limbs' [observed: #10068]; the triggers' pages wait
+    // too [hypothesis].
+    if choosing_limb(&pip, stats.as_deref()) {
         return;
     }
     for (k, p) in [(F1, Page::Stats), (F2, Page::Items), (F3, Page::Data)] {
@@ -1286,7 +1448,16 @@ pub(crate) fn keys(keys: crate::pad::PageKeys, prompt: Res<crate::menu::PromptKe
     }
 }
 
-pub(crate) fn apply_input(bridge: Option<Res<crate::codemod_p3c::Phase3cBridge>>, mut input: MessageReader<PipBoyInput>, mut pip: ResMut<PipBoy>, tweaks: Option<Res<crate::tweaks::TweakSettings>>, mut hud: Option<ResMut<crate::activate::HudMessage>>) {
+/// Keeps [`PipBoy::social`] to the co-op session (`crate::coop_tables::Tables::in_session`).
+fn follow_session(tables: Option<Res<crate::coop_tables::Tables>>, pip: Option<ResMut<PipBoy>>) {
+    let on = tables.as_deref().is_some_and(|t| t.on && t.chat);
+    if let Some(mut pip) = pip.filter(|p| p.social != on) {
+        info!("pipboy: the Social tab {}", if on { "shows (co-op)" } else { "goes (no co-op)" });
+        pip.set_social(on);
+    }
+}
+
+pub(crate) fn apply_input(bridge: Option<Res<crate::codemod_hooks::CodemodFxHooks>>, mut input: MessageReader<PipBoyInput>, mut pip: ResMut<PipBoy>, tweaks: Option<Res<crate::tweaks::TweakSettings>>, mut hud: Option<ResMut<crate::activate::HudMessage>>) {
     if bridge.is_some_and(|b| b.captured_owner(pip.app_open()).is_some()) {
         input.clear();
         return;
@@ -1305,7 +1476,7 @@ pub(crate) fn apply_input(bridge: Option<Res<crate::codemod_p3c::Phase3cBridge>>
         let before = (pip.page, pip.tab());
         pip.apply(i);
         if (pip.page, pip.tab()) != before {
-            info!("pipboy: {} {}", pip.page.title(), pip.page.tabs()[pip.tab()]);
+            info!("pipboy: {}", pip.page.log_name(pip.tab()));
         }
     }
 }
@@ -1360,7 +1531,11 @@ pub struct FlatPresentation<'w, 's> {
 /// The scale of the image for the frame in use: 1 on the device; in the screen menu as
 /// many of the window's pixels as the canvas is drawn over, so the picture is not
 /// magnified, at most [`MAX_SCALE`]. The image is made again at that size, and the
-/// camera told, so the menus still lay out on the canvas's units.
+/// camera told, so the menus still lay out on the canvas's units. Made again as a new asset,
+/// never resized in place: a material keeps the texture it was bound with until it changes
+/// itself, and the arm's screen showed the picture from before the resize [observed: smoke
+/// `pipboy-seated`, 2026-12-28, #10435]. Whoever shows the image sees by its handle that it
+/// is another one.
 fn image_scale(pip: Res<PipBoy>, sizing: Option<Res<touch_presentation::PipBoySize>>, screen: Option<ResMut<PipBoyScreen>>, windows: Query<&Window, With<PrimaryWindow>>, mut images: ResMut<Assets<Image>>, mut targets: Query<&mut RenderTarget>) {
     let Some(mut screen) = screen else { return };
     let want = match (pip.shown() && pip.warming.is_none() && pip.frame == Frame::Screen, windows.single()) {
@@ -1373,8 +1548,9 @@ fn image_scale(pip: Res<PipBoy>, sizing: Option<Res<touch_presentation::PipBoySi
         return;
     }
     let size = Extent3d { width: (TARGET.x as f32 * want).round() as u32, height: (TARGET.y as f32 * want).round() as u32, ..default() };
-    let Some(mut image) = images.get_mut(&screen.image) else { return };
+    let Some(mut image) = images.get(&screen.image).cloned() else { return };
     image.resize(size);
+    screen.image = images.add(image);
     screen.scale = want;
     if let Ok(mut t) = targets.get_mut(screen.camera) {
         *t = RenderTarget::Image(screen.target());
@@ -1579,7 +1755,7 @@ pub(crate) fn drive_pointer(
     mut moved: ResMut<PointerMoved>,
     (mut touch, touch_admission, mut touch_wheel, touch_routing, physical_priority): TouchPointerContext<'_>,
     mut navigation: tab_swipe::Navigation,
-    script: Option<Res<crate::script::ScriptState>>,
+    (script, paused): (Option<Res<crate::script::ScriptState>>, Option<Res<crate::pause::Paused>>),
 ) {
     moved.set_if_neq(PointerMoved(false));
     if let Some(wheel)=touch_wheel.as_deref_mut() {wheel.clear();}
@@ -1606,7 +1782,13 @@ pub(crate) fn drive_pointer(
         out.write(PointerInput::new(PIPBOY_POINTER, Location { target, position }, PointerAction::Cancel));
         return;
     }
-    if script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.pipboy_under_message().is_some()) {
+    // A message box over the Pip-Boy, or the pause menu over it (#8986), has the pointer: the
+    // clicks meant for them are not the pages'.
+    let paused_over = paused.is_some_and(|p| p.0);
+    if paused_over || script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.pipboy_under_message().is_some()) {
+        if paused_over {
+            window_events.clear();
+        }
         navigation.cancel();
         if let Some(touch) = touch.as_deref_mut() {
             touch.cancel();
@@ -1720,8 +1902,70 @@ pub fn on_click(click: On<PointerClick>, nodes: Query<&Clickable>, mut out: Mess
 mod tests {
     use super::*;
 
+    /// The DATA page's co-op Social tab (#6648): after Quests on the line in a session only,
+    /// stepped to along the line as shown, and left for Quests when the session ends.
+    #[test]
+    fn the_social_tab_stands_after_quests_in_a_session_only() {
+        assert_eq!(Page::Data.order(false), [0, 1, 2, 3, 4]);
+        assert_eq!(Page::Data.order(true), [0, 1, 2, Page::SOCIAL_TAB, 3, 4]);
+        assert_eq!(Page::Items.order(true), [0, 1, 2, 3, 4], "only the DATA page");
+        assert_eq!(Page::Data.tab_name(Page::SOCIAL_TAB), "Social");
+        assert_eq!(Page::Data.tab_name(9), "?");
+        assert_eq!(Page::Data.log_name(Page::SOCIAL_TAB), "DATA Social");
+        let mut p = PipBoy { page: Page::Data, ..Default::default() };
+        p.apply(PipBoyInput::Tab(data::QUESTS));
+        p.apply(PipBoyInput::StepTab(1));
+        assert_eq!(p.tab(), data::NOTES, "no Social tab outside a session");
+        p.apply(PipBoyInput::Tab(Page::SOCIAL_TAB));
+        assert_eq!(p.tab(), 4, "nor can it be chosen");
+        p.set_social(true);
+        p.apply(PipBoyInput::Tab(data::QUESTS));
+        p.apply(PipBoyInput::StepTab(1));
+        assert_eq!(p.tab(), Page::SOCIAL_TAB, "after Quests");
+        p.apply(PipBoyInput::StepTab(1));
+        assert_eq!(p.tab(), data::NOTES, "then Misc");
+        p.apply(PipBoyInput::StepTab(-2));
+        assert_eq!(p.tab(), data::QUESTS);
+        p.apply(PipBoyInput::Tab(Page::SOCIAL_TAB));
+        assert_eq!(p.tab(), Page::SOCIAL_TAB, "a click on its box");
+        p.set_social(false);
+        assert_eq!(p.tab(), data::QUESTS, "the session ended: back to Quests");
+    }
+
+    #[test]
+    fn social_requires_both_session_and_chat() {
+        use crate::coop_tables::Tables;
+        let mut app = App::new();
+        app.init_resource::<PipBoy>().init_resource::<Tables>().add_systems(Update, follow_session);
+        for (on, chat) in [(false, true), (true, false), (true, true), (true, false)] {
+            {
+                let mut t = app.world_mut().resource_mut::<Tables>();
+                t.on = on;
+                t.chat = chat;
+            }
+            app.update();
+            let mut pip = app.world_mut().resource_mut::<PipBoy>();
+            assert_eq!(pip.social, on && chat);
+            pip.apply(PipBoyInput::Page(Page::Data));
+            if pip.social {
+                pip.apply(PipBoyInput::Tab(Page::SOCIAL_TAB));
+            }
+        }
+        assert_eq!(app.world().resource::<PipBoy>().tab(), data::QUESTS);
+    }
+
     fn warming(covered: bool, device: bool) -> Warming {
         Warming { since: std::time::Instant::now(), frames: 0, asked_at: 0, covered, device, saved_frame: Frame::Device, saved_page: None, drawn: false }
+    }
+
+    /// #8999 on main's Code Mods app input: `route_app_input` writes `KeysTaken` and reads the
+    /// keys; with `PageKeys` (which reads `KeysTaken`) the system's parameters conflicted and
+    /// every game start panicked (Bevy B0002). Initialising the system must not panic.
+    #[test]
+    fn app_input_routing_has_no_conflicting_parameters() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let _ = world.run_system_once(route_app_input);
     }
 
     #[test]
@@ -1766,8 +2010,10 @@ mod tests {
     }
 
     #[test]
-    fn tab_and_escape_dispatch_close_through_the_held_raise_key_path() {
-        for key in [KeyCode::Tab, KeyCode::Escape] {
+    fn tab_and_b_dispatch_close_through_the_held_raise_key_path() {
+        // Esc from the keyboard (or Start) pauses over the Pip-Boy instead (#8986); a
+        // controller's B, which presses Esc in menus, still closes it.
+        for (key, back, closes) in [(KeyCode::Tab, false, true), (KeyCode::Escape, true, true), (KeyCode::Escape, false, false)] {
             let mut app = App::new();
             app.init_resource::<ButtonInput<KeyCode>>()
                 .init_resource::<crate::menu::PromptKeys>()
@@ -1777,12 +2023,15 @@ mod tests {
                 .init_resource::<item_mod::PipItemMod>()
                 .add_message::<crate::menu::MenuInput>()
                 .insert_resource(PipBoy { phase: Phase::Raising, warming: Some(warming(false, true)), ..default() })
+                .insert_resource(crate::pad::MenuKeys::with_back(back))
                 .add_systems(Update, close_keys.run_if(|pip: Res<PipBoy>| pip.opening()).run_if(takes_keys));
             app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
             app.update();
             let messages: Vec<_> = app.world_mut().resource_mut::<Messages<crate::menu::MenuInput>>().drain().collect();
-            assert_eq!(messages.len(), 1);
-            assert_eq!(messages[0].0, crate::menu::model::Command::Close);
+            assert_eq!(messages.len(), usize::from(closes), "{key:?} back {back}");
+            if closes {
+                assert_eq!(messages[0].0, crate::menu::model::Command::Close);
+            }
         }
     }
 
@@ -2002,6 +2251,22 @@ mod tests {
     }
 
     #[test]
+    fn transmitting_display_clears_coverage_only_while_bound() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let camera = world.spawn(Camera::default()).id();
+        world.insert_resource(PipBoyScreen { camera, image: Handle::default(), on_model: true, pointer: None, scale: 1.0 });
+        world.insert_resource(device_screen::ScreenFx::default());
+        world.insert_resource(PipBoy { frame: Frame::Device, warming: Some(warming(true, true)), ..default() });
+        for (bound, alpha) in [(false, 1.0), (true, 0.0), (false, 1.0)] {
+            world.insert_resource(TransmittingDisplay(bound));
+            world.run_system_once(camera_on).unwrap();
+            let ClearColorConfig::Custom(clear) = world.get::<Camera>(camera).unwrap().clear_color else { panic!() };
+            assert_eq!(clear.alpha(), alpha);
+        }
+    }
+
+    #[test]
     fn the_screen_camera_stops_after_a_hidden_warm() {
         use bevy::ecs::system::RunSystemOnce;
         let mut world = World::new();
@@ -2197,10 +2462,20 @@ mod tests {
 
     #[test]
     fn the_screen_menu_is_used_without_a_pipboy() {
-        assert_eq!(frame_for(false, true), Frame::Device);
-        assert_eq!(frame_for(true, true), Frame::Screen);
-        assert_eq!(frame_for(false, false), Frame::Screen);
-        assert_eq!(frame_for(true, false), Frame::Screen);
+        assert_eq!(frame_for(false, true, false), Frame::Device);
+        assert_eq!(frame_for(true, true, false), Frame::Screen);
+        assert_eq!(frame_for(false, false, false), Frame::Screen);
+        assert_eq!(frame_for(true, false, false), Frame::Screen);
+        assert_eq!(frame_for(false, true, true), Frame::Screen, "on furniture there is no arm to show it on (#10435)");
+    }
+
+    #[test]
+    fn an_idle_scene_that_holds_the_player_is_not_furniture() {
+        use crate::furniture::PlayerSeat;
+        assert!(!held(None) && !held(Some(&PlayerSeat::default())));
+        assert!(!held(Some(&PlayerSeat { hold: Some([1.0; 3]), ..Default::default() })), "an idle scene: the arms are drawn");
+        assert!(held(Some(&PlayerSeat { on: Some(1), ..Default::default() })), "getting on or off");
+        assert!(held(Some(&PlayerSeat { seated: true, ..Default::default() })), "a code mod's vehicle");
     }
 
     #[test]
@@ -2284,6 +2559,7 @@ mod tests {
 
         let screen_scale = app.world().resource::<PipBoyScreen>().scale;
         assert_eq!(screen_scale, 1.0);
+        let small = app.world().resource::<PipBoyScreen>().image.clone();
         {
             let mut q = app.world_mut().query_filtered::<(&FlatCrop, &ImageNode), With<FlatScreen>>();
             let (crop, img) = q.single(app.world()).expect("initial FlatScreen spawned");
@@ -2311,10 +2587,16 @@ mod tests {
             app.world().resource::<Assets<Image>>().get(&screen.image).unwrap().texture_descriptor.size,
             expected_extent
         );
+        // Another asset, so that a material bound to the first is made again (#10435).
+        let screen_image = screen.image.clone();
+        assert_ne!(screen_image, small);
+        let camera = screen.camera;
+        assert!(matches!(app.world().get::<RenderTarget>(camera), Some(RenderTarget::Image(t)) if t.handle == screen_image && t.scale_factor == 1.625), "the camera draws into it");
         {
             let mut q = app.world_mut().query_filtered::<(&FlatCrop, &ImageNode), With<FlatScreen>>();
             let (crop, img) = q.single(app.world()).expect("FlatScreen rebuilt in same frame on resize");
             assert_eq!(crop.scale, 1.625);
+            assert_eq!(img.image, screen_image);
             assert_eq!(
                 img.rect,
                 Some(Rect::new(0.0, 0.0, SCREEN_CROP.x * 1.625, SCREEN_CROP.y * 1.625))

@@ -7,7 +7,7 @@
 //! 0, bindings 59-61); without it, its composed items are those of a `pbr_functions` without the hook
 //! (the hook is made only in a run with the aid's hard arm; even then, without the def, nothing).
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 const NIF: &str = "nvf_assets/nif_material.wesl";
@@ -311,13 +311,27 @@ fn faithful_keeps_its_composed_text() {
     // NVF_SOFT_FADE, so `placed_soft_distance` itself is stripped from the hashed text; what moves the hashes is `soft_fade`'s new
     // signature, its call and the four constants SOFT_DISTANCE, SOFT_SIZE_SHARE, SOFT_SCALE_SAME, SOFT_SCALE_UNIFORM where the composer keeps unused
     // constants (the soft-fade variant is compiled
-    // by `blended_discard.rs`)), with the four sets of definitions
-    // below. Sorting removes cache traversal order. Every mismatch is said at once, with the
+    // by `blended_discard.rs`),
+    // and for #8996, whose `DIRECTIONAL_LIGHT_FLAGS_NVF_FAR_FADE_BIT` in vendored `mesh_view_types.wesl` and last-cascade fade in `shadows.wesl` change the composed text,
+    // and for #9699, whose only change to the composed text is `nif_material.wesl`'s vertex colours: an additive shape's
+    // are made linear by the power 2.2 (`emissive_rule.z` 2),
+    // and for #10052, whose only change to the composed text is `nif_material.wesl`'s `stacked_blend`, a particle
+    // system's blended squares (`emissive_rule.z` below 0) kept from the single sheet's factor, and that factor in a view
+    // without the copy of the frame, and again for its second part: the squared alpha of a blended system that tests
+    // alpha (`emissive_rule.y` below 0)),
+    // and for #5883, whose first-person arms shade light adds the `NvfArmsShade` skip to
+    // `pbr_functions.wesl` and its flag (bit 7) to `mesh_view_types.wesl` and `light.rs`, with
+    // the four sets of definitions
+    // below,
+    // and for #10359, whose only change to the composed text is `nif_material.wesl`'s `glow_map_light`: a lit
+    // shape under an emittance source sums its glow map in display values (`emissive_rule.y` above 0),
+    // held to `GLOW_MAP_MAX` so that it stays under the light glow's bright pass.
+    // Sorting removes cache traversal order. Every mismatch is said at once, with the
     // value the base gives, so a moved base is pinned again in one run.
     let mut wrong = Vec::new();
     for (ao, shadows, baseline) in [
-        (false, false, 0x9c6e_9ec6_d6bb_11e4u64), (true, false, 0x09fe_ed55_f496_5324),
-        (false, true, 0x0601_6ff0_f438_945c), (true, true, 0xffc7_bfb9_46f8_49d0),
+        (false, false, 0xe16e_6763_e0a2_3db7u64), (true, false, 0x373b_5db2_d2b4_c381),
+        (false, true, 0x0c8a_fa4d_fc7f_8017), (true, true, 0x3e12_73f2_4210_f3e5),
     ] {
         let mut defs = vec!["NVF_RTGI_VOLUME"];
         if ao { defs.push("NVF_AMBIENT_OCCLUSION"); }
@@ -329,6 +343,27 @@ fn faithful_keeps_its_composed_text() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Compose the first-person variants separately from the pinned world shader.
+#[test]
+fn rt_shadows_hook_first_person_display_variants() {
+    let mut compiler = Compiler::with_rt_shadows_hook();
+    for defs in [
+        &["FIRST_PERSON_DEPTH", "PIPBOY_SCREEN"][..],
+        &["FIRST_PERSON_DEPTH", "PIPBOY_SCREEN", "NVF_CLOAK_MENU", "NIF_MAY_DISCARD", "FIRST_PERSON_DEPTH_CUT", "VIEW_TRANSMISSION_TEXTURE"],
+        &["FIRST_PERSON_DEPTH", "REFRACT", "VIEW_TRANSMISSION_TEXTURE"],
+        &["FIRST_PERSON_DEPTH", "REFRACT", "NVF_CLOAK_VECTOR", "NVF_SURFACE_WEATHER", "VIEW_TRANSMISSION_TEXTURE"],
+        &["FIRST_PERSON_DEPTH", "REFRACT", "NVF_CLOAK_VECTOR", "NIF_MAY_DISCARD", "VIEW_TRANSMISSION_TEXTURE"],
+        &["FIRST_PERSON_DEPTH", "REFRACT", "NVF_CLOAK_VECTOR", "VIEW_TRANSMISSION_TEXTURE"],
+        &["FIRST_PERSON_DEPTH", "PIPBOY_SCREEN", "TRANSMITTING_DISPLAY", "NIF_MAY_DISCARD", "FIRST_PERSON_DEPTH_CUT", "VIEW_TRANSMISSION_TEXTURE"],
+        &["FIRST_PERSON_DEPTH", "NIF_MAY_DISCARD", "FIRST_PERSON_DEPTH_CUT", "PREMULTIPLY_ALPHA", "BLEND_PREMULTIPLIED_ALPHA", "VIEW_TRANSMISSION_TEXTURE"],
+    ] {
+        let shader = compiler.compile(NIF, defs);
+        assert_eq!(shader.wgsl.contains(".cloak_lamp"), defs.contains(&"NVF_CLOAK_VECTOR"));
+        assert_eq!(shader.wgsl.contains("display_scene"), defs.contains(&"TRANSMITTING_DISPLAY"));
+        assert_eq!(shader.wgsl.contains("add_peak"), defs.contains(&"BLEND_PREMULTIPLIED_ALPHA"));
+    }
 }
 
 #[test]

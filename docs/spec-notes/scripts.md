@@ -186,13 +186,22 @@ the unknown opcode 0x127C) decodes with values only [observed]. The functions an
   carry these codes in source order; no shipped unit names them]; 44 Attack4, 47
   Attack4IS, 50 Attack5, 62 Attack7, 201 JamB, 223 Stagger [observed: the PlayGroup calls
   of Project Nevada 2.5's and Unofficial Patch NVSE Plus 1.7.3's compiled scripts beside
-  their source, each name with one code in every unit that has it]; 167 PipBoy, 178
-  PipBoyChild [documented: xEdit wbDefinitionsCommon.pas wbAttackAnimationEnum], matching
-  `schemas/fnv/gameplay.json`'s `AttackAnimation`).
+  their source, each name with one code in every unit that has it]; all 245 codes
+  [documented: https://geckwiki.com/index.php?title=AnimGroups], which every code above
+  agrees with. PipBoy is 226 and PipBoyChild 240 there; 167 and 178 are xEdit's codes for
+  them in the attack animation field of records (`schemas/fnv/gameplay.json`'s
+  `AttackAnimation`), and `AttackThrow8ISDown` and `ReloadB` here).
 - **enum, form type**: GetIsObjectType's parameter, stored as an animation group is
   (xEdit's `ptFormType`). 27 Container [observed: Project Nevada - Core.esm 2.5,
   `obj.GetIsObjectType Container` compiled to `B1 11 04 00 01 00 1B 00`; no shipped unit
-  calls the function]. Other type names are not read yet: an error in the editor's
+  calls the function]. The argument is "the full type name (e.g. Activator, Container)"
+  [documented: GetIsObjectType, script-functions-catalogue.md], and the codes are the form
+  type table's [documented: Form Type IDs, ext-forms.md appendix; Container agrees], so
+  Activator is 21; the page names Creature, 43, too [documented: GetIsObjectType, as read
+  in the review of #10927]. The other placeable types whose name there is one word are
+  taken by that word (Weapon 40, Furniture 39, Key 46, …) [hypothesis: the editor spells
+  them so, #2268]. GetIsUsedItemType's parameter is of the same kind, so it takes the same
+  names. A name of several words, or any other, is not read yet: an error in the editor's
   compile, a warning and code 65535 in a mod's source (script-compiler.md §7).
 - **enum, sex**: GetIsSex 6, GetPCIsSex 8, SexChange 12 (0 Male, 1 Female).
 - **enum, misc stat**: ModPCMiscStat 6, GetPCMiscStat 4 (the source writes the stat name
@@ -532,6 +541,9 @@ function does. Tests run the VM in strict mode; the game runs it in lenient mode
     `if` as with the first. What the original does with a ` ,` token is not observed;
     that it is passed over, so the expression stops with two values left, is a
     [hypothesis].
+- The log names the expression a script stops at so, once (`script: <unit> stops at the
+  expression: …`, `EventKind::MalformedExpression`): operands and operators in their
+  compiled order, so a surplus argument stands after its call [design, #9619].
 - Comparisons give 1 or 0; `&&` and `||` test for non-zero; arithmetic is in double
   precision [hypothesis]; vanilla `/` by 0 and `%` by 0 return the left-hand dividend
   (`10 / 0 -> 10.0`, `10 % 0 -> 10.0`) and `%` truncates operands to integers
@@ -569,18 +581,58 @@ function does. Tests run the VM in strict mode; the game runs it in lenient mode
   §2.6 runs the same statements as a jump by the stored count [hypothesis, from 5A].
 - Calls: the explicit reference (`Ref.Func`, the `0x001C` prefix or `r` before `X`) is
   resolved first, then every argument (references through the reference list; `SCRV`
-  entries read the local variable), then `Host::call`. **A call on an empty reference
-  variable stops the script for this run**, silently in the game [documented: GECK wiki
-  Ref Variable, Eval and Let pages, owner export 2026-10-09; docs/spec-notes/script-language.md §7.3 row
-  1]; here it is traced as `call_failed`, once per (script record, function): a record's
-  script runs every frame, so a repeated failure would trace every frame (#1112); result,
-  stage and console scripts trace every time [design]. A `Set` whose expression stopped the script
-  leaves its variable unchanged [documented: Let, "a failed set stops the script"].
-  Until round 4 the call read 0 and the script went on. In the original with xNVSE 6.4.9,
-  a function script run through CallFunction **went on** after `rE.GetDisabled` on an
-  unset `ref`, alone and as an `if` condition (the arm not taken) [observed: o5_00,
-  2026-10-31; observer-checks.md check 14]; whether a quest or object script run by the
-  game does the same is not captured.
+  entries read the local variable), then `Host::call`. A call on an empty
+  reference is the next point.
+- **A call on an empty reference**, for the game's own functions and an extender's alike
+  [observed: captures p169_empty_reference_calls_10551, p170_empty_reference_self_10551,
+  p171_empty_reference_last_10551 and p172_empty_reference_player_10551 (#10551), p180
+  (#10586), p196_empty_reference_object_script_10655 and p197_cass_caravan_trigger_10655
+  (#10655); 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30]:
+
+  | Where the call stands | What happens |
+  |---|---|
+  | Quest script, a line of its own | the script stops for this run, whatever came before: the rest of the block and its later blocks of the event do not run. What was set before stays set, and the next run starts from the top. The same for a variable whose reference was deleted, which reads 0 |
+  | Object script, a line of its own | goes on; the call acts on the reference the last call on a line of its own named. With no such call before it, or when a call without a reference in front came after that one, on a line of its own or in a `set`, it acts on the script's own object. `Disable` is no exception |
+  | Function called from a quest script | the function stops, the script that called it goes on (tried only with no call before) |
+  | Function called from an object script | goes on, and acts on the calling object |
+  | Function a plugin runs (CallFunction, no calling object) | stops; after a `player.` call on a line of its own it goes on and acts on the player. A `set … to player.X` does not count as such a call |
+  | In a `set`, `if` or `let`, any script | goes on: a `set` gives 0, an `if` reads 0, a `let` leaves its variable as it was |
+
+  In Cass's quest the script of the caravan sites' trigger (0x001618C4, placed as 0x0017463E
+  and 0x0017463F, which have no linked reference) calls on Cass on a line of its own, sets a
+  variable to its own linked reference and disables the variable: the trigger goes and Cass
+  stays [observed: p197]. That any function without a reference in front makes the script's
+  own object the last again, also one that needs none, is [hypothesis].
+
+  NVForever follows the table (`Exec::empty_line_call`, `Vm::line_call`; #10586) but for
+  these, which are as they were before it: one of the game's functions gives 0 and the
+  script goes on, an extender's called by name stops it.
+  - A function called from an object script: `Disable` acted on the calling object [observed:
+    p170], but what a call before it changes there is not measured.
+  - An object script where, after a call on a reference, there stands a call in an `if` or a
+    `let`, a `set` to a call on another reference, or a function's `Call`: not measured.
+    A call in a function a plugin runs is treated so too, one without a reference included.
+  - A function called after its caller called on a reference on a line of its own. The
+    original goes on there [observed: captures w4g_05 and w4g_06, whose caller had called
+    on the player]; on what the call acts is not known.
+  - Not measured: result, stage, dialogue, terminal, effect, item and console scripts, a
+    function a plugin runs with a calling object, and a calling reference that is itself an
+    expression (`a[0].Disable`).
+  - A `let`, which stops the script until #9364 is in.
+
+  And what it adds to the table:
+  - In a function a plugin runs, a call after one on any reference acts on that reference;
+    the captures show it for the player [hypothesis].
+  - Each block of a script starts with no call before it [hypothesis].
+  - Functions measured to take an empty reference themselves (`SetClass`, `ProjectUITile`
+    and the others of `Host::allows_null_receiver`) still do, in every script.
+  - One of the game's functions called so is traced as `call_failed`, once per (script
+    record, function), as a record's script runs every frame (#1112); result, stage and
+    console scripts trace every time. An extender's that stops a script is traced as a
+    script error [design].
+
+  NellisArtilleryScript's call stands in an `if`, so its script goes on (#1600). The quest
+  scripts the rule can reach: `fnvtool script empty-refs`.
 - **Return ends the script for this run**, not just its block: a later block of the same
   event does not run [documented: GECK wiki Adding an Options Menu, owner export 2026-10-09; script-language.md
   §7.3 row 2, which lists the five shipped units where this can matter].
@@ -590,7 +642,22 @@ function does. Tests run the VM in strict mode; the game runs it in lenient mode
 - **Step budget**: each statement and call counts; a run stops after
   `RunOpts::max_steps` (100,000) with a `script_error`. Classic scripts have no loops, so
   only a runaway chain through the host (a stage result setting stages) can reach it; the
-  extender's `while` and `foreach` can. Once-per-start setup gets the Script Runner's
+  extender's `while` and `foreach` can. Menu-mode / held-page UI runs (`Game::page_tick`,
+  `Game::page_menu_event`, `MenuMode` blocks, and menu open/close handlers) get a floor
+  of `MENU_MODE_MAX_STEPS` (500,000) so nested `Label`/`GoTo` UI list sorts (such as
+  sorting large mod lists in The Mod Configuration Menu 1.5
+  [<https://www.nexusmods.com/newvegas/mods/42507>]; see `docs/spec-notes/mcm.md` for
+  the documented `MenuMode 1013` / `StartMenu/MCM` contract and form list `0x00000AE6`;
+  no committed mod-list capture [hypothesis]; demonstrated reproducibly by the synthetic
+  80-entry nested `Label`/`GoTo` sort in
+  `crates/fnv-game/tests/menumode_step_budget.rs`, taking ~175,000 steps) complete
+  without tripping the per-frame guard while infinite loops still terminate safely
+  (~37-55 ms per runaway `Label 0; GoTo 0` frame in `--release` on a laptop i7-8750H,
+  vs ~8-12 ms at 100,000 and ~154-163 ms at 2,000,000); ordinary `GameMode` frames,
+  `Game::tick` main-loop/key/delayed callbacks (even while `time_held()` is true),
+  queries, and console runs keep `GameConfig::max_steps` (`100_000` by default)
+  [design].
+  Once-per-start setup gets the Script Runner's
   budget (5,000,000): the files of `nvse\plugins\scripts`, and a run in which
   GetGameRestarted or GetGameLoaded answered true, from that answer to the end of the
   run, its nested runs included. Such setup loops over every loaded form (Vanilla SWEEP's
@@ -745,7 +812,18 @@ in the 5C captures (layer5-captures.md §5) unless tagged:
   7 at 3.22 s of 3.25, 70 at 0.96 of 1.0, 95, 100 and 105 at 0.96–0.98 of 1.0,
   layer5-captures.md §10.7; `Game::mark_run`]. Round 3 counted the time since the last
   call, which made the walk-through's 85 → 90 countdown expire at once; that rule is
-  gone. **A trigger's OnTrigger** is its per-frame run when the script has no GameMode
+  gone. **A cell that loads again** starts the clocks of its references' scripts again
+  (`Game::restart_clocks_in`): the first run counts the time since the load, not the time the
+  reference was away, whether or not its OnLoad runs [observed so far: capture
+  p123c_seconds_passed_after_a_load_10226, incomplete: 0.015-0.016 s, one frame, after 60 s
+  away, when OnLoad ran again, and after 20 s away, when it did not; #10226], as StartQuest
+  does for a quest's script [observed: layer5-captures.md §5.4]. After PurgeCellBuffers the
+  original is not read yet (observer check 10226-seconds-passed-after-a-cell-load). The
+  Lucky 38 penthouse scene needs it: its script (SCPT 00175D8D) sets its timer to 0 in OnLoad
+  and adds GetSecondsPassed in GameMode [observed], and the time since the last visit took it
+  past all its steps at once. A reference moved or enabled into cells already
+  loaded, and a trigger nobody stood in for a while, still count the time since they last ran.
+  **A trigger's OnTrigger** is its per-frame run when the script has no GameMode
   block (`Game::trigger_frame`); it runs once for each actor inside, and only the
   first run of a frame gets the frame's time, the later ones 0 (`Game::trigger_again`)
   [documented: the GECK wiki's "time since the script last ran"; hypothesis: that the
@@ -831,7 +909,7 @@ the original (test `snapshots_round_trip`).
 | GameMode | every frame: the OnLoad blocks due (below), then running quests whose delay has passed (FormID order), then scripted references in loaded cells, disabled ones included (FormID order), then the scripted items the player carries (FormID order), then active magic effects (§7.6), then dialogue lines (§7.7). A menu opened by one of these scripts holds the ones after it until it closes (§7.7) | quest scripts before object scripts [observed for one pair: BeatrixFX's GameMode moved GameHour on and two Goodsprings windows (WastelandWindowScript, copying GetCurrentTime every frame) saw the new hour in the same frame, `L5.quest.script_order`, layer5-captures.md §9.3 c]; every other part of the order [hypothesis]; delays [observed]; carried items [observed: JarPistolPowder, `L5.quest.onadd_gamemode`; other holders not modelled, hypothesis: the wiki's Scripting for Beginners page says an item's script runs while its holder is loaded, owner export 2026-10-09]; disabled references [documented: GECK wiki Object scripts, owner export 2026-10-09] |
 | MenuMode | instead of GameMode while a menu is open (`Game::menu`, a message box included); a block's menu code must match; quests run it on their delay, counted in menu time only | VCG01's `MenuMode 1036` set stage 40 while the race menu was open [observed: layer5-captures.md §10.3]; the delay counter [hypothesis] |
 | OnActivate | an activation by hand runs the block *instead of* the default action, inside the activation; the default runs only if the block calls `Activate`; a scripted `Activate` (flag 0) runs the default and never the block; with flag 1 the block runs instead, or the default when the target has no block; the block runs on dead actors too; a block parameter (`OnActivate player`) must match the activator | [observed: `L5.quest.ref_activation`, `.dead_activation`, layer5-captures.md §8.3 d, f; documented: GECK wiki Activate] |
-| OnLoad | scripted references in a cell when it becomes loaded (the player's cell, plus the 5×5 grid outdoors), at once; a disabled actor (`ACHR`/`ACRE`, by its own flag or an enable parent) runs none until it is enabled (directly or through its enable parent), while a disabled non-actor still runs at the cell load; a reference enabled in a loaded cell at the start of the next frame, not inside Enable (again, for one that ran it disabled at the cell load) | cell load [hypothesis]; disabled non-actors at the cell load [observed: VMS15's rising plane, a disabled ACTI, had run its OnLoad while disabled, read on the line after its Enable, layer5-captures.md §8.3 d; that it was the cell load and not Enable is the narrowest reading, hypothesis]; disabled actors do not, and run it on Enable (#6018) [documented: GECK wiki OnLoad, "OnLoad blocks won't run on most disabled objects, because their 3D data isn't loaded"; observed: Cottonwood Cove's initially-disabled veterans disabled the early guards when their OnLoad ran at the cell load]; after Enable [observed: jukebox and broken radio, layer5-captures.md §8.3 d] |
+| OnLoad | scripted references in a cell when it is read (the player's cell, plus the 5×5 grid outdoors), at once, not when the player comes back to one still kept (§7.2.1); a disabled actor (`ACHR`/`ACRE`, by its own flag or an enable parent) runs none until it is enabled (directly or through its enable parent), while a disabled non-actor still runs at the cell load; a reference enabled in a loaded cell at the start of the next frame, not inside Enable (again, for one that ran it disabled at the cell load) | cell load [hypothesis]; disabled non-actors at the cell load [observed: VMS15's rising plane, a disabled ACTI, had run its OnLoad while disabled, read on the line after its Enable, layer5-captures.md §8.3 d; that it was the cell load and not Enable is the narrowest reading, hypothesis]; disabled actors do not, and run it on Enable (#6018) [documented: GECK wiki OnLoad, "OnLoad blocks won't run on most disabled objects, because their 3D data isn't loaded"; observed: Cottonwood Cove's initially-disabled veterans disabled the early guards when their OnLoad ran at the cell load]; after Enable [observed: jukebox and broken radio, layer5-captures.md §8.3 d] |
 | OnAdd / OnEquip / OnUnequip | AddItem (each item of a form list), pick-up, EquipItem / UnequipItem, on the item's script, inside the call; the item's GameMode follows by the next frame | [documented: AddItem's OnAdd; per call, not per item, hypothesis; observed: OnAdd then GameMode by the next frame, `L5.quest.onadd_gamemode`] |
 | OnDeath | KillActor | [hypothesis: at once] |
 | SayToDone | when a line said by SayTo or Say ends, after its end result script (§7.7); also the runner input `say_to_done` | after Say too [documented: GECK tutorials, level-design.md §11.2 D1]; the order [hypothesis] |
@@ -896,6 +974,43 @@ A disabled actor does not run it at the cell load (#6018) [documented: GECK wiki
 "OnLoad blocks won't run on most disabled objects, because their 3D data isn't loaded"];
 its OnLoad runs when it is enabled (`Game::note_enabled`).
 Return ends the script for the run, later blocks of the same event included (§4.2).
+
+#### 7.2.1 Cells kept after the player leaves (#10169)
+
+OnLoad runs when a cell is **read again**, not each time it is attached. A cell the player
+leaves stays in a buffer, and coming back to it while it is there runs no OnLoad [observed:
+observer captures p101a-p101e, p103a-p103d, p104a, p104b; base game, the running game's
+exterior buffer 36, interior buffer 3, grid 5; travel by `coc` and `cow`, not through a door]:
+
+| The player | OnLoad again? |
+|---|---|
+| about 10 s indoors; 3 hours passed indoors; one to three rooms in a row, then outside | no |
+| `PurgeCellBuffers` while indoors | yes |
+| 4 cells away in a straight walk, and back | no for the cells up to 4 from the far end, yes for those 5 and more from it |
+| 5 to 10, and 16, cells away and back | yes |
+| three cells east and three north, home by the same end point: along the diagonal | no |
+| the same, round the corner | yes |
+| a first room after one or two others | no |
+| a first room after three others | yes |
+
+- Outdoors it is a count of cells, not a distance [observed: p101c, p103a, p103b, p104a,
+  p104b]: 36 with the 25 attached ones, so the 11 left last [hypothesis: from the INI value;
+  10 or 11 fit the readings]. Indoors three rooms with the current one [hypothesis]. An
+  interior pushes no outdoor cell out.
+- Here (`fnv_game::kept_cells`): the counts are the INI's `uExterior Cell Buffer` and
+  `uInterior Cell Buffer` (section General), by default 36 and 3. Cells left in one step go in
+  FormID order [design: that order is not known]. The attached cells counted are those
+  scripts run in (`Game::own_cells`), not those drawn or in the physics world. With a co-op
+  guest elsewhere, the guest's cells are attached too but take no room [design].
+- On the return to a kept cell those that had no OnLoad yet run it: a reference enabled,
+  created or moved there meanwhile [design: nothing waiting for it is lost]. One that had
+  it and was moved there does not run it again [hypothesis].
+- A loaded save and a new game start with nothing kept. A cell due for its reset (72 hours,
+  ResetInterior) is reset on the return, kept or not, and runs OnReset and OnLoad
+  [hypothesis: what the original does with a kept cell that is due is not known].
+- What OnLoad left stays without it: variables, the animation group last asked of an object
+  (activators.md §5), switched radios, destroyed marks, shaders and limbs are the
+  reference's state, not the drawing's.
 
 ### 7.3 Functions
 
@@ -1023,8 +1138,8 @@ adds to the damage; RestoreActorValue takes it off, never below zero, so a value
 never restored past its permanent value [documented: the pages of those functions;
 observed: Contreras' supplies (three blocks of `RestoreActorValue <limb> 100`) left a
 head condition damaged by 40 at 100, `L5.quest.effect_start`, layer5-captures.md §9.3 b].
-DamageActorValue that leaves Health at 0 or less kills, or knocks out an essential actor
-[hypothesis: unconscious.md §2.2, whose one sighting in the original is not isolated].
+DamageActorValue that leaves less than 1 Health kills [observed: p73b, p73c, #10011], or
+knocks out an essential actor [hypothesis: unconscious.md §2.2].
 GetBaseActorValue reads the base and GetPermanentActorValue the base plus the permanent
 modifier [documented]. The override, the modifier and the damage are per reference in
 `RefExtra` (`actor_values`, `av_permanent`, `av_damage`); the permanent value of
@@ -1258,11 +1373,13 @@ Ownership lives in the reference's Layer 4 extra data; SetOwnership with no owne
 the player's base (0x7) [documented]. Destruction: the stage is the highest DSTD index
 whose health percent the remaining health (DEST health − damage) has fallen to, and
 GetDestructionStage gives it counted from 1 (index + 1), 0 when damaged above every stage,
-−1 without data or damage [documented −1: GECK wiki GetDestructionStage; the rest
-hypothesis; the count from 1 fits the masters' scripts, which compare it with values only
-it reaches: Zeta's generator core (eight stages) disables itself at 7, its Destroy stage,
-and tests 8; Point Lookout's Brain (seven stages) bursts at 7; DLC04DarMuckBubble (two
-stages) tests `>= 2` (#3053, observer check 247)]; a stage with the Destroy flag sets the
+−1 without data or damage [documented −1: GECK wiki GetDestructionStage; observed
+2026-12-24, original game, captures `p51a_car_burn_4798` and `p51b_car_after_blast_4798`
+(#9844): −1 on an untouched `Car01`, 0 once damaged above its first stage, then 1 to 6 for
+its six stages, whose damage-stage fields equal the index, so it is not that field that is
+read. The mantis egg 0x000EF40C read 2, then 3, and its script placed 12 nymphs, not 24:
+the block runs once per change, not once per stage passed]; a stage with the Destroy flag
+sets the
 destroyed state, one with Disable disables the reference, a stage change runs
 OnDestructionStageChange [hypothesis from the flag names]; a block with a parameter
 (`Begin OnDestructionStageChange 3`) runs only for the stage reached counted from 1 (DSTD
@@ -1349,8 +1466,30 @@ stays open. See [message-menu.md §4](message-menu.md#4-what-nvforever-does).
 `noTargetLookFlag` (4th parameter) is read for who turns to whom (the original turns a
 standing speaker to the target with the flag 1 as with 0 [observed 2026-11-25, observer
 check 218]; ours turns nobody with 1, a difference)
-(docs/design/dialogue-play.md §9); `forceSubtitleFlag` shows the subtitle out of hearing and with Overheard subtitles off (#7519) [hypothesis: the flag's meaning; observer check 7519-subtitle-defaults]. Since 2026-10-10 the
-choice of the line is shared with conversations (`Game::select_line`,
+(docs/design/dialogue-play.md §9). In single player, `forceSubtitleFlag` shows the subtitle
+out of hearing and with Overheard subtitles off (#7519) [hypothesis: the flag's meaning;
+observer check 7519-subtitle-defaults].
+
+[design] In co-op the host and each guest show spatial subtitles only with a local
+listener in the same worldspace or interior and within subtitle range. Forcing the
+line or the actor's subtitles overrides the Overheard switch. Only a `Say` with no
+target and its own force flag can announce text beyond that range, even across spaces.
+A directed `Say` or `SayTo` stays local when the guest cannot identify its target.
+A 2D line still uses the usual switch anywhere.
+A forced `SayTo` renewing an existing `Say` overrides the switch locally without
+turning that line into an announcement. Result scripts can replace the line
+or renew it with their own flags. With spatial subtitles (docs/design/coop-net-core.md),
+guests hear a line through the host's shared talking activator. Either game's
+actor override can enable the text in reach. Older links lack the extra source
+and local override and fall back to the speaker and the guest's actor setting.
+
+[design] For spatial subtitles, an intercom anywhere in the listener's interior
+or worldspace counts as in range, even beyond a positive Subtitle Distance limit.
+An intercom in another space counts as out of range. The same rule applies in solo
+play and to shared intercoms on co-op guests (`nvf_play::voice::hearing` and
+`subtitle_in_reach`). The exceptions for forced text and 2D lines above still apply.
+
+Since 2026-10-10 the choice of the line is shared with conversations (`Game::select_line`,
 docs/spec-notes/dialogue.md §4: quest priority, then stored order, Random stacks picked
 at random, Say Once a Day), and a response is timed in one place
 (`Game::response_seconds`). As first written:
@@ -1394,6 +1533,29 @@ at random, Say Once a Day), and a response is timed in one place
   (a Death line of a dead one aside) starts no line, spends no Say Once and runs no result
   script, and a refused SayTo's SayToDone still runs (#7075) [hypothesis]. IsTalking is 1
   while a line is said.
+- **A SayTo that says nothing, asked again** (#9352). The SayToDone of a SayTo with no
+  line runs in the next frame (above). When that block asks for its own topic again there
+  is no end to it: the Sierra Madre casino's loudspeaker (DeadMoney.esm, SCPT 0x01013D98 on
+  0x01011B04) does so without a condition for NVDLC01ElijahCasinoReturn1, 2 and 3, whose two
+  or three lines are all Say Once, so the loop starts when the last of them has been said
+  [observed: `fnvtool script decompile`, `dialogue lines` and `script run`]. It ran every
+  frame, three blocks at once after the third topic, in every place and from every later
+  save (`GameSnapshot::say_to_unsaid`). `Game::run_unsaid_ends` paces the repeat [design]:
+  - The first end for a speaker and topic still comes in the next frame. Asked for again,
+    it waits until `SAY_TO_REPEAT_SECONDS` (1 s) after the last, in the seconds lines count
+    (none while a menu holds time, `Game::time_held`; the hours of a wait or fast travel
+    are not among them), and then asks again, so a line whose conditions come true later is
+    said about a second later at most. One repeat runs a frame, the one waiting longest, so
+    several topics do not fall due together.
+  - Several asks for one speaker and topic, in one frame or while it waits, have one end,
+    not one each: a script that asks every frame would pile them up otherwise.
+  - A chain through topics not asked for in the last second goes on frame by frame; one that
+    comes back to the same speaker and topic (A, B, A) waits there like any repeat.
+  - A line of the topic that starts there meanwhile, by Say or SayTo, takes the waiting end's
+    place: the block runs when the line ends (not at all if the line is cut), not in the
+    middle of it.
+  - The pace is not saved: after a load the waiting ends all run in the first frame and are
+    paced from there. How often the original runs the block of such a SayTo is not known.
 - A Say or SayTo on a speaker already talking takes over at once, for the same topic or
   another: nothing is queued and the call is not ignored [observed: campaigns o30_say,
   o30b_say, 2026-11-14 (#1858 batch o30), the Strip Gatekeeper VFSSecuritronGreeterREF with
@@ -1523,8 +1685,8 @@ Round 3 of the contract (layer5-captures.md §9.2), frames as there:
 | `go_to_cell` | the player moves to the cell's COCMarkerHeading reference, else (outdoors) the middle of the cell at height 0, and the cells around it load [hypothesis: where `coc` puts the player matters here only for the cells it loads; the Goodsprings exterior cell has no COC marker]; no loading-screen frames |
 | `sample_jumps` | every read once per frame after the frame's scripts ran; a jump is a change of at least `min_step` from the previous sample |
 
-`given` kinds `reputation` (SetReputation) and `actor_value` (the current value, with no
-damage). Actor values are named by their script name (`encodings.json`, e.g. `NightEye`)
+`given` kinds `reputation` (SetReputation), `actor_value` (the current value, with no
+damage) and `player_sex` (`female`: as character creation leaves it). Actor values are named by their script name (`encodings.json`, e.g. `NightEye`)
 or xEdit name, ignoring case and spaces (`Nighteye`). Codes shipped source never spells
 take their AVIF Editor ID without `AV` (`PoisonResist` 19, `CritChance` 14, `FireResist`
 52, `EnergyResist` 60, `DetectLifeRange` 51) [observed: FalloutNV.esm AVIF; the original
@@ -1562,8 +1724,9 @@ Mitchell's house, acted at once [decision]. **Reads take one frame**
 pause only after steps that change the game (`capture_steps.py`).
 
 Names: `player`, a hex FormID, an Editor ID of any record, `scripted:<SCPT>[#n]` (the
-n-th placed reference whose base runs that script) and `placed:<base>` (the first placed
-reference of a base form).
+n-th placed reference whose base runs that script), `placed:<base>` (the first placed
+reference of a base form) and `door-to:<cell>` (the load door nearest the player, in its
+interior or worldspace, that leads into the cell) [design: test aids].
 
 Output: `observations`; `steps` (frame and error of each action); `given_errors`;
 `events` (§3.8 kinds: `quest_started/stopped/completed/failed`, `stage_set` with the
@@ -1723,8 +1886,11 @@ and Trudy's lines in the VCG02 / VCG03 part are still `say_info` / `say_first` i
 ## Wave 6D-10 Live Clean-Room Time, Time Multiplier & FormList Baselines
 
 - **Calendar globals, `GetCurrentTime` & `GetDayOfWeek`:** verified start calendar (`2281/9/18, h=12.02, dp=5.50, ts=30.0`), `GetCurrentTime` tracks `GameHour` (`12.02 -> 15.50`), and `GetDayOfWeek` advances modulo 7 (`5, +1=6, +7=5`) [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_19_time_globals_current_time_weekday_and_days_passed` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_19_time_globals_current_time_weekday_and_days_passed|gl(2281/9/18,h=12.02,dp=5.50,ts=30.0)|ct=12.02->15.50|dow(5,+1=6,+7=5)|gdp(0=5.501,oct13=5.501,oct19=-0.499,y82=289.501,h15=5.646)`; zero DLL, PDB, or third-party source consulted].
-- **`GetGlobalTimeMultiplier` / `SetGlobalTimeMultiplier` & `RefreshCurrentClimate`:** `GetGlobalTimeMultiplier`/`SetGlobalTimeMultiplier` round-trip (`1.00, 0.50, 2.00`), and `RefreshCurrentClimate` returns `0` (`ref=0`) [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730) + JohnnyGuitarNVSE 528, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_20_global_time_mult_session_time_and_moon_phase_edges` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_20_global_time_mult_session_time_and_moon_phase_edges|tm(1.00,0.50,2.00)|ref=0|mp(0=2,+3=2,+12=2,inv=2,trq=2)|sess(dt=0.547,gt=1)`; zero DLL, PDB, or third-party source consulted].
+- [documented: GECK Wiki, RefreshCurrentClimate, known issue] In some cases the original command has no effect unless `SetWeather` runs immediately beforehand. [design] NVForever deliberately accepts a refresh without that prerequisite. The refresh generation follows the session through start-menu loads. In co-op only the machine running the script refreshes its sky. [hypothesis] The visible effect of refreshing remains unverified. The probes establish a zero return and unchanged `GetCurrentClimate`.
+- **`GetGlobalTimeMultiplier` / `SetGlobalTimeMultiplier` & `RefreshCurrentClimate`:** `GetGlobalTimeMultiplier`/`SetGlobalTimeMultiplier` round-trip (`1.00, 0.50, 2.00`), and `RefreshCurrentClimate` returns `0` (`ref=0`) [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730) + JohnnyGuitarNVSE 528, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_20_global_time_mult_session_time_and_moon_phase_edges` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_20_global_time_mult_session_time_and_moon_phase_edges|tm(1.00,0.50,2.00)|ref=0|mp(0=2,+3=2,+12=2,inv=2,trq=2)|sess(dt=0.547,gt=1)`; zero DLL, PDB, or third-party source consulted]. `RefreshCurrentClimate` increments `Jip12State::climate_refresh_gen` so `nvforever::worldspace::script_sky` rebuilds the active outdoor `SkyState` and sky entities even when `sky.climate.form_id` is unchanged, applying runtime session `CLMT` edits (`SetClimateTraitNumeric`, `SetClimateSunTexture`, `SetClimateSunGlareTexture`, `SetClimateNightSkyModel`, and `ClimateAddWeatherType`/`ClimateRemoveWeatherType`) via `Game::session_climate_data` [documented: RefreshCurrentClimate; hypothesis: all session CLMT edits take effect on refresh/rebuild; follow-up probe `tools/capture/nvse/catalogs/stubs_b_refresh_current_climate.json`].
 - **`IsInList` / `ListGetFormIndex` / `ListAddForm` / `ListRemoveForm`:** `IsInList` matches a placed `Weap10mmPistol` (`00434F`) reference via its base form in `Repair10mmPistol` (`034232`, `in=1`), whereas `ListGetFormIndex` matches only exact stored forms (`idxB=0, idxR=-1`); calling `ListAddForm` with placed actor ref `DocMitchellREF` (`104C0F`) on `NVLegionBannedList` (`177EDE`) leaves `docIn=0`, `idxD=-1`, and `rem=-1` after `ListRemoveForm` (`doc=0`) [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, read-only console probe `w6d10_43_isinlist_base_vs_placed_ref_and_listgetformindex` (`tools/capture/nvse/catalogs/wave6d10_world_weather_water_map.json`): `PROBE|w6d10_43_isinlist_base_vs_placed_ref_and_listgetformindex|rep(in=1,idxB=0,idxR=-1)|ban(in0=0,docIn=0,idxD=-1,rem=-1)|doc=0`; zero DLL, PDB, or third-party source consulted].
+- **Wave 4 Live Observation (`GetAllItems` exclusion flags, 2026-12-29)** [observed 2026-12-29, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 5.28 (528)`, 10 official base masters, isolated clean-room staging, catalog `tools/capture/nvse/catalogs/w4_getallitems_filters_20261229.json`; no DLL, PDB, or third-party source consulted, probe `w4_getallitems_filters`]: confirms `GetAllItems` excludes non-playable items when `noNonPlayable != 0` (`mNP=13`), quest items when `noQuestItems != 0` (`mQ=11`), equipped items when `noEquipped != 0` (`mEq=7`), and all three when combined (`mAll=1`) relative to the unfiltered baseline (`m0=15`).
+  `PROBE|w4_getallitems_filters|playN=1|playNP=0|isQ=1|isEq=1|m0=15|mNP=13|mQ=11|mEq=7|mAll=1`
 
 ## Masterless plugin visibility of engine-reserved base forms
 

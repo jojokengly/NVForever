@@ -49,7 +49,7 @@ fn fixture() -> Fixture {
 }
 
 fn game(f: &Fixture) -> Game<'_> {
-    let mut game = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() });
+    let mut game = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() });
     game.player_entered(Some(FormId(CELL)));
     let ui = MemSource::default().with("owned.xml", r#"<menu name="HUDMainMenu"><rect name="Probe"><_selected>0</_selected><_neighbor>0</_neighbor><_registered>0</_registered></rect></menu>"#);
     game.ui_tree.load_menu(&ui, "owned.xml").unwrap();
@@ -138,6 +138,28 @@ fn an_unmaterialized_nonempty_original_clone_is_not_mistaken_for_an_empty_list()
     // membership of the untouched clone is implemented for ACTOR_A.
     assert_eq!(fire(&mut game, ACTOR_B), 1);
     assert_eq!((calls(&game, "selected"), calls(&game, "neighbor")), (0.0, 1.0));
+    assert_clean(&game);
+}
+
+#[test]
+fn an_untouched_populated_clone_matches_its_copied_member_only() {
+    let f = fixture(); let mut game = game(&f);
+    neighbor(&mut game);
+    register(&mut game, "selected", "let rFilter := TempCloneForm OwnedPopulatedList 0");
+    assert_eq!(fire(&mut game, ACTOR_A), 2);
+    assert_eq!(fire(&mut game, ACTOR_B), 1);
+    assert_eq!((calls(&game, "selected"), calls(&game, "neighbor")), (1.0, 2.0));
+    assert_clean(&game);
+}
+
+#[test]
+fn an_untouched_empty_clone_matches_every_actor_as_a_wildcard() {
+    let f = fixture(); let mut game = game(&f);
+    neighbor(&mut game);
+    register(&mut game, "selected", "let rFilter := TempCloneForm OwnedEmptyList 0");
+    assert_eq!(fire(&mut game, ACTOR_A), 2);
+    assert_eq!(fire(&mut game, ACTOR_B), 2);
+    assert_eq!((calls(&game, "selected"), calls(&game, "neighbor")), (2.0, 2.0));
     assert_clean(&game);
 }
 

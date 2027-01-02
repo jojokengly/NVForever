@@ -1,0 +1,22 @@
+[[scenario]]
+name = "codemod-vehicle-passenger"
+source = "[design] #11266, docs/design/code-mods-0.2.md section 12: a code mod calls Easy Pete (0x00104C80) into a car's seat with mount_actor; before, he was marked as seated but stayed, drawn and hit, where he stood"
+note = "the log gives the seat's place beside the 'actor feet' line of his drawn body: they must agree in x and y. The shot is for looking at: he stands upright in the box, there is no sitting pose. The save at 18 s, while he rides, is for codemod-vehicle-passenger-load"
+areas = ["codemod", "actors", "save"]
+paths = ["crates/fnv-game/src/vehicle_riders.rs", "crates/fnv-ai/src/rider.rs", "crates/fnv-phys/src/vehicles.rs", "engine/nvf-codemods/src/codemod_p2d.rs", "engine/nvforever/src/residents.rs", "engine/nvforever/src/residents/vehicle_seat_tests.rs", "tools/smoke/fixtures/vehicle-passenger/**"]
+env = { NVFOREVER_HOME = "vehicle-passenger-home", NVF_TEST_ACTOR_FEET = "21:6000", NVF_PLAY_TEST_FACE = "20:00104C80", NVF_PLAY_TEST_SHOTS = "21.5:vehicle_passenger.png", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "18:save smoke-passenger;18.5:close" }
+args = ["--play", "--cell", "Goodsprings", "--pos=-65950,2350,8500", "--no-voice", "--no-messages", "--codemod", "{repo}/tools/smoke/fixtures/vehicle-passenger"]
+run_seconds = 48
+expect = [
+  { re = 'vehicle-passenger.*Pete is called in from (?P<n>\d+) units away', range = [200, 20000], label = "he is called in from where he was" },
+  { re = 'save: wrote .*smoke-passenger\.nvfsave \(manual', label = "saved while he rides" },
+  { re = 'vehicle-passenger.*seated: (?P<n>[\d.]+) units off', range = [0, 1], label = "his reference is at the seat" },
+  { re = 'vehicle-passenger.*drove (?P<n>\d+) units', range = [30, 3000], label = "the car drives" },
+  { re = 'vehicle-passenger.*turned (?P<n>\d+) degrees', range = [5, 180], label = "and turns" },
+  { re = 'vehicle-passenger.*the car stands on (?P<n>\d) wheels', range = [4, 4], label = "it has not tipped over" },
+  { re = 'vehicle-passenger.*still seated: (?P<n>[\d.]+) units off', range = [0, 1], label = "he is still at the seat when it has stopped" },
+  { re = 'vehicle-passenger.*still seated: .*, (?P<n>[\d.]+) degrees askew', range = [0, 2], label = "and faces the way the car does" },
+  { re = 'actor feet: 00104C80 GSEasyPete at \((?P<n>-?\d+), -?\d+, ', range = [-66300, -64400], label = "his body is drawn out here by the car, not at the saloon (x about -67800)" },
+  { re = 'vehicle-passenger.*let out (?P<n>\d+) units from the car', range = [40, 300], label = "let out, he stands beside the car" },
+]
+forbid = ["codemod[vehicle-passenger]: gameplay stopped", "codemod[vehicle-passenger]: init failed"]

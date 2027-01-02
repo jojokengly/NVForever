@@ -1,0 +1,20 @@
+[[scenario]]
+name = "itr-eye-mesh"
+source = "docs/spec-notes/ext-itr.md §3: SetEyeMesh on an NPC's eyes applies on Update3D, and ClearEyeMesh restores the race eye meshes on Update3D"
+note = "Captures Doc Mitchell's face before calling SetEyeMesh on his EYES form with characters\\head\\eyelefthumanchild.nif and characters\\head\\eyerighthumanchild.nif, refreshes DocMitchellREF with Update3D, then calls ClearEyeMesh and Update3D again with screenshots after each."
+areas = ["scripts", "console", "actors"]
+paths = ["crates/fnv-actor/src/resolve.rs", "crates/fnv-extender/src/nvse_itr1.rs", "engine/nvforever/src/actors.rs", "engine/nvforever/src/appearance.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "off", NVF_PLAY_TEST_FACE = "11.5:DocMitchellREF,15.5:DocMitchellREF,19.5:DocMitchellREF", NVF_PLAY_TEST_LOOK = "11.8:0:-7,15.8:0:-7,19.8:0:-7", NVF_PLAY_TEST_CONTROL = "9:flashlight", NVF_PLAY_TEST_CONSOLE = "2:DocMitchellREF.SetRestrained 1;2.3:DocMitchellREF.moveto player 0 55 0;2.6:DocMitchellREF.SetAngle Z 180;3:close;13:SetEyeMesh (DocMitchellREF.GetEyes) \"characters\\head\\eyelefthumanchild.nif\" \"characters\\head\\eyerighthumanchild.nif\";13.5:close;17:ClearEyeMesh (DocMitchellREF.GetEyes);17.5:close", NVF_PLAY_TEST_SCRIPT = "14:call:DocMitchellREF:Update3D,18:call:DocMitchellREF:Update3D", NVF_PLAY_TEST_SHOTS = "12:eye_mesh_before.png,16:eye_mesh_set.png,20:eye_mesh_cleared.png" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 23
+order = [[
+  "console: > SetEyeMesh (DocMitchellREF.GetEyes) …",
+  "script: test aid calls Update3D on DocMitchellREF",
+  "console: > ClearEyeMesh (DocMitchellREF.GetEyes)",
+  "script: test aid calls Update3D on DocMitchellREF",
+]]
+expect = [
+  { text = "script: test aid calls Update3D on DocMitchellREF", count = 2, label = "Update3D ran after SetEyeMesh and after ClearEyeMesh" },
+  { text = "test aid: face 0x00104C0F at ", count = 3, label = "the player faces Doc half a second before each picture (he is restrained, in front of the player and turned to them)" },
+]
+manual = "Compare eye_mesh_before.png (initial race eyes), eye_mesh_set.png (after SetEyeMesh to child eye meshes + Update3D), and eye_mesh_cleared.png (after ClearEyeMesh + Update3D) on Doc Mitchell's eyes."

@@ -1,0 +1,94 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "w2_is_sound_playing_from_path_20261229",
+  "description": "Compare a looping path immediately and on later callbacks, first in 2D, then on a reference, then after stopping.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30",
+    "JohnnyGuitarNVSE": "5.28",
+    "ShowOffNVSE Plugin": "1.84"
+  },
+  "batches": [
+    {
+      "id": "w2_is_sound_playing_from_path_20261229",
+      "title": "IsSoundPlayingFromPath",
+      "extender": "JIP LN NVSE 57.30, JohnnyGuitarNVSE 5.28, ShowOffNVSE Plugin 1.84",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "johnnyguitar.dll",
+        "ShowOffNVSE.dll"
+      ],
+      "default_wait_ticks": 1,
+      "probes": [
+        {
+          "id": "pathstate",
+          "bucket": "A",
+          "extender": "JIP LN NVSE 57.30, JohnnyGuitarNVSE 5.28, ShowOffNVSE Plugin 1.84",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "johnnyguitar.dll",
+            "ShowOffNVSE.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": true,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/w2-is-sound-playing-from-path.md",
+          "spec_line": 10,
+          "functions_tested": [
+            "IsSoundPlayingFromPath",
+            "PlaySoundFromPath",
+            "PlaySound3DFromPath",
+            "StopSoundFromPath"
+          ],
+          "claim": "Compare a looping path immediately and on later callbacks, first in 2D, then on a reference, then after stopping.",
+          "expected": "PROBE|pathstate|1,0|\nPROBE|two_d|1,0,1|\nPROBE|three_d|1,1,0|\nPROBE|stopped|0,0|",
+          "script_lines": [
+            "int a = PlaySoundFromPath \"Data\\w2_test.wav\" 0 0 0 1",
+            "PrintToConsole \"PROBE|pathstate|%g,%g|\" a (IsSoundPlayingFromPath \"Data\\w2_test.wav\")"
+          ],
+          "extra_steps": [
+            {
+              "suffix": "three",
+              "wait_ticks": 1,
+              "script_lines": [
+                "PrintToConsole \"PROBE|two_d|%g,%g,%g|\" (IsSoundPlayingFromPath \"Data\\w2_test.wav\") (IsSoundPlayingFromPath \"Data\\w2_test.wav\" Player) (IsSoundPlayingFromPath \"Data\\W2_TEST.wav\")",
+                "StopSoundFromPath \"Data\\w2_test.wav\"",
+                "Player.PlaySound3DFromPath \"Data\\w2_test.wav\" 0 0 1"
+              ]
+            },
+            {
+              "suffix": "stop",
+              "wait_ticks": 1,
+              "script_lines": [
+                "PrintToConsole \"PROBE|three_d|%g,%g,%g|\" (IsSoundPlayingFromPath \"Data\\w2_test.wav\") (IsSoundPlayingFromPath \"Data\\w2_test.wav\" Player) (IsSoundPlayingFromPath \"Data\\w2_other.wav\")",
+                "StopSoundFromPath \"Data\\w2_test.wav\""
+              ]
+            },
+            {
+              "suffix": "end",
+              "wait_ticks": 1,
+              "script_lines": [
+                "PrintToConsole \"PROBE|stopped|%g,%g|\" (IsSoundPlayingFromPath \"Data\\w2_test.wav\") (IsSoundPlayingFromPath \"Data\\w2_test.wav\" Player)"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

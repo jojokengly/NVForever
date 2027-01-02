@@ -3,7 +3,7 @@ name = "ui-scale-read"
 source = "issue #1631: the second half of the UI scale round trip: the next start reads ui-scale 70% from the home ui-scale-write kept it in and draws the HUD at that size, each piece kept at its edge"
 areas = ["hud", "settings"]
 paths = [
-  "engine/nvf-play/src/interface.rs", "engine/nvf-play/src/settings.rs", "engine/nvforever/src/settings.rs",
+  "engine/nvf-play/src/interface.rs", "engine/nvf-play/src/settings.rs", "engine/nvf-platform/src/settings.rs", "engine/nvforever/src/platform_rows.rs",
   "engine/nvf-play/src/hud*.rs", "engine/nvf-play/src/script_hud.rs", "engine/nvf-play/src/reticle.rs",
   "engine/nvf-play/src/xp_meter.rs", "engine/nvf-play/src/radiation.rs", "engine/nvf-play/src/compass.rs",
   "engine/nvf-play/src/tiles/draw.rs", "crates/fnv-game/src/ui_hud.rs", "crates/fnv-game/src/ui_hud/**",

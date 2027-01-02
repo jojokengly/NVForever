@@ -1,0 +1,17 @@
+[[scenario]]
+name = "stealth-boy-standing"
+source = "issue #10085 (docs/spec-notes/actor-behaviour.md §2.3): an enemy fights a player who stands near it in plain view with a Stealth Boy on, and the cloak ends no fight [observed in the original, 2026-12-27: from 500 units in 30 of 30 trials within 1 s, 0 of 41 fights ended in 25 s]. It checked the opposite until then (#9149)"
+note = "The cleared Searchlight Airport runway of detection-combat-target-sneak. The player uses a Stealth Boy at 2.5 s; a LvlFiendGun is placed at 4 s, put 300 units north of it and turned to face it. The player stands still until 12 s, then runs sideways for 1.5 s, and loses the Stealth Boy at 17 s (DispelAllSpells). Must show: a fight at once, held to the end of the cloak. Not run yet since the change (written on a machine without game data)"
+areas = ["detection", "alert", "aid"]
+paths = ["crates/fnv-game/src/detection.rs", "crates/fnv-game/src/awareness.rs", "engine/nvforever/src/detection.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "1:killall;1.3:close", NVF_PLAY_TEST_GIVE = "00043E94:1", NVF_PLAY_TEST_DROP = "2.5:00043E94:use", NVF_PLAY_TEST_MOVE = "12:0:1,13.5:0:0", NVF_PLAY_TEST_SCRIPT = "4:call:player:PlaceAtMe:LvlFiendGun:1:300:0,5:moveto:0xFF000000:player:0:300:0,5.2:call:0xFF000000:SetAngle:z:180,17:call:player:DispelAllSpells" }
+args = ["--cell", "Goodsprings", "--pos=39511,-116487,6180", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 22
+order = [[
+  { re = 'stealth field: on \(Chameleon 75\)', label = "the Stealth Boy is on" },
+  { re = 'alert: .*FF000000 \S+ → Combat: detects the player', label = "the Fiend fights the cloaked player" },
+  { re = 'stealth field: off\s*$', label = "the Stealth Boy is gone" },
+]]
+forbid = [
+  { re = 'alert: .*FF000000 Combat → (Lost|Normal)', until = 'stealth field: off\s*$', label = "the cloak ends the fight" },
+]

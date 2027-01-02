@@ -208,6 +208,26 @@ What this shows:
 4. Getting off plays in the frame of step 2 again, the root following the clip's `Bip01`
    track; when it ends the root turns by the difference from the standing turn.
 
+**A child is raised** (`child_lift`). An adult's root keeps the entry point's height
+throughout; a child's goes up during the clip, as the clip lowers the body, and stays up
+once settled [observed: a boy of 0.8 and an adult on bedding 0x00172FFE, both starting at z
+5007.93: the adult ends there, the boy at 5018.98; job
+p90b_adult_on_the_forecasters_bedding_10014, #10014]. x and y are not scaled [observed there].
+
+- `lift = (1 − height) × (H0 − h)`: `h` is the pelvis's height above the root in the clip at
+  full size, `H0` that height at the clip's start [hypothesis: fitted to that one clip and
+  height, largest error 0.26 units over 80 samples; not fitted to it but right: with the
+  lowering an adult showed on couch 0x0010ABB2, Pete, 0.85, comes to z 4.99 there; measured
+  4.87 to 5.20, p70b_pete_on_the_couch_8727]. A child of 0.8 on that couch comes to 6.41 by
+  the rule; not observed, no child sat down in two runs (#8727).
+- We read `h` from `Bip01 NonAccum`'s z. While the loop plays, the getting-on clip's last
+  height stays; the getting-off clip lowers the child the same way [design: neither the loop's
+  own movement nor getting off was measured].
+- Children only (the race's Child flag). Whether an adult whose height is not 1 is moved by
+  the same rule was not measured, so those stay level [design].
+- The Forecaster himself lies 0.8 higher and 5.8 further along y than that boy; the reason is
+  not known [observed there].
+
 Checked on `chair01` from the left and the front, unturned and turned: the seat frame
 lands within 2.5 units of the model's origin facing its +Y, and the actor ends within 1.5
 units of the entry point with its back to the chair (`fnv_actor::furniture` tests). Seen
@@ -217,17 +237,29 @@ in the engine: §7.
 
 1. **Which marker an actor takes** when several are enabled, and whether it must be
    reachable on the navmesh (level-design.md §6 says the approach side needs navmesh).
-   Here: the nearest enabled one [design].
+   Here: the nearest enabled one [design]; for a bed a Sleep package names with radius 0,
+   the one with the shortest way over the navmesh (§7, The way to a bed, #9162) [design].
 2. **Whether the player walks to the marker** or is put there. Here: put there [design].
 3. **Occupied furniture**: one user per marker, per seat or per reference? Benches have
    one marker per seat; chairs three markers for one seat. Here: one user per reference
    unless every marker has ID 14 or 15 (benches, tables of stools), where it is one per
-   marker [design]. The AI's choices count the same way, the player included: such a
-   piece is open while fewer actors than its enabled markers hold it, anything else
-   while nobody does (`fnv_ai::furniture::Held`, `FurnitureFacts::users_at_once`; #5544)
-   [design]. A bed in use is therefore never the player's to use, and the
-   crosshair on it targets its sleeper (simulation.md §5, crosshair activation; #3231)
-   [design].
+   marker, or every marker is a bed's (IDs 1–9), where it is one per sleeping place
+   [design]. A bed marker's sleeping place is the spot its getting-in clip leaves the
+   body, taken as 68.4 units ahead of the marker (`bedleft_enter`'s forward travel, §4);
+   markers whose spots are under 40 units apart (about a body's width lying on its side,
+   an engineering number), or whose spots crossed (each carried past the other: sides
+   nearer each other than the reach), are one place (`fnv_actor::furniture::one_sleeping_place`):
+   a twin bed's two sides lead to its middle and take one sleeper, a queen bed with both
+   sides enabled (`BedQueenBothSides`) takes two, one per half [design, #9016: in a player
+   report Johnson and Ruby Nash both had `PrimmNashSleepPackage` on one
+   `BedQueenBothSides`; Johnson lay down and Ruby, refused the bed, stood in it and read
+   as crouching on the mattress; the marker positions were not to hand, observer check
+   9016-two-sleepers-one-bed]. The AI's choices count the same way, the player included:
+   such a piece is open while fewer actors than its enabled markers (on a bed, its
+   enabled markers' sleeping places) hold it, anything else while nobody does
+   (`fnv_ai::furniture::Held`, `FurnitureFacts::users_at_once`; #5544) [design]. A
+   one-sleeper bed in use is therefore never the player's to use, and the crosshair on
+   it targets its sleeper (simulation.md §5, crosshair activation; #3231) [design].
 4. **GetSitting 1**, and whether the loop is chosen once or looked up again.
 5. **The blend keys** and how the game crosses from clip to loop.
 6. **Camera**: what the first-person view does while getting on. Here the view is the
@@ -285,7 +317,38 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   marker before sitting (owner's playtest 2026-10-16: "moonwalks"). `GetUp`, or `stay` seconds on the furniture, starts getting off. When
   it is off, the components are removed and a traveller's position and heading are
   updated. One user per reference, except where every marker has ID 14 or 15 (one per
-  marker) [design, §5 item 3].
+  marker) or every marker is a bed's (one per sleeping place, #9016) [design, §5 item 3].
+- **Furniture far from where the actor's package has it stop** (`fnv_ai::carry`,
+  `Ai::go_to_furniture`; #10115) [design]. A package's place is reached anywhere within
+  its radius, and an "in cell" place anywhere in the cell, so an actor can be there while
+  the furniture the package gives it is a room away. Furniture more than 256 units from the
+  actor is walked to over the navmesh first (a bed at its entry marker, as below), kept
+  for it on the way, and used on arrival;
+  someone on it by then, the package looks again from its own place (it waits and looks
+  every 5 s, as for any seat held). With no way there (behind a door closed to it, on a
+  floor of its own) the actor stays where it is and is not sent again. The log says "its
+  furniture … is N units off". A restrained actor, and a seat it is sent to over its
+  package, are not walked for: the refusal beyond 400 units above stands. Before, the use
+  was asked for on the spot, refused, and the actor stood for good: the Gun Runners' three
+  gunsmiths by night, their Sleep package (0x000F6215) "in cell" and their beds 1,800 to
+  2,400 units off [observed: NVForever's log, 2026-12-27; `fnvtool esm decode`].
+- **The way to a bed** (`fnv_ai::carry`, `Ai::bedside`; #9162) [design]. A Sleep package
+  whose place is a bed itself with radius 0 (by reference or as the actor's linked
+  reference) walks its actor to the bed's entry marker, over the navmesh and so round the
+  frame, and the last steps above start there. The marker is the enabled, free one with
+  the shortest way to it whose way ends within 64 units of it; one the navmesh gets to
+  (within 32 units) comes before one it only gets near, which may be against a wall. The
+  markers of the sleeping places that others in the bed, or on their way to it, have are
+  passed over (§5 question 3), so two sleepers of a queen bed walk to a side each; when
+  they have them all, the actor stops at a marker and not in the occupied bed. With no
+  marker in reach of the navmesh, or none known, it goes to the bed's origin as before.
+  Before, it always did: the origin is the bed's middle, so it stopped at whichever edge
+  of the bed the navmesh came nearest to the middle, and the last steps took it straight
+  through the frame to the marker [observed: player report R-T4WP6P5F, Andale's
+  JackSmithREF on AndaleJackSmithSleep23x6, which walked to the bed's origin and took its
+  last steps from 139 units off]. How the original goes to a bed: observer check
+  9162-way-to-a-named-bed. Seats, a Sleep package with a radius or "in cell", a Travel
+  package to a bed and a sandbox's own bed are walked to as before.
 - **Leaving the cell and coming back** [design; owner's playtest 2026-10-11]. An actor
   whose visual is taken away while it is on furniture (or walking up to it) gives the
   furniture up at once (log: `is off … unseen (no longer drawn)`), so the furniture is
@@ -299,6 +362,23 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   0x0010618E activated at 14 s and ProspectorSaloonDoor at 24 s; `--cell Goodsprings
   --play --hour 11.9` with Pete on 0010634A, the saloon entered, two hours waited inside
   and the saloon left].
+  A script's MoveTo ends the seat: the actor is off its furniture at once wherever its
+  package has it, also when the move comes while a loading screen, a menu or a
+  conversation holds the game and nobody has thought since. If the package still gives it
+  that furniture it goes there as anyone does, from where the script put it, and is not
+  put on at once [design, #9249]. Before, the furniture noted at the last update before
+  the hold still counted as wanted, so the move left the seat and the redrawn actor was
+  put `back on` it: Joshua Graham, moved beside the player for Crush the White Legs, sat
+  again at The Narrows 14,373 units away [observed: player report R-6DT2NKAC's log].
+  What the original does with an actor moved right beside its own seat is not observed.
+  An actor put on its furniture in the frame it was moved is drawn on it, not as far off
+  as it had just been moved (`game_place`, #9599). An arrival does both at once when the
+  actor was drawn before the last cells were in: on 0.10.2 Little Buster (Camp McCarran,
+  07:28) and the Forecaster (188 Trading Post, 01:29) were not on their beds, the
+  Forecaster drawn 220 units away; since, both lie on them [observed in NVForever,
+  2026-12-26: `arrive-bed-little-buster`, `arrive-bed-forecaster`; player reports
+  R-YHM9KG6K, #9238, and R-WZK335A3, #10014 (that the second is this fault too:
+  hypothesis, its log does not reach back to the arrival)].
   Put back on at once, the loop does not start at its beginning but at the actor's own
   place in it, from its reference (`fnv_actor::furniture::stay_offset`; log: `starts its
   … loop N% in (on at once)`), so two actors drawn on like furniture in one frame do not
@@ -334,7 +414,20 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   package's progress across a knockout is not observed, hypothesis]. A Use Weapon
   package whose place is furniture would start its weapon use afresh; no such package
   is known [hypothesis]. SetUnconscious alone does none of this: the scheduled sleepers set it while
-  lying in bed (unconscious.md §5.1) [hypothesis].
+  lying in bed (unconscious.md §5.1) [hypothesis]. One its own OnLoad block made unconscious
+  beside the bed its Sleep package gives it is put on that bed at once (unconscious.md §5.2
+  rule 6a, #9541) [hypothesis].
+- **A seat taken before the actor comes** [design, #8204]. The AI leaves out furniture
+  others hold (packages.md §3.1 "What others hold", #5544), so an actor whose package's
+  furniture is all taken is not sent to it and no refusal follows. It stands at its
+  package's place and looks again every 5 s (`fnv_ai::Ai::look_for_freed_seat`), the wait
+  of a refused one below, and takes the furniture once it is free. Before, it settled
+  without furniture for good: Easy Pete stood beside his empty chair [observed in
+  NVForever: smoke `resident-furniture-refusal-retry`]. The player counts as the others do:
+  in 0.10.2, which had no such look, Doc Mitchell stood by his chair for good when the
+  player sat on it as he came and then on the couch, and the psych test never started
+  (#10827, smoke `doc-chair-player-took-it`). What the original does is not captured;
+  observer check 10827-player-stays-on-docs-chair asks.
 - **A refused resident** [design, #1506; an NVForever choice, not checked against the
   original game]. `Furnishings::plan` says why it refuses (`furniture_retry::Refusal`);
   the words stay those of the log and the player's message. `drive_actors` takes the
@@ -393,7 +486,9 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
 - **A bed with Lie down in beds off** (the default) [a contributor's request 2026-12-11,
   #7423; off by default: maintainer decision 2026-12-13, on #7427]: furniture whose base sets
   marker-flag bit 31 ("sleep", §1) opens the Sleep menu at once for a sleep in that bed
-  (`OpenWait::bed`) and the player stays standing. A bed in use is still refused.
+  (`OpenWait::bed`) and the player stays standing. A bed in use is still refused, a
+  two-sided bed with someone in one sleeping place too, though its other place is free
+  (only Lie down in beds lets the player lie there) [design, #9016].
 - **The player on a bed** (Lie down in beds on) [owner request 2026-10-10; engineering
   choices, the original's player never lies down]. Activating a bed is a use like any other: the entry point is
   the nearest enabled marker (IDs 1–6), the clips are the ones the IDLE tree names under
@@ -439,12 +534,39 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
     `GetSitting` condition, the BarKeep) is used as any furniture is (unchanged).
   - With no getting-on clip but a loop (The Pitt's `DLCPittSlaveDynamicIdle`), the loop
     gets the actor on, as the BarKeep's own clip does both ways [design].
-  - With neither, the actor *steps on*: it takes the last steps to the entry point as
-    for a seat (§7, Actors), turns to the entry heading, and is on at once: no clip, its
-    ordinary standing pose, held at the entry point facing the marker's way [design;
-    how the original's actor gets onto a spot with no clip: observer check
-    5550-work-spot-step-on]. Getting off has no clip either (the tree has none under
-    ID 22): it is off at once, at the entry point.
+  - **Whether an actor sent to one gets on is asked when it is there** (#7147;
+    `fnv_ai::furniture`, `Eligibility::weigh_spot`), in two rules made from one case, the
+    Atomic Wrangler's roulette dealer. In the original his script's two Travel packages end
+    at his marker (0x00161507, base 0x0011FC5D), and he stood at its point and read
+    `GetSitting` 0 for the whole game hour, 240 samples, with both packages in it
+    [observed: observer check 7147-wrangler-dealers-stand-at-marker, run o38]. His
+    marker's one clip (IDLE 0x0011FC5B under 0x0011FC5A, form list 0x0011FC5C) asks for the
+    dealer's own Variable01 above a threshold; his script raises it with the second package
+    and clears it about a minute later [observed: FalloutNV.esm, `fnvtool esm decode`,
+    `script decompile`; #10658].
+    1. *No clip for the actor*: it stands. The conditions of the idles down to each clip
+       (`FurnitureFacts::work_spot`, `UseIdles::spot_ways`) are asked of it, but for those
+       about being on the piece or changing from moment to moment. That is his first
+       package [hypothesis: that the missing clip is the reason, and so for every spot]. A
+       spot with no clip for anyone is given to nobody; a Find, a search or a sandbox does
+       not ask a clip's conditions and may still choose a spot that has one.
+    2. *It stands there already*: a Travel package that begins while the actor stands at the
+       spot, kept off it by the package before (rule 1, a patrol's hold, or this rule),
+       leaves it standing. That is his second package, where rule 1 lets him on
+       [hypothesis: that a Travel begun at its place is done without its furniture being
+       taken. Nothing in the data shows it, and it is kept narrow: work spots only, and only
+       after a package that had the actor stand there, as an actor put beside its spot on a
+       load gets on, the barkeepers of #7148. So a dealer whose first package after a load is
+       the second Travel gets on until it ends].
+    Kept off, the actor stands turned the way the marker faces [design], its package done or
+    its patrol's hold running as on arrival anywhere. A Use Item At that names such a spot
+    stands at it as at a plain marker.
+  - Who is put on such a spot all the same (`--npc-sit`, a run without the facts) *steps
+    on*, as every actor did from #8165 to #7147: the last steps to the entry point as for
+    a seat (§7, Actors), a turn to the entry heading, and on at once: no clip, its
+    ordinary standing pose, held at the entry point facing the marker's way [design].
+    Getting off has no clip either (the tree has none under ID 22): it is off at once, at
+    the entry point.
   - Any other marker with no getting-on clip is refused as before (`no clip for getting
     onto marker N`).
   - The player is not offered a clip-less work spot (`no clip for getting onto marker
@@ -631,7 +753,7 @@ says how the original decides, only that a watch of it found no creature on furn
   references, an authored game with no quest started, and nothing drawn: it shows what the
   rule does here, not what the original does.
 
-Two rules, applied before a choice or a reservation (`fnv_ai::furniture`). A search looks
+Three rules, applied before a choice or a reservation (`fnv_ai::furniture`). A search looks
 past what does not fit, so a near piece does not hide a farther one and a Find does not count
 it. Named furniture that does not fit is nothing to use: the actor goes to the package's place
 and stands, or a Find or a Use Item At ends with nothing used, and its goal is met.
@@ -640,6 +762,7 @@ and stands, or a Find or a Use Item At ends with nothing used, and its goal is m
 |---|---|---|
 | **Compatibility**: not a creature with no clip for it | a sandbox's beds, meal seats and seats; a Sleep or Eat package's search; what a package names or links to; a patrol point; what a Find or a Use Item At looks for or names | idle markers, PlayIdle, the player |
 | **No cross by choice**: no enabled marker of ID 10 (§2) | a sandbox's beds, meal seats and seats; a Sleep or Eat package's search | what a package names or links to, so the crucified stay on theirs; a patrol point; what a Find or a Use Item At looks for or names, which is what its package asks for |
+| **Work spots** (#7147, §7): not a base whose every enabled marker has ID 22 when the tree has no clip for it; nor, asked on arrival at the one a package names, when the clip's conditions fail for the actor or it was standing there before its Travel began | everything the first rule applies to, whoever the actor is; the second part, what a package or a patrol point names | what `--npc-sit` puts on it |
 
 Marker IDs come from the model, by the flags that enable them by index (§1): the record's
 flags alone do not tell a cross from a chair. No species list, FormID or editor ID comes
@@ -647,7 +770,7 @@ into it.
 
 **Compatibility** (`fnv_actor::furniture_facts`) has three answers. What the actor is comes
 from its own record, a leveled base's pick if its base is a list: `NPC_` is a person and `CREA`
-a creature, whatever template its model comes from (`fnv_game::nvse_nx::is_creature`). Its
+a creature, whatever template its model comes from (`fnv_extender::nvse_nx::is_creature`). Its
 skeleton is the one that template gives.
 
 | | Skeleton found, tree gives a clip from its folder | Skeleton found, no such clip | Skeleton not found, or the actor or the model not read |
@@ -713,7 +836,10 @@ stages were not searched.
 **Reporting.** The AI's event `furniture_eligibility` is written once per actor and piece
 when a piece was excluded, and once per actor, with reason `no-evidence`, when an answer was
 Unknown. The game logs `ai furniture eligibility: actor=<ref> furniture=<ref>
-decision=excluded|unknown reason=casual-marker-10|no-clips-for-skeleton|no-evidence`.
+decision=excluded|unknown reason=casual-marker-10|work-spot-without-clip|stands-at-work-spot|no-clips-for-skeleton|no-evidence`. A
+sandbox leaves out a reference flagged Ignored By Sandbox (XIBS, #7351) before these rules
+are asked, and says so with reason `ignored-by-sandbox`, once per actor and piece of
+furniture within its reach (#8893) [design].
 `fnvtool ai run` gives the same events, and for each actor `furniture`: its `starts` per
 piece and its `excluded_pieces` per reason over the whole run (not capped as `events` is),
 and `unknown`, null when the run has no facts. The facts are read once for a run, the models

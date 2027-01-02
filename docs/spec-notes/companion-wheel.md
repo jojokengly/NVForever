@@ -2,10 +2,10 @@
 
 **The words** (`fnv_game::companion_wheel::Command::label`): the original's where its
 screen was seen showing them [observed: docs/spec-notes/screen-strings-observed.md, #5566]: Be Aggressive, Use Stimpak, Wait
-Here, Talk To, Back Up, Keep Distance, Open Inventory and Use Melee; the lines under the
+Here, Talk To, Back Up, Keep Distance, Open Inventory and Use Melee, and in the other
+states Be Passive, Follow Me, Stay Close and Use Ranged (#11078); the lines under the
 wheel "HP <now>/<full>" and "Stimpak <n>" for Use Stimpak, "Wg <carried>/<capacity>" for
-Open Inventory. The other states (Be Passive, Follow, Stay Close, Use Ranged) are
-NVForever's words by analogy until seen [design].
+Open Inventory.
 
 Tags as in `nif.md`: `[documented]` cites a page or file, `[observed]` says what was looked
 at, `[hypothesis]` is a reading nothing has confirmed yet, `[design]` is NVForever's own
@@ -74,9 +74,16 @@ tests. Smoke scenario `companion-wheel-boone`. Follows `docs/design/followers.md
   conversation [documented: SetPlayerTeammate]. `Runtime::talk_after`,
   `Game::open_companion_wheel`. With a menu or a conversation already open it is talked to
   instead [design].
-- **MenuMode 1075** [hypothesis: the GECK wiki's MenuMode list as remembered, between
-  the Vigor Tester's 1074 and the trait menu's 1084, both observed; no shipped script asks
-  for it, the export lacks the page]. While open, the game is held as behind every menu:
+- A Code Mod companion (made a teammate by a Code Mod's `set-companion`) keeps the wheel:
+  activating it opens the wheel and not the Code Mods 0.2 activator prompt or programmatic
+  dialogue root registered for it. When a dialogue root is registered for the companion
+  (`Phase2cBridge::find_dialogue_root`, by reference or base) the wheel's Talk opens that
+  root, in the shape activation opens a root, instead of the authored GREETING topic
+  [design, #9728]; every other command is the authored one. An ordinary NPC with a root
+  still opens it on activation.
+- **MenuMode 1075** [observed: `MenuMode 1075` is 1 while the wheel is open and 0 once it is
+  closed, `tools/capture/companion_wheel/printed/cwheel.txt`; no shipped script asks
+  for it, the wiki export lacks the page]. While open, the game is held as behind every menu:
   no game time, MenuMode blocks run.
 - Not saved; `Game::companions` holds it.
 
@@ -90,7 +97,7 @@ scripts do the work [observed, FalloutNV.esm]:
 | Button | Topic said (state → topic) | What the lines' scripts do [observed] |
 |---|---|---|
 | Stay / Follow | following → FollowersWait; waiting → FollowersLetsGo | Wait: `set <ref>.Waiting to 1`, EvaluatePackage, `VNPCFollowers.fFollowerWaitingLeaveDay`, Boone's faction; Let's Go: in its **end** script `Waiting 0`, EvaluatePackage |
-| Aggressive / Passive | passive → FollowersTacticsCombatAggressive; aggressive → …Passive | `FollowerSwitchAggressive` 1 / 0 |
+| Aggressive / Passive | passive → FollowersTacticsCombatAggressive; aggressive → …Passive | `FollowerSwitchAggressive` 1 / 0 where the line has a script; the wheel sets it itself too (below) |
 | Near / Far | near → FollowersTacticsDistanceLong; far → …DistanceDefault | `IsFollowingLong` 1, `IsFollowingDefault` 0, EvaluatePackage (and back) |
 | Ranged / Melee | ranged → FollowersTacticsCombatMelee; melee → …Ranged | SetCombatStyle FollowersCombatStyleMelee / Ranged, `CombatStyleRanged` / `CombatStyleMelee` |
 | Open Inventory | FollowersTrade | OpenTeammateContainer (Boone's only line, INFO 0x000B16BF, also asks VFreeformNovac.nSnipersRevengeStage == 30, which his hire chain's INFO 0x0015F30C sets) |
@@ -98,7 +105,22 @@ scripts do the work [observed, FalloutNV.esm]:
 | Talk | — | the conversation, from the greeting |
 | Back Up | — | — |
 
-- That the wheel says these topics, rather than setting the variables itself, is a
+- **The wheel sets `FollowerSwitchAggressive` itself**, at once, on every press of
+  Aggressive / Passive, whatever the companion's line does [observed: Veronica, Arcade and
+  Cass in the original, 20 presses, the variable read after each,
+  `tools/capture/companion_wheel`]. It stays when the wheel closes [observed: Arcade, closed
+  while aggressive and still so when opened again, `printed/creopen.txt`; the other two were
+  passive each time their wheel closed, so their runs do not show it]. Several companions' lines
+  have no result script: both of Veronica's lines to be aggressive, Arcade's and all but one of Cass's
+  [observed: FalloutNV.esm, INFO 0x0014F151, 0x0014F152, 0x00166DB4, 0x0015CA7D to 0x0015CA81;
+  Cass's 0x0015CA82 has one]. So a wheel that left it to the line did nothing for Veronica and
+  Arcade and only sometimes worked on Cass (#11078).
+- **Near / Far it leaves to the line** [observed: the same runs]. Cass's lines change
+  `IsFollowingLong` and `IsFollowingDefault`. Arcade's (0x00166DC6, 0x00166DAC) have no
+  script: in the original the words change and nothing else does, neither a variable nor his
+  package, and the wheel opened again says he is near. In NVForever his words stay as they
+  are too [design: the button says what the companion does].
+- That the wheel says these topics is a
   [hypothesis]: it gets each companion's own replies and the quest's bookkeeping. The
   first line of the topic the companion can say is the one (`Game::select_line`); a
   companion with no such line cannot use the button (it is dimmed) [hypothesis].
@@ -111,7 +133,7 @@ scripts do the work [observed, FalloutNV.esm]:
   wheel's subtitle place (`Game::update_wheel_line`) [design: as the conversation's own
   lines go on behind it]. The wheel stays open after a command, but for Talk (the
   conversation opens) and Open Inventory (the container menu opens once it is closed)
-  [hypothesis]. Open Inventory's line ("Fine by me.") goes on while the inventory is open,
+  [hypothesis]. Open Inventory's line goes on while the inventory is open,
   heard as it comes up [owner, 2026-10-27] (`Companions::trading`).
 - **What the variables then do**:
   - `Waiting`, `IsFollowingLong`: the companion's Wait (Guard) and Follow LONG/DEFAULT
@@ -155,13 +177,15 @@ scripts do the work [observed, FalloutNV.esm]:
 
 ## 5. What it shows
 
+- In the original the words change with the press, and the icon goes with the words, so that
+  right after a press it shows the state before; opened again, it shows the state
+  the companion is in [observed: `tools/capture/companion_wheel/printed`, `creopen.txt`].
+  NVForever's shows the new state at once [owner, 2026-10-27].
 - The icon shows the state the companion is in: the alternative icon while it waits, is
   aggressive, keeps far, fights at range [observed: the owner's screenshots show a
   passive companion's peaceful icon and a ranged companion's rifle].
-- The words under the title are what the button does now ("Wait"/"Follow",
-  "Aggressive"/"Passive", "Far"/"Near", "Melee"/"Ranged", "Use Stimpak", "Talk", "Back Up",
-  "Open Inventory") in a filled amber bar with dark letters; over the hub the bar says
-  "Exit" [observed: the bar, "Use Stimpak", "Exit"; hypothesis: the other words].
+- The words under the title are what the button does now (the list at the top) in a filled amber bar with dark letters; over the hub the bar says
+  "Exit" [observed].
 - The bottom lines: Use Stimpak's "HP <now>/<full>" and "Stimpak <n>" [observed]; Open
   Inventory's "WG <carried>/<capacity>" [observed: the figures, the owner's word;
   hypothesis: the "WG"]; none for the others [hypothesis].
@@ -189,6 +213,12 @@ scripts do the work [observed, FalloutNV.esm]:
   wait does not. Seen in the original: a teammate's IsSneaking followed the player's in the
   same sample, on and off; with the teammate flag cleared, the same NPC on its Follow
   package did not sneak [observed: npc-behaviour-compare.md §15.1].
+- [design, #9094] In co-op, a guest-led teammate on a Follow or Accompany package
+  targeting the player mirrors the stance sent by its own guest leader. A missing,
+  disconnected or loading stand-in contributes no sneak stance. The host shares the
+  guest-led teammate's stance even when its body is drawn only on a guest's screen. On a
+  guest, the local crouch system (`sneaking.rs`) leaves the host's NPCs alone: their stance
+  comes from the host.
 - As it starts it says FollowersStealthing ("Going stealthy…", Cass's line) when it has a
   line and is not saying another [hypothesis: when the topic is said]
   (`Game::companions_sneak`).
@@ -206,3 +236,24 @@ scripts do the work [observed, FalloutNV.esm]:
 - **Companion wheel disable & teammate ammo defaults** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`; no DLL, PDB, or third-party source consulted, probe `w6d8_16_companion_wheel_disabled_and_ammo_edges`: `PROBE|w6d8_16_companion_wheel_disabled_and_ammo_edges|w0=0 w1=1 w2=1 w3=0 am0=1 amT=1 st0=0 am1=0 st2=0 am2=1 plrW=0 plrAm=1`]: `GetWheelDisabled` defaults to `0`, `SetWheelDisabled` toggles `1`/`0`, `GetTeammateUsingAmmo` defaults to `1` for both NPCs and player (`am0=1 amT=1 plrAm=1`), and `SetTeammateUsingAmmo 0`/`1` updates the flag (`am1=0 am2=1`).
 - **Companion sneak mirroring requires both teammate + Follow** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`; no DLL, PDB, or third-party source consulted, probe `w6d8_17_companion_sneak_mirroring_follow_vs_sandbox`: `PROBE|w6d8_17_companion_sneak_mirroring_follow_vs_sandbox|ps1=1 tmFol=1 tmSbx=0 nonTmFol=0 ps2=0 tmFol2=0`]: only a teammate running a Follow package mirrors player sneak (`tmFol=1 -> tmFol2=0`); a sandboxed teammate (`tmSbx=0`) and a non-teammate follower (`nonTmFol=0`) do not.
 - **`SetIgnoreFriendlyHits` / `GetIgnoreFriendlyHits` & `GetFriendHit`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`; no DLL, PDB, or third-party source consulted, probe `w6d8_18_ignore_friendly_hits_and_get_friend_hit`: `PROBE|w6d8_18_ignore_friendly_hits_and_get_friend_hit|ig0=0 fh0=0 igTm=0 ig1=1 ig2=1 ig3=0`]: both default to `0` (`ig0=0 fh0=0`), `SetPlayerTeammate 1` does not auto-enable `IgnoreFriendlyHits` (`igTm=0`), and `SetIgnoreFriendlyHits 1`/`0` toggles cleanly (`ig1=1 ig2=1 ig3=0`).
+
+## 8. A companion's first hire goes through its talk (#8570)
+
+- Veronica's hire line (INFO 0x00147789, topic 0x00147784) is a choice only of INFO
+  0x001476A3 (topic 0x00147680). The topics before it lead back to her introduction:
+  greeting INFO 0x001467AC offers topic 0x001467A6, whose first line 0x001467AD has a
+  follow-up (TCFU) 0x001467AE, and that line's Add Topics (NAME) teach topic 0x001467A2,
+  from which the choices lead on to her hire [observed: FalloutNV.esm, INFO TCLT, TCFU and
+  NAME subrecords, read with `fnvtool esm decode`; a scan of all INFO records found no other
+  that names those topics].
+- The introduction greeting 0x001467AC is Say Once and its result sets
+  `VVeronicaBoSRepWarn1` (GLOB 0x00167161) above 0, the threshold her quit check reads; a hire
+  that skips it leaves the threshold 0 [observed: FalloutNV.esm, its DATA flags
+  and SCRO 0x00167161, read with `fnvtool esm decode`; in game,
+  #8570 pair runs: INFO 0x0015C23A fires right after such a hire].
+- Boone's hire line (INFO 0x0015F30D, topic 0x000964E6) is the follow-up (TCFU) of INFO
+  0x000964EA, the first line of topic 0x000964E6, which INFO 0x0009656B offers as a choice
+  [observed: FalloutNV.esm, the TCFU and TCLT subrecords, read with `fnvtool esm decode`].
+- A line with a follow-up is followed by it with no choice between (§3.4 of
+  `dialogue.md`); the engine's way to a first hire over the co-op wire follows the same
+  rule (`Game::coop_hire_way`) [design: the original's talk, walked for a guest].

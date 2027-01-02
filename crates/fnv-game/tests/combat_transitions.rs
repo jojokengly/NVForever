@@ -5,11 +5,17 @@
 
 use crate::common;
 
+#[path = "combat_transitions/under_fire.rs"]
+mod under_fire;
+
 #[path = "combat_transitions/start_combat.rs"]
 mod start_combat;
 
 #[path = "combat_transitions/unloaded_search.rs"]
 mod unloaded_search;
+
+#[path = "combat_transitions/waited_hour.rs"]
+mod waited_hour;
 
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
@@ -154,7 +160,7 @@ fn fixture_with_gmsts(settings: &[(&str, Vec<u8>)]) -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.new_game();
     g.player_entered(Some(FormId(CELL)));
     g
@@ -392,7 +398,7 @@ fn a_fight_survives_a_save_and_load() {
     let json = serde_json::to_string(&snap).unwrap();
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&json).unwrap();
     let world = World::restore(&f.forms, &f.refs, &back.sim).unwrap();
-    let mut h = Game::restore(&f.data, world, g.cfg, &back).unwrap();
+    let mut h = fnv_extender::restore(&f.data, world, g.cfg, &back).unwrap();
     assert_eq!(h.awareness.actors, g.awareness.actors, "states, lists and targets fought");
     assert_eq!(h.awareness.forced, g.awareness.forced, "StartCombat's pair");
     assert_eq!(h.awareness.state(raider), State::Combat);
@@ -414,7 +420,7 @@ fn a_fight_survives_a_save_and_load() {
     old.as_object_mut().unwrap().remove("forced_combat");
     let old: fnv_game::game::GameSnapshot = serde_json::from_value(old).unwrap();
     let world = World::restore(&f.forms, &f.refs, &old.sim).unwrap();
-    let o = Game::restore(&f.data, world, GameConfig::default(), &old).unwrap();
+    let o = fnv_extender::restore(&f.data, world, GameConfig::default(), &old).unwrap();
     assert!(!o.awareness.hunted(FormId::PLAYER_REF));
 }
 
@@ -654,7 +660,7 @@ fn an_alarmer_that_heard_an_event_stays_in_its_partys_search_past_the_event_sett
     let factions = &mut g.extra.entry(mate).or_default().factions;
     factions.insert(FormId(PLAYER_FACTION), -1);
     factions.insert(FormId(RAIDERS), 0);
-    let shot = DetectionEvent { owner: player, at: [2000.0, 0.0, 0.0], level: 50.0, kind: EventType::Bullet };
+    let shot = DetectionEvent { owner: player, at: [2000.0, 0.0, 0.0], level: 50.0, kind: EventType::Bullet, scripted: false };
     let heard = Detection { value: -10.0, band: Band::Noticed, ..Detection::default() };
     assert!(g.hear_event(alarmer, &shot, &heard));
     // The mate is called about the player (a noticed alarm of its own).
@@ -682,7 +688,7 @@ fn an_actor_with_its_ai_off_hears_no_event() {
     let f = fixture_with_gmsts(&[]);
     let mut g = game(&f);
     let (actor, player) = (FormId(RAIDER_REF), FormId::PLAYER_REF);
-    let shot = DetectionEvent { owner: player, at: [2000.0, 0.0, 0.0], level: 50.0, kind: EventType::Bullet };
+    let shot = DetectionEvent { owner: player, at: [2000.0, 0.0, 0.0], level: 50.0, kind: EventType::Bullet, scripted: false };
     let heard = Detection { value: -10.0, band: Band::Noticed, ..Detection::default() };
     g.extra.entry(actor).or_default().ai_off = true;
     assert!(!g.hear_event(actor, &shot, &heard));
@@ -890,9 +896,11 @@ fn a_kept_combat_target_gives_way_to_a_new_one_death_and_stop_combat_and_itr_com
 }
 
 #[test]
-fn an_alert_actor_that_never_fought_reads_combat_and_no_target() {
+fn an_alert_actor_that_never_fought_reads_combat_and_the_player_it_notices() {
     // A never-detected Alert reads COMBAT 5 / 13, as Combat and Lost do, never SEARCH 36 /
-    // SEARCH_FOR_ATTACKER 29 [observed: #7391's capture, a LvlFiendGun in Caution].
+    // SEARCH_FOR_ATTACKER 29 [observed: #7391's capture, a LvlFiendGun in Caution]. The player
+    // it notices is its combat target [observed: #10426, p116a and p116b, all of 21 trials with
+    // GetDetected 0; until then ours read none], and no longer once they hide [design].
     let f = fixture();
     let mut g = game(&f);
     let raider = FormId(RAIDER_REF);
@@ -901,9 +909,11 @@ fn an_alert_actor_that_never_fought_reads_combat_and_no_target() {
     assert_eq!(g.awareness.state(raider), State::Alert);
     assert_eq!(call(&mut g, GET_CURRENT_AI_PROCEDURE, raider, &[]), 13.0);
     assert_eq!(call(&mut g, GET_CURRENT_AI_PACKAGE, raider, &[]), 5.0);
-    assert_eq!(target(&mut g, raider), 0.0);
+    assert_eq!(target(&mut g, raider), FormId::PLAYER_REF.0 as f64);
     assert_eq!(call(&mut g, IS_IN_COMBAT, raider, &[]), 1.0);
     assert!(g.draws_weapon(raider) && g.alert_stance(raider), "it still draws its weapon");
+    hidden_round(&mut g, raider, FormId::PLAYER_REF);
+    assert_eq!((g.awareness.state(raider), target(&mut g, raider)), (State::Alert, 0.0));
 }
 
 /// GetPCDetectionState, as a script reads it.
@@ -1077,7 +1087,7 @@ fn a_scripts_target_is_held_until_it_is_measured() {
     // Through a save too.
     let json = serde_json::to_string(&g.snapshot()).unwrap();
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&json).unwrap();
-    let mut h = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &back.sim).unwrap(), g.cfg, &back).unwrap();
+    let mut h = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &back.sim).unwrap(), g.cfg, &back).unwrap();
     for _ in 0..40 {
         round(&mut h, 1.0, &[], &[]);
     }
@@ -1126,7 +1136,7 @@ fn reloaded<'a>(f: &'a Fixture, g: &Game, old: bool) -> Game<'a> {
         field.remove("scripted_combat");
     }
     let back: fnv_game::game::GameSnapshot = serde_json::from_value(json).unwrap();
-    Game::restore(&f.data, World::restore(&f.forms, &f.refs, &back.sim).unwrap(), g.cfg, &back).unwrap()
+    fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &back.sim).unwrap(), g.cfg, &back).unwrap()
 }
 
 #[test]
@@ -1169,7 +1179,7 @@ fn a_new_save_says_which_targets_were_not_measured() {
     let snap = g.snapshot();
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
     assert_eq!(back, snap);
-    let h = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
+    let h = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
     assert_eq!(h.awareness.actors, g.awareness.actors, "scripted too");
     let again = h.snapshot();
     assert_eq!((again.awareness, again.scripted_combat), (snap.awareness, snap.scripted_combat), "and saved the same again");

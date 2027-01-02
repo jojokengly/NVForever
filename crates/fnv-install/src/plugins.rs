@@ -242,11 +242,12 @@ pub fn data_plugins(game: &GameInstall) -> Result<Vec<String>, InstallError> {
     Ok(names)
 }
 
-/// A folder a plugin search does not enter: a hidden one, the game's asset folders
-/// (`meshes`, `textures` and the like), and an installer's (`fomod`, `optional`, `docs`).
+/// A folder a plugin search does not enter: a hidden one, a `.mohidden` folder
+/// (case-insensitive, #7235), the game's asset folders (`meshes`, `textures` and the like),
+/// and an installer's (`fomod`, `optional`, `docs`).
 fn skip_plugin_dir(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n.starts_with('.') || matches!(n.as_str(), "meshes" | "textures" | "sound" | "music" | "video" | "menus" | "interface" | "scripts" | "facegen" | "shaders" | "lodsettings" | "trees" | "materials" | "distantlod" | "lsdata" | "fomod" | "meta" | "optional" | "docs" | "source" | "__macosx" | "target")
+    n.starts_with('.') || n.ends_with(".mohidden") || matches!(n.as_str(), "meshes" | "textures" | "sound" | "music" | "video" | "menus" | "interface" | "scripts" | "facegen" | "shaders" | "lodsettings" | "trees" | "materials" | "distantlod" | "lsdata" | "fomod" | "meta" | "optional" | "docs" | "source" | "__macosx" | "target")
 }
 
 /// Collect plugin files under `dir`. `depth` is how many folders are left to enter.
@@ -279,6 +280,53 @@ fn walk_plugins_seen(dir: &Path, depth: u8, out: &mut Vec<(String, PathBuf)>, se
     }
     for child in dirs {
         walk_plugins_seen(&child, depth - 1, out, seen);
+    }
+}
+
+/// [`walk_plugins`] with the folders at the top of `dir` walked side by side: the same list,
+/// as each folder's plugins are put in the order the one-after-another walk meets them, the
+/// first copy of a name winning. Every walk starts with `dir` already seen, so a link back up
+/// is not followed.
+fn walk_plugins_side_by_side(dir: &Path, depth: u8, out: &mut Vec<(String, PathBuf)>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if depth == 0 {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut dirs = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if path.is_dir() {
+            if !skip_plugin_dir(name) {
+                dirs.push(path);
+            }
+        } else if path.is_file() && is_plugin(name) && !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            out.push((name.to_string(), path));
+        }
+    }
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 8).min(dirs.len().max(1));
+    let next = AtomicUsize::new(0);
+    let found: Vec<std::sync::Mutex<Vec<(String, PathBuf)>>> = dirs.iter().map(|_| std::sync::Mutex::new(Vec::new())).collect();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(child) = dirs.get(i) else { break };
+                let mut local = Vec::new();
+                walk_plugins_seen(child, depth - 1, &mut local, &mut seen.clone());
+                *found[i].lock().unwrap_or_else(|e| e.into_inner()) = local;
+            });
+        }
+    });
+    for slot in found {
+        for (name, path) in slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                out.push((name, path));
+            }
+        }
     }
 }
 
@@ -355,7 +403,9 @@ pub fn mod_content_layers(mods: &Path) -> Vec<PathBuf> {
     ordered.into_iter().map(|p| mod_content_root(&p)).collect()
 }
 
-/// Every mod folder under `mods`, in name order, as a content layer.
+/// Every mod folder under `mods`, in name order, as a content layer, leaving out
+/// hidden folders, [`skip_plugin_dir`], and [`not_a_mod_folder`] (maintainer decision
+/// on #7235, 2026-12-29).
 ///
 /// This does not read `mod-order.txt`. A folder the launcher turned off is still here,
 /// and the launcher's order is not applied. A start that was given `--mod-layer` uses
@@ -371,7 +421,7 @@ pub fn mod_folder_layers(mods: &Path) -> Vec<PathBuf> {
         .filter_map(|e| {
             let path = e.path();
             let name = e.file_name().to_str()?.to_string();
-            if !path.is_dir() || name.starts_with('.') || skip_plugin_dir(&name) {
+            if !path.is_dir() || name.starts_with('.') || skip_plugin_dir(&name) || not_a_mod_folder(&name) {
                 return None;
             }
             Some((name, path))
@@ -384,7 +434,7 @@ pub fn mod_folder_layers(mods: &Path) -> Vec<PathBuf> {
 fn mod_plugin_map(root: &Path) -> std::sync::Arc<std::collections::HashMap<String, PathBuf>> {
     let mut listed = Vec::new();
     if root.is_dir() {
-        walk_plugins(root, 32, &mut listed);
+        walk_plugins_side_by_side(root, 32, &mut listed);
     }
     let mut map = std::collections::HashMap::new();
     for (name, path) in listed {
@@ -530,7 +580,13 @@ fn link_into_mods(mods: &Path, data: &Path, src: &Path, name: &str) -> Option<Pa
 /// ([`layered_plugin_files`]). A missing mods folder has no plugins. A plugin that is
 /// only in `Data` is still listed.
 pub fn present_plugins(game: &GameInstall, mods: &Path) -> Result<Vec<String>, InstallError> {
-    let mut names: Vec<String> = mod_plugin_map(mods).values().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+    present_plugins_in(game, &mod_plugin_map(mods))
+}
+
+/// [`present_plugins`] over a mods folder's plugin map already made, so a caller that needs
+/// the map too walks the folder once.
+fn present_plugins_in(game: &GameInstall, found: &std::collections::HashMap<String, PathBuf>) -> Result<Vec<String>, InstallError> {
+    let mut names: Vec<String> = found.values().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
     for d in plugins_in(&game.data).map_err(|e| InstallError::Io(game.data.clone(), e))? {
         if !names.iter().any(|n| n.eq_ignore_ascii_case(&d)) {
             names.push(d);
@@ -553,6 +609,42 @@ pub fn plugin_path(data: &Path, mods: Option<&Path>, name: &str) -> PathBuf {
 /// instance as it is, as on main.
 pub fn plugin_path_in(data: &Path, roots: &[PathBuf], name: &str) -> PathBuf {
     roots.iter().find_map(|r| child_ci(r, name)).or_else(|| child_ci(data, name)).unwrap_or_else(|| data.join(name))
+}
+
+/// The top entries of an MO2 profile's mod roots, read once instead of once per plugin
+/// [design: speed-up with the same result as [`plugin_path_in`]].
+pub struct PluginRoots {
+    data: PathBuf,
+    roots: Vec<PathBuf>,
+    /// Lowercase name to the entry of the highest root that has it, and that root.
+    first: std::collections::HashMap<String, (PathBuf, PathBuf)>,
+}
+
+impl PluginRoots {
+    /// `roots` highest precedence first.
+    pub fn new(data: &Path, roots: &[PathBuf]) -> Self {
+        let mut first = std::collections::HashMap::new();
+        for root in roots {
+            let Ok(entries) = std::fs::read_dir(root) else { continue };
+            for e in entries.flatten() {
+                first.entry(e.file_name().to_string_lossy().to_ascii_lowercase()).or_insert_with(|| (e.path(), root.clone()));
+            }
+        }
+        Self { data: data.to_path_buf(), roots: roots.to_vec(), first }
+    }
+
+    /// The file to open for `name`, as [`plugin_path_in`] finds it.
+    pub fn path(&self, name: &str) -> PathBuf {
+        // A name with a folder in it is not an entry of a root: asked the long way.
+        if name.contains(['/', '\\']) {
+            return plugin_path_in(&self.data, &self.roots, name);
+        }
+        match self.first.get(&name.to_ascii_lowercase()) {
+            // The exact name when that root has it (two cases of a name can share a folder).
+            Some((found, root)) => Some(root.join(name)).filter(|p| p.exists()).unwrap_or_else(|| found.clone()),
+            None => child_ci(&self.data, name).unwrap_or_else(|| self.data.join(name)),
+        }
+    }
 }
 
 /// The plugin files of the enabled mod layers, by lowercase name, for a start through the
@@ -726,7 +818,15 @@ pub fn sync(home: &EngineHome, game: &GameInstall) -> Result<PluginSync, Install
         Err(e) => return Err(InstallError::Io(path, e)),
     };
     let mods = home.mods();
-    let present = present_plugins(game, &mods)?;
+    let mut found = mod_plugin_map(&mods);
+    let overwrite = home.overwrite();
+    if overwrite.is_dir() {
+        let over_map = std::sync::Arc::make_mut(&mut found);
+        for (name, path) in plugins_in_tree(&overwrite) {
+            over_map.insert(name.to_ascii_lowercase(), path);
+        }
+    }
+    let present = present_plugins_in(game, &found)?;
     let added = list.add_new(&present);
     let written = !added.is_empty() || !path.exists();
     if written {
@@ -735,7 +835,6 @@ pub fn sync(home: &EngineHome, game: &GameInstall) -> Result<PluginSync, Install
         crate::write_whole(&path, list.to_text().as_bytes())?;
     }
     let (load, missing, base_forced) = list.load_order(&present);
-    let found = mod_plugin_map(&mods);
     let from_mods = load.iter().filter(|n| found.contains_key(&n.to_ascii_lowercase())).cloned().collect();
     Ok(PluginSync { load, from_mods, added, missing, base_forced, written, present })
 }
@@ -743,6 +842,46 @@ pub fn sync(home: &EngineHome, game: &GameInstall) -> Result<PluginSync, Install
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Walks the folder in `NVF_BENCH_MODS` both ways and times them. Run by hand:
+    /// `NVF_BENCH_MODS=<folder> cargo test -p fnv-install plugin_walk_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads a real mods folder named by NVF_BENCH_MODS"]
+    fn plugin_walk_bench_side_by_side_matches_one_after_another() {
+        let Ok(mods) = std::env::var("NVF_BENCH_MODS") else { return };
+        let root = Path::new(&mods);
+        let (mut one, mut both) = (Vec::new(), Vec::new());
+        let began = std::time::Instant::now();
+        walk_plugins(root, 32, &mut one);
+        let serial = began.elapsed();
+        let began = std::time::Instant::now();
+        walk_plugins_side_by_side(root, 32, &mut both);
+        let parallel = began.elapsed();
+        println!("{} plugins: one after another {} ms, side by side {} ms", one.len(), serial.as_millis(), parallel.as_millis());
+        assert_eq!(one, both);
+    }
+
+    #[test]
+    fn plugin_walk_side_by_side_matches_one_after_another() {
+        let t = std::env::temp_dir().join(format!("nvf-walk-side-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        // Two mod folders with one plugin name in different case, a loose plugin at the top,
+        // a folder the walk skips, and a deeper copy of a name a shallower one already has.
+        for (dir, file) in [("One", "A.esp"), ("One", "Only1.esp"), ("Two", "a.ESP"), ("Two", "Only2.esm"), ("Two/sub", "Only1.esp"), ("docs", "Skipped.esp"), ("One/docs", "Skipped2.esp")] {
+            std::fs::create_dir_all(t.join(dir)).unwrap();
+            std::fs::write(t.join(dir).join(file), dir).unwrap();
+        }
+        std::fs::write(t.join("Loose.esp"), "top").unwrap();
+        std::fs::write(t.join("Note.txt"), "no").unwrap();
+        let (mut one, mut both) = (Vec::new(), Vec::new());
+        walk_plugins(&t, 32, &mut one);
+        walk_plugins_side_by_side(&t, 32, &mut both);
+        assert_eq!(one, both);
+        let mut lower: Vec<String> = one.iter().map(|(n, _)| n.to_ascii_lowercase()).collect();
+        lower.sort();
+        assert_eq!(lower, ["a.esp", "loose.esp", "only1.esp", "only2.esm"], "one copy of each name, none from docs");
+        let _ = std::fs::remove_dir_all(&t);
+    }
 
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -1052,7 +1191,29 @@ mod layered_plugin_tests {
 
 #[cfg(test)]
 mod mo2_plugin_tests {
-    use super::plugin_path_in;
+    use super::{plugin_path_in, PluginRoots};
+
+    #[test]
+    fn listing_the_roots_once_finds_what_asking_name_by_name_finds() {
+        let t = std::env::temp_dir().join(format!("nvf-plugin-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let (high, low, data) = (t.join("mods/High"), t.join("mods/Low"), t.join("Data"));
+        for d in [&high, &low, &data] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(high.join("Both.esp"), "x").unwrap();
+        std::fs::write(low.join("Both.esp"), "x").unwrap();
+        std::fs::write(low.join("Low.esm"), "x").unwrap();
+        std::fs::write(data.join("Game.esm"), "x").unwrap();
+        let roots = vec![t.join("mods/Missing"), high.clone(), low.clone()];
+        let found = PluginRoots::new(&data, &roots);
+        for name in ["Both.esp", "both.ESP", "Low.esm", "game.esm", "Absent.esp"] {
+            let (a, b) = (found.path(name), plugin_path_in(&data, &roots, name));
+            assert_eq!(a.to_string_lossy().to_ascii_lowercase(), b.to_string_lossy().to_ascii_lowercase(), "{name}");
+        }
+        assert!(found.path("Both.esp").starts_with(&high));
+        let _ = std::fs::remove_dir_all(&t);
+    }
 
     #[test]
     fn mo2_roots_are_read_at_their_top_only() {
@@ -1131,14 +1292,16 @@ mod layer_tests {
         let t = std::env::temp_dir().join(format!("nvf-not-mods-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&t);
         let mods = t.join("mods");
-        for name in ["Real Mod", "Config", "GameRoot", "NVSE", "Sound", "Armour_separator"] {
+        for name in ["Real Mod", "Config", "GameRoot", "NVSE", "Sound", "fomod", ".git", "Armour_separator"] {
             std::fs::create_dir_all(mods.join(name)).unwrap();
         }
         let names = |paths: Vec<std::path::PathBuf>| paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        // Without --mod-layer, mod_folder_layers omits non-mod folders too (#7235).
+        assert_eq!(names(mod_folder_layers(&mods)), ["Real Mod"]);
         // Not named in the file: only the real mod is a layer.
         assert_eq!(names(mod_content_layers(&mods)), ["Real Mod"]);
         // Named and on in the file: still not a layer.
-        std::fs::write(t.join("mod-order.txt"), "+Config\r\n+GameRoot\r\n+Real Mod\r\n").unwrap();
+        std::fs::write(t.join("mod-order.txt"), "+Config\r\n+GameRoot\r\n+fomod\r\n+Real Mod\r\n").unwrap();
         assert_eq!(names(mod_content_layers(&mods)), ["Real Mod"]);
         std::fs::remove_dir_all(&t).ok();
     }
@@ -1152,5 +1315,46 @@ mod layer_tests {
         for name in ["Real Mod", "Configurable Stuff", "NVSE Plugins Pack", "Separator Mod", "Data"] {
             assert!(!not_a_mod_folder(name), "{name}");
         }
+    }
+
+    #[test]
+    fn sync_discovers_plugins_in_overwrite_folder() {
+        let t = std::env::temp_dir().join(format!("nvf-sync-overwrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let home = crate::EngineHome::new(t.join("home"));
+        let game_root = t.join("FNV");
+        let data = game_root.join("Data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(home.overwrite().join("Sub.mohidden")).unwrap();
+        std::fs::create_dir_all(home.overwrite().join("SUB.MOHIDDEN")).unwrap();
+        std::fs::write(data.join("FalloutNV.esm"), b"TES4").unwrap();
+        std::fs::write(home.overwrite().join("OverOnly.esp"), b"TES4").unwrap();
+        std::fs::write(home.overwrite().join("Hidden.esp.mohidden"), b"TES4").unwrap();
+        std::fs::write(home.overwrite().join("Sub.mohidden/HiddenSub.esp"), b"TES4").unwrap();
+        std::fs::write(home.overwrite().join("SUB.MOHIDDEN/HiddenSub2.esp"), b"TES4").unwrap();
+        let game = crate::GameInstall::open(&data).unwrap();
+        let s = super::sync(&home, &game).unwrap();
+        assert!(s.present.iter().any(|n| n == "OverOnly.esp"), "present={:?}", s.present);
+        assert!(s.added.iter().any(|n| n == "OverOnly.esp"), "added={:?}", s.added);
+        for hidden in ["Hidden.esp.mohidden", "HiddenSub.esp", "HiddenSub2.esp"] {
+            assert!(!s.present.iter().any(|n| n.eq_ignore_ascii_case(hidden)), "unexpected {hidden} in present={:?}", s.present);
+            assert!(!s.added.iter().any(|n| n.eq_ignore_ascii_case(hidden)), "unexpected {hidden} in added={:?}", s.added);
+        }
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    #[test]
+    fn plugins_in_tree_skips_mohidden_dirs_and_files() {
+        let t = std::env::temp_dir().join(format!("nvf-plugins-mohidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(t.join("Sub.mohidden")).unwrap();
+        std::fs::create_dir_all(t.join("Sub.MOHIDDEN")).unwrap();
+        std::fs::write(t.join("Visible.esp"), b"").unwrap();
+        std::fs::write(t.join("Hidden.esp.mohidden"), b"").unwrap();
+        std::fs::write(t.join("Sub.mohidden/Hidden.esp"), b"").unwrap();
+        std::fs::write(t.join("Sub.MOHIDDEN/Hidden2.esp"), b"").unwrap();
+        let found: Vec<String> = super::plugins_in_tree(&t).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(found, ["Visible.esp"]);
+        let _ = std::fs::remove_dir_all(&t);
     }
 }

@@ -18,6 +18,15 @@ nothing is copied. The plugin uses no game addresses and no
 game data structures: everything goes through xNVSE's interface and the game's own
 script language.
 
+Until 2026-12-22 four statements, here (§2, the event manager) and in ai-observer.md,
+cited two of xNVSE's implementation files, which docs/design/extender-compat.md §4 says
+are not read: that a native event handler gets a null reference and an array of the
+event's two arguments, that handlers run on the game's main thread, that `CallFunction`
+takes forms as pointers, and that a repeated OnHit pair in one frame is dropped. The
+citations are withdrawn and nothing was copied. The statements stay as `[hypothesis]`
+until a capture or public documentation holds them; the event probes rely on the first
+three.
+
 ## 2. Plugin interface used [documented: PluginAPI.h]
 
 All calls use the C calling convention of 32-bit MSVC (cdecl); `bool` is one byte.
@@ -56,7 +65,8 @@ All calls use the C calling convention of 32-bit MSVC (cdecl); `bool` is one byt
   `DispatchEventAlt`, **`SetNativeEventHandler(const char* name, handler) -> bool`**,
   **`RemoveNativeEventHandler(name, handler) -> bool`**, then members this plugin does not
   use. A native handler is `void (ref* thisObj, void* params)`; xNVSE passes a null
-  reference and an array of the event's two arguments [documented: EventManager.cpp].
+  reference and an array of the event's two arguments [hypothesis: §1, withdrawn
+  citations; the event probes rely on it].
 - **Script interface** (id 6, runtime only): `CallFunction(Script*, ref* calling, ref*
   container, Element* result, u8 numArgs, ...) -> bool`, `GetFunctionParams`,
   `ExtractArgsEx`, `ExtractFormatStringArgs`, `CallFunctionAlt`, **`CompileScript(const
@@ -187,7 +197,7 @@ Scripts given to `CompileScript` on the owner's install (xNVSE 6.4.9, game 1.4.0
   [observed: jip_ev_trial2, jip_ev_trial3; jip-events set].
 - Globals are set with console lines (`set <Global> to <n>`), as a player would.
 - **Crash when the clock moves at a low TimeScale**: with TimeScale 1 the game crashed
-  (access violation, FalloutNV.exe+0x477C6D, every time) when `set GameHour` moved the
+  (an access violation in the game itself, every time) when `set GameHour` moved the
   clock back (crash test 3, freshly loaded save) and at the end of a 6-hour Wait (a 24-hour
   Wait just before had worked); TimeScale 0 crashed the same way. Lowering TimeScale
   alone (30, 10, 5, 2, 1) never crashed, and at TimeScale 30 setting the clock back and
@@ -218,6 +228,10 @@ base, `rScan.GetSourceModIndex` and `MenuMode 1008` in an expression all compile
 closes the container menu a scripted `Activate` opened (`MenuMode` 0 afterwards). A
 function called on an empty ref variable is reported by xNVSE ("Attempting to call a
 function on a NULL reference") and the step fails without harm.
+
+Scripts with the ref variables `rA`, `rN` and `rO` did not compile either, the same ones with
+`refActA`, `refNew` and `refObj` did [observed: the detection jobs, 2026-12-24, #9907]: give
+variables longer names.
 
 ## 6. Open points
 

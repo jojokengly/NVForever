@@ -1,0 +1,74 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "w2_clear_model_alt_textures_20261229",
+  "description": "Install a weapon texture override, measure the list, try model clear, measure again, then try indexed removal and another model clear.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30",
+    "JohnnyGuitarNVSE": "5.28",
+    "ShowOffNVSE Plugin": "1.84"
+  },
+  "batches": [
+    {
+      "id": "w2_clear_model_alt_textures_20261229",
+      "title": "ClearModelAltTextures",
+      "extender": "JIP LN NVSE 57.30, JohnnyGuitarNVSE 5.28, ShowOffNVSE Plugin 1.84",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "johnnyguitar.dll",
+        "ShowOffNVSE.dll"
+      ],
+      "default_wait_ticks": 1,
+      "probes": [
+        {
+          "id": "modelclear",
+          "bucket": "A",
+          "extender": "JIP LN NVSE 57.30, JohnnyGuitarNVSE 5.28, ShowOffNVSE Plugin 1.84",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "johnnyguitar.dll",
+            "ShowOffNVSE.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/w2-clear-model-alt-textures.md",
+          "spec_line": 10,
+          "functions_tested": [
+            "ClearModelAltTextures",
+            "SetWeaponAltTexture",
+            "GetWeaponAltTextures",
+            "ClearWeaponAltTexture"
+          ],
+          "claim": "Install a weapon texture override, measure the list, try model clear, measure again, then try indexed removal and another model clear.",
+          "expected": "PROBE|modelclear|1,1,0,1,1,0|",
+          "script_lines": [
+            "ref rW = GetFormFromMod \"FalloutNV.esm\" \"434F\"",
+            "ref rTx = GetFormFromMod \"FalloutNV.esm\" \"1A32C\"",
+            "int s1 = SetWeaponAltTexture rW 5 rTx",
+            "array_var a = GetWeaponAltTextures rW",
+            "int x = ar_Size a",
+            "int y = ClearModelAltTextures rW",
+            "array_var b = GetWeaponAltTextures rW",
+            "PrintToConsole \"PROBE|modelclear|%g,%g,%g,%g,%g,%g|\" s1 x y (ar_Size b) (ClearWeaponAltTexture rW 5) (ClearModelAltTextures rW)"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -235,7 +235,7 @@ fn event_tile(ui: &Ui, t: TileId) -> Option<TileId> {
     None
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Place {
     area: Area,
     depth: f64,
@@ -308,6 +308,8 @@ pub struct HitCandidate {
     pub under: TileId,
     pub event: Option<TileId>,
     pub area: Area,
+    /// Origin used to place this candidate, including locus and NO_ORIGIN.
+    pub parent_origin: (f64, f64),
     pub clip: Option<Area>,
     pub depth: f64,
     /// Drawing order, the tie's break.
@@ -354,7 +356,7 @@ fn hit_candidates_in(ui: &Ui, menu: TileId, measure: &Measure<'_>, by_locus: boo
     if !ui.is_live(menu) || !shown(ui, menu) {
         return out;
     }
-    let root = Place { area: Area::default(), depth: 0.0, clip: None, clip_above: None, window: None, forced: false };
+    let root = Place::default();
     let mut order = 0;
     let mut stack = vec![(menu, root)];
     let mut child_depths: Vec<(TileId, f64)> = Vec::new();
@@ -368,7 +370,15 @@ fn hit_candidates_in(ui: &Ui, menu: TileId, measure: &Measure<'_>, by_locus: boo
         order += 1;
         let own = targets(ui, id);
         if (own || here.forced) && hittable_kind(&tile.kind) {
-            out.push(HitCandidate { under: id, event: event_tile(ui, id), area: here.area, clip: here.clip, depth: here.depth, order });
+            out.push(HitCandidate {
+                under: id,
+                event: event_tile(ui, id),
+                area: here.area,
+                parent_origin: (parent.area.left, parent.area.top),
+                clip: here.clip,
+                depth: here.depth,
+                order,
+            });
         }
         let mut below = here;
         below.forced |= own && tile.kind == "hotrect";
@@ -497,6 +507,8 @@ pub struct Input {
     /// The left mouse button went down this frame [hypothesis: a click is the press, not
     /// the release].
     pub press: bool,
+    /// The left button is still down. A press alone starts a one-frame drag.
+    pub held: bool,
     /// Shift is held: a click also pulses `shiftclicked` [documented: Shiftclicked].
     pub shift: bool,
     /// Keyboard keys pressed this frame, by the name after `_PCButton_` (`"E"`).
@@ -522,6 +534,59 @@ pub struct Report {
     pub unfollowed: Vec<String>,
 }
 
+/// The self-referenced inputs a draggable tile can omit (menu-xml.md §3.2).
+pub(crate) fn drag_default(name: &str) -> Option<(&'static str, f64)> {
+    [
+        ("dragstartx", -1.0), ("dragstarty", -1.0),
+        ("dragx", 0.0), ("dragy", 0.0),
+        ("dragoffsetx", 0.0), ("dragoffsety", 0.0),
+    ]
+    .into_iter()
+    .find(|(key, _)| name.eq_ignore_ascii_case(key))
+}
+
+/// The traits a tile's own operators read from the tile itself and its file leaves out are
+/// there from the start, so a script can read them (menu-xml.md §4.2, "Named but not
+/// written"): a file's own names (`_x`) at 0 (#11230), and on a marker its drag position,
+/// the unused axes left absent. Explicit initial values stay, also in compiled templates.
+pub(crate) fn init_named_traits(ui: &mut Ui, tile: TileId) {
+    fn collect(ops: &[crate::expr::Op], draggable: bool, slots: &mut Vec<(String, f64)>) {
+        for op in ops {
+            match &op.arg {
+                Arg::Ref { src: crate::expr::Src::Me, name } => {
+                    if let Some((name, default)) = drag_default(name).filter(|_| draggable) {
+                        slots.push((name.to_string(), default));
+                    } else if name.starts_with('_') && !name.ends_with('_') {
+                        // `_filename_` reads `_filename_<n>` (§4.4), no trait of its own.
+                        slots.push((name.clone(), 0.0));
+                    }
+                }
+                Arg::Seq(inner) => collect(inner, draggable, slots),
+                _ => {}
+            }
+        }
+    }
+
+    let draggable = ui.tile(tile).get("draggable").is_some();
+    let mut slots = Vec::new();
+    for tr in &ui.tile(tile).traits {
+        if let Some(ops) = &tr.expr {
+            collect(ops, draggable, &mut slots);
+        }
+    }
+    for (name, default) in slots {
+        if ui.tile(tile).get(&name).is_none() {
+            ui.set_trait(tile, &name, Value::Num(default));
+        }
+    }
+}
+
+fn write_drag(ui: &mut Ui, tile: TileId, name: &str, value: f64) {
+    if ui.tile(tile).get(name).is_some() {
+        ui.set_trait(tile, name, Value::Num(value));
+    }
+}
+
 /// The pointer's state between frames.
 #[derive(Debug, Default)]
 pub struct Pointer {
@@ -532,6 +597,8 @@ pub struct Pointer {
     /// A key moved the highlight (`<ref … trait="mouseover"/>`): it holds until the
     /// pointer moves [hypothesis], or its tile is hidden or stops being a target [design].
     keyed: bool,
+    /// The event target captured on press, independent of subsequent hover.
+    drag: Option<TileId>,
     /// Tiles whose `clicked` (and `shiftclicked`) go back to 0, with the steps each still
     /// holds: 0 ends at the next step.
     pulsed: Vec<(TileId, u8)>,
@@ -599,12 +666,12 @@ impl Pointer {
         }
     }
 
-    /// Whether a step has work left over from the last: `clicked` pulses to end or the
+    /// Whether a step has work left over from the last: a drag to end, `clicked` pulses to end or the
     /// scripts' clicks to report. The engine steps for these even with no menu taking
     /// input, so a script's click lasts one frame and fires its event once [design: the
     /// maintainer's review of #957].
     pub fn pending(&self) -> bool {
-        !self.pulsed.is_empty() || !self.queued.is_empty()
+        self.drag.is_some() || !self.pulsed.is_empty() || !self.queued.is_empty()
     }
 
     /// One frame: end last frame's `clicked` pulses, follow the pointer, click, press the
@@ -638,6 +705,7 @@ impl Pointer {
                 .map(|h| h.tile);
             self.highlight(ui, new, &mut report);
         }
+        self.follow_drag(ui, menus, input, measure);
         if input.press {
             if let Some(t) = self.over {
                 report.clicks.push(self.click(ui, t, input.shift, By::Pointer));
@@ -655,6 +723,53 @@ impl Pointer {
             }
         }
         report
+    }
+
+    /// Capture changes XML inputs only. Menu commands still come from clicks
+    /// and the existing menu handlers, never from a second synthetic click.
+    fn follow_drag(&mut self, ui: &mut Ui, menus: &[TileId], input: &Input, measure: &Measure<'_>) {
+        let eligible = |t| {
+            ui.is_live(t) && menus.contains(&ui.root_of(t)) && shown(ui, t) && targets(ui, t) && flag(ui, t, "draggable")
+        };
+        let next = if input.press {
+            self.over.filter(|&t| input.at.is_some() && eligible(t))
+        } else {
+            self.drag.filter(|&t| input.held && eligible(t))
+        };
+        if let Some(old) = self.drag.filter(|&t| Some(t) != next && ui.is_live(t)) {
+            write_drag(ui, old, "dragstartx", -1.0);
+            write_drag(ui, old, "dragstarty", -1.0);
+        }
+        self.drag = next;
+        let (Some(tile), Some((x, y))) = (next, input.at) else { return };
+        let (area, (left, top)) = if let Some(resolved) = &input.resolved {
+            // Match the drawn snapshot, including menus placed by locus.
+            let Some(target) = resolved.iter().find(|c| c.under == tile) else { return };
+            (target.area, target.parent_origin)
+        } else {
+            // Follow just the captured ancestry, even outside the clipped hit region.
+            let mut parents = Vec::new();
+            let mut at = ui.tile(tile).parent;
+            while let Some(id) = at {
+                parents.push(id);
+                at = ui.tile(id).parent;
+            }
+            let mut parent = Place::default();
+            for id in parents.into_iter().rev() {
+                if !flag(ui, id, NO_ORIGIN) {
+                    parent = place(ui, id, parent, measure);
+                }
+            }
+            (place(ui, tile, parent, measure).area, (parent.area.left, parent.area.top))
+        };
+        if input.press {
+            write_drag(ui, tile, "dragstartx", x);
+            write_drag(ui, tile, "dragstarty", y);
+            write_drag(ui, tile, "dragoffsetx", x - area.left);
+            write_drag(ui, tile, "dragoffsety", y - area.top);
+        }
+        write_drag(ui, tile, "dragx", x - left);
+        write_drag(ui, tile, "dragy", y - top);
     }
 
     /// A click as a script makes it (ClickMenuButton, ClickMenuTile): `clicked` set now,
@@ -898,6 +1013,218 @@ mod tests {
 
     fn at(x: f64, y: f64) -> Input {
         Input { at: Some((x, y)), ..Input::default() }
+    }
+
+    fn handle(axis: &str) -> (Ui, TileId, TileId) {
+        let xml = format!(
+            r#"<menu name="Panel"><x>40</x><y>60</y>
+              <rect name="Track"><x>10</x><y>20</y>
+                <hotrect name="Grip"><target>1</target><draggable>2</draggable>
+                  <width>30</width><height>30</height><mousedown>42</mousedown>
+                  <dragstart{axis}>-1</dragstart{axis}>
+                  <{axis}><copy trait="drag{axis}"/><sub><copy src="me()" trait="dragoffset{axis}"/></sub></{axis}>
+                </hotrect>
+              </rect>
+            </menu>"#
+        );
+        let src = MemSource::default().with("menus\\panel.xml", &xml);
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&src, "menus\\panel.xml").unwrap();
+        ui.update();
+        let grip = id(&ui, "Panel/Track/Grip");
+        (ui, menu, grip)
+    }
+
+    /// #11230: a name of the file's own that a tile's operators read from the tile itself is
+    /// there at 0, so a script that adds to it adds to 0, not to the -999 of no trait. A name
+    /// only a child reads, one that ends in `_` and a value the file gives are left alone.
+    #[test]
+    fn a_trait_a_tile_reads_from_itself_is_there_at_0() {
+        let src = crate::MemSource::default().with(
+            "m.xml",
+            r#"<menu name="Panel"><rect name="Box"><_given>7</_given><_pick_2>5</_pick_2>
+                <x><copy>20</copy><add src="me()" trait="_x"/><add src="me()" trait="_given"/></x>
+                <y><copy>2</copy><add><copy src="me()" trait="_Y"/><mul>1</mul></add></y>
+                <user0><copy>2</copy><copy src="me()" trait="_pick_"/></user0>
+                <rect name="Child"><x><copy src="parent()" trait="_outer"/></x><y><copy src="me()" trait="zoom"/></y></rect>
+              </rect></menu>"#,
+        );
+        let mut ui = Ui::new();
+        ui.load_menu(&src, "m.xml").unwrap();
+        ui.update();
+        assert_eq!(ui.get_float("Panel/Box/_x"), Some(0.0));
+        assert_eq!(ui.get_float("Panel/Box/_y"), Some(0.0), "inside another operator");
+        assert_eq!(ui.get_float("Panel/Box/_given"), Some(7.0));
+        assert_eq!(ui.get_float("Panel/Box/x"), Some(27.0));
+        assert_eq!(ui.get_float("Panel/Box/_outer"), None);
+        assert_eq!(ui.get_float("Panel/Box/_pick_"), None);
+        assert_eq!(ui.get_float("Panel/Box/user0"), Some(5.0));
+        assert_eq!(ui.get_float("Panel/Box/Child/zoom"), None, "the interface's own names");
+        ui.set_float("Panel/Box/_x", 66.0);
+        ui.update();
+        assert_eq!(ui.get_float("Panel/Box/x"), Some(93.0));
+    }
+
+    fn check_drag(axis: &str, other: &str, start: f64, offset: f64, delta: f64) {
+        let (mut ui, menu, grip) = handle(axis);
+        let mut pointer = Pointer::default();
+        let read = |ui: &Ui| {
+            let tile = ui.tile(grip);
+            for prefix in ["dragstart", "drag", "dragoffset"] {
+                assert!(tile.get(&format!("{prefix}{other}")).is_none());
+            }
+            assert_eq!(tile.get("mousedown"), Some(&Value::Num(42.0)));
+            ["dragstart", "drag", "dragoffset", ""].map(|prefix| tile.get(&format!("{prefix}{axis}")).unwrap().num())
+        };
+        assert_eq!(read(&ui), [-1.0, 0.0, 0.0, 0.0]);
+        let down = Input { press: true, held: true, ..at(67.0, 103.0) };
+        assert_eq!(pointer.step(&mut ui, &[menu], &down, &no_measure).clicks.len(), 1);
+        ui.update();
+        assert_eq!(read(&ui), [start, offset, offset, 0.0]);
+        let outside = Input { held: true, ..at(207.0, 193.0) };
+        assert!(pointer.step(&mut ui, &[menu], &outside, &no_measure).clicks.is_empty());
+        ui.update();
+        assert_eq!(read(&ui), [start, offset + delta, offset, delta]);
+        pointer.step(&mut ui, &[menu], &at(300.0, 300.0), &no_measure);
+        ui.update();
+        assert_eq!(read(&ui), [-1.0, offset + delta, offset, delta]);
+    }
+
+    #[test]
+    fn menu_writes_survive_a_drag_expression_until_the_next_source_change() {
+        let xml = r#"<menu name="Panel">
+          <rect name="Bar">
+            <_current_value><copy src="child(Grip)" trait="_drag"/></_current_value>
+            <_SetInCode><copy src="child(Grip)" trait="_drag"/></_SetInCode>
+            <hotrect name="Grip"><target>1</target><draggable>2</draggable>
+              <width>30</width><height>30</height>
+              <dragstartx>-1</dragstartx>
+              <_drag><copy trait="dragx"/><sub><copy src="me()" trait="dragoffsetx"/></sub></_drag>
+              <x><copy src="parent()" trait="_current_value"/></x>
+            </hotrect>
+          </rect>
+        </menu>"#;
+        let src = MemSource::default().with("menus\\panel.xml", xml);
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&src, "menus\\panel.xml").unwrap();
+        ui.update();
+        let bar = id(&ui, "Panel/Bar");
+        let grip = id(&ui, "Panel/Bar/Grip");
+        let mut pointer = Pointer::default();
+        // The model snaps to steps. A later pass computes _drag from this
+        // frame's input, even when the snapped value hasn't changed.
+        for (press, x, snapped) in [(true, 7.0, 0.0), (false, 31.0, 20.0), (false, 34.0, 20.0)] {
+            let input = Input { press, held: true, ..at(x, 10.0) };
+            pointer.step(&mut ui, &[menu], &input, &no_measure);
+            ui.set_trait_for_update(bar, "_current_value", Value::Num(snapped));
+            ui.set_trait_for_update(bar, "_SetInCode", Value::Num(1.0));
+            ui.update();
+            assert_eq!(ui.tile(grip).get("dragoffsetx"), Some(&Value::Num(7.0)));
+            assert_eq!(ui.tile(grip).get("_drag"), Some(&Value::Num(x - 7.0)));
+            assert_eq!(ui.tile(grip).get("x"), Some(&Value::Num(snapped)));
+            assert_eq!(ui.tile(bar).get("_current_value"), Some(&Value::Num(snapped)));
+            assert_eq!(ui.tile(bar).get("_SetInCode"), Some(&Value::Num(1.0)));
+        }
+        // A later setter supersedes the menu write, even at the same value.
+        ui.set_trait_for_update(bar, "_current_value", Value::Num(20.0));
+        ui.set_trait(bar, "_current_value", Value::Num(20.0));
+        // With no hold left, a fresh drag sample drives both expressions again.
+        let input = Input { held: true, ..at(46.0, 10.0) };
+        pointer.step(&mut ui, &[menu], &input, &no_measure);
+        ui.update();
+        assert_eq!(ui.tile(grip).get("x"), Some(&Value::Num(39.0)));
+        assert_eq!(ui.tile(bar).get("_SetInCode"), Some(&Value::Num(39.0)));
+    }
+
+    #[test]
+    fn horizontal_drag_keeps_the_last_position_and_grab() {
+        check_drag("x", "y", 67.0, 17.0, 140.0);
+    }
+
+    #[test]
+    fn vertical_drag_keeps_the_last_position_and_grab() {
+        check_drag("y", "x", 103.0, 23.0, 90.0);
+    }
+
+    #[test]
+    fn drag_uses_the_drawn_origin_then_tracks_a_moving_parent() {
+        let (mut ui, menu, grip) = handle("x");
+        let track = id(&ui, "Panel/Track");
+        ui.set_trait(grip, "x", Value::Num(7.0));
+        let resolved = Some(hit_candidates(&ui, menu, &no_measure));
+        ui.set_trait(track, "x", Value::Num(20.0));
+        let mut pointer = Pointer::default();
+        let down = Input { press: true, held: true, resolved, ..at(67.0, 103.0) };
+        pointer.step(&mut ui, &[menu], &down, &no_measure);
+        assert_eq!(ui.tile(grip).get("dragoffsetx"), Some(&Value::Num(10.0)));
+        assert_eq!(ui.tile(grip).get("dragx"), Some(&Value::Num(17.0)));
+        pointer.step(&mut ui, &[menu], &Input { held: true, ..at(90.0, 103.0) }, &no_measure);
+        ui.update();
+        assert_eq!(ui.tile(grip).get("x"), Some(&Value::Num(20.0)));
+    }
+
+    #[test]
+    fn a_plain_target_does_not_acquire_drag_or_mousedown_traits() {
+        let (mut ui, menu, grip) = handle("x");
+        ui.set_trait(grip, "draggable", Value::Num(0.0));
+        ui.remove_trait(grip, "mousedown");
+        let mut pointer = Pointer::default();
+        for press in [true, false] {
+            let input = Input { press, held: true, ..at(if press { 67.0 } else { 72.0 }, 103.0) };
+            pointer.step(&mut ui, &[menu], &input, &no_measure);
+            ui.update();
+            assert_eq!(ui.tile(grip).get("dragstartx"), Some(&Value::Num(-1.0)));
+            assert_eq!(ui.tile(grip).get("dragx"), Some(&Value::Num(0.0)));
+            assert!(ui.tile(grip).get("dragy").is_none());
+            assert!(ui.tile(grip).get("mousedown").is_none());
+        }
+    }
+
+    #[test]
+    fn a_drag_ends_on_menu_close_disable_or_unload() {
+        let (mut ui, menu, grip) = handle("y");
+        let mut pointer = Pointer::default();
+        let down = Input { press: true, held: true, ..at(67.0, 103.0) };
+        let held = Input { held: true, ..at(67.0, 103.0) };
+        pointer.step(&mut ui, &[menu], &down, &no_measure);
+        pointer.step(&mut ui, &[], &held, &no_measure);
+        assert_eq!(ui.tile(grip).get("dragstarty"), Some(&Value::Num(-1.0)));
+        assert_eq!(ui.tile(grip).get("dragoffsety"), Some(&Value::Num(23.0)));
+        pointer.step(&mut ui, &[menu], &down, &no_measure);
+        ui.set_trait(grip, "draggable", Value::Num(0.0));
+        pointer.step(&mut ui, &[menu], &held, &no_measure);
+        assert_eq!(ui.tile(grip).get("dragstarty"), Some(&Value::Num(-1.0)));
+        ui.set_trait(grip, "draggable", Value::Num(1.0));
+        pointer.step(&mut ui, &[menu], &down, &no_measure);
+        ui.unload_tile(grip);
+        pointer.step(&mut ui, &[menu], &held, &no_measure);
+        assert!(pointer.drag.is_none());
+    }
+
+    #[test]
+    fn pointer_preserves_authored_values_and_distinct_custom_names() {
+        let xml = r#"<menu name="Panel">
+            <hotrect name="Button"><target>1</target><width>40</width><height>30</height>
+                <mousedown>7</mousedown><_mousedown>11</_mousedown>
+                <dragoffsetx>13</dragoffsetx><dragoffsety>17</dragoffsety>
+                <_sum><copy src="me()" trait="mousedown"/><add src="me()" trait="_mousedown"/>
+                    <add src="me()" trait="dragoffsetx"/><add src="me()" trait="dragoffsety"/></_sum>
+            </hotrect>
+        </menu>"#;
+        let src = MemSource::default().with("panel.xml", xml);
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&src, "panel.xml").unwrap();
+        ui.update();
+        let mut pointer = Pointer::default();
+        let press = Input { press: true, ..at(5.0, 8.0) };
+        let report = pointer.step(&mut ui, &[menu], &press, &no_measure);
+        assert_eq!(report.clicks.len(), 1);
+        ui.update();
+        assert_eq!(ui.get_float("Panel/Button/_sum"), Some(48.0));
+        ui.set_trait(report.clicks[0].tile, "mousedown", Value::Num(3.0));
+        pointer.step(&mut ui, &[menu], &Input::default(), &no_measure);
+        ui.update();
+        assert_eq!(ui.get_float("Panel/Button/_sum"), Some(44.0));
     }
 
     #[test]

@@ -491,9 +491,14 @@ mod tests {
         let (out_tx, out_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let client = std::thread::spawn(move || {
+            // The handshake with a long wait, then the short one, as the real client does
+            // (`connect`, then `set_read_wait`): with the 30 ms wait set first, a server
+            // slower to answer than that (a busy CI machine) failed the handshake with
+            // `Interrupted` (#10512).
             let tcp = TcpStream::connect(at).unwrap();
-            tcp.set_read_timeout(Some(READ_WAIT)).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let (mut ws, _) = tungstenite::client(format!("ws://{at}/"), tcp).unwrap();
+            ws.get_ref().set_read_timeout(Some(READ_WAIT)).unwrap();
             pump(&mut ws, &out_tx, &cmd_rx, Duration::from_millis(200));
         });
         let (tcp, _) = listener.accept().unwrap();

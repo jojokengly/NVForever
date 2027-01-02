@@ -1,0 +1,13 @@
+[[scenario]]
+name = "worn-blend-solid-core"
+source = "Outfits whose shapes ask to be blended (NiAlphaProperty 4333 or 4845, threshold 0) over a texture that is nearly all solid drew see-through on actors: a blended shape writes no depth, and a worn one had no solid core. Base game: the goggles of OutfitWastelandHat03 (0009B188) and Jason Bright's outfit (001428EC); an optimised mesh pack has many more"
+note = "actors.rs worn_cores: a worn blended shape is drawn over a cut-out core of its solid texels (nif_spawn::worn_core), as a hair model is. Chet wears the goggles, then Jason Bright (000834C0) stands in his place; the pictures (worn_core_goggles.png, worn_core_jason.png) show them whole against the window: without the core the window shows through Jason's back"
+areas = ["actors", "render"]
+paths = ["engine/nvf-assets/src/nif_spawn.rs", "engine/nvf-assets/src/actor.rs", "engine/nvforever/src/actors.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "5:moveto:GSChetRef:0x001057F3:0:75:-38,5.2:call:GSChetRef:SetRestrained:1,13:moveto:GSChetRef:player:0:200:0,13.2:moveto:JasonBright:0x001057F3:0:75:-38,13.4:call:JasonBright:SetRestrained:1", NVF_PLAY_TEST_GOTO = "6:-575:580:545", NVF_PLAY_TEST_LOOK = "7:180:0", NVF_PLAY_TEST_CONSOLE = "8:GSChetRef.additem 0009B188 1;GSChetRef.equipitem 0009B188;8.4:close;12.5:JasonBright.enable;12.7:close", NVF_PLAY_TEST_SHOTS = "12:worn_core_goggles.png,18:worn_core_jason.png" }
+args = ["--cell", "GSGeneralStore", "--play", "--no-voice", "--no-sound", "--no-music", "--hour", "8.5"]
+run_seconds = 20
+expect = [
+  { re = 'worn blended shape drawn over its solid core: \S*goggles\.dds', label = "the goggles have a solid core" },
+  { re = 'worn blended shape drawn over its solid core: \S*jasonbrightskin\.dds', label = "Jason Bright's outfit has one" },
+]

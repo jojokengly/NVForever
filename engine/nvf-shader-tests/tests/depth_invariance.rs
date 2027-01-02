@@ -1,7 +1,7 @@
 //! Compose production WESL through Bevy's cache, then validate its position contract
 //! with the same Naga version used by the renderer. No render device is created.
 
-mod support;
+use crate::support;
 use support::{Compiled, Compiler};
 
 fn invariant_position(compiled: &Compiled) -> Result<(), &'static str> {
@@ -74,6 +74,9 @@ fn production_mesh_and_prepass_positions_are_invariant() {
     for extra in [
         &[][..],
         &["SKINNED"][..],
+        // The arms, the held weapon and the Pip-Boy (nvf-assets `EYE_RELATIVE_DEF`).
+        &["NVF_EYE_RELATIVE"][..],
+        &["NVF_EYE_RELATIVE", "SKINNED"][..],
         &["MORPH_TARGETS"][..],
         &["VERTEX_POSITIONS_COMPRESSED", "VERTEX_NORMALS_COMPRESSED"][..],
     ] {

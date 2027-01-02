@@ -34,7 +34,8 @@ fn extract_frame_count(mut commands: Commands, frame_count: Extract<Res<FrameCou
     commands.insert_resource(**frame_count);
 }
 
-fn extract_time(mut commands: Commands, time: Extract<Res<Time>>, weather: Extract<Option<Res<SurfaceWeather>>>, field: Extract<Option<Res<SurfaceField>>>) {
+fn extract_time(mut commands: Commands, time: Extract<Res<Time>>, weather: Extract<Option<Res<SurfaceWeather>>>, field: Extract<Option<Res<SurfaceField>>>, lamp: Extract<Option<Res<CloakLamp>>>) {
+    commands.insert_resource(lamp.as_deref().copied().unwrap_or_default());
     if let Some(active) = field.as_deref().filter(|f| f.params.w > 0.) {
         commands.insert_resource(*active);
     } else {
@@ -59,12 +60,18 @@ pub struct GlobalsUniform {
     /// It wraps to zero when it reaches `u32::MAX`.
     frame_count: u32,
     surface_weather: u32,
+    cloak_lamp: Vec4,
     weather_params: Vec4,
     weather_grid: Vec4,
     weather_cells: [[UVec4; 16]; 16],
     weather_impulses: [Vec4; 8],
     weather_radii: [Vec4; 2],
 }
+
+/// [design] World-space emitter centre and radius for the first-person cloak.
+/// A zero radius disables spill, including in apps without the arm plugin.
+#[derive(Resource, Clone, Copy, Default, PartialEq)]
+pub struct CloakLamp(pub Vec4);
 
 /// [design] Wetness and rainfall packed as two UNORM16 values. Zero for dry views.
 #[derive(Resource, Clone, Copy, Default)]
@@ -93,7 +100,7 @@ fn prepare_globals_buffer(
     mut globals_buffer: ResMut<GlobalsBuffer>,
     time: Res<Time>,
     frame_count: Res<FrameCount>,
-    weather: Res<SurfaceWeather>,
+    (weather, lamp): (Res<SurfaceWeather>, Res<CloakLamp>),
     field: Option<Res<SurfaceField>>,
 ) {
     let buffer = globals_buffer.buffer.get_mut();
@@ -101,11 +108,13 @@ fn prepare_globals_buffer(
     buffer.delta_time = time.delta_secs();
     buffer.frame_count = frame_count.0;
     buffer.surface_weather = weather.0;
-    // [design] On dry frames only the original four words change. Allocate
+    buffer.cloak_lamp = lamp.0;
+    // [design] On dry frames only the first two aligned vectors change. Allocate
     // once through encase, and clear the full tail once after deactivation.
     if field.is_none() && buffer.weather_params.w == 0. {
         let header = [buffer.time.to_bits(), buffer.delta_time.to_bits(),
-            buffer.frame_count, buffer.surface_weather];
+            buffer.frame_count, buffer.surface_weather, buffer.cloak_lamp.x.to_bits(),
+            buffer.cloak_lamp.y.to_bits(), buffer.cloak_lamp.z.to_bits(), buffer.cloak_lamp.w.to_bits()];
         if let Some(gpu) = globals_buffer.buffer.buffer() {
             render_queue.write_buffer(gpu, 0, bytemuck::cast_slice(&header));
             return;

@@ -25,10 +25,30 @@ fn fixture() -> Fixture {
     Fixture { data, forms, refs }
 }
 fn game(f: &Fixture) -> Game<'_> {
-    Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() })
+    fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() })
 }
 fn q(g: &mut Game, source: &str) -> XVal {
     g.run_query(&format!("Begin Function {{}}\n{source}\nEnd"), RunCtx::default()).unwrap_or_else(|e| panic!("{source}: {e}"))
+}
+
+#[test]
+fn after_join_both_kinds_of_script_clone_use_guest_numbers() {
+    let f = fixture();
+    let mut host = game(&f);
+    let mut guest = game(&f);
+    guest.coop_guest = true;
+    let mut legacy = game(&f);
+    legacy.coop_guest = true;
+    guest.coop_scene_partition = true;
+    for index in [0, 1] {
+        let cmd = format!("SetFunctionValue (TempCloneForm OwnedFirstBase {index})");
+        let XVal::Ref(remote) = q(&mut host, &cmd) else { panic!("host clone") };
+        let XVal::Ref(local) = q(&mut guest, &cmd) else { panic!("guest clone") };
+        assert_eq!(q(&mut legacy, &cmd), XVal::Ref(remote));
+        assert_ne!(remote, local);
+        assert_eq!(remote >> 24, local >> 24);
+        assert_eq!(guest.unclone(FormId(local)), FormId(0xD00));
+    }
 }
 
 #[test]

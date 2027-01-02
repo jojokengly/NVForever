@@ -16,7 +16,11 @@ positions, and two capacities are currently `[hypothesis]`:
   `ModTitle2`), `*:10` `MCM_Back`, `*:11` `MCM_Defaults`, `*:12` `MCM_PressControl`,
   `*:13` `MCM_Highlight`, `*:14` `MCM_Font`, `*:15` `MCM_Input`, `*:16` `MCM_Return`,
   `*:17` `MCM_Images`, `*:18` `MCM_RGB`, `*:19` `MCM_Version`;
-- `Option1..36` under `MCM_Options` (`OPTION_SLOTS = 36`);
+- `Option1..36` under `MCM_Options` (`OPTION_SLOTS = 36`), and optional `Option{i}/image`
+  (`filename`/`visible`) child tiles;
+- `ModTitle1/image` and `ModTitle2/image` (`filename`/`visible`) child tiles under `*:8`;
+- `MCM_RGB`'s initial `_Value1..3` values (NVForever currently initializes them to
+  `255`/`182`/`66` as `[design]`, matching MCM's documented default `_RGB` amber);
 - `Item1..20` under `MCM_List` (`LIST_SLOTS = 20`);
 - `_ShowMultiScale` handshake trait on `StartMenu/MCM`.
 

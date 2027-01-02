@@ -1,0 +1,69 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "w2_get_levelup_unspent_points_20261229",
+  "description": "Read selectors zero and one while closed, record open success and menu mode, then read selectors zero through two immediately.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30",
+    "JohnnyGuitarNVSE": "5.28",
+    "ShowOffNVSE Plugin": "1.84"
+  },
+  "batches": [
+    {
+      "id": "w2_get_levelup_unspent_points_20261229",
+      "title": "GetLevelUpMenuUnspentPoints",
+      "extender": "JIP LN NVSE 57.30, JohnnyGuitarNVSE 5.28, ShowOffNVSE Plugin 1.84",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "johnnyguitar.dll",
+        "ShowOffNVSE.dll"
+      ],
+      "default_wait_ticks": 1,
+      "probes": [
+        {
+          "id": "level",
+          "bucket": "A",
+          "extender": "JIP LN NVSE 57.30, JohnnyGuitarNVSE 5.28, ShowOffNVSE Plugin 1.84",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "johnnyguitar.dll",
+            "ShowOffNVSE.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/w2-get-levelup-unspent-points.md",
+          "spec_line": 10,
+          "functions_tested": [
+            "GetLevelUpMenuUnspentPoints",
+            "ShowSkillMenu",
+            "GetActiveMenuMode"
+          ],
+          "claim": "Read selectors zero and one while closed, record open success and menu mode, then read selectors zero through two immediately.",
+          "expected": "PROBE|level|0,0,1,1027,0,0,0|",
+          "script_lines": [
+            "int a = GetLevelUpMenuUnspentPoints 0",
+            "int b = GetLevelUpMenuUnspentPoints 1",
+            "int c = ShowSkillMenu 7",
+            "PrintToConsole \"PROBE|level|%g,%g,%g,%g,%g,%g,%g|\" a b c (GetActiveMenuMode) (GetLevelUpMenuUnspentPoints 0) (GetLevelUpMenuUnspentPoints 1) (GetLevelUpMenuUnspentPoints 2)"
+          ]
+        }
+      ]
+    }
+  ]
+}

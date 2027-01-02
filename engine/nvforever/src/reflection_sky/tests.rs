@@ -1086,6 +1086,7 @@ fn room_probes_follow_the_current_slot_and_spawn_on_slots_b_and_c() {
         let mut q = world.query_filtered::<(Entity, Option<&RenderLayers>, Has<SlotAware>), With<room_probes::RoomProbe>>();
         let (probe, layers, aware) = q.single(&world).expect("one room probe spawned");
         assert!(aware, "RoomProbe carries SlotAware in {slot:?}");
+        assert!(!world.entity(probe).contains::<bevy::light::LightProbe>(), "no light probe before its light (#10434)");
         let expected = (slot != Slot::A).then(|| RenderLayers::layer(slot.place()));
         assert_eq!(layers.cloned(), expected, "initial RenderLayers on spawn in {slot:?}");
 

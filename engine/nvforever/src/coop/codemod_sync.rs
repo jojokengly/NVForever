@@ -1,13 +1,13 @@
 //! Code Mods 0.3 Pillar 1 (`coop-net`) live engine synchronization over `nvf-coop`.
 //!
-//! Bridges `nvf_coop::net::Link` with `nvf_play::codemod_p3a::Phase3aBridge`
+//! Bridges `nvf_coop::net::Link` with `nvf_codemods::codemod_p3a::Phase3aBridge`
 //! and dispatches `EventV03` to loaded API 0.3 mods. Zero network traffic is
 //! emitted when no `net.sync` mods are active.
 
 use super::*;
-use nvf_play::codemods::host_api::phase3a::{EventV03, PeerInfo};
+use nvf_codemods::codemods::host_api::phase3a::{EventV03, FriendlyFirePolicy, PeerInfo};
 use nvf_coop::codemod_net::{encode_reliable_chunks, ChunkReassembler, CodemodWireMsg};
-use nvf_play::codemod_p3a::Phase3aBridge;
+use nvf_codemods::codemod_p3a::Phase3aBridge;
 use std::collections::BTreeSet;
 
 #[derive(Default)]
@@ -15,11 +15,59 @@ pub(super) struct CodemodSync {
     pub inbound_rel: Vec<(u8, Vec<u8>)>,
     pub inbound_unrel: Vec<(u8, Vec<u8>)>,
     pub rel_resets: Vec<u8>,
+    pub(super) guest_friendly_fire: Option<bool>,
     reassembler: ChunkReassembler,
     stream_seq: u16,
     was_connected: bool,
     handshake_sent: bool,
     known_peers: BTreeSet<u32>,
+}
+
+impl CodemodSync {
+    // Observe the ordered stream here. World replication can be held for SoloBase
+    // and may still have effects from the previous host run in its inbox.
+    // The rule is kept whether or not a mod reads it: the host sends it once per stream,
+    // and a mod turned on later needs it.
+    pub(super) fn observe_guest_rule(&mut self, event: &Event) {
+        use nvf_coop::repl::{unpack_effects, Effect};
+        match event {
+            Event::HostLost
+            | Event::HostRestarting
+            | Event::HostBack
+            | Event::HostGone
+            | Event::Welcomed(_)
+            | Event::RelReset { .. } => {
+                self.guest_friendly_fire = None;
+            }
+            Event::Reliable { id: 0, item } => {
+                if let Some(effects) = unpack_effects(item) {
+                    for effect in effects {
+                        if let Effect::Rules { friendly_fire } = effect {
+                            self.guest_friendly_fire = Some(friendly_fire);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// The bridge is shared with newly created and restored runtimes, including on_init.
+pub(super) fn publish_friendly_fire(
+    coop: Res<Coop>,
+    bridge: Option<Res<Phase3aBridge>>,
+    lobby: Option<Res<nvf_play::lobby_settings::LobbySettings>>,
+) {
+    let Some(bridge) = bridge else { return };
+    let policy = if coop.is_guest() {
+        coop.codemod.guest_friendly_fire.map_or(FriendlyFirePolicy::WaitingForHost, FriendlyFirePolicy::Known)
+    } else if coop.is_host() {
+        FriendlyFirePolicy::Known(lobby.as_deref().map_or(coop.friendly_fire, |s| s.own_on("friendly-fire")))
+    } else {
+        FriendlyFirePolicy::Known(true)
+    };
+    bridge.set_friendly_fire_policy(policy);
 }
 
 pub(super) fn pump(
@@ -203,6 +251,6 @@ fn dispatch_events(
         return;
     };
     for event in events {
-        nvf_play::codemods::dispatch_event_v03(rt, sim, event.clone());
+        nvf_codemods::codemods::dispatch_event_v03(rt, sim, event.clone());
     }
 }

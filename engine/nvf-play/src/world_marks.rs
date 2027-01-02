@@ -30,6 +30,7 @@
 //! Log lines: `world marks: ping at (x, y, z)[ on <name>]` and `world marks: <player>
 //! pinged …`; `world marks: name tags on/off`.
 
+use crate::sim::RefNames as _;
 use fnv_util::words::{tr, trf};
 use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
@@ -481,8 +482,8 @@ fn on_screen(cam: &Camera, t: &GlobalTransform, size: Vec2, p: [f32; 3]) -> Opti
     Some((s, in_front))
 }
 
-/// The name tags' switches: on, the hidden ones, and the drinking contest's screen and stage.
-type TagParams<'w> = (Res<'w, NameTags>, Res<'w, HiddenTags>, Option<Res<'w, crate::drink_contest::DrinkScreen>>, Option<Res<'w, crate::drink_world::DrinkWorld>>);
+/// The name tags' switches: on, the hidden ones, and active minigame overlays.
+type TagParams<'w> = (Res<'w, NameTags>, Res<'w, HiddenTags>, Option<Res<'w, crate::minigame_hooks::MinigameState>>);
 
 /// The local player has no stand-in to hang a tag on. Show the public text the host
 /// sent back, above the crosshair and below the top edge [design]. It goes through the
@@ -503,7 +504,7 @@ fn own_bubble(me: Option<u8>, chat: Option<&crate::coop_chat::Chat>, now: f64) -
 #[allow(clippy::too_many_arguments)]
 fn draw(
     mut commands: Commands,
-    (tags, hidden, drink, stage): TagParams,
+    (tags, hidden, minigames): TagParams,
     (chat, real, pings): (Option<Res<crate::coop_chat::Chat>>, Res<Time<Real>>, Res<Pings>),
     mates: Res<SocialMates>,
     heads: Res<crate::emotes::MateHeads>,
@@ -537,7 +538,7 @@ fn draw(
         };
         // Not over the drinking contest's screen (its roster names the drinkers; a tag lay over
         // its result banner), nor under its win shot, which outlasts the loser's screen a moment.
-        let contest = drink.as_deref().is_some_and(|d| d.0.is_some()) || stage.as_deref().is_some_and(|w| w.stage.is_some());
+        let contest = minigames.as_deref().is_some_and(|m| m.drink_contest_active);
         let now = real.elapsed_secs_f64();
         if !contest {
             want.extend(own_bubble(mates.me, chat.as_deref(), now));

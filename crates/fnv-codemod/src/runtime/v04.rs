@@ -19,80 +19,19 @@ use crate::phase4c_bridge::{self, Phase4cBridgeHost};
 use crate::phase4c_procedural::{self, Phase4cProceduralCommand, Phase4cProceduralHost};
 use crate::phase4c_world::{self, Phase4cWorldCommand, Phase4cWorldHost, Phase4cWorldResult};
 
-mod wit_v04 {
-    wasmtime::component::bindgen!({
-        path: "../../schemas/codemod/wit-v04",
-        world: "code-mod-host-v04",
-        exports: { default: async },
-        with: {
-            "nvforever:api/types@0.1.0": crate::runtime::nvforever::api::types,
-            "nvforever:api/log@0.1.0": crate::runtime::nvforever::api::log,
-            "nvforever:api/game-time@0.1.0": crate::runtime::nvforever::api::game_time,
-            "nvforever:api/random@0.1.0": crate::runtime::nvforever::api::random,
-            "nvforever:api/codemod@0.1.0": crate::runtime::nvforever::api::codemod,
-            "nvforever:api/forms@0.1.0": crate::runtime::nvforever::api::forms,
-            "nvforever:api/refs@0.1.0": crate::runtime::nvforever::api::refs,
-            "nvforever:api/actors@0.1.0": crate::runtime::nvforever::api::actors,
-            "nvforever:api/inventory@0.1.0": crate::runtime::nvforever::api::inventory,
-            "nvforever:api/quests@0.1.0": crate::runtime::nvforever::api::quests,
-            "nvforever:api/globals@0.1.0": crate::runtime::nvforever::api::globals,
-            "nvforever:api/script@0.1.0": crate::runtime::nvforever::api::script,
-            "nvforever:api/storage@0.1.0": crate::runtime::nvforever::api::storage,
-            "nvforever:api/events@0.1.0": crate::runtime::nvforever::api::events,
-            "nvforever:api/hooks@0.1.0": crate::runtime::nvforever::api::hooks,
-            "nvforever:api/config@0.1.0": crate::runtime::nvforever::api::config,
-            "nvforever:api/ui@0.1.0": crate::runtime::nvforever::api::ui,
-            "nvforever:api/visual-bones@0.1.0": crate::runtime::nvforever::api::visual_bones,
-            "nvforever:api/nif-data@0.1.0": crate::runtime::nvforever::api::nif_data,
-            "nvforever:api/world-query@0.1.0": crate::runtime::nvforever::api::world_query,
-            "nvforever:api/modifier-types@0.2.0": crate::runtime::v02::nvforever::api0_2_0::modifier_types,
-            "nvforever:api/mod-scope@0.2.0": crate::runtime::v02::nvforever::api0_2_0::mod_scope,
-            "nvforever:api/weather-sky@0.2.0": crate::runtime::v02::nvforever::api0_2_0::weather_sky,
-            "nvforever:api/vfx-render@0.2.0": crate::runtime::v02::nvforever::api0_2_0::vfx_render,
-            "nvforever:api/audio-3d@0.2.0": crate::runtime::v02::nvforever::api0_2_0::audio_3d,
-            "nvforever:api/physics-movement@0.2.0": crate::runtime::v02::nvforever::api0_2_0::physics_movement,
-            "nvforever:api/input-camera@0.2.0": crate::runtime::v02::nvforever::api0_2_0::input_camera,
-            "nvforever:api/animations@0.2.0": crate::runtime::v02::nvforever::api0_2_0::animations,
-            "nvforever:api/spatial-query@0.2.0": crate::runtime::v02::nvforever::api0_2_0::spatial_query,
-            "nvforever:api/events-v02@0.2.0": crate::runtime::v02::nvforever::api0_2_0::events_v02,
-            "nvforever:api/hud-overlay@0.2.0": crate::runtime::v02::nvforever::api0_2_0::hud_overlay,
-            "nvforever:api/combat-pipeline@0.2.0": crate::runtime::v02::nvforever::api0_2_0::combat_pipeline,
-            "nvforever:api/content@0.2.0": crate::runtime::v02::nvforever::api0_2_0::content,
-            "nvforever:api/ai-patrols@0.2.0": crate::runtime::v02::nvforever::api0_2_0::ai_patrols,
-            "nvforever:api/dialogue-audio@0.2.0": crate::runtime::v02::nvforever::api0_2_0::dialogue_audio,
-            "nvforever:api/quests-world@0.2.0": crate::runtime::v02::nvforever::api0_2_0::quests_world,
-            "nvforever:api/rpg-economy@0.2.0": crate::runtime::v02::nvforever::api0_2_0::rpg_economy,
-            "nvforever:api/status-effects@0.2.0": crate::runtime::v02::nvforever::api0_2_0::status_effects,
-            "nvforever:api/vehicles@0.2.0": crate::runtime::v02::nvforever::api0_2_0::vehicles,
-            "nvforever:api/coop-net@0.3.0": crate::runtime::v03::coop_net,
-            "nvforever:api/world-builder@0.3.0": crate::runtime::v03::world_builder,
-            "nvforever:api/render-fx@0.3.0": crate::runtime::v03::render_fx,
-            "nvforever:api/mod-interop@0.3.0": crate::runtime::v03::mod_interop,
-            "nvforever:api/anim-ik@0.3.0": crate::runtime::v03::anim_ik,
-            "nvforever:api/ui-menus@0.3.0": crate::runtime::v03::ui_menus,
-            "nvforever:api/world-sim@0.3.0": crate::runtime::v03::world_sim,
-            "nvforever:api/events-v03@0.3.0": crate::runtime::v03::events_v03,
-            "nvforever:api/pad-input@0.3.0": crate::runtime::v03::pad_input,
-            "nvforever:api/player-facing@0.3.0": crate::runtime::v03::player_facing,
-            "nvforever:api/visual-share@0.3.0": crate::runtime::v03::visual_share,
-            "nvforever:api/input-camera-ext@0.3.1": crate::runtime::v031::input_camera_ext,
-            "nvforever:api/assets@0.3.1": crate::runtime::v031::assets,
-            "nvforever:api/world-builder-ext@0.3.1": crate::runtime::v031::world_builder_ext,
-            "nvforever:api/anim-ik-ext@0.3.1": crate::runtime::v031::anim_ik_ext,
-            "nvforever:api/events-v031@0.3.1": crate::runtime::v031::events_v031,
-            "nvforever:api/audio-3d-ext@0.3.1": crate::runtime::v031::audio_3d_ext,
-            "nvforever:api/spatial-query-ext@0.3.1": crate::runtime::v031::spatial_query_ext,
-            "nvforever:api/world-sim-ext@0.3.1": crate::runtime::v031::world_sim_ext,
-            "nvforever:api/audio-live@0.3.1": crate::runtime::v031::audio_live,
-            "nvforever:api/actor-query@0.3.1": crate::runtime::v031::actor_query,
-            "nvforever:api/render-ext@0.3.1": crate::runtime::v031::render_ext,
-        },
-    });
-}
+use fnv_game::functions::AV_NAMES;
+use fnv_sim::{forms::ItemKind, FormId};
+
+use fnv_codemod_wit::v04 as wit_v04;
 pub(super) use wit_v04::nvforever::api0_4_0::{
-    anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04,
-    events_v04, external_bridge, motion_debug, motion_kernels, motion_types, movement_control,
-    physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
+    actor_control_v04, coop_players, coop_revive_v04, lang_v04, screen_v04, second_action_v04,
+    split_premades_v04, water, world_read_v04,
+};
+pub(super) use wit_v04::nvforever::api0_4_0::{
+    anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, container_rules,
+    content_v04, crosshair, dialogue_v04, events_v04, external_bridge, forms_v04, motion_debug,
+    motion_kernels, motion_types, movement_control, physical_rig, pose_control, procedural_gfx,
+    radio_audio, vehicle_motion, vehicle_shot_boxes, vfs_config, vfx_render_v04, world_builder_v04,
     world_destruct,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
@@ -527,19 +466,43 @@ impl motion_kernels::Host for Data {
     }
 }
 
+fn rig_error(reason: phase4a::RigRefusal) -> types::Error {
+    use phase4a::{RigRefusal, SuspendReason};
+    match reason {
+        RigRefusal::Guest => denied("only the co-op host can drive this actor"),
+        RigRefusal::NotOwned => denied("this mod does not hold a rig on this actor"),
+        RigRefusal::Suspended(why) => denied(match why {
+            SuspendReason::Dialogue => "the actor is in dialogue",
+            SuspendReason::Dead => "the actor is dead",
+            SuspendReason::OutCold => "the actor is unconscious",
+            SuspendReason::Scripted => "the actor is in a scripted animation",
+            SuspendReason::Other => "the engine controls the actor",
+        }),
+        RigRefusal::MissingRig => gameplay::error(ErrorCode::NotFound, "no rig built for this actor"),
+        RigRefusal::MissingBody(body) => {
+            gameplay::error(ErrorCode::NotFound, format!("rig body {body} is missing"))
+        }
+    }
+}
+
 impl Data {
     /// Rig commands: the motion instance, inside a motion stage.
     fn rig_command(&mut self, command: phase4a::RigCommand) -> Result<(), types::Error> {
         self.v04_api("physical-rig")?;
         self.check_permission("physics.rig")?;
+        let host = self.phase4a_host();
         let Some(buffer) = self.keys.as_mut() else {
             return Err(wrong_stage(
                 "physical-rig commands run only inside on-motion-prepare or on-pose-finalize",
             ));
         };
         buffer
-            .push_rig(command)
-            .map_err(|e| invalid_arg(e.to_string()))
+            .check_rig(&command)
+            .map_err(|e| invalid_arg(e.to_string()))?;
+        host?.check_rig_command(&self.scope.owner, &command)
+            .map_err(rig_error)?;
+        buffer.rig.push(command);
+        Ok(())
     }
 
     /// Rig reads: the motion instance.
@@ -1245,7 +1208,121 @@ impl Data {
     }
 }
 
+impl crosshair::Host for Data {
+    fn discard_prompt(&mut self) {
+        self.scope.state().discard_prompt(&self.scope.owner);
+    }
+
+    fn prompt(&mut self, spec: crosshair::PromptSpec) -> Result<(), types::Error> {
+        use crate::phase2b::{Phase2bCommand, PromptLine, PromptSpec};
+        self.v04_claim_stage("crosshair", "ui.overlay")?;
+        if self.in_audio_decide || self.phase2b_host().is_some_and(|host| !host.accepts_prompts()) {
+            return Err(wrong_stage("request a crosshair prompt before the HUD update"));
+        }
+        if spec.lines.len() > 4 {
+            return Err(invalid_arg("prompt allows at most four extra lines"));
+        }
+        let spec = PromptSpec {
+            action: spec.action,
+            name: spec.name.unwrap_or_default(),
+            key: spec.key,
+            form: spec.form,
+            weight: spec.weight,
+            value: spec.value,
+            note: spec.note.filter(|s| !s.is_empty()),
+            grey: spec.grey,
+            lines: spec
+                .lines
+                .into_iter()
+                .map(|l| PromptLine {
+                    key: l.key,
+                    hold: l.hold,
+                    action: l.action,
+                })
+                .collect(),
+        };
+        spec.validate().map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let load_ordinal = self.load_ordinal();
+        self.scope.state().record_phase2b_command(
+            &owner,
+            Phase2bCommand::Prompt {
+                owner: owner.clone(),
+                load_ordinal,
+                spec: Box::new(spec),
+            },
+        );
+        Ok(())
+    }
+}
+
 impl radio_audio::Host for Data {
+    fn discard_sources(&mut self) {
+        self.scope.state().discard_sources(&self.scope.owner);
+    }
+
+    fn game_stations(&mut self) -> Result<Vec<radio_audio::GameStation>, types::Error> {
+        self.v04_claim_stage("radio-audio", "audio.radio")?;
+        Ok(self
+            .phase4b_host()?
+            .game_stations()
+            .into_iter()
+            .map(|(form, name, receivable)| radio_audio::GameStation {
+                form,
+                name,
+                receivable,
+            })
+            .collect())
+    }
+
+    fn set_source(
+        &mut self,
+        key: String,
+        spec: Option<radio_audio::RadioSource>,
+    ) -> Result<(), types::Error> {
+        self.v04_claim_stage("radio-audio", "audio.radio")?;
+        phase4b::validate_source_key(&key).map_err(invalid_arg)?;
+        let spec = spec.map(|s| phase4b::RadioSource {
+            station: s.station,
+            pos: wit_vec3(s.pos),
+            range: s.range,
+            volume: s.volume,
+            listener_inside: s.listener_inside,
+            line: s.line.map(|l| phase4b::SourceLine {
+                file: l.file,
+                flat_file: l.flat_file,
+                song: l.song,
+                into: l.into,
+            }),
+        });
+        if let Some(spec) = &spec {
+            phase4b::validate_radio_source(&key, spec).map_err(invalid_arg)?;
+        }
+        let owner = self.scope.owner.clone();
+        self.scope
+            .state()
+            .stage_radio_source(&owner, key, spec)
+            .map_err(failed)
+    }
+
+    fn source_line_now(
+        &mut self,
+        key: String,
+    ) -> Result<Option<radio_audio::SourceLine>, types::Error> {
+        self.v04_claim_stage("radio-audio", "audio.radio")?;
+        phase4b::validate_source_key(&key).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        Ok(self
+            .phase4b_host()?
+            .radio_source_line(&owner, &key)
+            .map(|l| radio_audio::SourceLine {
+                file: l.file,
+                flat_file: l.flat_file,
+                song: l.song,
+                into: l.into,
+            }))
+    }
+
     fn register_radio_station(
         &mut self,
         spec: radio_audio::RadioStationSpec,
@@ -1276,7 +1353,7 @@ impl radio_audio::Host for Data {
             loop_playlist: spec.loop_playlist,
             initial_enabled: spec.initial_enabled,
         };
-        phase4b::validate_radio_station(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase4b::validate_radio_station(&spec)).map_err(invalid_arg)?;
         let token = self.alloc_phase4b_handle(HandleKind::RadioStation, MAX_RADIO_STATIONS_PER_MOD)?;
         let host = self.phase4b_host()?;
         if let Err(err) = host.execute(Phase4bCommand::RegisterRadioStation {
@@ -1305,6 +1382,13 @@ impl radio_audio::Host for Data {
         Ok(true)
     }
 
+    fn take_tune(&mut self, handle: u64) -> Result<bool, types::Error> {
+        self.v04_api("radio-audio")?;
+        self.permit_mutation("audio.radio")?;
+        let token = self.check_phase4b_handle(handle, HandleKind::RadioStation)?;
+        Ok(self.scope.state().take_tune(&self.scope.owner, token))
+    }
+
     fn queue_radio_dj_line(
         &mut self,
         station: u64,
@@ -1314,7 +1398,8 @@ impl radio_audio::Host for Data {
     ) -> Result<(), types::Error> {
         self.v04_api("radio-audio")?;
         self.permit_mutation("audio.radio")?;
-        phase4b::validate_dj_line(&asset, subtitle.as_deref()).map_err(invalid_arg)?;
+        self.gate_assets(|| phase4b::validate_dj_line(&asset, subtitle.as_deref()))
+            .map_err(invalid_arg)?;
         let token = self.check_phase4b_handle(station, HandleKind::RadioStation)?;
         let host = self.phase4b_host()?;
         host.execute(Phase4bCommand::QueueRadioDjLine {
@@ -1347,7 +1432,7 @@ impl radio_audio::Host for Data {
             crossfade_ms: spec.crossfade_ms,
             volume: spec.volume,
         };
-        phase4b::validate_music_stems(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase4b::validate_music_stems(&spec)).map_err(invalid_arg)?;
         let token = self.alloc_phase4b_handle(HandleKind::MusicStems, MAX_MUSIC_STEMS_PER_MOD)?;
         let host = self.phase4b_host()?;
         if let Err(err) = host.execute(Phase4bCommand::SetMusicStems {
@@ -1398,6 +1483,52 @@ impl radio_audio::Host for Data {
         })
         .map_err(failed)?;
         Ok(true)
+    }
+}
+
+impl vehicle_motion::Host for Data {
+    fn get_steering(
+        &mut self,
+        handle: super::v02::modifier_types::OwnedHandle,
+    ) -> Result<f32, types::Error> {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let state = self.scope.state();
+        let host = state
+            .phase2d()
+            .ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        host.steering(&self.scope.owner, token)
+            .map_err(super::v02::p2b_host_err)
+    }
+}
+
+impl vehicle_shot_boxes::Host for Data {
+    fn set_shot_boxes(
+        &mut self,
+        vehicle_key: String,
+        boxes: Vec<vehicle_shot_boxes::ShotBox>,
+    ) -> Result<(), types::Error> {
+        self.v04_claim_stage("vehicle-shot-boxes", "vehicles.control")?;
+        crate::phase2d::validate_key(&vehicle_key, "vehicle-key").map_err(invalid_arg)?;
+        if boxes.len() > crate::phase2d::MAX_SHOT_BOXES {
+            return Err(invalid_arg("a vehicle has at most four shot boxes"));
+        }
+        let boxes: Vec<_> = boxes
+            .into_iter()
+            .map(|b| crate::phase2d::ShotBox {
+                center: [b.center.x, b.center.y, b.center.z],
+                half_extents: [b.half_extents.x, b.half_extents.y, b.half_extents.z],
+            })
+            .collect();
+        crate::phase2d::validate_shot_boxes(&boxes).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        if !self.scope.state().record_phase2d_command(
+            &owner,
+            crate::phase2d::Phase2dCommand::SetShotBoxes { vehicle_key, boxes },
+        ) {
+            return Err(failed("per-call command queue is full"));
+        }
+        Ok(())
     }
 }
 
@@ -1517,7 +1648,7 @@ impl camera_cinematic::Host for Data {
             lock_movement: spec.lock_movement,
             priority: spec.priority,
         };
-        phase4b::validate_cutscene(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase4b::validate_cutscene(&spec)).map_err(invalid_arg)?;
         let token = self.alloc_phase4b_handle(HandleKind::Cutscene, MAX_CUTSCENES_PER_MOD)?;
         let host = self.phase4b_host()?;
         if let Err(err) = host.execute(Phase4bCommand::PlayCutscene {
@@ -1596,7 +1727,7 @@ impl world_destruct::Host for Data {
             invalidate_navmesh: spec.invalidate_navmesh,
             disable_collision_on_breach: spec.disable_collision_on_breach,
         };
-        phase4b::validate_destructible(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase4b::validate_destructible(&spec)).map_err(invalid_arg)?;
         let token = self.alloc_phase4b_handle(HandleKind::Destructible, MAX_DESTRUCTIBLES_PER_MOD)?;
         let host = self.phase4b_host()?;
         if let Err(err) = host.execute(Phase4bCommand::RegisterDestructible {
@@ -2495,6 +2626,492 @@ fn from_wit_dialogue_stage(stage: dialogue_v04::DialogueStageSpec) -> phase4c_wo
     }
 }
 
+/// The BMDT biped flag bits in order [documented: xEdit ARMO BMDT; docs/spec-notes/actors.md].
+const BIPED_SLOTS: [forms_v04::BipedSlots; 20] = [
+    forms_v04::BipedSlots::HEAD,
+    forms_v04::BipedSlots::HAIR,
+    forms_v04::BipedSlots::UPPER_BODY,
+    forms_v04::BipedSlots::LEFT_HAND,
+    forms_v04::BipedSlots::RIGHT_HAND,
+    forms_v04::BipedSlots::WEAPON,
+    forms_v04::BipedSlots::PIP_BOY,
+    forms_v04::BipedSlots::BACKPACK,
+    forms_v04::BipedSlots::NECKLACE,
+    forms_v04::BipedSlots::HEADBAND,
+    forms_v04::BipedSlots::HAT,
+    forms_v04::BipedSlots::EYE_GLASSES,
+    forms_v04::BipedSlots::NOSE_RING,
+    forms_v04::BipedSlots::EARRINGS,
+    forms_v04::BipedSlots::MASK,
+    forms_v04::BipedSlots::CHOKER,
+    forms_v04::BipedSlots::MOUTH_OBJECT,
+    forms_v04::BipedSlots::BODY_ADDON1,
+    forms_v04::BipedSlots::BODY_ADDON2,
+    forms_v04::BipedSlots::BODY_ADDON3,
+];
+
+impl forms_v04::Host for Data {
+    async fn apparel(
+        &mut self,
+        f: u32,
+    ) -> wasmtime::Result<Result<forms_v04::ApparelStats, types::Error>> {
+        if let Err(e) = self.v04_api("forms-v04") {
+            return Ok(Err(e));
+        }
+        Ok(self.inspect(move |g| apparel_stats(g, FormId(f))).await)
+    }
+}
+
+/// What [`forms_v04`]'s `apparel` answers: the figures the game itself uses now, so a
+/// value a script or another mod changed this session is the changed one.
+fn apparel_stats(
+    g: &super::Game<'_>,
+    item: FormId,
+) -> Result<forms_v04::ApparelStats, types::Error> {
+    let Some(armor) = g.world.resolve_item(item) else {
+        let known = g.data.sig(item).is_some() || g.world.forms.get(item).is_some();
+        return Err(if known {
+            gameplay::error(ErrorCode::WrongType, "form is not apparel")
+        } else {
+            gameplay::error(ErrorCode::NotFound, "unknown form")
+        });
+    };
+    if armor.kind != ItemKind::Armor {
+        return Err(gameplay::error(ErrorCode::WrongType, "form is not apparel"));
+    }
+    let mask = g.world.effective_slots(item).unwrap_or(0);
+    Ok(forms_v04::ApparelStats {
+        damage_threshold: g.world.effective_armor_dt(item).unwrap_or(0.0),
+        damage_resistance: g.world.effective_armor_dr(item).unwrap_or(0.0),
+        slots: BIPED_SLOTS
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| mask & (1 << bit) != 0)
+            .fold(forms_v04::BipedSlots::empty(), |all, (_, slot)| all | *slot),
+        full_condition: g.world.effective_health(item).unwrap_or(0).max(0) as u32,
+        bonuses: g
+            .apparel_bonuses(item)
+            .into_iter()
+            .map(|b| forms_v04::ApparelBonus {
+                actor_value: AV_NAMES
+                    .get(usize::from(b.code))
+                    .map_or_else(|| b.code.to_string(), |n| (*n).to_owned()),
+                magnitude: b.amount as f32,
+                conditional: b.conditional,
+            })
+            .collect(),
+    })
+}
+
+/// The most a knock-down's shove may be on one axis (game units a second).
+const MAX_SHOVE: f32 = 2000.0;
+
+fn knockable_actor(g: &fnv_game::Game<'_>, r: u32) -> Result<fnv_sim::FormId, types::Error> {
+    let id = fnv_sim::FormId(r);
+    let is_actor = id == fnv_sim::FormId::PLAYER_REF
+        || matches!(fnv_game::functions::base_of(g, id).and_then(|b| g.data.sig(b)).as_ref(), Some(b"NPC_" | b"CREA"));
+    if is_actor {
+        Ok(id)
+    } else {
+        Err(gameplay::error(ErrorCode::WrongType, "reference is not an actor".to_string()))
+    }
+}
+
+impl container_rules::Host for Data {
+    async fn set_rules(
+        &mut self,
+        container: u32,
+        rules: Option<container_rules::Rules>,
+    ) -> wasmtime::Result<Result<(), types::Error>> {
+        Ok(self.set_container_rules(container, rules).await)
+    }
+}
+
+impl Data {
+    async fn set_container_rules(
+        &mut self,
+        container: u32,
+        rules: Option<container_rules::Rules>,
+    ) -> Result<(), types::Error> {
+        use crate::phase2c::{self, ContainerItemRule, ContainerRules};
+
+        self.v04_claim_stage("container-rules", "game.write")?;
+        crate::phase2b::validate_ref_id(container, "container").map_err(invalid_arg)?;
+        let rules = rules.map(|r| ContainerRules {
+            only: r.only.map(|rows| {
+                rows.into_iter()
+                    .map(|row| ContainerItemRule {
+                        item: row.item,
+                        most: row.most,
+                        text: row.text,
+                    })
+                    .collect()
+            }),
+            text: r.text,
+            quest_text: r.quest_text,
+            max_weight: r.max_weight,
+            weight_text: r.weight_text,
+        });
+        if let Some(rules) = &rules {
+            phase2c::validate_container_rules(rules).map_err(invalid_arg)?;
+        }
+        let owner = self.scope.owner.clone();
+        let (container, token) = self
+            .phase2c_host()
+            .and_then(|host| host.container_target(&owner, container))
+            .ok_or_else(|| gameplay::error(ErrorCode::NotLoaded, "container is not live"))?;
+        let base = self
+            .game("game.write", move |game| {
+                let id = FormId(container);
+                let world = &game.world;
+                // A retired spawn can remain disabled in the world long after
+                // its alias and handle have gone. Its raw ID is not a new target.
+                if token.is_none() && world.is_transient_reference(id) {
+                    return Err(gameplay::error(
+                        ErrorCode::NotFound,
+                        "no live container handle",
+                    ));
+                }
+                let base = match world.peek(id) {
+                    Some(r) => (!r.deleted()).then_some(r.base),
+                    None => world.placed.get(id).map(|r| r.base),
+                }
+                .ok_or_else(|| gameplay::error(ErrorCode::NotFound, "no such container"))?;
+                // A restored reference can precede its overlay. Check known clones now.
+                if world.forms.sig(base).is_some_and(|sig| sig != *b"CONT") {
+                    return Err(gameplay::error(ErrorCode::Denied, "expected a container"));
+                }
+                Ok(base.0)
+            })
+            .await?;
+        self.scope
+            .state()
+            .stage_container_rules(&owner, container, token, base, rules)
+    }
+}
+
+impl actor_control_v04::Host for Data {
+    /// `Game::knock_down`: the engine lays the body down (its ragdoll, the controls held).
+    async fn knock_down(&mut self, actor: u32, shove: types::Vec3) -> wasmtime::Result<Result<bool, types::Error>> {
+        if let Err(e) = self.v04_claim_stage("actor-control-v04", "game.write") {
+            return Ok(Err(e));
+        }
+        let shove = [shove.x, shove.y, shove.z];
+        if shove.iter().any(|v| !v.is_finite() || v.abs() > MAX_SHOVE) {
+            return Ok(Err(invalid_arg(format!("shove must be finite and at most {MAX_SHOVE} on each axis"))));
+        }
+        let actor = self.live_ref(actor);
+        Ok(self
+            .game("game.write", move |g| {
+                let id = knockable_actor(g, actor)?;
+                Ok(g.knock_down(id, None, shove))
+            })
+            .await)
+    }
+
+    /// Held as SetUnconscious holds a lying actor. The engine bridge keeps who holds whom
+    /// and sets it on its next sync (`fnv_game::Game::set_codemod_hold`), so a call that
+    /// traps holds no one, one mod cannot end another's hold, and a hold ends with its mod.
+    async fn set_held_down(&mut self, actor: u32, held: bool) -> wasmtime::Result<Result<(), types::Error>> {
+        if let Err(e) = self.v04_claim_stage("actor-control-v04", "game.write") {
+            return Ok(Err(e));
+        }
+        let actor = self.live_ref(actor);
+        let known = self.game("game.write", move |g| knockable_actor(g, actor).map(|_| ())).await;
+        if known.is_ok() {
+            let owner = self.scope.owner.clone();
+            self.scope
+                .state()
+                .record_phase2c_command(&owner, crate::phase2c::Phase2cCommand::SetHeldDown { owner: owner.clone(), actor, held });
+        }
+        Ok(known)
+    }
+}
+
+impl split_premades_v04::Host for Data {
+    /// A premade character for split screen's player 2 (#9735). The shape is checked
+    /// here; what it is worth as a character is `fnv_game::split_premade::well_formed`.
+    fn register_premade(&mut self, spec: split_premades_v04::PremadeDef) -> Result<(), types::Error> {
+        self.v04_claim_stage("split-premades-v04", "content.define")?;
+        let (Ok(special), Ok(tags)) = (<[u8; 7]>::try_from(spec.special), <[u16; 3]>::try_from(spec.tags)) else {
+            return Err(invalid_arg("a premade needs seven S.P.E.C.I.A.L. values and three tagged skills"));
+        };
+        let trait_edid = spec.trait_editor_id.filter(|e| !e.is_empty());
+        if trait_edid.as_ref().is_some_and(|e| e.len() > 128 || !e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
+            return Err(invalid_arg("trait-editor-id is not an Editor ID"));
+        }
+        let premade = fnv_game::split_premade::Premade { name: spec.name, special: special.map(i32::from), tags, trait_edid };
+        if !fnv_game::split_premade::well_formed(&premade) {
+            return Err(invalid_arg(
+                "a premade needs a name of letters, digits, spaces and hyphens (at most 24 bytes), three different skills and a S.P.E.C.I.A.L. of 1 to 10 each that adds up to the character creator's total",
+            ));
+        }
+        let owner = self.scope.owner.clone();
+        self.scope
+            .state()
+            .record_phase2c_command(&owner, crate::phase2c::Phase2cCommand::RegisterPremade { owner: owner.clone(), premade });
+        Ok(())
+    }
+}
+
+impl coop_players::Host for Data {
+    async fn friendly_fire_on(&mut self) -> wasmtime::Result<Result<bool, types::Error>> {
+        if let Err(e) = self.v04_read_stage("coop-players", "net.sync") {
+            return Ok(Err(e));
+        }
+        use crate::phase3a::FriendlyFirePolicy;
+        let bridge = self.scope.state().phase3a();
+        Ok(self
+            .game("net.sync", move |g| {
+                let policy = bridge.map(|host| host.friendly_fire_policy()).unwrap_or_default();
+                match policy {
+                    FriendlyFirePolicy::FromGame => Ok(!g.coop_no_friendly_fire),
+                    FriendlyFirePolicy::WaitingForHost => Err(gameplay::error(
+                        ErrorCode::NotLoaded,
+                        "waiting for the host's rules",
+                    )),
+                    FriendlyFirePolicy::Known(on) => Ok(on),
+                }
+            })
+            .await)
+    }
+}
+
+impl water::Host for Data {
+    fn surface_at(&mut self, point: types::Vec3) -> Result<Option<f32>, types::Error> {
+        self.v04_read_stage("water", "game.read")?;
+        let point = [point.x, point.y, point.z];
+        crate::phase2a::validate_vec3(point, "point").map_err(invalid_arg)?;
+        let host = self.phase2b_host()
+            .ok_or_else(|| gameplay::error(ErrorCode::NotLoaded, "no spatial host"))?;
+        host.water_surface_at(point).map_err(|msg| gameplay::error(ErrorCode::NotLoaded, msg))
+    }
+}
+
+impl screen_v04::Host for Data {
+    /// The window's size as the HUD draws in it; none without the permission or a window.
+    fn size(&mut self) -> Option<screen_v04::ScreenSize> {
+        if self.v04_read_stage("screen-v04", "ui.overlay").is_err() {
+            return None;
+        }
+        let [width, height] = self.phase2b1_host()?.screen_size()?;
+        (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0).then_some(screen_v04::ScreenSize { width, height })
+    }
+}
+
+impl lang_v04::Host for Data {
+    fn language(&mut self) -> String {
+        if self.extensions.language.is_empty() {
+            crate::lang::ENGLISH.to_owned()
+        } else {
+            self.extensions.language.clone()
+        }
+    }
+
+    /// The package's own line for `text` in the chosen language, else `text`.
+    fn translate(&mut self, text: String) -> String {
+        if self.api < crate::ApiVersion::V04 {
+            return text;
+        }
+        self.extensions.words.get(&text).cloned().unwrap_or(text)
+    }
+}
+
+impl second_action_v04::Host for Data {
+    /// A second action on `target` (#9732). The engine draws it and takes the press;
+    /// here the stage, the permission and the words.
+    fn set_second_action(&mut self, target: u32, word: String, activate_word: Option<String>) -> Result<(), types::Error> {
+        self.v04_claim_stage("second-action-v04", "input.bind")?;
+        if target == 0 {
+            return Err(invalid_arg("target ref-id must be non-zero"));
+        }
+        crate::phase2c::validate_prompt_word(&word, "word").map_err(invalid_arg)?;
+        if let Some(w) = &activate_word {
+            crate::phase2c::validate_prompt_word(w, "activate-word").map_err(invalid_arg)?;
+        }
+        self.record_second_action(Some(crate::phase2c::SecondActionClaim { target, word, activate_word }));
+        Ok(())
+    }
+
+    fn clear_second_action(&mut self) {
+        if self.v04_claim_stage("second-action-v04", "input.bind").is_ok() {
+            self.record_second_action(None);
+        }
+    }
+}
+
+impl Data {
+    fn record_second_action(&mut self, claim: Option<crate::phase2c::SecondActionClaim>) {
+        let owner = self.scope.owner.clone();
+        let load_ordinal = self.load_ordinal() as usize;
+        self.scope.state().record_phase2c_command(
+            &owner,
+            crate::phase2c::Phase2cCommand::SetSecondAction { owner: owner.clone(), load_ordinal, claim },
+        );
+    }
+}
+
+impl world_read_v04::Host for Data {
+    /// `fnv_game::world_read`: the references near a reference, body or no body.
+    async fn refs_near(
+        &mut self,
+        of: u32,
+        radius: f32,
+        form_types: Vec<String>,
+        max_count: u32,
+    ) -> wasmtime::Result<Result<Vec<u32>, types::Error>> {
+        if let Err(e) = self.v04_api("world-read-v04") {
+            return Ok(Err(e));
+        }
+        let types = match crate::phase2b::validate_form_types(&form_types) {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(invalid_arg(e))),
+        };
+        if of == 0 || !radius.is_finite() || radius < 0.0 {
+            return Ok(Err(invalid_arg("refs-near needs a reference and a radius of 0 or more")));
+        }
+        let of = self.live_ref(of);
+        Ok(self
+            .game("game.read", move |g| {
+                Ok(g.refs_near(fnv_sim::FormId(of), radius, &types, max_count as usize).into_iter().map(|r| r.0).collect())
+            })
+            .await)
+    }
+
+    /// The forms a base's script names.
+    async fn script_forms(&mut self, base: u32) -> wasmtime::Result<Result<Vec<u32>, types::Error>> {
+        if let Err(e) = self.v04_api("world-read-v04") {
+            return Ok(Err(e));
+        }
+        Ok(self
+            .game("game.read", move |g| Ok(g.data.script_forms(fnv_sim::FormId(base)).into_iter().map(|f| f.0).collect()))
+            .await)
+    }
+}
+
+fn vfs_config_error(message: String) -> types::Error {
+    if message.starts_with("not found") {
+        gameplay::error(ErrorCode::NotFound, message)
+    } else if message.starts_with("denied:") {
+        denied(message)
+    } else if message.starts_with("config path ")
+        || message.contains("exceeds ")
+        || message.contains("not valid UTF-8")
+    {
+        invalid_arg(message)
+    } else {
+        failed(message)
+    }
+}
+
+impl vfs_config::Host for Data {
+    fn read_text(&mut self, rel_path: String) -> Result<String, types::Error> {
+        self.v04_read_stage("vfs-config", "game.read")?;
+        let normalized =
+            crate::vfs_config::normalize_config_rel_path(&rel_path, false).map_err(invalid_arg)?;
+        let host = self.scope.state().vfs_config().ok_or_else(|| {
+            gameplay::error(ErrorCode::NotLoaded, "VFS config reader is not attached")
+        })?;
+        host.read_config_text(&normalized).map_err(vfs_config_error)
+    }
+
+    fn list_files(&mut self, rel_dir: String, recursive: bool) -> Result<Vec<String>, types::Error> {
+        self.v04_read_stage("vfs-config", "game.read")?;
+        let normalized =
+            crate::vfs_config::normalize_config_rel_path(&rel_dir, true).map_err(invalid_arg)?;
+        let host = self.scope.state().vfs_config().ok_or_else(|| {
+            gameplay::error(ErrorCode::NotLoaded, "VFS config reader is not attached")
+        })?;
+        host.list_config_files(&normalized, recursive)
+            .map_err(vfs_config_error)
+    }
+}
+
+impl coop_revive_v04::Host for Data {
+    /// A claim on what this player's co-op revives use (#9740). The engine checks the
+    /// item where it picks one; here only the stage, the permission and the form id.
+    fn set_revive_item(&mut self, item: Option<u32>) -> Result<(), types::Error> {
+        self.v04_claim_stage("coop-revive-v04", "game.write")?;
+        if item == Some(0) {
+            return Err(invalid_arg("item form-id must be non-zero"));
+        }
+        let owner = self.scope.owner.clone();
+        let load_ordinal = self.load_ordinal() as usize;
+        self.scope.state().record_phase2c_command(
+            &owner,
+            crate::phase2c::Phase2cCommand::SetReviveItem { owner: owner.clone(), load_ordinal, item },
+        );
+        Ok(())
+    }
+
+    fn downed_peers(&mut self) -> Vec<u32> {
+        if self.v04_read_stage("coop-revive-v04", "game.read").is_err() {
+            return Vec::new();
+        }
+        self.phase2c_host().map(|host| host.coop_downed_peers()).unwrap_or_default()
+    }
+
+    fn subscribe(&mut self, kind: coop_revive_v04::CoopReviveEventKind) {
+        if self.api >= crate::ApiVersion::V04 && self.permissions.contains("events") {
+            self.extensions.coop_revive_mask |= coop_revive_kind_bit(kind);
+        }
+    }
+
+    fn unsubscribe(&mut self, kind: coop_revive_v04::CoopReviveEventKind) {
+        if self.api >= crate::ApiVersion::V04 && self.permissions.contains("events") {
+            self.extensions.coop_revive_mask &= !coop_revive_kind_bit(kind);
+        }
+    }
+}
+
+fn coop_revive_kind_bit(kind: coop_revive_v04::CoopReviveEventKind) -> u32 {
+    use crate::phase2c::CoopReviveEvent as E;
+    match kind {
+        coop_revive_v04::CoopReviveEventKind::PlayerDowned => E::PlayerDowned { peer_id: 0 }.bit(),
+        coop_revive_v04::CoopReviveEventKind::PlayerUp => E::PlayerUp { peer_id: 0 }.bit(),
+        coop_revive_v04::CoopReviveEventKind::ReviveGiven => E::ReviveGiven { target_peer: 0, item: 0 }.bit(),
+        coop_revive_v04::CoopReviveEventKind::Revived => E::Revived { by_peer: 0 }.bit(),
+    }
+}
+
+pub(super) fn to_wit_coop_revive_event(event: crate::phase2c::CoopReviveEvent) -> coop_revive_v04::CoopReviveEvent {
+    use crate::phase2c::CoopReviveEvent as E;
+    match event {
+        E::PlayerDowned { peer_id } => coop_revive_v04::CoopReviveEvent::PlayerDowned(coop_revive_v04::CoopPeerEvent { peer_id }),
+        E::PlayerUp { peer_id } => coop_revive_v04::CoopReviveEvent::PlayerUp(coop_revive_v04::CoopPeerEvent { peer_id }),
+        E::ReviveGiven { target_peer, item } => {
+            coop_revive_v04::CoopReviveEvent::ReviveGiven(coop_revive_v04::CoopReviveGivenEvent { target_peer, item })
+        }
+        E::Revived { by_peer } => coop_revive_v04::CoopReviveEvent::Revived(coop_revive_v04::CoopRevivedEvent { by_peer }),
+    }
+}
+
+impl content_v04::Host for Data {
+    /// `content.define-perk` with a picture, requirements and "only in co-op" (#6540).
+    /// The stage, permission, quota and validation are 0.2's `define-perk`'s.
+    fn define_perk_v04(
+        &mut self,
+        spec: crate::runtime::v02::nvforever::api0_2_0::content::PerkDef,
+        extras: content_v04::PerkExtras,
+    ) -> Result<crate::runtime::v02::nvforever::api0_2_0::content::RuntimeFormResult, types::Error> {
+        self.v04_api("content-v04")?;
+        self.define_runtime_form_inner(crate::phase2c::RuntimeFormSpec::Perk(crate::phase2c::PerkDef {
+            key: spec.key,
+            clone_from: spec.clone_from,
+            name: spec.name,
+            description: spec.description,
+            min_level: spec.min_level,
+            ranks: spec.ranks,
+            playable: spec.playable,
+            extras: Some(crate::phase2c::PerkExtras {
+                icon: extras.icon,
+                requirements: extras.requirements.into_iter().map(|r| (r.actor_value, r.at_least)).collect(),
+                coop_only: extras.coop_only,
+            }),
+        }))
+    }
+}
+
 impl dialogue_v04::Host for Data {
     fn open_dialogue_scene(
         &mut self,
@@ -2572,6 +3189,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn physical_rig_reports_missing_and_denied_separately() {
+        use phase4a::{RigRefusal, SuspendReason};
+        assert_eq!(rig_error(RigRefusal::MissingRig).code, ErrorCode::NotFound);
+        assert_eq!(rig_error(RigRefusal::MissingBody(5)).code, ErrorCode::NotFound);
+        for (reason, text) in [
+            (SuspendReason::Dialogue, "dialogue"),
+            (SuspendReason::OutCold, "unconscious"),
+            (SuspendReason::Dead, "dead"),
+            (SuspendReason::Scripted, "scripted"),
+        ] {
+            let error = rig_error(RigRefusal::Suspended(reason));
+            assert_eq!(error.code, ErrorCode::Denied);
+            assert!(error.message.contains(text));
+        }
+    }
+
+    #[test]
     fn flags_convert_bit_for_bit() {
         let f = to_action_flags(ActionFlags(ActionFlags::JUMP | ActionFlags::ACTIVATE));
         assert!(f.contains(motion_types::ActionFlags::JUMP));
@@ -2611,6 +3245,117 @@ mod tests {
         assert_eq!(
             (actor, pose, mask),
             (0x14, vec![BonePose::IDENTITY], vec![1])
+        );
+    }
+
+    #[test]
+    fn vfs_config_enforces_api_permission_stage_and_reads() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join("config/Pack")).unwrap();
+        std::fs::write(base.path().join("config/Pack/settings.ini"), "k=v").unwrap();
+        let vfs = fnv_vfs::Vfs::open(base.path(), &[]).unwrap();
+
+        let manifest = crate::Manifest::parse(
+            r#"
+id = "vfs-cfg-test"
+name = "VFS Config Test"
+version = "1.0.0"
+api = "0.4"
+component = "mod.wasm"
+authors = ["Test"]
+license = "MIT"
+description = "Synthetic test"
+permissions = ["game.read"]
+function-prefix = "VfsCfg_"
+"#,
+        )
+        .unwrap();
+        let component = super::super::tests::fixture("", "", "", "", "");
+
+        // Without an attached host -> NotLoaded.
+        let mut h = super::super::tests::host();
+        h.load(&manifest, &component).unwrap();
+        let mut tier = h.mods[0].gameplay.take().unwrap();
+        let data = tier.store.data_mut();
+        assert_eq!(
+            vfs_config::Host::read_text(data, "Pack/settings.ini".into())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotLoaded
+        );
+        assert_eq!(
+            vfs_config::Host::list_files(data, String::new(), true)
+                .unwrap_err()
+                .code,
+            ErrorCode::NotLoaded
+        );
+        drop(tier);
+
+        // With an attached host.
+        let mut h = super::super::tests::host();
+        h.set_vfs_config_host(std::sync::Arc::new(
+            crate::vfs_config::LayeredVfsConfigHost::new(std::sync::Arc::new(vfs)),
+        ))
+        .unwrap();
+        h.load(&manifest, &component).unwrap();
+        let mut tier = h.mods[0].gameplay.take().unwrap();
+        let data = tier.store.data_mut();
+
+        assert_eq!(
+            vfs_config::Host::read_text(data, "Pack/settings.ini".into()).unwrap(),
+            "k=v"
+        );
+        assert_eq!(
+            vfs_config::Host::list_files(data, String::new(), true).unwrap(),
+            vec!["Pack/settings.ini"]
+        );
+        assert_eq!(
+            vfs_config::Host::read_text(data, "../secret.ini".into())
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArg
+        );
+        assert_eq!(
+            vfs_config::Host::read_text(data, "missing.ini".into())
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+
+        // Visual tier denied.
+        data.visual_log = Some(std::sync::Arc::default());
+        data.motion = false;
+        assert_eq!(
+            vfs_config::Host::read_text(data, "Pack/settings.ini".into())
+                .unwrap_err()
+                .code,
+            ErrorCode::WrongStage
+        );
+        data.visual_log = None;
+
+        // API < 0.4 denied.
+        data.api = crate::ApiVersion::V031;
+        assert_eq!(
+            vfs_config::Host::read_text(data, "Pack/settings.ini".into())
+                .unwrap_err()
+                .code,
+            ErrorCode::Denied
+        );
+        data.api = crate::ApiVersion::V04;
+
+        // Missing `game.read` permission denied.
+        data.permissions.clear();
+        assert_eq!(
+            vfs_config::Host::read_text(data, "Pack/settings.ini".into())
+                .unwrap_err()
+                .code,
+            ErrorCode::Denied
+        );
+        assert_eq!(
+            vfs_config::Host::list_files(data, String::new(), false)
+                .unwrap_err()
+                .code,
+            ErrorCode::Denied
         );
     }
 }

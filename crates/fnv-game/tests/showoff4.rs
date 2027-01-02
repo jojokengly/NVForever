@@ -3,6 +3,7 @@
 //! examples, JSON and the INI cache through NVForever's in-memory file layer, the
 //! switches, SetOwnershipTemp kept out of the save, and the enable-parent functions.
 
+use fnv_extender::traits::*;
 use crate::common;
 
 use common::*;
@@ -82,7 +83,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
+    fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
 }
 
 fn q(g: &mut Game, body: &str) -> XVal {
@@ -236,14 +237,51 @@ fn enable_parents_can_be_changed_and_ignored() {
     assert!(!on(&g, CHILD));
     q(&mut g, "TestChildRef.EnableAlt 0");
     assert!(on(&g, CHILD));
-    // SetEnableParent: the child follows its parent again, then none.
-    q(&mut g, "TestChildRef.SetEnableParent TestParentRef");
+    // SetEnableParent: the child follows its parent again, explicit null 0 and non-ref
+    // args leave the existing parent intact, self-parent binds safely without looping,
+    // and omitted arg clears the parent [observed: fix_sep_01_setenableparent].
+    // Note: the immediate `on(&g, CHILD)` check below asserts NVForever's current
+    // synchronous enable-parent linkage ([known difference] vs live FNV's same-frame
+    // delay; deferred multi-tick propagation in fnv-sim is tracked separately).
+    assert_eq!(n(&mut g, "TestChildRef.SetEnableParent TestParentRef"), 0.0);
     q(&mut g, "TestParentRef.Disable");
     assert!(!on(&g, CHILD), "follows the parent");
     assert_eq!(n(&mut g, "TestChildRef.GetParentRef"), f64::from(PARENT));
-    q(&mut g, "TestChildRef.SetEnableParent");
+
+    // Explicit null 0 does NOT clear GetParentRef.
+    assert_eq!(
+        g.run_query(
+            "Begin Function { }\nref rNull\nlet rNull := 0\nSetFunctionValue (TestChildRef.SetEnableParent rNull)\nEnd\n",
+            Default::default(),
+        )
+        .unwrap(),
+        XVal::Num(0.0)
+    );
+    assert_eq!(n(&mut g, "TestChildRef.GetParentRef"), f64::from(PARENT));
+    assert!(!on(&g, CHILD), "still follows parent after SetEnableParent 0");
+
+    // Non-reference base form is a safe no-op that keeps the existing parent.
+    assert_eq!(n(&mut g, "TestChildRef.SetEnableParent TestWeapon"), 0.0);
+    assert_eq!(n(&mut g, "TestChildRef.GetParentRef"), f64::from(PARENT));
+
+    // Self-parent binds GetParentRef to self and is cycle-guarded in World::is_enabled.
+    assert_eq!(n(&mut g, "TestChildRef.SetEnableParent TestChildRef"), 0.0);
+    assert_eq!(n(&mut g, "TestChildRef.GetParentRef"), f64::from(CHILD));
+    assert!(on(&g, CHILD));
+
+    // Omitted arg clears GetParentRef to 0.
+    assert_eq!(n(&mut g, "TestChildRef.SetEnableParent"), 0.0);
     assert!(on(&g, CHILD), "its own flag again");
     assert_eq!(n(&mut g, "TestChildRef.GetParentRef"), 0.0);
+
+    // Player ref is accepted even when not present in placed world refs.
+    assert_eq!(n(&mut g, "TestChildRef.SetEnableParent Player"), 0.0);
+    assert_eq!(n(&mut g, "TestChildRef.GetParentRef"), f64::from(FormId::PLAYER_REF.0));
+    assert!(on(&g, CHILD));
+
+    // SetParentRef alias binds parent cleanly.
+    assert_eq!(n(&mut g, "TestChildRef.SetParentRef TestParentRef"), 0.0);
+    assert_eq!(n(&mut g, "TestChildRef.GetParentRef"), f64::from(PARENT));
 }
 
 #[test]

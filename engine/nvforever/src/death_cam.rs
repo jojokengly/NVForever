@@ -142,6 +142,12 @@ impl DeathCam {
         self.down.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn down_for_test() -> Self {
+        let down = Down { third: false, real: 0.0, game: 0.0, body: None, view: None, last: None, rested: false, off_body: None, fading: false, black: false };
+        DeathCam { down: Some(down), ..default() }
+    }
+
     /// The player died in third person.
     pub fn third_person(&self) -> bool {
         self.down.as_ref().is_some_and(|d| d.third)
@@ -269,7 +275,7 @@ pub(crate) fn watch(
             cam.revived = None;
             let third = control.third_person_view();
             // A pose kept from an earlier death would put the body back at rest there.
-            ragdolls.rest.remove(&player);
+            ragdolls.forget(player);
             let templates = crate::ragdoll::worn_templates(actor_world.as_deref(), body.worn());
             let corpse = body.third_rig().and_then(|(root, rig)| Some((root, data.as_deref().and_then(|d| ragdolls.corpse(d, &rig, &templates))?, rig)));
             let body = corpse.map(|(root, c, rig)| {
@@ -344,7 +350,7 @@ pub(crate) fn watch(
             if let Some(p) = phys.as_deref_mut() {
                 p.world.remove_ragdoll(player);
             }
-            ragdolls.rest.remove(&player);
+            ragdolls.forget(player);
             cam.down = None;
             info!("death camera: the player lives again: the body, the view and the clock are the player's");
         }
@@ -412,7 +418,7 @@ pub(crate) fn clear(phys: &mut PhysState, from: Vec3, to: Vec3) -> Vec3 {
 
 /// Hold the camera on the dead player's head or body.
 #[allow(clippy::too_many_arguments)]
-fn follow(
+pub(crate) fn follow(
     real: Res<Time<Real>>,
     mut cam: ResMut<DeathCam>,
     player: Option<Res<Player>>,

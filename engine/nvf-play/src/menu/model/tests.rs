@@ -5,12 +5,14 @@
 #[path = "search_tests.rs"]
 mod search_tests;
 
+use fnv_extender::traits::*;
 use super::*;
 use fnv_esm::raw::{write_subrecords, Subrecord};
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use bevy::app::{App, Update};
 use bevy::state::app::AppExtStates;
 use fnv_sim::SimConfig;
+use crate::codemod_hooks::ContainerItemRuleView;
 
 fn sub(sig: &[u8; 4], data: Vec<u8>) -> Subrecord {
     Subrecord { sig: *sig, data, extended: false }
@@ -68,20 +70,20 @@ fn refr(fid: u32, base: u32) -> Vec<u8> {
     record(b"REFR", 0, fid, &[sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"DATA", data)])
 }
 
-const CAN: u32 = 0x100; // MISC "tin can", value 2, weight 1
-const CAPS: u32 = 0x101; // MISC "Bottle Cap", value 1, weight 0
+const CAN: u32 = 0x100; // MISC "tin lid", value 2, weight 1
+const CAPS: u32 = 0x101; // MISC "Button Cap", value 1, weight 0
 const ANVIL: u32 = 0x102; // MISC "anvil", value 1, weight 250
 const PISTOL: u32 = 0x170; // WEAP "Pistol", value 100, weight 3
-const RIFLE: u32 = 0x171; // WEAP "Varmint Rifle", value 300, weight 8
+const RIFLE: u32 = 0x171; // WEAP "Varnish Rifle", value 300, weight 8
 const SCOPE: u32 = 0x178; // IMOD "Rifle Scope", value 125: RIFLE's mod slot 2
 const AID: u32 = 0x175; // ALCH "Aid", weight 0.5
 const BULLETS: u32 = 0x176; // AMMO "Ammo", weight 0.1 (Hardcore only)
-const CHIP: u32 = 0x177; // MISC "Platinum Chip" with the "Quest Item" header flag (bit 10)
+const CHIP: u32 = 0x177; // MISC "Plywood Token" with the "Quest Item" header flag (bit 10)
 const BOX: u32 = 0x120; // CONT "Cash Box": CAPS 200, CAN 2, RIFLE 1, ANVIL 1
 const KEY_A: u32 = 0x180; // KEYM "Shack Key"
 const KEY_B: u32 = 0x181; // KEYM "Vault Key"
-const SKILL_BOOK: u32 = 0x182; // BOOK "Big Book of Science", teaches Science
-const PLAIN_BOOK: u32 = 0x183; // BOOK "Paradise Lost", teaches nothing
+const SKILL_BOOK: u32 = 0x182; // BOOK "Big Blue Lab Manual", teaches Science
+const PLAIN_BOOK: u32 = 0x183; // BOOK "Parlour Tales", teaches nothing
 const CARD: u32 = 0x184; // CCRD "Ace of Hearts" (no DATA here)
 const VEST: u32 = 0x185; // ARMO "Leather Vest", upper body
 const KEY_VALUED: u32 = 0x186; // KEYM "Valued Key", non-quest, value 50
@@ -96,6 +98,7 @@ const OWNED_BOX_REF: u32 = 0x306; // a second Cash Box, owned by CAN, authored i
 const FACTION_BOX_REF: u32 = 0x307; // a third, owned by SELL_FACTION
 const HOLD_CELL: u32 = 0x201; // a holding cell (as Gun Runners' Arsenal's vendor chests cell)
 const MOVED_BOX_REF: u32 = 0x308; // a fourth, owned by CAN, authored in HOLD_CELL
+const UNOWNED_BOX_REF: u32 = 0x309; // a fifth, owned by no one, authored in CELL (#8955)
 const SELL_FACTION: u32 = 0x190; // stands in for a faction with Allow Sell (never loaded)
 
 fn owned_refr(fid: u32, base: u32, owner: u32) -> Vec<u8> {
@@ -112,14 +115,14 @@ fn owned_refr_at(fid: u32, base: u32, owner: u32, x: f32) -> Vec<u8> {
 fn plugin_bytes() -> Vec<u8> {
     let tes4 = record(b"TES4", 1, 0, &[sub(b"HEDR", cat(&[&1.34f32.to_le_bytes(), &0i32.to_le_bytes(), &0x800u32.to_le_bytes()]))]);
     let miscs = cat(&[
-        &misc(CAN, "TestCan", "tin can", 2, 1.0),
-        &misc(CAPS, "TestCaps", "Bottle Cap", 1, 0.0),
+        &misc(CAN, "TestCan", "tin lid", 2, 1.0),
+        &misc(CAPS, "TestCaps", "Button Cap", 1, 0.0),
         &misc(ANVIL, "TestAnvil", "anvil", 1, 250.0),
-        &quest_misc(CHIP, "TestChip", "Platinum Chip"),
+        &quest_misc(CHIP, "TestChip", "Plywood Token"),
     ]);
     // The rifle's mod slot 2 holds SCOPE (WMI2).
     let rifle = {
-        let [e, f] = named("TestRifle", "Varmint Rifle");
+        let [e, f] = named("TestRifle", "Varnish Rifle");
         let data = cat(&[&300i32.to_le_bytes(), &100i32.to_le_bytes(), &8f32.to_le_bytes(), &10i16.to_le_bytes(), &[12u8]]);
         record(b"WEAP", 0, RIFLE, &[e, f, sub(b"WMI2", SCOPE.to_le_bytes().to_vec()), sub(b"DATA", data)])
     };
@@ -166,7 +169,7 @@ fn plugin_bytes() -> Vec<u8> {
         let [e, f] = named(edid, full);
         record(b"BOOK", 0, fid, &[e, f, sub(b"DATA", cat(&[&[0u8, skill as u8], &10i32.to_le_bytes(), &1f32.to_le_bytes()]))])
     };
-    let books = cat(&[&book(SKILL_BOOK, "TestSkillBook", "Big Book of Science", 10), &book(PLAIN_BOOK, "TestPlainBook", "Paradise Lost", -1)]);
+    let books = cat(&[&book(SKILL_BOOK, "TestSkillBook", "Big Blue Lab Manual", 10), &book(PLAIN_BOOK, "TestPlainBook", "Parlour Tales", -1)]);
     let [e, f] = named("TestCard", "Ace of Hearts");
     let card = record(b"CCRD", 0, CARD, &[e, f]);
     // ARMO BMDT: biped flags (upper body), general flags; DATA: value, health, weight.
@@ -175,7 +178,7 @@ fn plugin_bytes() -> Vec<u8> {
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
     let label = CELL.to_le_bytes();
     let persistent = group(label, 8, &owned_refr(CHIP_LOOSE_REF, CHIP, CAN));
-    let temporary = group(label, 9, &cat(&[&refr(BOX_REF, BOX), &refr(CAN_REF, CAN), &owned_refr(BOOK_LOOSE_REF, PLAIN_BOOK, CAN), &owned_refr(BOOK_LOOSE_REF2, PLAIN_BOOK, CAN), &refr(CAN_LOOSE_REF, CAN), &owned_refr_at(OWNED_BOX_REF, BOX, CAN, 1000.0), &owned_refr_at(FACTION_BOX_REF, BOX, SELL_FACTION, 1000.0)]));
+    let temporary = group(label, 9, &cat(&[&refr(BOX_REF, BOX), &refr(CAN_REF, CAN), &owned_refr(BOOK_LOOSE_REF, PLAIN_BOOK, CAN), &owned_refr(BOOK_LOOSE_REF2, PLAIN_BOOK, CAN), &refr(CAN_LOOSE_REF, CAN), &owned_refr_at(OWNED_BOX_REF, BOX, CAN, 1000.0), &owned_refr_at(FACTION_BOX_REF, BOX, SELL_FACTION, 1000.0), &refr(UNOWNED_BOX_REF, BOX)]));
     let children = group(label, 6, &cat(&[&persistent, &temporary]));
     let hold = record(b"CELL", 0, HOLD_CELL, &[sub(b"EDID", z("TestHoldCell"))]);
     let hold_label = HOLD_CELL.to_le_bytes();
@@ -234,12 +237,12 @@ fn rows_are_sorted_by_name_with_totals() {
     assert_eq!(m.title, "Cash Box");
     assert_eq!(m.focus, Side::Container);
     // Byte order, as the original lists them: capitals before small letters.
-    assert_eq!(names(m.list(Side::Container)), vec![("Bottle Cap", 200), ("Varmint Rifle", 1), ("anvil", 1), ("tin can", 2)]);
+    assert_eq!(names(m.list(Side::Container)), vec![("Button Cap", 200), ("Varnish Rifle", 1), ("anvil", 1), ("tin lid", 2)]);
     let c = m.list(Side::Container);
     assert_eq!((c.weight, c.value), (260.0, 200 + 4 + 300 + 1));
     let rifle = &c.rows[1];
     assert_eq!((rifle.weight, rifle.value, rifle.kind, rifle.equipped), (Some(8.0), Some(300), Some(ItemKind::Weapon), false));
-    assert_eq!(names(m.list(Side::Player)), vec![("Aid", 2), ("Ammo", 10), ("Bottle Cap", 5), ("Pistol", 1)]);
+    assert_eq!(names(m.list(Side::Player)), vec![("Aid", 2), ("Ammo", 10), ("Button Cap", 5), ("Pistol", 1)]);
     // Ammunition weighs nothing outside Hardcore mode (the simulation's rule).
     let p = m.list(Side::Player);
     assert_eq!(p.weight, 3.0 + 1.0);
@@ -252,26 +255,45 @@ fn take_and_store_through_the_sim() {
     let f = fixture();
     let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
     let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
-    select(&mut m, Side::Container, "tin can");
+    select(&mut m, Side::Container, "tin lid");
     let a = m.apply(&mut w, Command::One);
     assert!(a.changed && !a.close);
     assert_eq!((count(&mut w, BOX_REF, CAN), count(&mut w, 0x14, CAN)), (1, 1));
-    assert_eq!(m.status.as_deref(), Some("Took tin can x1"));
+    assert_eq!(m.status.as_deref(), Some("Took tin lid x1"));
     // The selection stays on the item; the player's column shows it.
-    assert_eq!(m.selected_row(Side::Container).unwrap().name, "tin can");
-    assert!(names(m.list(Side::Player)).contains(&("tin can", 1)));
+    assert_eq!(m.selected_row(Side::Container).unwrap().name, "tin lid");
+    assert!(names(m.list(Side::Player)).contains(&("tin lid", 1)));
     // The rest of the stack: the row goes, the selection moves to the row before (it was
     // the last).
     m.apply(&mut w, Command::Stack);
     assert_eq!(count(&mut w, BOX_REF, CAN), 0);
-    assert_eq!(names(m.list(Side::Container)), vec![("Bottle Cap", 200), ("Varmint Rifle", 1), ("anvil", 1)]);
+    assert_eq!(names(m.list(Side::Container)), vec![("Button Cap", 200), ("Varnish Rifle", 1), ("anvil", 1)]);
     assert_eq!(m.selected_row(Side::Container).unwrap().name, "anvil");
     // Store a stack from the player.
     m.apply(&mut w, Command::Focus(Side::Player));
-    select(&mut m, Side::Player, "Bottle Cap");
+    select(&mut m, Side::Player, "Button Cap");
     m.apply(&mut w, Command::Stack);
     assert_eq!((count(&mut w, BOX_REF, CAPS), count(&mut w, 0x14, CAPS)), (205, 0));
-    assert_eq!(m.status.as_deref(), Some("Stored Bottle Cap x5"));
+    assert_eq!(m.status.as_deref(), Some("Stored Button Cap x5"));
+}
+
+#[test]
+fn a_pickup_callback_can_refill_between_take_all_rows() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let id = FormId(BOX_REF);
+    let mut m = MenuModel::open_container(&mut w, id).unwrap();
+    w.guest_refills(true);
+    let a = m.apply_with_pickup_guard(&mut w, Command::TakeAll, &mut |world, item, _| {
+        if item == FormId(RIFLE) {
+            assert!(world.reset_inventory(id).unwrap());
+        }
+        Some(true)
+    });
+    assert_eq!(a.taken[0], (FormId(CAPS), 200));
+    assert_eq!(a.taken.len(), 4);
+    assert_eq!(w.guest_refills(true)[&id].taken, a.taken[1..]);
+    assert_eq!(count(&mut w, BOX_REF, CAPS), 200);
 }
 
 #[test]
@@ -310,9 +332,9 @@ fn a_live_explosive_is_a_row_of_its_own_that_stays() {
     inv.add(FormId(RIFLE), 1);
     assert!(inv.mark_live(FormId(RIFLE)));
     let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
-    let armed = super::live_name("Varmint Rifle".into());
-    assert_eq!(armed, format!("Varmint Rifle ({})", super::LIVE_NOTE));
-    assert_eq!(names(m.list(Side::Container)), vec![("Bottle Cap", 200), ("Varmint Rifle", 1), (armed.as_str(), 1), ("anvil", 1), ("tin can", 2)]);
+    let armed = super::live_name("Varnish Rifle".into());
+    assert_eq!(armed, format!("Varnish Rifle ({})", super::LIVE_NOTE));
+    assert_eq!(names(m.list(Side::Container)), vec![("Button Cap", 200), ("Varnish Rifle", 1), (armed.as_str(), 1), ("anvil", 1), ("tin lid", 2)]);
     assert!(m.list(Side::Container).rows[2].live && !m.list(Side::Container).rows[1].live);
     // Refused, nothing moves; the selection stays on it.
     select(&mut m, Side::Container, &armed);
@@ -322,7 +344,7 @@ fn a_live_explosive_is_a_row_of_its_own_that_stays() {
     assert_eq!((count(&mut w, BOX_REF, RIFLE), count(&mut w, 0x14, RIFLE)), (2, 0));
     assert_eq!(m.selected_row(Side::Container).unwrap().name, armed);
     // The ordinary rifle is taken; Take All leaves the live one.
-    select(&mut m, Side::Container, "Varmint Rifle");
+    select(&mut m, Side::Container, "Varnish Rifle");
     m.apply(&mut w, Command::One);
     assert_eq!((count(&mut w, BOX_REF, RIFLE), count(&mut w, 0x14, RIFLE)), (1, 1));
     m.apply(&mut w, Command::TakeAll);
@@ -330,9 +352,9 @@ fn a_live_explosive_is_a_row_of_its_own_that_stays() {
     assert_eq!(count(&mut w, BOX_REF, RIFLE), 1);
     // Storing the player's rifle back adds an ordinary row beside it.
     m.apply(&mut w, Command::Focus(Side::Player));
-    select(&mut m, Side::Player, "Varmint Rifle");
+    select(&mut m, Side::Player, "Varnish Rifle");
     m.apply(&mut w, Command::One);
-    assert_eq!(names(m.list(Side::Container)), vec![("Varmint Rifle", 1), (armed.as_str(), 1)]);
+    assert_eq!(names(m.list(Side::Container)), vec![("Varnish Rifle", 1), (armed.as_str(), 1)]);
 }
 
 /// A pocket menu on the box (steal mode) whose rolls always go unnoticed (`sure`) or are
@@ -395,10 +417,10 @@ fn a_pocket_row_listed_before_its_arming_is_not_rolled_for() {
     let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
     let mut m = pocket(&mut w, false);
     assert!(w.inventory_mut(FormId(BOX_REF)).unwrap().mark_live(FormId(RIFLE)));
-    select(&mut m, Side::Container, "Varmint Rifle");
+    select(&mut m, Side::Container, "Varnish Rifle");
     let a = m.apply(&mut w, Command::One);
     assert!(a.caught.is_none() && !a.close && a.taken.is_empty(), "{a:?}");
-    assert_eq!(m.status.as_deref(), Some(super::live_refusal(&super::live_name("Varmint Rifle".into())).as_str()));
+    assert_eq!(m.status.as_deref(), Some(super::live_refusal(&super::live_name("Varnish Rifle".into())).as_str()));
     assert_eq!(count(&mut w, BOX_REF, RIFLE), 1);
 }
 
@@ -434,9 +456,9 @@ fn inventory_equip_use_drop_and_errors() {
     assert_eq!(m.status.as_deref(), Some("Unequipped Pistol"));
     assert!(!m.selected_row(Side::Player).unwrap().equipped);
     // Not equippable: the error is shown, nothing changes.
-    select(&mut m, Side::Player, "Bottle Cap");
+    select(&mut m, Side::Player, "Button Cap");
     m.apply(&mut w, Command::One);
-    assert_eq!(m.status.as_deref(), Some("Cannot equip or use Bottle Cap"));
+    assert_eq!(m.status.as_deref(), Some("Cannot equip or use Button Cap"));
     assert_eq!(count(&mut w, 0x14, CAPS), 5);
     // Aid is used up.
     select(&mut m, Side::Player, "Aid");
@@ -543,6 +565,9 @@ fn nearest_container_in_an_interior() {
     let near = nearest_container(&w, &f.refs, Some(FormId(CELL)), FormId(0), [3.0, 4.0, 0.0]);
     assert_eq!(near, Some((FormId(BOX_REF), 5.0)));
     w.set_enabled(FormId(BOX_REF), false).unwrap();
+    // The unowned box added by #8955 sits at the origin too; disable it so the remaining
+    // test stays about #6167's owned containers.
+    w.set_enabled(FormId(UNOWNED_BOX_REF), false).unwrap();
     // The cell's other boxes (#6167's owned containers) are far off, but nearest_container
     // has no reach: they go too, leaving the cell without one.
     assert_eq!(nearest_container(&w, &f.refs, Some(FormId(CELL)), FormId(0), [0.0; 3]).map(|n| n.0), Some(FormId(OWNED_BOX_REF)));
@@ -600,6 +625,128 @@ fn nameless_items_are_listed_nowhere() {
     assert!(crate::menu::model::shown(w.forms, FormId(RIFLE), false), "a named item is shown");
 }
 
+const LAMP: u32 = 0x1A0; // LIGH, not "Can be Carried", no name (as GomorrahLightAmbWarm)
+const LANTERN: u32 = 0x1A1; // LIGH "Lantern", "Can be Carried"
+const WALL: u32 = 0x1A2; // STAT: never an item
+const LAMP_REF: u32 = 0x309; // LAMP lying loose in CELL, owned by CAN
+const UNKNOWN: u32 = 0xABC; // no record at all
+
+/// [`fixture`] with the lights, the static and [`LAMP_REF`] added.
+fn fixture_with_lights() -> Fixture {
+    // DATA: time, radius, colour, flags (bit 1 "Can be Carried"), falloff, FOV, value, weight.
+    let data = |flags: u32| {
+        cat(&[&(-1i32).to_le_bytes(), &200u32.to_le_bytes(), &[255u8, 200, 150, 0], &flags.to_le_bytes(), &1f32.to_le_bytes(), &90f32.to_le_bytes(), &7u32.to_le_bytes(), &1f32.to_le_bytes()])
+    };
+    let [e, f] = named("TestLantern", "Lantern");
+    let lights = cat(&[
+        &record(b"LIGH", 0, LAMP, &[sub(b"EDID", z("TestLamp")), sub(b"DATA", data(0))]),
+        &record(b"LIGH", 0, LANTERN, &[e, f, sub(b"DATA", data(2))]),
+    ]);
+    let wall = record(b"STAT", 0, WALL, &[sub(b"EDID", z("TestWall"))]);
+    let bytes = cat(&[&plugin_bytes(), &top(b"LIGH", &lights), &top(b"STAT", &wall)]);
+    let plugins = vec![Plugin::parse(&bytes, "Test.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let s = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let mut refs = RefTable::build(&lo, &s);
+    let mut lamp = refs.refs[&FormId(BOOK_LOOSE_REF)].clone();
+    (lamp.id, lamp.base) = (FormId(LAMP_REF), FormId(LAMP));
+    refs.refs.insert(FormId(LAMP_REF), lamp);
+    refs.by_cell.get_mut(&FormId(CELL)).unwrap().push(FormId(LAMP_REF));
+    Fixture { forms: FormStore::build(&lo, &s), refs }
+}
+
+/// The box and the player each carry the lamp, the static, the lantern and an unknown form.
+fn give_lights(w: &mut World<'_>) {
+    for holder in [FormId(BOX_REF), PLAYER] {
+        for item in [LAMP, WALL, LANTERN, UNKNOWN] {
+            w.inventory_mut(holder).unwrap().add(FormId(item), 1);
+        }
+    }
+}
+
+#[test]
+fn only_a_record_that_is_no_item_is_left_out() {
+    // #9520: an Omerta thug's body listed its ambient light as "0x0011995F".
+    let f = fixture_with_lights();
+    assert!(f.forms.issues.is_empty(), "{:?}", f.forms.issues.to_json());
+    let shown = |id: u32| [true, false].map(|players| super::shown(&f.forms, FormId(id), players));
+    assert_eq!(shown(LAMP), [false; 2], "a light that cannot be carried");
+    assert_eq!(shown(WALL), [false; 2], "a type that is never an item");
+    assert_eq!(shown(BOX), [false; 2], "a named base form that is no item");
+    assert_eq!(shown(LANTERN), [true; 2], "a light that can be carried");
+    assert_eq!(shown(CAN), [true; 2]);
+    assert_eq!(shown(UNKNOWN), [true; 2], "no record at all: by its FormID, as before");
+}
+
+#[test]
+fn a_body_or_container_lists_no_carried_light() {
+    let f = fixture_with_lights();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    give_lights(&mut w);
+    // The quick-loot box draws this model's rows and counts them too.
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    let unknown = FormId(UNKNOWN).to_string();
+    let box_rows = [(unknown.as_str(), 1), ("Button Cap", 200), ("Lantern", 1), ("Varnish Rifle", 1), ("anvil", 1), ("tin lid", 2)];
+    assert_eq!(names(m.list(Side::Container)), box_rows);
+    assert_eq!(m.list(Side::Container).hidden, 2, "the lamp and the static");
+    let own_rows = [(unknown.as_str(), 1), ("Aid", 2), ("Ammo", 10), ("Button Cap", 5), ("Lantern", 1), ("Pistol", 1)];
+    assert_eq!(names(m.list(Side::Player)), own_rows);
+    m.apply(&mut w, Command::TakeAll);
+    assert_eq!(m.status.as_deref(), Some("Took everything (206 items)"));
+    assert!(m.list(Side::Container).rows.is_empty());
+    assert_eq!((count(&mut w, BOX_REF, LAMP), count(&mut w, BOX_REF, WALL)), (1, 1), "they stay with their holder");
+    assert_eq!((count(&mut w, 0x14, LAMP), count(&mut w, 0x14, WALL)), (1, 1), "the player's own alone");
+    let inv = MenuModel::open_inventory(&mut w).unwrap();
+    assert!(inv.list(Side::Player).rows.iter().all(|r| ![FormId(LAMP), FormId(WALL)].contains(&r.item)));
+}
+
+#[test]
+fn a_pocket_lists_no_carried_light() {
+    let f = fixture_with_lights();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    give_lights(&mut w);
+    let mut m = pocket(&mut w, true);
+    m.refresh(&mut w).unwrap();
+    for side in [Side::Container, Side::Player] {
+        let rows = &m.list(side).rows;
+        assert_eq!(rows.len(), 6, "{:?}", names(m.list(side)));
+        assert!(rows.iter().all(|r| ![FormId(LAMP), FormId(WALL)].contains(&r.item)));
+        assert!(rows.iter().any(|r| r.item == FormId(UNKNOWN)));
+    }
+}
+
+/// ShowBarterMenu's discount is in the prices shown and not in GetBarterPriceMult's figures
+/// [observed: capture job `p53f_discount_prices_7355`, #9879].
+#[test]
+fn the_plain_multipliers_leave_the_discount_out() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut open = |discount: i32| MenuModel::open_barter(&mut w, FormId(BOX_REF), FormId(BOX_REF), FormId(CAPS), 20.0, discount).unwrap().trade.unwrap();
+    let normal = open(0);
+    assert_eq!(normal.plain_mults(), normal.mults());
+    for discount in [20, 50, -50] {
+        let t = open(discount);
+        assert_eq!(t.plain_mults(), normal.mults(), "discount {discount}");
+        assert_ne!(t.mults(), normal.mults(), "discount {discount}");
+    }
+}
+
+#[test]
+fn barter_lists_no_carried_or_loose_light() {
+    let f = fixture_with_lights();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    give_lights(&mut w);
+    // The tin can owns the loose lamp, as in barter_offers_the_merchants_owned_loose_items.
+    let loose = owned_loose(&w, FormId(CAN_REF));
+    assert!(loose.contains(&FormId(BOOK_LOOSE_REF)) && !loose.contains(&FormId(LAMP_REF)), "{loose:?}");
+    let m = MenuModel::open_barter(&mut w, FormId(CAN_REF), FormId(BOX_REF), FormId(CAPS), 100.0, 0).unwrap();
+    let unknown = FormId(UNKNOWN).to_string();
+    let stock = [(unknown.as_str(), 1), ("Lantern", 1), ("Parlour Tales", 2), ("Plywood Token", 1), ("Varnish Rifle", 1), ("anvil", 1), ("tin lid", 2)];
+    assert_eq!(names(m.list(Side::Container)), stock);
+    let own = [(unknown.as_str(), 1), ("Aid", 2), ("Ammo", 10), ("Lantern", 1), ("Pistol", 1)];
+    assert_eq!(names(m.list(Side::Player)), own);
+}
+
 #[test]
 fn non_playable_weapons_show_only_in_the_players_inventory() {
     let mut f = fixture();
@@ -626,12 +773,12 @@ fn quest_items_cannot_be_dropped_but_can_be_stored() {
     let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
     w.add_item(PLAYER, FormId(CHIP), 1).unwrap();
     let mut m = MenuModel::open_inventory(&mut w).unwrap();
-    select(&mut m, Side::Player, "Platinum Chip");
+    select(&mut m, Side::Player, "Plywood Token");
     assert!(m.selected_row(Side::Player).unwrap().quest);
     // Both drop commands are refused with our status line; nothing moves.
     for cmd in [Command::Drop, Command::DropStack] {
         let a = m.apply(&mut w, cmd);
-        assert_eq!(m.status.as_deref(), Some("Platinum Chip is a quest item and can't be dropped"));
+        assert_eq!(m.status.as_deref(), Some("Plywood Token is a quest item and can't be dropped"));
         assert!(a.created.is_empty() && !a.changed);
         assert_eq!(count(&mut w, 0x14, CHIP), 1);
     }
@@ -640,20 +787,20 @@ fn quest_items_cannot_be_dropped_but_can_be_stored() {
     w.set_quest_object(FormId(CAPS), true);
     w.set_quest_object(FormId(CHIP), false);
     m.refresh(&mut w).unwrap();
-    select(&mut m, Side::Player, "Bottle Cap");
+    select(&mut m, Side::Player, "Button Cap");
     assert!(m.selected_row(Side::Player).unwrap().quest);
     m.apply(&mut w, Command::Drop);
-    assert_eq!(m.status.as_deref(), Some("Bottle Cap is a quest item and can't be dropped"));
-    select(&mut m, Side::Player, "Platinum Chip");
+    assert_eq!(m.status.as_deref(), Some("Button Cap is a quest item and can't be dropped"));
+    select(&mut m, Side::Player, "Plywood Token");
     assert!(!m.selected_row(Side::Player).unwrap().quest);
     m.apply(&mut w, Command::Drop);
-    assert_eq!(m.status.as_deref(), Some("Dropped Platinum Chip x1"));
+    assert_eq!(m.status.as_deref(), Some("Dropped Plywood Token x1"));
     assert_eq!(count(&mut w, 0x14, CHIP), 0);
     // Storing a quest item in a container is allowed [hypothesis].
     let mut c = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
-    select(&mut c, Side::Player, "Bottle Cap");
+    select(&mut c, Side::Player, "Button Cap");
     c.apply(&mut w, Command::One);
-    assert_eq!(c.status.as_deref(), Some("Stored Bottle Cap x1"));
+    assert_eq!(c.status.as_deref(), Some("Stored Button Cap x1"));
     assert_eq!(count(&mut w, 0x14, CAPS), 4);
 }
 
@@ -664,6 +811,471 @@ fn barter(w: &mut World<'_>) -> MenuModel {
 
 fn prices(l: &Listing) -> Vec<(&str, i32, String, bool)> {
     l.rows.iter().map(|r| (r.name.as_str(), r.count, r.price.map_or("?".into(), barter::price_text), r.bartered)).collect()
+}
+
+/// #6396. The same last unit is visible in two screens. Only the host can
+/// sell it, and a refusal must not settle even the other half of a basket.
+#[test]
+fn shared_vendor_last_item_and_caps_are_decided_once_on_the_host() {
+    use nvf_coop::vendor::{self as wire, Body, Vendor};
+    let f = fixture();
+    let mut host = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut screen = barter(&mut guest);
+    screen.wait_for_vendor();
+    let (caps, rows) = barter(&mut host).vendor_stock();
+    screen.show_vendor(caps, &rows, None);
+    screen.refresh(&mut guest).unwrap();
+    select(&mut screen, Side::Container, "anvil");
+    screen.apply(&mut guest, Command::One);
+    select(&mut screen, Side::Player, "Pistol");
+    screen.apply(&mut guest, Command::One);
+    screen.apply(&mut guest, Command::Accept);
+    let order = wire::unpack(&wire::pack(screen.vendor_request().unwrap())).unwrap();
+    assert_eq!((count(&mut guest, 0x14, ANVIL), count(&mut guest, 0x14, PISTOL), count(&mut guest, 0x14, CAPS)), (0, 0, 5), "the offered pistol is held");
+
+    let mut local = barter(&mut host);
+    select(&mut local, Side::Container, "anvil");
+    local.apply(&mut host, Command::One);
+    local.apply(&mut host, Command::Accept);
+    assert!(barter(&mut host).settle_vendor(&mut host, &order, None).is_none());
+    assert_eq!((count(&mut host, BOX_REF, ANVIL), count(&mut host, BOX_REF, PISTOL), count(&mut host, BOX_REF, CAPS)), (0, 0, 201));
+    let refused = Vendor { body: Body::Refused, ..order };
+    screen.vendor_answer(&mut guest, &refused).unwrap();
+    let (caps, rows) = barter(&mut host).vendor_stock();
+    screen.show_vendor(caps, &rows, None);
+    screen.refresh(&mut guest).unwrap();
+    assert!(screen.list(Side::Container).rows.iter().all(|r| r.item != FormId(ANVIL)));
+    assert_eq!(screen.trade.as_ref().unwrap().purse, [201, 5]);
+    assert_eq!(count(&mut guest, BOX_REF, ANVIL), 1, "the local copy cannot supply a row");
+
+    // The guest now sells the pistol and buys one lid. The host pays 90 - 2.
+    guest.lock_equip(PLAYER, FormId(PISTOL), Some(fnv_sim::world::EquipLock::NoEquip)).unwrap();
+    select(&mut screen, Side::Player, "Pistol");
+    screen.apply(&mut guest, Command::One);
+    select(&mut screen, Side::Container, "tin lid");
+    screen.apply(&mut guest, Command::One);
+    screen.apply(&mut guest, Command::Accept);
+    let order = screen.vendor_request().unwrap().clone();
+    let (goods, _) = barter(&mut host).settle_vendor(&mut host, &order, None).unwrap();
+    let grant = Vendor { body: Body::Granted(goods), ..order };
+    let result = screen.vendor_answer(&mut guest, &grant).unwrap();
+    assert_eq!(result.traded, 88);
+    assert_eq!(result.sold, [
+        Sale { item: FormId(PISTOL), seller: PLAYER, buyer: FormId(BOX_REF), count: 1 },
+        Sale { item: FormId(CAN), seller: FormId(BOX_REF), buyer: PLAYER, count: 1 },
+    ]);
+    assert_eq!(guest.equip_lock(PLAYER, FormId(PISTOL)), None);
+    assert!(screen.vendor_answer(&mut guest, &grant).is_none());
+    assert_eq!((count(&mut guest, 0x14, PISTOL), count(&mut guest, 0x14, CAN), count(&mut guest, 0x14, CAPS)), (0, 1, 93));
+    assert_eq!((count(&mut host, BOX_REF, PISTOL), count(&mut host, BOX_REF, CAN), count(&mut host, BOX_REF, CAPS)), (1, 1, 113));
+    assert_eq!((count(&mut host, 0x14, PISTOL), count(&mut host, 0x14, CAPS)), (1, 4));
+}
+
+/// A barter whose player has these settings on, else none of them.
+fn barter_under(w: &mut World<'_>, on: bool, tweak: fn(&mut MenuModel)) -> MenuModel {
+    let mut m = barter(w);
+    // This merchant deals in anything but weapons.
+    m.set_sells(w, Sells(std::sync::Arc::new(|item| (item == FormId(PISTOL)).then_some("Weapons")))).unwrap();
+    if on { tweak(&mut m); }
+    m.refresh(w).unwrap();
+    m
+}
+
+/// The guest's screen on the host's stock, with the host's settings when it sends them.
+fn guest_screen(host: &MenuModel, guest: &mut World<'_>, on: bool, tweak: fn(&mut MenuModel), sent: bool) -> MenuModel {
+    let mut screen = barter_under(guest, on, tweak);
+    screen.wait_for_vendor();
+    let (caps, rows) = host.vendor_stock();
+    screen.show_vendor(caps, &rows, sent.then(|| host.barter_terms()));
+    screen.refresh(guest).unwrap();
+    screen
+}
+
+/// #10692. Only one side has a price tweak on: the guest's menu shows the host's price,
+/// and the host settles both a sale and a purchase at it.
+#[test]
+fn shared_vendor_trades_at_the_hosts_prices_whoever_has_the_tweak() {
+    use nvf_coop::vendor::Body;
+    let kinds: fn(&mut MenuModel) = |m| m.barter_kind_mults = Some(BarterKindMults { sell: [1.0, 0.5, 1.0, 1.0, 1.0, 1.0], buy: [1.0, 1.0, 1.0, 1.0, 2.0, 1.0], water_unscaled: false });
+    // Kinds at nothing make both things worthless, which the second tweak then prices.
+    let worthless: fn(&mut MenuModel) = |m| {
+        m.barter_kind_mults = Some(BarterKindMults { sell: [0.0; 6], buy: [0.0; 6], water_unscaled: false });
+        m.free_item_price = 3.0;
+    };
+    let script: fn(&mut MenuModel) = |m| m.trade.as_mut().unwrap().mult_set = [Some(4.0), Some(0.25)];
+    let f = fixture();
+    // The pistol sells for 90 and a lid costs 2.2, by the rules alone.
+    for (tweak, sale, lid) in [(kinds, "45", "4"), (worthless, "3", "3"), (script, "25", "8")] {
+        for host_on in [true, false] {
+            let mut host = World::new(&f.forms, &f.refs, SimConfig::default());
+            let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+            let shop = barter_under(&mut host, host_on, tweak);
+            let mut screen = guest_screen(&shop, &mut guest, !host_on, tweak, true);
+            let (sale, lid) = if host_on { (sale, lid) } else { ("90", "2") };
+            let shown = |side, name: &str| prices(screen.list(side)).into_iter().find(|r| r.0 == name).unwrap().2;
+            assert_eq!([shown(Side::Player, "Pistol"), shown(Side::Container, "tin lid")], [sale, lid], "host on: {host_on}");
+            for (side, name) in [(Side::Player, "Pistol"), (Side::Container, "tin lid")] {
+                select(&mut screen, side, name);
+                screen.apply(&mut guest, Command::One);
+                screen.apply(&mut guest, Command::Accept);
+                let order = screen.vendor_request().unwrap().clone();
+                let (goods, _) = barter_under(&mut host, host_on, tweak).settle_vendor(&mut host, &order, None).expect("the host agrees to the price shown");
+                let grant = nvf_coop::vendor::Vendor { body: Body::Granted(goods), ..order };
+                screen.vendor_answer(&mut guest, &grant).unwrap();
+                let shop = barter_under(&mut host, host_on, tweak);
+                let (caps, rows) = shop.vendor_stock();
+                screen.show_vendor(caps, &rows, Some(shop.barter_terms()));
+                screen.refresh(&mut guest).unwrap();
+            }
+            assert_eq!((count(&mut guest, 0x14, PISTOL), count(&mut guest, 0x14, CAN)), (0, 1));
+            assert_eq!(count(&mut guest, 0x14, CAPS) + count(&mut host, BOX_REF, CAPS), 205, "no caps are made or lost");
+        }
+    }
+}
+
+/// #11187. A price a script set in one game only. The host's goes to the guest, whose menu
+/// shows it for both sides' items; the guest's own counts for nothing there. With an older
+/// game on either side the host's is not told and both keep the records' prices. The host
+/// settles a sale and a purchase at the price shown in every case.
+#[test]
+fn shared_vendor_trades_at_the_hosts_script_prices_whoever_set_them() {
+    use nvf_coop::vendor::{Body, Vendor};
+    let f = fixture();
+    // By the records the pistol sells for 90 and a lid costs 2.2.
+    for (on_host, told, sale, lid) in [(true, true, "45", "33"), (true, false, "90", "2"), (false, true, "90", "2")] {
+        let mut host = World::new(&f.forms, &f.refs, SimConfig::default());
+        let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+        let scripted = if on_host { &mut host } else { &mut guest };
+        scripted.mutate_item_override(FormId(PISTOL), |o| o.value = Some(50));
+        scripted.mutate_item_override(FormId(CAN), |o| o.value = Some(30));
+        let sent = if told { vendor::script_prices(&host) } else { Vec::new() };
+        let mut screen = barter(&mut guest);
+        screen.wait_for_vendor();
+        for (side, name, price) in [(Side::Player, "Pistol", sale), (Side::Container, "tin lid", lid)] {
+            let (caps, rows) = barter(&mut host).vendor_stock();
+            screen.set_vendor_prices(&sent);
+            screen.show_vendor(caps, &rows, None);
+            screen.refresh(&mut guest).unwrap();
+            let shown = prices(screen.list(side)).into_iter().find(|r| r.0 == name).unwrap().2;
+            assert_eq!(shown, price, "{name}, on host: {on_host}, told: {told}");
+            select(&mut screen, side, name);
+            screen.apply(&mut guest, Command::One);
+            screen.apply(&mut guest, Command::Accept);
+            let order = screen.vendor_request().unwrap().clone();
+            let Body::Trade { paid, .. } = &order.body else { panic!("no order") };
+            assert_eq!(paid.abs().to_string(), price);
+            let mut shop = barter(&mut host);
+            shop.set_vendor_prices(&sent);
+            let (goods, _) = shop.settle_vendor(&mut host, &order, None).expect("the host agrees to the price shown");
+            screen.vendor_answer(&mut guest, &Vendor { body: Body::Granted(goods), ..order }).unwrap();
+        }
+        assert_eq!((count(&mut guest, 0x14, PISTOL), count(&mut guest, 0x14, CAN)), (0, 1));
+        assert_eq!(count(&mut guest, 0x14, CAPS) + count(&mut host, BOX_REF, CAPS), 205, "no caps are made or lost");
+    }
+}
+
+/// #11187. What the guest is told: the prices that are not the record's, of items both games
+/// know by one number, or none when there are too many.
+#[test]
+fn shared_vendor_script_prices_are_bounded_and_name_no_clone() {
+    use nvf_coop::vendor::PRICES_MAX;
+    let mut f = fixture();
+    let lid = f.forms.bases[&FormId(CAN)].clone();
+    let many: Vec<_> = (0..PRICES_MAX as u32).map(|i| FormId(0x10_0000 + i)).collect();
+    for &id in &many {
+        f.forms.bases.insert(id, fnv_sim::forms::BaseForm { id, ..lid.clone() });
+    }
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let clone = FormId(fnv_game::ext_state::nvse_data::CLONE_LOCAL + 1);
+    assert!(w.add_clone_item(clone, FormId(PISTOL)));
+    w.mutate_item_override(clone, |o| o.value = Some(7));
+    w.mutate_item_override(FormId(PISTOL), |o| o.value = Some(100));
+    w.mutate_item_override(FormId(RIFLE), |o| o.weight = Some(1.0));
+    w.mutate_item_override(FormId(BOX), |o| o.value = Some(9));
+    assert!(vendor::script_prices(&w).is_empty(), "a clone's, the record's own, none, and no item's");
+    for &id in &many {
+        w.mutate_item_override(id, |o| o.value = Some(50));
+    }
+    assert_eq!(vendor::script_prices(&w).len(), PRICES_MAX);
+    w.mutate_item_override(FormId(CAN), |o| o.value = Some(0));
+    assert!(vendor::script_prices(&w).is_empty());
+}
+
+/// #10692. What the guest may sell is the host's to say, by either tweak: its menu offers
+/// no sale the host refuses, and its own tweak forbids none the host allows.
+#[test]
+fn shared_vendor_offers_the_sales_the_host_allows() {
+    let list: fn(&mut MenuModel) = |m| m.vendor_lists_both = true;
+    let never: fn(&mut MenuModel) = |m| m.no_selling = true;
+    let f = fixture();
+    for tweak in [list, never] {
+        // The order of a guest whose host has every sale on.
+        let mut host = World::new(&f.forms, &f.refs, SimConfig::default());
+        let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+        let shop = barter_under(&mut host, false, tweak);
+        let mut screen = guest_screen(&shop, &mut guest, true, tweak, true);
+        select(&mut screen, Side::Player, "Pistol");
+        screen.apply(&mut guest, Command::One);
+        screen.apply(&mut guest, Command::Accept);
+        let order = screen.vendor_request().expect("the guest's own tweak does not hold").clone();
+        assert!(barter_under(&mut host, true, tweak).settle_vendor(&mut host, &order, None).is_none(), "a host with the tweak refuses it");
+        assert!(barter_under(&mut host, false, tweak).settle_vendor(&mut host, &order, None).is_some());
+
+        let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+        let mut host = World::new(&f.forms, &f.refs, SimConfig::default());
+        let shop = barter_under(&mut host, true, tweak);
+        let mut screen = guest_screen(&shop, &mut guest, false, tweak, true);
+        if let Some(i) = screen.list(Side::Player).rows.iter().position(|r| r.item == FormId(PISTOL)) {
+            screen.focus = Side::Player;
+            screen.selected[Side::Player as usize] = i;
+            screen.apply(&mut guest, Command::One);
+        }
+        assert!(screen.trade.as_ref().unwrap().is_empty(), "no sale is put up that the host refuses");
+        // Buying goes on.
+        select(&mut screen, Side::Container, "anvil");
+        screen.apply(&mut guest, Command::One);
+        screen.apply(&mut guest, Command::Accept);
+        let order = screen.vendor_request().unwrap().clone();
+        assert!(barter_under(&mut host, true, tweak).settle_vendor(&mut host, &order, None).is_some());
+    }
+}
+
+/// #10692. An older host sends no settings: the guest's own price the rows, as before.
+/// Equal settings trade, and the host still refuses a price that is not its own.
+#[test]
+fn shared_vendor_without_the_hosts_settings_uses_the_guests() {
+    let kinds: fn(&mut MenuModel) = |m| m.barter_kind_mults = Some(BarterKindMults { sell: [0.5; 6], buy: [1.0; 6], water_unscaled: false });
+    let f = fixture();
+    for host_on in [true, false] {
+        let mut host = World::new(&f.forms, &f.refs, SimConfig::default());
+        let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+        let shop = barter_under(&mut host, host_on, kinds);
+        let mut screen = guest_screen(&shop, &mut guest, true, kinds, false);
+        assert!(screen.vendor_terms().is_none());
+        select(&mut screen, Side::Player, "Pistol");
+        screen.apply(&mut guest, Command::One);
+        assert_eq!(screen.trade.as_ref().unwrap().paid(), 45);
+        screen.apply(&mut guest, Command::Accept);
+        let order = screen.vendor_request().unwrap().clone();
+        assert_eq!(barter_under(&mut host, host_on, kinds).settle_vendor(&mut host, &order, None).is_some(), host_on);
+    }
+}
+
+#[test]
+fn shared_vendor_scripts_cannot_take_a_reserved_sale() {
+    use nvf_coop::vendor::{Body, Vendor};
+    let f = fixture();
+    let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut screen = barter(&mut guest);
+    let (caps, rows) = screen.vendor_stock();
+    screen.wait_for_vendor();
+    screen.show_vendor(caps, &rows, None);
+    screen.refresh(&mut guest).unwrap();
+    select(&mut screen, Side::Player, "Pistol");
+    screen.apply(&mut guest, Command::One);
+    screen.apply(&mut guest, Command::Accept);
+    let grant = Vendor { body: Body::Granted(Vec::new()), ..screen.vendor_request().unwrap().clone() };
+    assert_eq!(guest.remove_item(PLAYER, FormId(PISTOL), 1).unwrap(), 0);
+    assert_eq!(screen.vendor_answer(&mut guest, &grant).unwrap().traded, 90);
+    assert!(screen.vendor_request().is_none());
+    assert!(screen.trade.as_ref().unwrap().is_empty());
+    assert!(screen.vendor_answer(&mut guest, &grant).is_none());
+    assert_eq!(count(&mut guest, 0x14, CAPS), 95);
+    assert!(screen.apply(&mut guest, Command::Close).close);
+}
+
+#[test]
+fn shared_vendor_grant_leaves_a_new_plain_copy_and_sells_the_loaded_one() {
+    use nvf_coop::vendor::{Body, Vendor};
+    let f = fixture();
+    let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut host = World::new(&f.forms, &f.refs, SimConfig::default());
+    let gun = FormId(PISTOL);
+    let loaded = fnv_sim::inventory::Extra { magazine: Some(7), owner: Some(FormId(BOX_REF)), ..Default::default() };
+    guest.remove_item(PLAYER, gun, 1).unwrap();
+    guest.add_item_extra(PLAYER, gun, 1, loaded).unwrap();
+    let mut screen = barter(&mut guest);
+    screen.wait_for_vendor();
+    let (caps, rows) = barter(&mut host).vendor_stock();
+    screen.show_vendor(caps, &rows, None);
+    screen.refresh(&mut guest).unwrap();
+    select(&mut screen, Side::Player, "Pistol");
+    screen.apply(&mut guest, Command::One);
+    screen.apply(&mut guest, Command::Accept);
+    let order = screen.vendor_request().unwrap().clone();
+    guest.add_item(PLAYER, gun, 1).unwrap();
+    let (goods, _) = barter(&mut host).settle_vendor(&mut host, &order, None).unwrap();
+    let grant = Vendor { body: Body::Granted(goods), ..order };
+    screen.vendor_answer(&mut guest, &grant).unwrap();
+    assert!(guest.inventory_mut(PLAYER).unwrap().groups().any(|g| g == (gun, fnv_sim::inventory::Extra::default(), 1)));
+    assert!(host.inventory_mut(FormId(BOX_REF)).unwrap().groups().any(|g| g == (gun, loaded, 1)));
+    assert_eq!(count(&mut guest, 0x14, PISTOL), 1);
+}
+
+#[test]
+fn shared_vendor_reserved_caps_survive_a_script_spending_the_balance() {
+    use nvf_coop::vendor::{Body, Vendor};
+    let f = fixture();
+    let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut host = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut screen = barter(&mut guest);
+    screen.wait_for_vendor();
+    let (caps, rows) = barter(&mut host).vendor_stock();
+    screen.show_vendor(caps, &rows, None);
+    screen.refresh(&mut guest).unwrap();
+    select(&mut screen, Side::Container, "anvil");
+    screen.apply(&mut guest, Command::One);
+    screen.apply(&mut guest, Command::Accept);
+    let order = screen.vendor_request().unwrap().clone();
+    assert_eq!(guest.remove_item(PLAYER, FormId(CAPS), 5).unwrap(), 4);
+    let (goods, _) = barter(&mut host).settle_vendor(&mut host, &order, None).unwrap();
+    let grant = Vendor { body: Body::Granted(goods), ..order };
+    assert_eq!(screen.vendor_answer(&mut guest, &grant).unwrap().traded, 1);
+    assert!(screen.vendor_answer(&mut guest, &grant).is_none());
+    assert_eq!((count(&mut guest, 0x14, ANVIL), count(&mut guest, 0x14, CAPS)), (1, 0));
+    assert_eq!((count(&mut host, BOX_REF, ANVIL), count(&mut host, BOX_REF, CAPS)), (0, 201));
+}
+
+#[test]
+fn shared_vendor_rejects_the_wrong_delivery_without_charging() {
+    use nvf_coop::vendor::{Body, Vendor};
+    let f = fixture();
+    let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut screen = barter(&mut guest);
+    let (caps, rows) = screen.vendor_stock();
+    screen.wait_for_vendor();
+    screen.show_vendor(caps, &rows, None);
+    screen.refresh(&mut guest).unwrap();
+    select(&mut screen, Side::Container, "anvil");
+    screen.apply(&mut guest, Command::One);
+    screen.apply(&mut guest, Command::Accept);
+    let request = screen.vendor_request().unwrap().clone();
+    assert!(matches!(&request.body, Body::Trade { paid: -1, .. }));
+    let wrong = Vendor { body: Body::Granted(Vec::new()), ..request };
+    assert!(screen.vendor_answer(&mut guest, &wrong).is_none());
+    assert!(screen.vendor_request().is_none());
+    assert_eq!(count(&mut guest, 0x14, ANVIL), 0);
+    assert_eq!(count(&mut guest, 0x14, CAPS), 5);
+    assert!(screen.apply(&mut guest, Command::Close).close);
+}
+
+#[test]
+fn shared_vendor_one_sale_event_per_row_even_with_two_owners() {
+    use nvf_coop::vendor::{Body, Vendor};
+    let f = fixture();
+    let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+    guest.add_item_extra(PLAYER, FormId(PISTOL), 1, fnv_sim::inventory::Extra {
+        owner: Some(FormId(BOX_REF)), ..Default::default()
+    }).unwrap();
+    let mut screen = barter(&mut guest);
+    let (caps, rows) = screen.vendor_stock();
+    screen.wait_for_vendor();
+    screen.show_vendor(caps, &rows, None);
+    screen.refresh(&mut guest).unwrap();
+    select(&mut screen, Side::Player, "Pistol");
+    screen.apply(&mut guest, Command::Stack);
+    screen.apply(&mut guest, Command::Accept);
+    let request = screen.vendor_request().unwrap().clone();
+    assert!(matches!(&request.body, Body::Trade { lines, .. } if lines.len() == 2));
+    let mut host = World::new(&f.forms, &f.refs, SimConfig::default());
+    let (goods, _) = barter(&mut host).settle_vendor(&mut host, &request, None).unwrap();
+    assert_eq!(count(&mut host, BOX_REF, PISTOL), 2);
+    assert!(host.inventory_mut(FormId(BOX_REF)).unwrap().groups().any(|(item, e, n)| {
+        item == FormId(PISTOL) && e.owner == Some(FormId(BOX_REF)) && n == 1
+    }));
+    let grant = Vendor { body: Body::Granted(goods), ..request };
+    let result = screen.vendor_answer(&mut guest, &grant).unwrap();
+    assert_eq!(result.sold, vec![Sale { item: FormId(PISTOL), seller: PLAYER, buyer: FormId(BOX_REF), count: 2 }]);
+}
+
+#[test]
+fn shared_vendor_does_not_erase_a_magazine_that_cannot_fit_on_the_wire() {
+    let f = fixture();
+    let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+    guest.remove_item(PLAYER, FormId(PISTOL), 1).unwrap();
+    let extra = fnv_sim::inventory::Extra { magazine: Some(65_536), ..Default::default() };
+    guest.add_item_extra(PLAYER, FormId(PISTOL), 1, extra).unwrap();
+    let mut screen = barter(&mut guest);
+    let (caps, rows) = screen.vendor_stock();
+    screen.wait_for_vendor();
+    screen.show_vendor(caps, &rows, None);
+    screen.refresh(&mut guest).unwrap();
+    select(&mut screen, Side::Player, "Pistol");
+    screen.apply(&mut guest, Command::One);
+    screen.apply(&mut guest, Command::Accept);
+    assert!(screen.vendor_request().is_none());
+    assert!(guest.inventory_mut(PLAYER).unwrap().groups().any(|g| g == (FormId(PISTOL), extra, 1)));
+}
+
+#[test]
+fn shared_vendor_restart_discards_the_basket_and_ignores_the_old_grant() {
+    use nvf_coop::vendor::{Body, Vendor};
+    let f = fixture();
+    let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut screen = barter(&mut guest);
+    let (caps, rows) = screen.vendor_stock();
+    screen.wait_for_vendor();
+    let old = screen.vendor_watch().unwrap();
+    screen.show_vendor(caps, &rows, None);
+    screen.refresh(&mut guest).unwrap();
+    select(&mut screen, Side::Player, "Pistol");
+    screen.apply(&mut guest, Command::One);
+    screen.apply(&mut guest, Command::Accept);
+    let grant = Vendor { body: Body::Granted(Vec::new()), ..screen.vendor_request().unwrap().clone() };
+    screen.restart_vendor(&mut guest);
+    screen.refresh(&mut guest).unwrap();
+    assert_ne!(screen.vendor_watch().unwrap(), old);
+    assert!(screen.list(Side::Container).rows.is_empty());
+    assert!(screen.vendor_request().is_none());
+    assert!(screen.vendor_answer(&mut guest, &grant).is_none());
+    assert_eq!(count(&mut guest, 0x14, PISTOL), 1);
+    assert_eq!(count(&mut guest, 0x14, CAPS), 5);
+}
+
+#[test]
+fn shared_vendor_refuses_a_stale_payout_without_taking_the_sale() {
+    let f = fixture();
+    let mut host = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut guest = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut screen = barter(&mut guest);
+    screen.wait_for_vendor();
+    let (caps, rows) = barter(&mut host).vendor_stock();
+    screen.show_vendor(caps, &rows, None);
+    screen.refresh(&mut guest).unwrap();
+    select(&mut screen, Side::Player, "Pistol");
+    screen.apply(&mut guest, Command::One);
+    screen.apply(&mut guest, Command::Accept);
+    let order = screen.vendor_request().unwrap().clone();
+    host.remove_item(FormId(BOX_REF), FormId(CAPS), 175).unwrap();
+    assert!(barter(&mut host).settle_vendor(&mut host, &order, None).is_none());
+    let refusal = nvf_coop::vendor::Vendor { body: nvf_coop::vendor::Body::Refused, ..order };
+    screen.vendor_answer(&mut guest, &refusal).unwrap();
+    assert!(screen.vendor_answer(&mut guest, &refusal).is_none());
+    assert_eq!((count(&mut host, BOX_REF, CAPS), count(&mut host, BOX_REF, PISTOL)), (25, 0));
+    assert_eq!((count(&mut guest, 0x14, CAPS), count(&mut guest, 0x14, PISTOL)), (5, 1));
+}
+
+/// A price a script set is the one the lists show and the trade asks.
+#[test]
+fn a_script_set_price_is_listed_and_asked() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let price = |w: &mut World<'_>| {
+        let m = barter(w);
+        let row = m.list(Side::Player).rows.iter().find(|r| r.item == FormId(PISTOL)).unwrap();
+        (row.value, row.price.unwrap())
+    };
+    let (value, asked) = price(&mut w);
+    assert_eq!(value, Some(100));
+    w.mutate_item_override(FormId(PISTOL), |o| o.value = Some(300));
+    let (value, now) = price(&mut w);
+    assert_eq!(value, Some(300));
+    assert!((now - 3.0 * asked).abs() < 0.01, "{asked} -> {now}");
+    // The column's total too.
+    w.mutate_item_override(FormId(RIFLE), |o| o.value = Some(40));
+    let m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    assert_eq!(m.list(Side::Container).value, 200 + 4 + 40 + 1);
 }
 
 #[test]
@@ -677,7 +1289,7 @@ fn barter_lists_prices_without_caps_or_quest_items() {
     let s = |n: &str, c: i32, p: &str| (n.to_string(), c, p.to_string(), false);
     let own = |l: &Listing| prices(l).into_iter().map(|(n, c, p, b)| (n.to_string(), c, p, b)).collect::<Vec<_>>();
     assert_eq!(own(m.list(Side::Player)), vec![s("Aid", 2, "18"), s("Ammo", 10, "2"), s("Pistol", 1, "90")]);
-    assert_eq!(own(m.list(Side::Container)), vec![s("Varmint Rifle", 1, "330"), s("anvil", 1, "1"), s("tin can", 2, "2")]);
+    assert_eq!(own(m.list(Side::Container)), vec![s("Varnish Rifle", 1, "330"), s("anvil", 1, "1"), s("tin lid", 2, "2")]);
     let t = m.trade.as_ref().unwrap();
     assert_eq!((t.purse, t.balance), ([200, 5], 0));
 }
@@ -698,13 +1310,13 @@ fn barter_offers_the_merchants_owned_loose_items() {
     assert!(owned_loose(&w, FormId(BOX_REF)).is_empty());
     let mut m = merchant(&mut w);
     let rows = names(m.list(Side::Container));
-    assert!(rows.contains(&("Platinum Chip", 1)), "a quest item too: {rows:?}");
-    assert!(rows.contains(&("Paradise Lost", 2)), "two references, one row: {rows:?}");
+    assert!(rows.contains(&("Plywood Token", 1)), "a quest item too: {rows:?}");
+    assert!(rows.contains(&("Parlour Tales", 2)), "two references, one row: {rows:?}");
     // The stock's two cans; the loose can is no one's.
-    assert!(rows.contains(&("tin can", 2)), "{rows:?}");
-    select(&mut m, Side::Container, "Platinum Chip");
+    assert!(rows.contains(&("tin lid", 2)), "{rows:?}");
+    select(&mut m, Side::Container, "Plywood Token");
     m.apply(&mut w, Command::One);
-    select(&mut m, Side::Container, "Paradise Lost");
+    select(&mut m, Side::Container, "Parlour Tales");
     m.apply(&mut w, Command::One);
     m.apply(&mut w, Command::One);
     let a = m.apply(&mut w, Command::Accept);
@@ -722,7 +1334,7 @@ fn barter_offers_the_merchants_owned_loose_items() {
     assert!(w.peek(FormId(CAN_LOOSE_REF)).is_none_or(|s| !s.deleted()));
     let m = merchant(&mut w);
     let rows = names(m.list(Side::Container));
-    assert!(!rows.iter().any(|(n, _)| *n == "Platinum Chip" || *n == "Paradise Lost"), "{rows:?}");
+    assert!(!rows.iter().any(|(n, _)| *n == "Plywood Token" || *n == "Parlour Tales"), "{rows:?}");
 }
 
 /// A merchant pays from its merchant container's caps, then its own: the Sink CIU's 10000
@@ -756,11 +1368,48 @@ fn barter_merchant_pays_from_its_own_caps_when_its_stock_has_none() {
     // What the player pays goes into the stock.
     let mut m = MenuModel::open_barter(&mut w, merchant, stock, FormId(CAPS), 100.0, 0).unwrap();
     let own = count(&mut w, OWNED_BOX_REF, CAPS);
-    select(&mut m, Side::Container, "tin can");
+    select(&mut m, Side::Container, "tin lid");
     m.apply(&mut w, Command::One);
     m.apply(&mut w, Command::Accept);
     assert!(count(&mut w, BOX_REF, CAPS) > 0, "{:?}", m.status);
     assert_eq!(count(&mut w, OWNED_BOX_REF, CAPS), own);
+}
+
+/// The container a merchant without a merchant container trades from (#9777, Contreras and
+/// Doctor Kemp): one it owns in place that respawns; not a box that does not respawn, one a
+/// script gave it, one that was moved in, another's, or a disabled one. It sells its goods,
+/// pays from its caps and keeps what it buys there.
+#[test]
+fn a_merchant_without_a_container_trades_from_its_own_respawning_one() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let (can, shop) = (FormId(CAN_REF), FormId(OWNED_BOX_REF));
+    assert_eq!(owned_shop(&w, can), None, "its box does not respawn");
+    w.set_container_respawns(FormId(BOX), true);
+    assert_eq!(owned_shop(&w, can), Some(shop));
+    assert_eq!(owned_shop(&w, FormId(CHIP_LOOSE_REF)), None, "another's");
+    // Only an owner the plugin gives, that still is the owner.
+    w.get(FormId(BOX_REF)).unwrap().extra.owner = Some(FormId(CAN));
+    assert_eq!(owned_shop(&w, can), Some(shop), "a box given to it at run time is not the one");
+    w.get(shop).unwrap().extra.owner = None;
+    assert_eq!(owned_shop(&w, can), None);
+    w.get(shop).unwrap().extra.owner = Some(FormId(CAN));
+    w.get(FormId(MOVED_BOX_REF)).unwrap().cell = Some(FormId(CELL));
+    assert_eq!(owned_shop(&w, can), Some(shop), "nor one moved in");
+
+    w.add_item(PLAYER, FormId(CAPS), 100).unwrap();
+    let mut m = MenuModel::open_barter(&mut w, can, shop, FormId(CAPS), 100.0, 0).unwrap();
+    assert!(names(m.list(Side::Container)).contains(&("tin lid", 2)));
+    assert_eq!(m.trade.as_ref().unwrap().purse[Side::Container as usize], 200, "the box's caps");
+    select(&mut m, Side::Container, "tin lid");
+    m.apply(&mut w, Command::One);
+    select(&mut m, Side::Player, "Pistol");
+    m.apply(&mut w, Command::One);
+    m.apply(&mut w, Command::Accept);
+    assert_eq!((count(&mut w, OWNED_BOX_REF, CAN), count(&mut w, OWNED_BOX_REF, PISTOL)), (1, 1), "{:?}", m.status);
+
+    w.set_enabled(shop, false).unwrap();
+    assert_eq!(owned_shop(&w, can), None, "disabled");
 }
 
 /// A merchant also sells the goods of the containers in its cell that a faction of it
@@ -782,14 +1431,14 @@ fn barter_sells_from_allow_sell_and_moved_containers() {
     w.get(FormId(MOVED_BOX_REF)).unwrap().cell = Some(FormId(CELL));
     assert_eq!(owned_stock(&w, can, stock, &[]), vec![FormId(MOVED_BOX_REF)]);
     let mut m = MenuModel::open_barter(&mut w, can, stock, FormId(CAPS), 100.0, 0).unwrap();
-    assert!(names(m.list(Side::Container)).contains(&("tin can", 2)));
+    assert!(names(m.list(Side::Container)).contains(&("tin lid", 2)));
     let also = owned_stock(&w, can, stock, &[]);
     m.set_also_from(&mut w, also).unwrap();
     let rows = names(m.list(Side::Container));
-    assert!(rows.contains(&("tin can", 4)) && rows.contains(&("Varmint Rifle", 2)), "the two boxes' rows as one: {rows:?}");
-    assert!(!rows.iter().any(|(n, _)| *n == "Bottle Cap"), "caps are not for sale: {rows:?}");
+    assert!(rows.contains(&("tin lid", 4)) && rows.contains(&("Varnish Rifle", 2)), "the two boxes' rows as one: {rows:?}");
+    assert!(!rows.iter().any(|(n, _)| *n == "Button Cap"), "caps are not for sale: {rows:?}");
     // Buy three cans (the stock's two, then one from the moved box) and sell the pistol.
-    select(&mut m, Side::Container, "tin can");
+    select(&mut m, Side::Container, "tin lid");
     for _ in 0..3 {
         m.apply(&mut w, Command::One);
     }
@@ -809,7 +1458,7 @@ fn barter_sells_from_allow_sell_and_moved_containers() {
     assert_eq!((count(&mut w, BOX_REF, PISTOL), count(&mut w, MOVED_BOX_REF, PISTOL)), (1, 0));
     assert_eq!(count(&mut w, OWNED_BOX_REF, CAN), 2, "its unmoved box: untouched");
     assert_eq!(count(&mut w, FACTION_BOX_REF, CAN), 2, "no Allow Sell faction given: untouched");
-    assert!(names(m.list(Side::Container)).contains(&("tin can", 1)));
+    assert!(names(m.list(Side::Container)).contains(&("tin lid", 1)));
 }
 
 /// A container the merchant owns personally, still in the cell it was authored in (Blake's
@@ -825,6 +1474,121 @@ fn barter_does_not_sell_from_an_unmoved_personally_owned_container() {
     assert!(!owned_stock(&w, can, stock, &[FormId(SELL_FACTION)]).contains(&FormId(OWNED_BOX_REF)));
     // The holding cell's chest, never moved, is not in the merchant's cell at all.
     assert!(!owned_stock(&w, can, stock, &[]).contains(&FormId(MOVED_BOX_REF)));
+}
+
+/// An unmoved container that a script's SetOwnership gives to the merchant in place is
+/// sold from, as Fallout 3's `HD01QuestScript` gives `MoiraBrown` (NPC_ 0x0002D3C0) the
+/// two Megaton house containers (#8955); one whose authored XOWN names the merchant
+/// (Blake's stand boxes) still is not.
+#[test]
+fn barter_sells_from_an_unmoved_container_given_to_the_merchant_at_run_time() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let (can, stock) = (FormId(CAN_REF), FormId(BOX_REF));
+    assert!(!owned_stock(&w, can, stock, &[]).contains(&FormId(UNOWNED_BOX_REF)));
+    // SetOwnership stores the owner in the reference's live state; its authored XOWN is none.
+    w.get(FormId(UNOWNED_BOX_REF)).unwrap().extra.owner = Some(FormId(CAN));
+    assert_eq!(owned_stock(&w, can, stock, &[]), vec![FormId(UNOWNED_BOX_REF)]);
+    // Touch the authored container too, so its live state takes the Some(s) branch with
+    // s.extra.owner == the plugin's XOWN: it must still stay out of the sale.
+    w.get(FormId(OWNED_BOX_REF)).unwrap();
+    assert!(!owned_stock(&w, can, stock, &[]).contains(&FormId(OWNED_BOX_REF)), "authored ownership alone is not sold");
+    // The run-time owner is saved state and still counts after a save and load.
+    let saved = serde_json::to_string(&w.snapshot()).unwrap();
+    let snap: fnv_sim::Snapshot = serde_json::from_str(&saved).unwrap();
+    let back = World::restore(&f.forms, &f.refs, &snap).unwrap();
+    assert_eq!(owned_stock(&back, can, stock, &[]), vec![FormId(UNOWNED_BOX_REF)]);
+    assert!(!owned_stock(&back, can, stock, &[]).contains(&FormId(OWNED_BOX_REF)), "authored ownership stays unsold after reload");
+}
+
+const EMPTY_BOX: u32 = 0x1A0; // CONT "Test Box": no items (the case of #9608)
+const SHOP_BOX: u32 = 0x1A1; // CONT "Shop Goods": CAN 3, Respawns
+const EMPTY_BOX_REF: u32 = 0x3A0; // the footlocker, owned by no one
+const SHOP_BOX_REF: u32 = 0x3A1; // the shop's goods, owned by CAN, authored in CELL
+
+/// [`fixture`] with the Sink CIU's shop beside the rest (#9608): a merchant container whose
+/// record lists nothing, and a respawning container of goods the merchant owns in place.
+fn fixture_with_shop() -> Fixture {
+    let cont = |fid: u32, edid: &str, full: &str, flags: u8, items: &[Subrecord]| {
+        let [e, f] = named(edid, full);
+        let mut subs = vec![e, f];
+        subs.extend(items.iter().cloned());
+        subs.push(sub(b"DATA", cat(&[&[flags], &0f32.to_le_bytes()])));
+        record(b"CONT", 0, fid, &subs)
+    };
+    // CONT DATA flags bit 1: Respawns.
+    let conts = cat(&[&cont(EMPTY_BOX, "TestEmptyBox", "Test Box", 0, &[]), &cont(SHOP_BOX, "TestShopBox", "Shop Goods", 2, &[cnto(CAN, 3)])]);
+    let bytes = cat(&[&plugin_bytes(), &top(b"CONT", &conts)]);
+    let plugins = vec![Plugin::parse(&bytes, "Test.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let s = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let mut refs = RefTable::build(&lo, &s);
+    for (id, base, owner) in [(EMPTY_BOX_REF, EMPTY_BOX, None), (SHOP_BOX_REF, SHOP_BOX, Some(FormId(CAN)))] {
+        let mut r = refs.refs[&FormId(OWNED_BOX_REF)].clone();
+        (r.id, r.base, r.owner) = (FormId(id), FormId(base), owner);
+        refs.refs.insert(FormId(id), r);
+        refs.by_cell.get_mut(&FormId(CELL)).unwrap().push(FormId(id));
+    }
+    Fixture { forms: FormStore::build(&lo, &s), refs }
+}
+
+/// A merchant whose merchant container's record lists nothing sells the goods of the
+/// respawning container it owns in place, as the Sink CIU does (#9608), beside what scripts
+/// put in its stock; bought out, they are back when the container respawns.
+#[test]
+fn barter_sells_a_shops_owned_goods_when_its_merchant_container_is_authored_empty() {
+    let f = fixture_with_shop();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    w.add_item(PLAYER, FormId(CAPS), 1000).unwrap();
+    let (can, stock) = (FormId(CAN_REF), FormId(EMPTY_BOX_REF));
+    assert_eq!(owned_stock(&w, can, stock, &[]), vec![FormId(SHOP_BOX_REF)]);
+    // The upgrade a script adds to the footlocker: still authored empty, both are sold.
+    w.add_item(stock, FormId(ANVIL), 1).unwrap();
+    let also = owned_stock(&w, can, stock, &[]);
+    assert_eq!(also, vec![FormId(SHOP_BOX_REF)]);
+    let open = |w: &mut World<'_>, also: Vec<FormId>| {
+        let mut m = MenuModel::open_barter(w, can, stock, FormId(CAPS), 100.0, 0).unwrap();
+        m.set_also_from(w, also).unwrap();
+        m
+    };
+    let mut m = open(&mut w, also.clone());
+    let rows = names(m.list(Side::Container));
+    assert!(rows.contains(&("anvil", 1)) && rows.contains(&("tin lid", 3)), "{rows:?}");
+    select(&mut m, Side::Container, "tin lid");
+    for _ in 0..3 {
+        m.apply(&mut w, Command::One);
+    }
+    m.apply(&mut w, Command::Accept);
+    assert_eq!((count(&mut w, 0x14, CAN), count(&mut w, SHOP_BOX_REF, CAN)), (3, 0), "{:?}", m.status);
+    // Bought out, saved and loaded: still sold from, and refilled by the cell's reset.
+    let saved = serde_json::to_string(&w.snapshot()).unwrap();
+    let snap: fnv_sim::Snapshot = serde_json::from_str(&saved).unwrap();
+    let mut back = World::restore(&f.forms, &f.refs, &snap).unwrap();
+    assert_eq!(owned_stock(&back, can, stock, &[]), also);
+    assert_eq!(count(&mut back, SHOP_BOX_REF, CAN), 0);
+    assert_eq!(back.reset_containers(FormId(CELL)), also);
+    assert!(names(open(&mut back, also).list(Side::Container)).contains(&("tin lid", 3)), "restocked");
+}
+
+/// The other side of #9608's rule: a merchant whose merchant container's record lists goods
+/// (Blake) sells from no container it owns in place, respawning or not, even once that
+/// stock is bought out; an empty one opens no box that does not respawn, is not its own, or
+/// is disabled; and a merchant with no merchant container has no such goods.
+#[test]
+fn barter_leaves_owned_boxes_in_place_unless_they_are_the_shops_goods() {
+    let f = fixture_with_shop();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let (can, stocked, empty) = (FormId(CAN_REF), FormId(BOX_REF), FormId(EMPTY_BOX_REF));
+    assert!(owned_stock(&w, can, stocked, &[]).is_empty(), "a stocked merchant's boxes stay theft-only");
+    for (item, n) in [(CAPS, 200), (CAN, 2), (RIFLE, 1), (ANVIL, 1)] {
+        w.remove_item(stocked, FormId(item), n).unwrap();
+    }
+    assert!(owned_stock(&w, can, stocked, &[]).is_empty(), "bought out is not authored empty");
+    assert!(!owned_stock(&w, can, empty, &[]).contains(&FormId(OWNED_BOX_REF)), "a box that does not respawn");
+    assert!(owned_stock(&w, FormId(CHIP_LOOSE_REF), empty, &[]).is_empty(), "another's goods");
+    assert!(owned_stock(&w, can, can, &[]).is_empty(), "no merchant container");
+    w.set_enabled(FormId(SHOP_BOX_REF), false).unwrap();
+    assert!(owned_stock(&w, can, empty, &[]).is_empty(), "disabled");
 }
 
 /// A moved chest still counts after a save and load: its cell now is in the saved
@@ -866,22 +1630,22 @@ fn barter_put_up_take_back_and_accept() {
     assert_eq!((t.purse, t.balance), ([110, 95], 0));
     assert!(t.affordable());
     // Buy the rifle: 330 caps, more than the player has.
-    select(&mut m, Side::Container, "Varmint Rifle");
+    select(&mut m, Side::Container, "Varnish Rifle");
     m.apply(&mut w, Command::One);
-    assert_eq!(prices(m.list(Side::Player))[0], ("Varmint Rifle", 1, "330".into(), true));
+    assert_eq!(prices(m.list(Side::Player))[0], ("Varnish Rifle", 1, "330".into(), true));
     assert_eq!(m.trade.as_ref().unwrap().balance, -330);
     assert!(!m.trade.as_ref().unwrap().affordable());
     m.apply(&mut w, Command::Accept);
     assert_eq!(m.status.as_deref(), Some("You don't have enough caps."));
     assert_eq!(count(&mut w, 0x14, RIFLE), 0);
     // Take it back from the player's side; sell the aid and buy the cans instead.
-    select(&mut m, Side::Player, "Varmint Rifle");
+    select(&mut m, Side::Player, "Varnish Rifle");
     m.apply(&mut w, Command::One);
     assert!(m.trade.as_ref().unwrap().is_empty());
-    assert!(m.list(Side::Container).rows.iter().any(|r| r.name == "Varmint Rifle" && !r.bartered));
+    assert!(m.list(Side::Container).rows.iter().any(|r| r.name == "Varnish Rifle" && !r.bartered));
     select(&mut m, Side::Player, "Aid");
     m.apply(&mut w, Command::Stack);
-    select(&mut m, Side::Container, "tin can");
+    select(&mut m, Side::Container, "tin lid");
     m.apply(&mut w, Command::Stack);
     assert_eq!(m.trade.as_ref().unwrap().balance, 36 - 4);
     assert!(m.trade.as_ref().unwrap().affordable());
@@ -924,7 +1688,7 @@ fn a_merchant_without_enough_caps_pays_what_it_has() {
     w.add_item(PLAYER, FormId(RIFLE), 1).unwrap();
     w.transfer(FormId(BOX_REF), PLAYER, FormId(CAPS), 150).unwrap();
     let mut m = barter(&mut w);
-    select(&mut m, Side::Player, "Varmint Rifle");
+    select(&mut m, Side::Player, "Varnish Rifle");
     m.apply(&mut w, Command::One);
     let t = m.trade.as_ref().unwrap();
     let held = i64::from(t.purse[Side::Container as usize]);
@@ -946,7 +1710,7 @@ fn categories_filter_each_list() {
     let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
     m.apply(&mut w, Command::Category(Side::Container, 1));
     assert_eq!(m.category[0], Category::Weapons);
-    assert_eq!(names(m.list(Side::Container)), vec![("Varmint Rifle", 1)]);
+    assert_eq!(names(m.list(Side::Container)), vec![("Varnish Rifle", 1)]);
     assert_eq!(m.filtered[Side::Container as usize], 3, "what the category leaves out");
     // The player's list keeps its own.
     assert_eq!(m.list(Side::Player).rows.len(), 4);
@@ -954,7 +1718,7 @@ fn categories_filter_each_list() {
     assert_eq!((m.category[0], m.category[0].title()), (Category::Ammo, "AMMO"));
     assert!(m.list(Side::Container).rows.is_empty());
     m.apply(&mut w, Command::Category(Side::Container, -1));
-    assert_eq!(names(m.list(Side::Container)), vec![("Bottle Cap", 200), ("anvil", 1), ("tin can", 2)]);
+    assert_eq!(names(m.list(Side::Container)), vec![("Button Cap", 200), ("anvil", 1), ("tin lid", 2)]);
     // Take All takes what is listed.
     m.apply(&mut w, Command::TakeAll);
     assert_eq!(count(&mut w, BOX_REF, RIFLE), 1);
@@ -1013,13 +1777,86 @@ fn the_pointer_never_scrolls_the_list() {
     assert!(m.visible(Side::Player).contains(&1));
 }
 
+/// A row standing for `item` at condition `at`, for [`selection_after`]'s test.
+fn sample_row(item: u32, at: Option<f32>, bartered: bool) -> Row {
+    Row { item: FormId(item), at, bartered, folder: None, ..Row::of_folder(FolderRow::Back, 1) }
+}
+
+/// #10129: when the selected row is gone the selection goes by what the rows are, not by place.
+#[test]
+fn the_selection_goes_to_the_next_row_that_is_still_there() {
+    let plain = |items: &[u32]| items.iter().map(|&i| sample_row(i, None, false)).collect::<Vec<Row>>();
+    let after = |before: &[Row], selected: usize, now: &[Row]| {
+        let ids: Vec<RowId> = before.iter().map(RowId::of).collect();
+        selection_after(&ids, selected, now).map(|i| now[i].item.0)
+    };
+    let before = plain(&[1, 2, 3, 4, 5]);
+    // The stack of 3 is used up, and the use put another thing at the top of the list: 4, where
+    // the same place would be 2's.
+    assert_eq!(after(&before, 2, &plain(&[9, 1, 2, 4, 5])), Some(4));
+    // The next row went with it; the last row's neighbour is the one before.
+    assert_eq!(after(&before, 2, &plain(&[1, 2, 5])), Some(5));
+    assert_eq!(after(&before, 4, &plain(&[1, 2, 3, 4])), Some(4));
+    // The list read in another order, sorted only later.
+    assert_eq!(after(&before, 1, &plain(&[5, 4, 3, 1])), Some(3));
+    assert_eq!(after(&before, 2, &plain(&[7, 8])), None, "nothing of it is left");
+    // A repaired item is still that item, another of its kind the list had already is not.
+    let guns = [sample_row(1, None, false), sample_row(2, Some(0.4), false), sample_row(2, Some(0.9), false), sample_row(3, None, false)];
+    let repaired = [sample_row(1, None, false), sample_row(2, Some(0.9), false), sample_row(2, Some(1.0), false), sample_row(3, None, false)];
+    let ids: Vec<RowId> = guns.iter().map(RowId::of).collect();
+    assert_eq!(selection_after(&ids, 1, &repaired), Some(2));
+    // A thing bought is the player's own now.
+    let offered = [sample_row(4, Some(0.5), true), sample_row(1, None, false)];
+    let bought = [sample_row(1, None, false), sample_row(4, Some(0.5), false)];
+    let ids: Vec<RowId> = offered.iter().map(RowId::of).collect();
+    assert_eq!(selection_after(&ids, 0, &bought), Some(1));
+}
+
+/// #10129 through the menu: a stack stored whole hands the selection to the next item, although
+/// the lists are sorted by their icons' tags only after they are read.
+#[test]
+fn a_stack_that_goes_hands_the_selection_to_the_next_row_in_a_tag_sorted_list() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    // Tags against the names' order.
+    let tags = |id: FormId| {
+        let tag = match id.0 { AID => "(d)", BULLETS => "(c)", CAPS => "(b)", _ => "(a)" };
+        Some(fnv_game::ui_ysi::YsiItemDisplay { tag: Some(tag.into()), icon: None, template: fnv_game::ui_ysi::YSI_DEFAULT_TEMPLATE.into() })
+    };
+    m.apply_ysi(tags);
+    let order: Vec<u32> = m.list(Side::Player).rows.iter().map(|r| r.item.0).collect();
+    assert_eq!(order, [PISTOL, CAPS, BULLETS, AID]);
+    m.apply(&mut w, Command::Focus(Side::Player));
+    select(&mut m, Side::Player, "Button Cap");
+    m.apply(&mut w, Command::Stack);
+    m.apply_ysi(tags);
+    assert_eq!(count(&mut w, 0x14, CAPS), 0);
+    assert_eq!(m.selected_row(Side::Player).unwrap().item, FormId(BULLETS));
+    // Another category starts at its first row, whatever was chosen.
+    m.apply(&mut w, Command::SetCategory(Side::Player, Category::Weapons));
+    assert_eq!(m.selected[Side::Player as usize], 0);
+}
+
+/// #10070: the shares a controller's triggers (25) and bumpers (10) move "How many?" by, to
+/// the nearest unit, at least one, down with a minus.
+#[test]
+fn a_share_of_the_most_is_at_least_one_unit() {
+    let shares = |most| [25, 10, -25, -10].map(|p| quantity_share(most, p));
+    assert_eq!(shares(200), [50, 20, -50, -20]);
+    assert_eq!(shares(18), [5, 2, -5, -2]);
+    assert_eq!(shares(4), [1, 1, -1, -1]);
+    assert_eq!(shares(1), [1, 1, -1, -1]);
+    assert_eq!(shares(i32::MAX)[0], 536_870_912);
+}
+
 #[test]
 fn stacks_of_more_than_five_ask_how_many() {
     let f = fixture();
     let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
     let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
     // 200 caps: taking "one" asks first, starting at the whole stack.
-    select(&mut m, Side::Container, "Bottle Cap");
+    select(&mut m, Side::Container, "Button Cap");
     let a = m.apply(&mut w, Command::One);
     assert!(!a.changed);
     let q = m.quantity.unwrap();
@@ -1028,7 +1865,7 @@ fn stacks_of_more_than_five_ask_how_many() {
     m.apply(&mut w, Command::Down);
     m.apply(&mut w, Command::TakeAll);
     assert_eq!(count(&mut w, BOX_REF, CAPS), 200);
-    assert_eq!(m.selected_row(Side::Container).unwrap().name, "Bottle Cap");
+    assert_eq!(m.selected_row(Side::Container).unwrap().name, "Button Cap");
     // The amount stays between 1 and the stack.
     m.apply(&mut w, Command::AmountStep(5));
     assert_eq!(m.quantity.unwrap().amount, 200);
@@ -1037,11 +1874,18 @@ fn stacks_of_more_than_five_ask_how_many() {
     m.apply(&mut w, Command::AmountStep(QUANTITY_JUMP));
     m.apply(&mut w, Command::AmountStep(1));
     assert_eq!(m.quantity.unwrap().amount, 12);
+    // A controller's shares of the 200 (#10070).
+    m.apply(&mut w, Command::AmountStep(quantity_share(200, 25)));
+    m.apply(&mut w, Command::AmountStep(quantity_share(200, 10)));
+    assert_eq!(m.quantity.unwrap().amount, 82);
+    m.apply(&mut w, Command::AmountStep(quantity_share(200, -25)));
+    m.apply(&mut w, Command::AmountStep(quantity_share(200, -10)));
+    assert_eq!(m.quantity.unwrap().amount, 12);
     let a = m.apply(&mut w, Command::AmountOk);
     assert!(a.changed && !a.close);
     assert_eq!(a.taken, vec![(FormId(CAPS), 12)]);
     assert_eq!((count(&mut w, BOX_REF, CAPS), count(&mut w, 0x14, CAPS)), (188, 17));
-    assert_eq!(m.status.as_deref(), Some("Took Bottle Cap x12"));
+    assert_eq!(m.status.as_deref(), Some("Took Button Cap x12"));
     // Cancel (or Close) moves nothing and leaves the menu open.
     m.apply(&mut w, Command::One);
     assert!(!m.apply(&mut w, Command::Close).close);
@@ -1050,7 +1894,7 @@ fn stacks_of_more_than_five_ask_how_many() {
     m.apply(&mut w, Command::AmountCancel);
     assert_eq!(count(&mut w, BOX_REF, CAPS), 188);
     // Storing a stack of 17 back asks too; Shift's whole stack never asks.
-    select(&mut m, Side::Player, "Bottle Cap");
+    select(&mut m, Side::Player, "Button Cap");
     m.apply(&mut w, Command::One);
     assert_eq!(m.quantity.map(|q| q.max), Some(17));
     m.apply(&mut w, Command::Amount(7));
@@ -1059,9 +1903,37 @@ fn stacks_of_more_than_five_ask_how_many() {
     m.apply(&mut w, Command::Stack);
     assert_eq!((m.quantity, count(&mut w, BOX_REF, CAPS)), (None, 205));
     // Five or fewer move one at a time.
-    select(&mut m, Side::Container, "tin can");
+    select(&mut m, Side::Container, "tin lid");
     m.apply(&mut w, Command::One);
     assert_eq!((m.quantity, count(&mut w, 0x14, CAN)), (None, 1));
+}
+
+/// #9597: a script's RefreshItemsList can list the rows anew under the prompt.
+#[test]
+fn the_quantity_prompt_moves_its_own_item_when_the_list_changes_under_it() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    select(&mut m, Side::Container, "Button Cap");
+    m.apply(&mut w, Command::One);
+    m.apply(&mut w, Command::Amount(12));
+    // Another row goes first: the prompt's item is still what moves.
+    let rows = &mut m.lists[Side::Container as usize].rows;
+    let at = rows.iter().position(|r| r.item == FormId(CAPS)).unwrap();
+    let last = rows.len() - 1;
+    assert!(last > 0);
+    rows.swap(at, if at == 0 { last } else { 0 });
+    let a = m.apply(&mut w, Command::AmountOk);
+    assert_eq!(a.taken, vec![(FormId(CAPS), 12)]);
+    assert_eq!(count(&mut w, BOX_REF, CAPS), 188);
+    // Gone from the list: nothing moves, the prompt closes.
+    select(&mut m, Side::Container, "Button Cap");
+    m.apply(&mut w, Command::One);
+    m.lists[Side::Container as usize].rows.clear();
+    let a = m.apply(&mut w, Command::AmountOk);
+    assert!(!a.changed && m.quantity.is_none());
+    assert_eq!(m.status.as_deref(), Some("Nothing selected"));
+    assert_eq!(count(&mut w, BOX_REF, CAPS), 188);
 }
 
 #[test]
@@ -1101,7 +1973,7 @@ fn the_meter_gives_a_part_of_the_stack() {
     assert_eq!(amount_at(0.66, 200), 132);
 }
 
-/// Six Varmint Rifles, one at 95 %: a row of five whole ones and below it a row of one,
+/// Six Varnish Rifles, one at 95 %: a row of five whole ones and below it a row of one,
 /// and each row moves, equips and sells only its own units (owner, 2026-10-16).
 #[test]
 fn worn_units_list_apart_from_whole_ones() {
@@ -1123,7 +1995,7 @@ fn worn_units_list_apart_from_whole_ones() {
     // Equipping the worn row equips the worn rifle; the rows stay apart.
     worn(&mut inv, Side::Player);
     inv.apply(&mut w, Command::One);
-    assert_eq!(inv.status.as_deref(), Some("Equipped Varmint Rifle"));
+    assert_eq!(inv.status.as_deref(), Some("Equipped Varnish Rifle"));
     let player = w.get(PLAYER).unwrap().inventory.clone().unwrap();
     assert_eq!(player.condition_in_use(FormId(RIFLE)), Some(0.95));
     assert!(inv.list(Side::Player).rows.iter().any(|r| r.item == FormId(RIFLE) && r.equipped && r.count == 1));
@@ -1169,7 +2041,7 @@ fn a_modded_row_takes_the_modded_unit() {
     assert_eq!(rifles(&inv, Side::Player), vec![(5, 0, false), (1, 2, false)]);
     modded(&mut inv, Side::Player);
     inv.apply(&mut w, Command::One);
-    assert_eq!(inv.status.as_deref(), Some("Equipped Varmint Rifle +"));
+    assert_eq!(inv.status.as_deref(), Some("Equipped Varnish Rifle +"));
     assert_eq!(mods_held(&w), 2);
     // Stored: the modded one leaves, the plain ones stay.
     let mut c = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
@@ -1210,9 +2082,9 @@ fn misc_folders_and_skill_books() {
     }
     let mut m = MenuModel::open_inventory(&mut w).unwrap();
     m.apply(&mut w, Command::SetCategory(Side::Player, Category::Aid));
-    assert_eq!(names(m.list(Side::Player)), [("Aid", 2), ("Big Book of Science", 1)]);
+    assert_eq!(names(m.list(Side::Player)), [("Aid", 2), ("Big Blue Lab Manual", 1)]);
     m.apply(&mut w, Command::SetCategory(Side::Player, Category::Misc));
-    assert_eq!(names(m.list(Side::Player)), [("Keyring", 2), ("Bottle Cap", 5), ("Paradise Lost", 1)]);
+    assert_eq!(names(m.list(Side::Player)), [("Keyring", 2), ("Button Cap", 5), ("Parlour Tales", 1)]);
     // The cards AddCardToPlayer gave: two of one card.
     m.set_cards(&mut w, vec![FormId(CARD), FormId(CARD)]).unwrap();
     assert_eq!(names(m.list(Side::Player))[..2], [("Keyring", 2), ("Caravan Cards", 2)]);
@@ -1244,6 +2116,42 @@ fn misc_folders_and_skill_books() {
     assert_eq!(count(&mut w, 0x14, KEY_A), 1);
 }
 
+/// Enter on ammo (#10053): the type the weapon in hand fires is loaded and marked at once;
+/// the loaded one is loaded again, one it cannot fire is left alone, and the equip hint
+/// says so.
+#[test]
+fn enter_on_ammo_loads_it_into_the_weapon_in_hand() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_inventory(&mut w).unwrap();
+    m.apply(&mut w, Command::SetCategory(Side::Player, Category::Ammo));
+    let row = |m: &MenuModel| m.list(Side::Player).rows.iter().find(|r| r.item == FormId(BULLETS)).unwrap().clone();
+    // The weapon in hand fires it and has another type in: loaded, and marked.
+    m.firable_ammo = Some(vec![FormId(BULLETS), FormId(0x9F0)]);
+    m.current_ammo = Some(FormId(0x9F0));
+    m.refresh(&mut w).unwrap();
+    select(&mut m, Side::Player, "Ammo");
+    assert!(enter_acts(&w, &row(&m)) && !row(&m).loaded);
+    let before = crate::ui_sounds::MenuBefore::of(&m);
+    let a = m.apply(&mut w, Command::One);
+    assert_eq!((a.load_ammo, a.used, a.changed), (Some(FormId(BULLETS)), None, true));
+    assert_eq!(crate::ui_sounds::menu_event(Command::One, &before, &m, &a), Some(crate::ui_sounds::UiEvent::Equipped { item: FormId(BULLETS), on: true }));
+    assert!(row(&m).loaded && enter_acts(&w, &row(&m)));
+    // The loaded one again.
+    let a = m.apply(&mut w, Command::One);
+    assert_eq!((a.load_ammo, a.changed), (Some(FormId(BULLETS)), true));
+    // Fists or a weapon that does not fire it: dim, refused.
+    for firable in [vec![], vec![FormId(0x9F0)]] {
+        (m.firable_ammo, m.current_ammo) = (Some(firable), None);
+        m.refresh(&mut w).unwrap();
+        select(&mut m, Side::Player, "Ammo");
+        assert!(row(&m).dim && !enter_acts(&w, &row(&m)));
+        let a = m.apply(&mut w, Command::One);
+        assert_eq!((a.load_ammo, a.changed), (None, false));
+    }
+    assert_eq!(count(&mut w, 0x14, BULLETS), 10, "no round is used up");
+}
+
 /// The Pip-Boy's equip hint is bright exactly when Enter does something (#1896): it reads
 /// the game's own checks (`enter_acts`: `World::equip_check`, which `World::equip_at` runs),
 /// not what a hotkey can hold. A book that teaches nothing and a broken weapon are dim and
@@ -1269,16 +2177,16 @@ fn the_equip_hint_is_bright_when_enter_does_something() {
         (h[0].word, h[0].dim)
     };
     let equip = crate::pipboy::labels::built_in_label("sInventoryEquip");
-    assert_eq!(equip_hint(&m, &w, "Paradise Lost"), ("Use", true));
-    assert_eq!(equip_hint(&m, &w, "Varmint Rifle"), (equip, true));
+    assert_eq!(equip_hint(&m, &w, "Parlour Tales"), ("Use", true));
+    assert_eq!(equip_hint(&m, &w, "Varnish Rifle"), (equip, true));
     assert_eq!(equip_hint(&m, &w, "Pistol"), (equip, false));
     assert_eq!(equip_hint(&m, &w, "Leather Vest"), (equip, false));
     assert_eq!(equip_hint(&m, &w, "Aid"), ("Use", false));
     // Enter agrees: the dim ones are refused, the bright ones taken.
-    select(&mut m, Side::Player, "Paradise Lost");
+    select(&mut m, Side::Player, "Parlour Tales");
     m.apply(&mut w, Command::One);
     assert_eq!(count(&mut w, 0x14, PLAIN_BOOK), 1);
-    select(&mut m, Side::Player, "Varmint Rifle");
+    select(&mut m, Side::Player, "Varnish Rifle");
     m.apply(&mut w, Command::One);
     assert!(!w.get(PLAYER).unwrap().inventory.as_ref().unwrap().is_equipped(FormId(RIFLE)));
     for name in ["Pistol", "Leather Vest"] {
@@ -1319,20 +2227,20 @@ fn a_weapon_dropped_beside_its_holder_is_one_item_in_the_menu_and_the_world() {
     let r = drop(&mut w);
     assert_eq!(count(&mut w, BOX_REF, RIFLE), 0);
     let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
-    assert!(names(m.list(Side::Container)).contains(&("Varmint Rifle", 1)));
+    assert!(names(m.list(Side::Container)).contains(&("Varnish Rifle", 1)));
     // Taking the row picks the reference up: the player has it, the world does not.
-    select(&mut m, Side::Container, "Varmint Rifle");
+    select(&mut m, Side::Container, "Varnish Rifle");
     let a = m.apply(&mut w, Command::One);
     assert_eq!(a.picked, vec![r]);
     assert!(w.peek(r).unwrap().deleted());
     assert_eq!((count(&mut w, BOX_REF, RIFLE), count(&mut w, 0x14, RIFLE)), (0, 1));
-    assert!(!names(m.list(Side::Container)).contains(&("Varmint Rifle", 1)));
+    assert!(!names(m.list(Side::Container)).contains(&("Varnish Rifle", 1)));
     // The other way: picked up from the ground, it is no longer listed.
     let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
     let r = drop(&mut w);
     w.activate(FormId(0x14), r).unwrap();
     let m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
-    assert!(!names(m.list(Side::Container)).contains(&("Varmint Rifle", 1)));
+    assert!(!names(m.list(Side::Container)).contains(&("Varnish Rifle", 1)));
     // Take All takes it too, once.
     let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
     let r = drop(&mut w);
@@ -1347,20 +2255,7 @@ fn app_on_the_box() -> App {
     let f: &'static Fixture = Box::leak(Box::new(fixture()));
     let mut world = World::new(&f.forms, &f.refs, SimConfig::default());
     let m = MenuModel::open_container(&mut world, FormId(BOX_REF)).unwrap();
-    let mut app = App::new();
-    app.add_plugins(bevy::state::app::StatesPlugin)
-        .insert_state(crate::PlayState::Menu)
-        .insert_resource(crate::sim::SimState { forms: &f.forms, refs: &f.refs, world })
-        .insert_resource(crate::menu::ActiveMenu(Some(m)))
-        .init_resource::<crate::menu::PromptKeys>()
-        .add_message::<crate::menu::MenuInput>()
-        .add_message::<crate::RefChanged>()
-        .add_message::<crate::ItemUsed>()
-        .add_message::<crate::ui_sounds::UiSound>()
-        .add_message::<crate::crime::ItemsTaken>()
-        .add_message::<crate::pickpocket::Pickpocketed>()
-        .add_systems(Update, crate::menu::apply_input);
-    app
+    crate::menu::test_input_app(world, m)
 }
 
 fn send(app: &mut App, commands: &[Command]) {
@@ -1387,7 +2282,7 @@ fn itr_pre_pickup_container_menu_honors_allow_and_veto() {
                 let mut active = world.resource_mut::<crate::menu::ActiveMenu>();
                 let model = active.0.as_mut().unwrap();
                 model.refresh(&mut sim.world).unwrap();
-                select(model, Side::Container, "tin can");
+                select(model, Side::Container, "tin lid");
                 dropped
             });
             let mut script = ScriptState::over_no_plugins();
@@ -1403,7 +2298,7 @@ End)"#, u8::from(allow)), Default::default()).unwrap();
                 send(&mut app, &[Command::TakeAll]);
             } else {
                 send(&mut app, &[Command::One]);
-                let rifle = row_of(&app, "Varmint Rifle");
+                let rifle = row_of(&app, "Varnish Rifle");
                 send(&mut app, &[Command::Hover(Side::Container, rifle), Command::One]);
             }
 
@@ -1437,7 +2332,7 @@ fn itr_pre_pickup_rechecks_dropped_references_only_after_callbacks() {
                     let mut active = world.resource_mut::<crate::menu::ActiveMenu>();
                     let model = active.0.as_mut().unwrap();
                     model.refresh(&mut sim.world).unwrap();
-                    select(model, Side::Container, "Varmint Rifle");
+                    select(model, Side::Container, "Varnish Rifle");
 
                     let applied = if let Some(filter) = handler_filter {
                         let mut script = ScriptState::over_no_plugins();
@@ -1499,7 +2394,7 @@ fn row_of(app: &App, name: &str) -> usize {
 fn a_queued_category_leaves_a_clicked_row_to_nothing() {
     // The hazard: unguarded, the category's refresh puts the rifle at the index clicked.
     let mut app = app_on_the_box();
-    assert_ne!(row_of(&app, "Varmint Rifle"), 0);
+    assert_ne!(row_of(&app, "Varnish Rifle"), 0);
     send(&mut app, &[Command::Category(Side::Container, 1), Command::Hover(Side::Container, 0), Command::One]);
     assert_eq!(in_box(&mut app, RIFLE), 0, "the other row went");
     // Guarded, by what the click saw: nothing moves, the category does change, and the next
@@ -1516,12 +2411,12 @@ fn a_queued_category_leaves_a_clicked_row_to_nothing() {
 #[test]
 fn a_guarded_click_on_a_row_still_there_acts() {
     let mut app = app_on_the_box();
-    let can = row_of(&app, "tin can");
+    let can = row_of(&app, "tin lid");
     let guard = guard_of(&app, can, false, 2);
     send(&mut app, &[Command::Expect(guard), Command::Hover(Side::Container, can), Command::One]);
     assert_eq!(in_box(&mut app, CAN), 1, "one of the two");
     // A click on the selected row, the selection moved before it applies: nothing.
-    let can = row_of(&app, "tin can");
+    let can = row_of(&app, "tin lid");
     let guard = guard_of(&app, can, true, 1);
     send(&mut app, &[Command::Up, Command::Expect(guard), Command::Select(Side::Container, can)]);
     assert_eq!(in_box(&mut app, CAN), 1);
@@ -1723,10 +2618,10 @@ fn a_teammate_is_given_no_more_than_its_carry_weight() {
     assert_eq!((count(&mut w, BOX_REF, PISTOL), count(&mut w, 0x14, PISTOL)), (0, 1));
     assert_eq!(m.status.as_deref(), full);
     // Weightless: the whole stack of caps.
-    select(&mut m, Side::Player, "Bottle Cap");
+    select(&mut m, Side::Player, "Button Cap");
     m.apply(&mut w, Command::Stack);
     assert_eq!(count(&mut w, BOX_REF, CAPS), 205);
-    assert_eq!(m.status.as_deref(), Some("Stored Bottle Cap x5"));
+    assert_eq!(m.status.as_deref(), Some("Stored Button Cap x5"));
     // Of two aid (0.5 each) one fits: the stack gives it and says the line.
     select(&mut m, Side::Player, "Aid");
     let a = m.apply(&mut w, Command::Stack);
@@ -1766,6 +2661,162 @@ fn store_all_gives_a_teammate_what_fits() {
     assert_eq!(m.status.as_deref(), Some("Stored everything (2 items)"));
 }
 
+
+fn restricted_box(item: u32, most: Option<u32>) -> Arc<ContainerRulesView> {
+    Arc::new(ContainerRulesView {
+        only: Some(vec![ContainerItemRuleView {
+            item,
+            most,
+            text: Some("Full.".into()),
+        }]),
+        text: Some("Not in here.".into()),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn refused_deposits_leave_equipment_alone_and_allow_withdrawals() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    w.equip(PLAYER, FormId(PISTOL)).unwrap();
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    let before = w.inspect_inventory(PLAYER).unwrap().clone();
+    m.container_rules = Some(restricted_box(AID, Some(1)));
+    select(&mut m, Side::Player, "Pistol");
+    for cmd in [Command::One, Command::OneSingle, Command::Stack] {
+        let a = m.apply(&mut w, cmd);
+        assert!(a.refused && !a.changed);
+        assert_eq!(super::super::note(&m).as_deref(), Some("Not in here."));
+        assert_eq!(*w.inspect_inventory(PLAYER).unwrap(), before);
+    }
+    assert!(m.selected_row(Side::Player).unwrap().equipped);
+    m.apply(&mut w, Command::Hover(Side::Player, 0));
+    assert!(m.refusal.is_some());
+    m.apply(&mut w, Command::Down);
+    assert!(m.refusal.is_none());
+    select(&mut m, Side::Player, "Ammo");
+    assert!(m.apply(&mut w, Command::One).refused);
+    assert!(m.quantity.is_none());
+    select(&mut m, Side::Player, "Aid");
+    let a = m.apply(&mut w, Command::Stack);
+    assert!(a.changed && a.refused);
+    assert_eq!(m.refusal.as_deref(), Some("Full."));
+    assert_eq!(
+        (count(&mut w, BOX_REF, AID), count(&mut w, 0x14, AID)),
+        (1, 1)
+    );
+    select(&mut m, Side::Container, "Varnish Rifle");
+    assert!(m.apply(&mut w, Command::One).changed);
+    m.container_rules = None;
+    select(&mut m, Side::Player, "Pistol");
+    assert!(m.apply(&mut w, Command::One).changed);
+    assert_eq!(count(&mut w, BOX_REF, PISTOL), 1);
+}
+
+#[test]
+fn quantity_confirmation_uses_the_latest_deposit_limit() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.container_rules = Some(restricted_box(BULLETS, Some(4)));
+    select(&mut m, Side::Player, "Ammo");
+    m.apply(&mut w, Command::One);
+    assert_eq!(m.quantity.map(|q| (q.max, q.amount)), Some((4, 4)));
+    m.apply(&mut w, Command::Amount(3));
+    assert!(m.apply(&mut w, Command::AmountOk).changed);
+    select(&mut m, Side::Player, "Ammo");
+    assert!(m.apply(&mut w, Command::One).changed);
+    assert!(m.quantity.is_none());
+    assert_eq!(count(&mut w, BOX_REF, BULLETS), 4);
+    select(&mut m, Side::Player, "Ammo");
+    assert!(m.apply(&mut w, Command::One).refused);
+    m.container_rules = Some(restricted_box(BULLETS, None));
+    m.apply(&mut w, Command::One);
+    assert_eq!(m.quantity.map(|q| q.max), Some(6));
+    m.container_rules = Some(restricted_box(BULLETS, Some(5)));
+    assert!(m.apply(&mut w, Command::AmountOk).refused);
+    assert_eq!(count(&mut w, BOX_REF, BULLETS), 4);
+}
+
+#[test]
+fn deposit_weight_follows_cloned_ammo_in_both_modes() {
+    let f = fixture();
+    let ammo = FormId(0xFF00_0176);
+    for hardcore in [false, true] {
+        let mut w = World::new(&f.forms, &f.refs, SimConfig { hardcore, ..Default::default() });
+        assert!(w.add_clone_item(ammo, FormId(BULLETS)));
+        w.add_item(PLAYER, ammo, 1).unwrap();
+        let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+        m.container_rules = Some(Arc::new(ContainerRulesView {
+            max_weight: Some(0.0),
+            ..Default::default()
+        }));
+        m.focus = Side::Player;
+        m.selected[Side::Player as usize] = m.list(Side::Player).rows.iter()
+            .position(|r| r.item == ammo).unwrap();
+        assert_eq!(m.selected_row(Side::Player).unwrap().kind, None);
+        assert_eq!(w.effective_weight(ammo), Some(0.1));
+        let result = m.apply(&mut w, Command::One);
+        assert_eq!((result.changed, result.refused), (!hardcore, hardcore));
+        assert_eq!(count(&mut w, BOX_REF, ammo.0), i32::from(!hardcore));
+    }
+}
+
+#[test]
+fn guest_quest_items_and_counts_above_signed_capacity_stay_with_the_player() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    w.add_item(PLAYER, FormId(CHIP), 1).unwrap();
+    w.add_item(FormId(BOX_REF), FormId(CAPS), i32::MAX - 201)
+        .unwrap();
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.guest = true;
+    m.container_rules = Some(Arc::new(ContainerRulesView::default()));
+    select(&mut m, Side::Player, "Plywood Token");
+    assert!(m.apply(&mut w, Command::One).refused);
+    assert_eq!(count(&mut w, 0x14, CHIP), 1);
+    m.container_rules = Some(restricted_box(CAPS, Some(u32::MAX)));
+    let a = m.apply(&mut w, Command::StoreAll);
+    assert!(a.changed && a.refused);
+    assert_eq!(count(&mut w, BOX_REF, CAPS), i32::MAX);
+    assert_eq!(count(&mut w, 0x14, CAPS), 4);
+}
+
+#[test]
+fn store_all_respects_existing_counts_and_weight_and_quest_rules() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.container_rules = Some(restricted_box(CAPS, Some(202)));
+    let a = m.apply(&mut w, Command::StoreAll);
+    assert!(a.changed && a.refused);
+    assert_eq!(
+        (count(&mut w, BOX_REF, CAPS), count(&mut w, 0x14, CAPS)),
+        (202, 3)
+    );
+    assert_eq!(count(&mut w, 0x14, AID), 2);
+    w.add_item(PLAYER, FormId(CHIP), 1).unwrap();
+    m.refresh(&mut w).unwrap();
+    m.container_rules = Some(Arc::new(ContainerRulesView {
+        quest_text: Some("Keep it.".into()),
+        max_weight: Some(260.5),
+        weight_text: Some("Too heavy.".into()),
+        ..Default::default()
+    }));
+    for (name, line) in [("Pistol", "Too heavy."), ("Plywood Token", "Keep it.")] {
+        select(&mut m, Side::Player, name);
+        assert!(!m.apply(&mut w, Command::One).changed);
+        assert_eq!(m.refusal.as_deref(), Some(line));
+    }
+    let a = m.apply(&mut w, Command::StoreAll);
+    assert!(a.changed && a.refused);
+    assert_eq!(
+        (count(&mut w, BOX_REF, AID), count(&mut w, 0x14, AID)),
+        (1, 1)
+    );
+    assert_eq!(count(&mut w, BOX_REF, CAPS), 205);
+    assert_eq!(count(&mut w, 0x14, CHIP), 1);
+}
 
 #[test]
 fn switching_cancels_quantity_meter_drag_and_preserves_the_mouse_release() {
@@ -1955,7 +3006,7 @@ fn refresh_items_list_rebuilds_open_inventory_container_barter_preserves_selecti
     {
         let mut sim = app.world_mut().resource_mut::<crate::sim::SimState>();
         let mut cont = MenuModel::open_container(&mut sim.world, FormId(BOX_REF)).unwrap();
-        select(&mut cont, Side::Container, "Varmint Rifle");
+        select(&mut cont, Side::Container, "Varnish Rifle");
         app.world_mut().resource_mut::<crate::menu::ActiveMenu>().0 = Some(cont);
     }
     app.world_mut().resource_mut::<crate::sim::SimState>().world.add_item(FormId(BOX_REF), FormId(AID), 2).unwrap();
@@ -1978,7 +3029,7 @@ fn refresh_items_list_rebuilds_open_inventory_container_barter_preserves_selecti
     {
         let mut sim = app.world_mut().resource_mut::<crate::sim::SimState>();
         let mut barter = MenuModel::open_barter(&mut sim.world, FormId(BOX_REF), FormId(BOX_REF), FormId(CAPS), 50.0, 0).unwrap();
-        select(&mut barter, Side::Container, "Varmint Rifle");
+        select(&mut barter, Side::Container, "Varnish Rifle");
         app.world_mut().resource_mut::<crate::menu::ActiveMenu>().0 = Some(barter);
     }
     app.world_mut().resource_mut::<crate::sim::SimState>().world.add_item(FormId(BOX_REF), FormId(PISTOL), 1).unwrap();
@@ -2091,7 +3142,7 @@ fn barter_hides_keys_on_both_sides_in_all_and_misc_while_inventory_and_container
         for list in ["BM_ItemsRect/BM_Items_InventoryList", "BM_ContainerRect/BM_Container_InventoryList"] {
             assert!(ui.find_tile(&format!("{root}/{list}/Shack Key")).is_none());
             assert!(ui.find_tile(&format!("{root}/{list}/Valued Key")).is_none());
-            assert!(ui.find_tile(&format!("{root}/{list}/tin can")).is_some());
+            assert!(ui.find_tile(&format!("{root}/{list}/tin lid")).is_some());
         }
     }
 
@@ -2119,6 +3170,27 @@ fn barter_hides_keys_on_both_sides_in_all_and_misc_while_inventory_and_container
     assert!(has(&inv, Side::Player, FormId(KEY_A)) && has(&inv, Side::Player, FormId(KEY_VALUED)));
     inv.apply(&mut w, Command::SetCategory(Side::Player, Category::Misc));
     assert!(names(inv.list(Side::Player)).contains(&("Keyring", 3)));
+}
+
+#[test]
+fn row_key_all_matches_indexed_keys_for_duplicates_references_and_ysi_folders() {
+    let row = |item: u32, at: Option<f32>, mods: u8, folder: Option<FolderRow>, reference: Option<FormId>| Row {
+        item: FormId(item), at, name: format!("Item {item}"), count: 1, weight: None, value: None,
+        kind: None, equipped: false, quest: false, condition: None, icon: None, price: None,
+        bartered: false, loaded: false, dim: false, mods, mods_value: 0, folder, reference, live: false, source: None, ysi: None,
+    };
+    let rows = vec![
+        row(1, None, 0, None, None),
+        row(1, None, 1, None, None),
+        row(1, None, 0, None, Some(FormId(9))),
+        row(1, Some(0.5), 0, None, None),
+        row(1, None, 0, Some(FolderRow::Open(Folder::Ysi(7))), None),
+        row(1, None, 0, None, None),
+        row(1, None, 0, Some(FolderRow::Open(Folder::Keys)), None),
+    ];
+    let indexed: Vec<RowKey> = (0..rows.len()).map(|i| RowKey::at(&rows, i).unwrap()).collect();
+    assert_eq!(RowKey::all(&rows), indexed);
+    assert_eq!(indexed.iter().map(|key| key.nth).collect::<Vec<_>>(), [0, 0, 0, 0, 0x8000_0007, 1, 2]);
 }
 
 /// #3442: ammo the weapon cannot fire is dim; the weapon's other kinds and every
@@ -2285,6 +3357,35 @@ fn quantity_select_short_keys_container_barter_inventory_and_weightless_pickup()
 }
 
 #[test]
+fn optional_patch_setting_only_marks_script_changed_when_needed() {
+    use crate::menu::{sync_quantity_select_short_keys, ActiveMenu, QuantitySelectShortKeys};
+    use crate::script::ScriptState;
+    use bevy::ecs::system::RunSystemOnce;
+
+    let mut world = bevy::prelude::World::new();
+    world.init_resource::<ActiveMenu>();
+    world.insert_resource(ScriptState::over_no_plugins());
+    let read = |world: &bevy::prelude::World| {
+        world.resource::<ScriptState>().rt.as_ref().unwrap().game.get_optional_patch("bQttSelectShortKeys")
+    };
+    assert!(read(&world));
+    world.run_system_once(sync_quantity_select_short_keys).unwrap();
+    assert!(!read(&world));
+    world.clear_trackers();
+    world.run_system_once(sync_quantity_select_short_keys).unwrap();
+    assert!(!world.is_resource_changed::<ScriptState>());
+    world.insert_resource(QuantitySelectShortKeys(true));
+    world.run_system_once(sync_quantity_select_short_keys).unwrap();
+    assert!(world.is_resource_changed::<ScriptState>());
+    assert!(read(&world));
+    world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.set_optional_patch("bQttSelectShortKeys", false);
+    world.clear_trackers();
+    world.run_system_once(sync_quantity_select_short_keys).unwrap();
+    assert!(!world.is_resource_changed::<ScriptState>());
+    assert!(!read(&world));
+}
+
+#[test]
 fn quantity_select_short_keys_setting_defaults_off_syncs_and_round_trips_ini() {
     use crate::menu::{sync_quantity_select_short_keys, ActiveMenu, MenuPlugin, QuantitySelectShortKeys};
     use crate::PlayState;
@@ -2348,8 +3449,8 @@ fn ext_switches_default_to_counts_shown_and_transfers_allowed() {
     let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
     let m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
     assert!(m.quantity_suffix && !m.transfer_off);
-    let caps = m.list(Side::Container).rows.iter().find(|r| r.name == "Bottle Cap").unwrap();
-    assert_eq!(crate::menu::look::row_text(caps, m.quantity_suffix), "Bottle Cap (200)");
+    let caps = m.list(Side::Container).rows.iter().find(|r| r.name == "Button Cap").unwrap();
+    assert_eq!(crate::menu::look::row_text(caps, m.quantity_suffix), "Button Cap (200)");
     assert!(MenuModel::open_inventory(&mut w).unwrap().quantity_suffix);
 }
 
@@ -2390,7 +3491,7 @@ fn transfer_off_refuses_every_container_transfer() {
     assert_eq!(count(&mut w, BOX_REF, CAPS), 200);
     // Switched back on: the same command takes.
     m.transfer_off = false;
-    select(&mut m, Side::Container, "Bottle Cap");
+    select(&mut m, Side::Container, "Button Cap");
     assert!(m.apply(&mut w, Command::Stack).changed);
     assert_eq!(count(&mut w, BOX_REF, CAPS), 0);
 }
@@ -2401,7 +3502,7 @@ fn transfer_off_refuses_a_prompt_opened_before() {
     let f = fixture();
     let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
     let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
-    select(&mut m, Side::Container, "Bottle Cap");
+    select(&mut m, Side::Container, "Button Cap");
     m.apply(&mut w, Command::One);
     assert!(m.quantity.is_some(), "a stack of 200 asks how many");
     m.transfer_off = true;
@@ -2447,8 +3548,112 @@ fn script_switches_reach_the_open_menu() {
     run(&mut app, "Begin Function { }\nToggleItemQuantitySuffix 1\nToggleContainerMenuItemTransfer 1\nEnd\n");
     assert_eq!(state(&app), (false, true));
     let m = app.world().resource::<crate::menu::ActiveMenu>().0.as_ref().unwrap();
-    let caps = m.list(Side::Container).rows.iter().find(|r| r.name == "Bottle Cap").unwrap();
-    assert_eq!(crate::menu::look::row_text(caps, m.quantity_suffix), "Bottle Cap");
+    let caps = m.list(Side::Container).rows.iter().find(|r| r.name == "Button Cap").unwrap();
+    assert_eq!(crate::menu::look::row_text(caps, m.quantity_suffix), "Button Cap");
     run(&mut app, "Begin Function { }\nToggleItemQuantitySuffix 0\nToggleContainerMenuItemTransfer 0\nEnd\n");
     assert_eq!(state(&app), (true, false));
+}
+
+/// #9697: the player barter menu prices its rows through the Code Mods `barter-price`
+/// hook — buying for the merchant's column (`buying = true`), selling for the player's —
+/// once on each row's price after the trade's rules, so the shown price, the balance and
+/// what Accept settles carry the same quote.
+#[test]
+fn barter_prices_its_rows_through_the_code_mod_barter_price_hook() {
+    let f = fixture();
+    let forms: &'static FormStore = Box::leak(Box::new(f.forms));
+    let refs: &'static RefTable = Box::leak(Box::new(f.refs));
+    let mut w = World::new(forms, refs, SimConfig::default());
+    let mut m = barter(&mut w);
+    let mut asked: Vec<(FormId, FormId, bool, f32)> = Vec::new();
+    {
+        let mut quote = |_: &mut fnv_sim::World<'static>, vendor: FormId, item: FormId, buying: bool, caps: f32| {
+            asked.push((vendor, item, buying, caps));
+            caps * 2.0
+        };
+        m.refresh_with_quote(&mut w, &mut quote).unwrap();
+    }
+    let price = |m: &MenuModel, side: Side, name: &str| {
+        m.list(side).rows.iter().find(|r| r.name == name).and_then(|r| r.price).map(barter::price_text).unwrap_or_default()
+    };
+    // Barter 100: the Pistol sells at 90, the Varnish Rifle buys at 330; the hook doubles both.
+    assert_eq!((price(&m, Side::Player, "Pistol"), price(&m, Side::Container, "Varnish Rifle")), ("180".to_string(), "660".to_string()));
+    assert!(asked.iter().any(|&(v, i, b, c)| v == FormId(BOX_REF) && i == FormId(PISTOL) && !b && (c - 90.0).abs() < 1.0), "{asked:?}");
+    assert!(asked.iter().any(|&(v, i, b, c)| v == FormId(BOX_REF) && i == FormId(RIFLE) && b && (c - 330.0).abs() < 1.0), "{asked:?}");
+    // Offering the Pistol: the balance is its hooked price; Accept settles the same 180.
+    select(&mut m, Side::Player, "Pistol");
+    m.apply(&mut w, Command::One);
+    let mut quote = |_: &mut fnv_sim::World<'static>, _: FormId, _: FormId, _: bool, caps: f32| caps * 2.0;
+    m.refresh_with_quote(&mut w, &mut quote).unwrap();
+    assert_eq!(m.trade.as_ref().unwrap().balance, 180);
+    m.apply(&mut w, Command::Accept);
+    assert_eq!(m.status.as_deref(), Some("Traded: received 180 caps"));
+    assert_eq!(count(&mut w, 0x14, CAPS), 185);
+    // Offering the Varnish Rifle: the hooked 660, more than the player can pay.
+    select(&mut m, Side::Container, "Varnish Rifle");
+    m.apply(&mut w, Command::One);
+    let mut quote = |_: &mut fnv_sim::World<'static>, _: FormId, _: FormId, _: bool, caps: f32| caps * 2.0;
+    m.refresh_with_quote(&mut w, &mut quote).unwrap();
+    assert_eq!(m.trade.as_ref().unwrap().balance, -660);
+    m.apply(&mut w, Command::Accept);
+    assert_eq!(m.status.as_deref(), Some("You don't have enough caps."));
+    assert_eq!(count(&mut w, 0x14, RIFLE), 0);
+}
+
+/// #9697: with a Code Mods `barter-price` hook registered (the test runtime doubles
+/// the quote), the live barter menu's quotes come through the hook in both directions:
+/// selling the Pistol pays 180 (double its 90), buying the Varnish Rifle asks 660 (double
+/// 330), and Accept settles the hooked caps.
+#[test]
+fn the_barter_price_hook_doubles_the_live_barter_quotes() {
+    let f = fixture();
+    let forms: &'static FormStore = Box::leak(Box::new(f.forms));
+    let refs: &'static RefTable = Box::leak(Box::new(f.refs));
+    let mut sim = crate::sim::SimState { forms, refs, world: World::new(forms, refs, SimConfig::default()) };
+    let mut script = crate::script::ScriptState::over_no_plugins();
+    crate::codemod_hooks::install_barter_test_hook(&mut script);
+    let rt = script.rt.as_mut().unwrap();
+    let mut m = MenuModel::open_barter(&mut sim.world, FormId(BOX_REF), FormId(BOX_REF), FormId(CAPS), 100.0, 0).unwrap();
+    let price = |m: &MenuModel, side: Side, name: &str| {
+        m.list(side).rows.iter().find(|r| r.name == name).and_then(|r| r.price).map(barter::price_text).unwrap_or_default()
+    };
+    // Without the hook: the rules' own prices.
+    assert_eq!((price(&m, Side::Player, "Pistol"), price(&m, Side::Container, "Varnish Rifle")), ("90".to_string(), "330".to_string()));
+    crate::menu::price_barter_with_hook(&mut m, rt, &mut sim);
+    assert_eq!((price(&m, Side::Player, "Pistol"), price(&m, Side::Container, "Varnish Rifle")), ("180".to_string(), "660".to_string()));
+    // Offer the Pistol: the balance is the hooked 180, and Accept moves 180 caps.
+    select(&mut m, Side::Player, "Pistol");
+    m.apply(&mut sim.world, Command::One);
+    crate::menu::price_barter_with_hook(&mut m, rt, &mut sim);
+    assert_eq!(m.trade.as_ref().unwrap().balance, 180);
+    m.apply(&mut sim.world, Command::Accept);
+    assert_eq!(m.status.as_deref(), Some("Traded: received 180 caps"));
+    assert_eq!(count(&mut sim.world, 0x14, CAPS), 185);
+    // Offer the Varnish Rifle: the hooked 660, more than the player can pay.
+    select(&mut m, Side::Container, "Varnish Rifle");
+    m.apply(&mut sim.world, Command::One);
+    crate::menu::price_barter_with_hook(&mut m, rt, &mut sim);
+    assert_eq!(m.trade.as_ref().unwrap().balance, -660);
+    m.apply(&mut sim.world, Command::Accept);
+    assert_eq!(m.status.as_deref(), Some("You don't have enough caps."));
+    assert_eq!(count(&mut sim.world, 0x14, RIFLE), 0);
+}
+
+/// The rows of a trade keep their ySI icons after pricing lists them again.
+#[test]
+fn pricing_a_trade_keeps_the_sorting_icons() {
+    let f = fixture();
+    let forms: &'static FormStore = Box::leak(Box::new(f.forms));
+    let refs: &'static RefTable = Box::leak(Box::new(f.refs));
+    let mut sim = crate::sim::SimState { forms, refs, world: World::new(forms, refs, SimConfig::default()) };
+    let mut script = crate::script::ScriptState::over_no_plugins();
+    let rt = script.rt.as_mut().unwrap();
+    let mut m = MenuModel::open_barter(&mut sim.world, FormId(BOX_REF), FormId(BOX_REF), FormId(CAPS), 100.0, 0).unwrap();
+    let pistol = m.list(Side::Player).rows.iter().find(|r| r.name == "Pistol").unwrap().item;
+    rt.game.small.ysi_icon.insert(pistol, "interface\\icons\\weap_pistol.dds".into());
+    let icon = |m: &MenuModel| m.list(Side::Player).rows.iter().find(|r| r.name == "Pistol").and_then(|r| r.ysi.as_ref()?.icon.clone());
+    crate::menu::sync_ysi_model(&mut m, &mut rt.game);
+    assert_eq!(icon(&m).as_deref(), Some("interface\\icons\\weap_pistol.dds"));
+    crate::menu::price_barter_with_hook(&mut m, rt, &mut sim);
+    assert_eq!(icon(&m).as_deref(), Some("interface\\icons\\weap_pistol.dds"), "pricing took the icon off");
 }

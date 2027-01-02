@@ -3,7 +3,7 @@ name = "dlss-download-real"
 source = "#2250, #2409, docs/dlss.md \"Download DLSS…\": the real download from NVIDIA's Streamline 2.14.16 release: only the eight entries fetched by ranges, each SHA-256 checked, installed in the DLSS folder, the dialog says to restart; NVIDIA's attribution joins the credits. dlss-download-real-restart then loads DLSS and sets up DLSS-G from them"
 note = "needs the network and NVF_DLSS_DOWNLOAD_REAL=1. The first half of a pair with dlss-download-real-restart (they share NVFOREVER_HOME and NVF_DLSS_DIR, so they run in this order). The aid's clear deletes the eight files from target/smoke-dlss-real at the start (it touches only a smoke-dlss-* folder), so the choice is offered every run; NVF_DLSS_PRELOAD=0 and --upscaler off keep the DLSS loader from holding a file left by the last run"
 areas = ["graphics", "ui"]
-paths = ["engine/nvforever/src/dlss_download/**", "crates/nvf-dlss-files/**"]
+paths = ["engine/nvf-platform/src/dlss_download/**", "crates/nvf-dlss-files/**"]
 requires = ["NVF_DLSS_DOWNLOAD_REAL"]
 env = { WGPU_BACKEND = "vulkan", NVFOREVER_HOME = "dlss-download-real-home", NVF_DLSS_DIR = "{repo}/target/smoke-dlss-real", NVF_DLSS_PRELOAD = "0", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "8:170", NVF_PLAY_TEST_SETTINGS = "9:upscaler=Download DLSS...", NVF_PLAY_TEST_DLSS_DOWNLOAD = "clear,accept" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--size", "1280x720", "--upscaler", "off", "--no-voice", "--no-lodgen"]

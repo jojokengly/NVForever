@@ -68,7 +68,7 @@ fn fixture() -> Fixture {
 }
 
 fn new_game(f: &Fixture) -> Game<'_> {
-    let mut g = Game::new(
+    let mut g = fnv_extender::new_game(
         &f.data,
         World::new(&f.forms, &f.refs, SimConfig::default()),
         GameConfig { strict: true, ..Default::default() },
@@ -147,4 +147,33 @@ End) 2::PlayerREF
 
     // Outside a handler, GetAddedItemRefShowOff returns null (0).
     assert_eq!(query(&mut g, "SetFunctionValue (GetAddedItemRefShowOff)"), XVal::Ref(0));
+}
+
+/// xNVSE's own `OnAdd` (ext-events.md): a pickup from the world only, with the item's
+/// reference and the container; AddItem is silent (#10037).
+#[test]
+fn xnvse_on_add_fires_for_a_world_pickup_only() {
+    let f = fixture();
+    let mut g = new_game(&f);
+    query(
+        &mut g,
+        r#"
+SetEventHandler "OnAdd" (Begin Function {ref rItem, ref rOwner}
+    PlayerREF.AuxVarSetFlt "*add_calls" ((PlayerREF.AuxVarGetFlt "*add_calls") + 1)
+    PlayerREF.AuxVarSetRef "*add_item" rItem
+    PlayerREF.AuxVarSetRef "*add_owner" rOwner
+End)
+SetEventHandler "OnAdd" (Begin Function {ref rItem, ref rOwner}
+    PlayerREF.AuxVarSetFlt "*add_other" 1
+End) "second"::OwnedWorldMiscRef
+"#,
+    );
+    query(&mut g, "PlayerREF.AddItem OwnedCase556mm 1 1");
+    assert_eq!(query(&mut g, "SetFunctionValue (PlayerREF.AuxVarGetFlt \"*add_calls\")"), XVal::Num(0.0), "AddItem is silent");
+
+    g.activate(FormId::PLAYER_REF, WORLD_STIMPAK_REF, ActMode::Hand).unwrap();
+    assert_eq!(query(&mut g, "SetFunctionValue (PlayerREF.AuxVarGetFlt \"*add_calls\")"), XVal::Num(1.0));
+    assert_eq!(query(&mut g, "SetFunctionValue (PlayerREF.AuxVarGetRef \"*add_item\")"), XVal::Ref(WORLD_STIMPAK_REF.0));
+    assert_eq!(query(&mut g, "SetFunctionValue (PlayerREF.AuxVarGetRef \"*add_owner\")"), XVal::Ref(FormId::PLAYER_REF.0));
+    assert_eq!(query(&mut g, "SetFunctionValue (PlayerREF.AuxVarGetFlt \"*add_other\")"), XVal::Num(0.0), "a filter on another container");
 }

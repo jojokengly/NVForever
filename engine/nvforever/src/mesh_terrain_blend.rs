@@ -26,6 +26,7 @@
 //! is separate from [`BlendShape`]: only shapes without reference or shape reasons get a
 //! `BlendShape`, so tracking a shape never makes it convertible.
 
+use crate::mesh_blend_rule::BlendRule;
 use crate::terrain_surface::{SurfaceCache, update_cache};
 use bevy::light::NotShadowCaster;
 use bevy::log::tracing;
@@ -557,6 +558,7 @@ impl SourceStamp {
         e.refract.hash(&mut h);
         e.decal.hash(&mut h);
         e.hard_edges.hash(&mut h);
+        e.clear_black.hash(&mut h);
         e.shade_light.hash(&mut h);
         e.depth_write.hash(&mut h);
         e.first_person.hash(&mut h);
@@ -936,6 +938,7 @@ impl Plugin for MeshTerrainBlendPlugin {
             .insert_resource(BlendGate(gate))
             .init_resource::<SurfaceCache>().init_resource::<Variants>().init_resource::<BlendState>()
             .add_systems(Update, (
+                crate::mesh_blend_rule::hear.before(follow_setting).run_if(not(resource_exists::<BlendRule>)),
                 follow_setting.before(crate::world::stream),
                 close_gate.after(follow_setting).run_if(draining),
                 (crate::world::blend_backfill, crate::terrain_surface::backfill_cells).after(follow_setting).run_if(active),
@@ -958,19 +961,23 @@ type Switched<'w, 's> = Query<'w, 's, (Entity, Option<&'static BlendShape>, Has<
 /// device, the census of what is already drawn queued. Off: no more spawns record, and
 /// [`stop`] puts the materials back in PostUpdate, after this frame's material producers;
 /// a different look (not reachable today: the aid is read once, the row has one look)
-/// starts the frame after. No restart either way.
+/// starts the frame after. No restart either way. Where the known-crash rule refuses the
+/// adapter (mesh_blend_rule.rs, #8607) the row turns nothing on, whatever it stores; the aid does.
 fn follow_setting(
     graphics: Option<Res<crate::graphics::Graphics>>,
     device: Option<Res<bevy::render::renderer::RenderDevice>>,
+    rule: Option<Res<BlendRule>>,
     gate: Res<BlendGate>,
     mut state: ResMut<BlendState>,
     mut cache: ResMut<SurfaceCache>,
     mut variants: ResMut<Variants>,
 ) {
-    let want = desired(aid(), graphics.is_some_and(|g| g.mesh_terrain_blend));
+    let refused = rule.as_ref().is_some_and(|r| r.refuses());
+    let want = desired(aid(), graphics.is_some_and(|g| g.mesh_terrain_blend) && !refused);
     if want == state.active || state.stopping { return; }
     if state.active.is_some() {
         RECORDING.store(false, Ordering::Relaxed);
+        crate::mesh_blend_rule::note_loss(false);
         state.active = None;
         state.stopping = true;
         return;
@@ -978,6 +985,7 @@ fn follow_setting(
     let Some(c) = want else { return };
     gate.0.set_open(true);
     RECORDING.store(true, Ordering::Relaxed);
+    crate::mesh_blend_rule::note_loss(rule.is_some_and(|r| r.listed));
     // [design] Round 10a: the detail mode is resolved only when the blend turns on (no
     // detail work while off).
     let detail = detail_capability(device.as_deref(), detail_aid());
@@ -1265,7 +1273,11 @@ fn follow_coverage(cache: &SurfaceCache, variants: &mut Variants, blends: &mut A
             if changed >= budget { done = false; break; }
             changed += restrict_clone(cache, blends, *id, publication);
         }
-        if done { *applied = Some(coverage); }
+        // A walk cut short leaves some clones changed and some not: none of them is known to
+        // have a coverage. Keeping the earlier one here skipped the key when the coverage
+        // went back to it before the walk ended (a quick turn back over a cell's edge), and
+        // the clones already changed kept the wrong one (#10554).
+        *applied = done.then_some(coverage);
     }
     if changed > 0 {
         // In-place `get_mut` edits trigger re-prepare/re-bind on the renderer; bump
@@ -2230,6 +2242,7 @@ mod tests {
             extension.refract => !e.refract,
             extension.decal => !e.decal,
             extension.hard_edges => !e.hard_edges,
+            extension.clear_black => !e.clear_black,
             extension.shade_light => !e.shade_light,
             extension.depth_write => !e.depth_write,
             extension.first_person => !e.first_person,
@@ -2756,6 +2769,37 @@ mod tests {
         set_row(&mut app, true);
         app.update();
         assert!(gate_open(&app) && app.world().resource::<BlendState>().draining.is_none(), "back on before it closed");
+    }
+
+    /// #8607: where the known-crash rule refuses the adapter the row turns nothing on, stored on
+    /// or switched on in play; overridden by the player's key, or on any other adapter, it does.
+    #[test]
+    fn a_refused_adapter_never_starts_the_blend() {
+        use crate::rtgi_volume::{DriverRule, Override};
+        let _switching = switching();
+        let started = |answer: DriverRule, listed: bool| {
+            let mut app = App::new();
+            switch_systems(&mut app, true);
+            app.insert_resource(BlendRule { answer, listed });
+            app.update();
+            let on = app.world().resource::<BlendState>().active.is_some();
+            assert_eq!((recording(), gate_open(&app)), (on, on), "{answer:?}");
+            assert_eq!(crate::mesh_blend_rule::loss_note().is_some(), on && listed, "{answer:?}: a loss named only while it draws on a listed card");
+            // Off and on again in play.
+            set_row(&mut app, false);
+            app.update();
+            assert!(!recording() && crate::mesh_blend_rule::loss_note().is_none());
+            set_row(&mut app, true);
+            app.update();
+            assert_eq!(app.world().resource::<BlendState>().active.is_some(), on, "{answer:?}: the same in play");
+            set_row(&mut app, false);
+            app.update();
+            on
+        };
+        assert!(!started(DriverRule::KnownCrash, true));
+        assert!(started(DriverRule::Overridden(Override::Key), true), "the player's key");
+        assert!(started(DriverRule::Clear, true), "a listed card on a driver the rule does not name");
+        assert!(started(DriverRule::Clear, false), "any other adapter");
     }
 
     /// #2661 round 8: switching off in the frame a texture swap publishes its copy keeps the

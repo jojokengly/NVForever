@@ -23,6 +23,7 @@ use crate::functions::{none, yes, Args, Ctx};
 use crate::game::Game;
 use fnv_script::vm::Value;
 use fnv_sim::FormId;
+use std::sync::Arc;
 
 /// GetAnimAction's codes [documented: GECK wiki GetAnimAction, New Vegas table]. Never
 /// answered: 10 (dodge) and 11 (wait for the lower body): the page says 10–12 "may be
@@ -159,6 +160,24 @@ impl MoveDir {
     }
 }
 
+/// The animation group of a jump going `dir`: the loop in the air, or (`land`) the
+/// landing after it [documented: GECK wiki AnimGroups, the names; observed: the clips'
+/// own names, actor-jumps.md].
+pub fn jump_group(land: bool, dir: MoveDir) -> &'static str {
+    match (land, dir) {
+        (false, MoveDir::None) => "JumpLoop",
+        (false, MoveDir::Forward) => "JumpLoopForward",
+        (false, MoveDir::Backward) => "JumpLoopBackward",
+        (false, MoveDir::Left) => "JumpLoopLeft",
+        (false, MoveDir::Right) => "JumpLoopRight",
+        (true, MoveDir::None) => "JumpLand",
+        (true, MoveDir::Forward) => "JumpLandForward",
+        (true, MoveDir::Backward) => "JumpLandBackward",
+        (true, MoveDir::Left) => "JumpLandLeft",
+        (true, MoveDir::Right) => "JumpLandRight",
+    }
+}
+
 /// One actor's body as the engine last told it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AnimState {
@@ -170,6 +189,16 @@ pub struct AnimState {
     /// The movement group its body plays (`Idle`, `Forward`, `FastLeft`: the clip's
     /// sequence name, `fnv_actor::locomotion::Move::group`), for IsAnimPlaying.
     pub group: Option<&'static str>,
+    /// The jump group its body plays over that one: in the air ([`jump_group`]), then
+    /// landing; `None` on the ground.
+    pub jump: Option<&'static str>,
+    /// The weapon clip playing (an attack, a reload, a jam, a block's reaction): a number
+    /// that is another one each time a clip starts, and its group's name
+    /// (`fnv_actor::player_clips::weapon_group`).
+    pub weapon_play: Option<(u32, Arc<str>)>,
+    /// The weapon clip playing now, until it ends: what the animation getters read beside
+    /// the body's own clip.
+    pub weapon_clip: Option<WeaponClip>,
     /// The player only: aiming down a gun's sights (IsPlayerActionActive 9).
     pub iron_sights: bool,
     /// The player only: within [`THROW_ACTION_SECONDS`] of a throw's start
@@ -185,6 +214,39 @@ pub struct AnimState {
     pub clip: Option<String>,
     /// When ([`Game::time`]) it was told (for traces; it does not expire).
     pub at: f64,
+}
+
+/// A weapon clip playing on an actor (an attack, a reload, a jam, a block's reaction; the
+/// player's draw and holster too).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeaponClip {
+    /// Its file, a path under meshes, as [`AnimState::clip`].
+    pub path: Arc<str>,
+    /// Its group's name (`fnv_actor::player_clips::weapon_group`), empty when neither its
+    /// sequence nor its file names one.
+    pub group: Arc<str>,
+    /// Its time now, on its own keys, seconds.
+    pub time: f32,
+}
+
+impl AnimState {
+    /// The group of the weapon's animation: the clip playing, else what the action says
+    /// (drawing, putting away, holding a block, whose clips the engine does not tell).
+    pub fn weapon_group(&self) -> Option<&str> {
+        self.weapon_clip.as_ref().map(|c| &*c.group).filter(|g| !g.is_empty()).or_else(|| match self.action? {
+            AnimAction::Equip => Some("Equip"),
+            AnimAction::Unequip => Some("Unequip"),
+            AnimAction::Block => Some("BlockIdle"),
+            _ => None,
+        })
+    }
+
+    /// Whether the body plays the group spelt `name` (any case): its movement, a jump over
+    /// it, or the weapon's. Several play at once: an actor shooting on the spot plays Idle
+    /// and its attack [documented: GetSequenceAnimGroup's slots, each with its own group].
+    pub fn plays_group(&self, name: &str) -> bool {
+        [self.group, self.jump, self.weapon_group()].into_iter().flatten().any(|g| g.eq_ignore_ascii_case(name))
+    }
 }
 
 /// GetAnimAction of a shot `t` seconds into its clip of `len` seconds, the shot leaving
@@ -255,6 +317,12 @@ pub fn swing_action(t: f32, hit: f32, len: f32) -> Option<AnimAction> {
     }
 }
 
+/// A reload clip played once for each round: the groups that have an opening one
+/// (`ReloadXStart`) [documented: GECK wiki AnimGroups, ReloadWStart to ReloadZStart].
+fn is_round(group: &str) -> bool {
+    ["ReloadW", "ReloadX", "ReloadY", "ReloadZ"].iter().any(|g| g.eq_ignore_ascii_case(group))
+}
+
 fn is_reload_action(action: Option<AnimAction>) -> bool {
     matches!(action, Some(AnimAction::Reload | AnimAction::ReloadOpen))
 }
@@ -272,12 +340,33 @@ impl Game<'_> {
     /// SetOnReloadWeaponEventHandler; hypothesis: `ReloadOpen` -> `Reload` is one reload].
     /// Also fires JIP's `SetOnAnimActionEventHandler` (`animaction`) on entry into a new
     /// action and `SetOnPlayGroupEventHandler` (`playgroup`) on entry into a new named
-    /// locomotion group, after recording the snapshot so handlers querying `GetAnimAction`
+    /// locomotion or jump group, when it begins to draw or put away its weapon (`Equip`,
+    /// `Unequip`) or to block (`BlockIdle`), and for each attack, reload, jam and block
+    /// clip that starts ([`AnimState::weapon_play`]), after recording the snapshot so handlers querying `GetAnimAction`
     /// or `IsAnimPlaying` see the live state.
     pub fn set_anim_state(&mut self, actor: FormId, mut s: AnimState) {
         let prev = self.senses.anim.get(&actor);
         let prev_action = prev.and_then(|p| p.action);
         let prev_group = prev.and_then(|p| p.group);
+        let prev_jump = prev.and_then(|p| p.jump);
+        let new_here = prev.is_none();
+        // A landing is one clip played once: turning while it plays starts no other.
+        let lands = |j: Option<&str>| j.is_some_and(|j| j.starts_with("JumpLand"));
+        if lands(prev_jump) && lands(s.jump) {
+            s.jump = prev_jump;
+        }
+        let next_jump = s.jump;
+        // A weapon clip started: each shot and blow, once for a loop held. Not one already
+        // playing when the actor comes into view, nor the next round of a round-by-round
+        // reload, whose clip starts again for each round [design: one reload, one event].
+        let began = s.weapon_play.as_ref().filter(|(n, name)| {
+            prev.is_some_and(|p| {
+                p.weapon_play.as_ref().is_none_or(|(was, before)| {
+                    was != n && !(before == name && is_round(name) && is_reload_action(p.action))
+                })
+            })
+        });
+        let began = began.map(|(_, name)| name.clone());
         let was_reloading = is_reload_action(prev_action);
         let next_action = s.action;
         let next_group = s.group;
@@ -308,17 +397,36 @@ impl Game<'_> {
             }
             if let Some(action) = next_action {
                 if action == AnimAction::Equip {
-                    self.showoff_begin_unholster(actor);
+                    (crate::ext_calls::EXTENDER.showoff_begin_unholster)(self, actor);
                 } else if action == AnimAction::Unequip {
                     self.showoff.unholster_pending.remove(&actor);
                 }
                 self.fire_anim_action(actor, action.code());
             }
+            // Not one under way as the actor comes into view, as for the clips above.
+            self.play_group_began(actor, match next_action.filter(|_| !new_here) {
+                Some(AnimAction::Equip) => Some("Equip"),
+                Some(AnimAction::Unequip) => Some("Unequip"),
+                // A blow taken on the block starts its own clip instead.
+                Some(AnimAction::Block) if began.is_none() => Some("BlockIdle"),
+                _ => None,
+            });
         }
+        self.play_group_began(actor, began.as_deref());
         if next_group != prev_group {
-            if let Some(code) = next_group.and_then(|name| self.anim_group_code(name)) {
-                self.fire_play_group(actor, code);
-            }
+            self.play_group_began(actor, next_group);
+        }
+        // One jump, one event: turning in the air goes on in the same loop [design].
+        let turned = matches!((prev_jump, next_jump), (Some(a), Some(b)) if !lands(Some(a)) && !lands(Some(b)));
+        if next_jump != prev_jump && !turned && !new_here {
+            self.play_group_began(actor, next_jump);
+        }
+    }
+
+    /// `actor` began to play the group spelt `name`, if any.
+    fn play_group_began(&mut self, actor: FormId, name: Option<&str>) {
+        if let Some(code) = name.and_then(|name| self.anim_group_code(name)) {
+            self.fire_play_group(actor, code);
         }
     }
 

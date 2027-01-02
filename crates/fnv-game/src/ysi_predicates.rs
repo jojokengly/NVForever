@@ -196,7 +196,7 @@ fn armor_dt(g: &Game<'_>, item: FormId, value: &Json, explicit_form: bool) -> Ma
         .effective_armor_dt(item)
         .or_else(|| g.world.effective_armor_dt(base))
         .map(f64::from)
-        .or_else(|| match crate::nvse::record_value(g, item, "DNAM", "damage_threshold") {
+        .or_else(|| match crate::live_reads::record_value(g, item, "DNAM", "damage_threshold") {
             Some(XVal::Num(n)) if n.is_finite() => Some(n),
             _ => None,
         })
@@ -227,7 +227,7 @@ fn weapon_threshold_ge(g: &Game<'_>, item: FormId, sub: &str, path: &str, value:
     if g.data.sig(item) != Some(*b"WEAP") {
         return mismatched_type(explicit_form);
     }
-    match crate::nvse::record_value(g, item, sub, path) {
+    match crate::live_reads::record_value(g, item, sub, path) {
         Some(XVal::Num(n)) if n.is_finite() => threshold_ge(value, n.trunc() as i64),
         _ => Match::Unknown,
     }
@@ -237,7 +237,7 @@ fn weapon_int_field(g: &Game<'_>, item: FormId, sub: &str, path: &str, value: &J
     if g.data.sig(item) != Some(*b"WEAP") {
         return mismatched_type(explicit_form);
     }
-    match crate::nvse::record_value(g, item, sub, path) {
+    match crate::live_reads::record_value(g, item, sub, path) {
         Some(XVal::Num(n)) if n.is_finite() => number_set(value, n.trunc() as i64),
         // [hypothesis: ysi-filename.md, observer check 295] For a weapon with no VNAM,
         // compare weaponSoundLevel against 0 (Loud).
@@ -286,8 +286,7 @@ fn aid_effect_av(g: &Game<'_>, item: FormId, value: &Json, restores: bool, expli
     if g.data.sig(item) != Some(*b"ALCH") {
         return mismatched_type(explicit_form);
     }
-    let base = g.unclone(item);
-    let effects = g.data.effect_items.get(&base).map(Vec::as_slice).unwrap_or(&[]);
+    let effects = g.effect_list(item);
     let matches_code = |code: i64| {
         effects.iter().any(|e| {
             let Some(m) = g.magic_effect_def(e.effect) else {
@@ -321,13 +320,8 @@ fn aid_is_water(g: &Game<'_>, item: FormId, value: &Json, explicit_form: bool) -
     if g.data.sig(item) != Some(*b"ALCH") {
         return mismatched_type(explicit_form);
     }
-    let base = g.unclone(item);
     let restores_dehydration = g
-        .data
-        .effect_items
-        .get(&base)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
+        .effect_list(item)
         .iter()
         .any(|e| {
             let Some(m) = g.magic_effect_def(e.effect) else {
@@ -353,13 +347,7 @@ fn recipe_membership(g: &Game<'_>, item: FormId, value: &Json, ingredient: bool,
     }
     let target = g.unclone(item);
     let has = g.data.recipes.keys().copied().any(|id| {
-        let recipe = g
-            .other
-            .lutana
-            .recipes
-            .get(&id)
-            .or_else(|| g.data.recipes.get(&id));
-        let Some(r) = recipe else { return false };
+        let Some(r) = crate::live_reads::recipe(g, id) else { return false };
         let list = if ingredient { &r.ingredients } else { &r.outputs };
         list.iter().any(|&(f, _)| g.unclone(f) == target)
     });

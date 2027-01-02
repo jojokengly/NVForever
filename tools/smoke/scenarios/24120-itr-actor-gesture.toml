@@ -1,0 +1,24 @@
+[[scenario]]
+name = "itr-actor-gesture"
+source = "docs/spec-notes/ext-itr.md (ITR Gesture): calls Gesture on a standing NPC for nod, shake, and tilt with the player in third person, logging each gesture and taking a screenshot at the peak of each"
+note = "Sunny stands in the Prospector Saloon; the view switches to third person at 3 s, then console calls SunnyRef.Gesture for nod (5 s), shake (8 s), and tilt (11 s) with duration 2.0 s and speed 0.8 s (peak at +1.0 s), plus player.Gesture nod at 14 s (peak at 15.0 s)"
+areas = ["actors", "scripts", "speech-look"]
+paths = ["engine/nvforever/src/head_look.rs", "engine/nvforever/src/player_body.rs", "crates/fnv-extender/src/nvse_itr2.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONTROL = "3:view", NVF_PLAY_TEST_CONSOLE = "5:SunnyRef.Gesture \"nod\" 25 2.0 0.8;5.2:close;8:SunnyRef.Gesture \"shake\" 25 2.0 0.8;8.2:close;11:SunnyRef.Gesture \"tilt\" 25 2.0 0.8;11.2:close;14:player.Gesture \"nod\" 25 2.0 0.8;14.2:close", NVF_PLAY_TEST_SHOTS = "6.0:itr_gesture_nod.png,9.0:itr_gesture_shake.png,12.0:itr_gesture_tilt.png,15.0:itr_gesture_player_nod.png" }
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--no-voice", "--no-messages"]
+run_seconds = 18
+manual = "Inspect itr_gesture_nod.png, itr_gesture_shake.png, itr_gesture_tilt.png, and itr_gesture_player_nod.png: Sunny pitches up on nod, turns sideways on shake, rolls sideways on tilt, and the player nods in third person."
+order = [
+  [
+    { re = 'itr gesture: [0-9A-F]{8} plays nod ', label = "Sunny plays nod" },
+    { re = 'itr gesture: [0-9A-F]{8} plays shake ', label = "Sunny plays shake" },
+    { re = 'itr gesture: [0-9A-F]{8} plays tilt ', label = "Sunny plays tilt" },
+    { re = 'itr gesture: 00000014 plays nod ', label = "player plays nod in third person" },
+  ],
+]
+expect = [
+  { re = 'test aid: screenshot .*itr_gesture_nod\.png', label = "nod peak screenshot saved" },
+  { re = 'test aid: screenshot .*itr_gesture_shake\.png', label = "shake peak screenshot saved" },
+  { re = 'test aid: screenshot .*itr_gesture_tilt\.png', label = "tilt peak screenshot saved" },
+  { re = 'test aid: screenshot .*itr_gesture_player_nod\.png', label = "player nod peak screenshot saved" },
+]

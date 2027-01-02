@@ -177,11 +177,7 @@ fn dispatch(mut state:ResMut<Swipe>,options:Res<Options>,pip:Res<PipBoy>,screen:
             }
         }
     }
-    let (page,tab)=match request.input {
-        PipBoyInput::Page(page)=>(page,if page==pip.page {pip.tab()}else{pip.tabs[page.index()]}),
-        PipBoyInput::Tab(tab)=>(pip.page,tab.min(4)),
-        PipBoyInput::StepTab(step)=>(pip.page,(pip.tab() as i32+step).rem_euclid(5) as usize),
-    };
+    let (page,tab)=pip.target(request.input);
     state.restore=Some((page,tab));
     out.write(request.input);
 }
@@ -197,7 +193,7 @@ fn restore_history(mut state:ResMut<Swipe>,pip:Res<PipBoy>,active:Option<ResMut<
     if model.category[PLAYER]!=super::items::TABS[tab] {return} // Wait for actual SetCategory.
     if let Some(bookmark)=state.bookmarks[tab] {
         let rows=&model.lists[PLAYER].rows;
-        if let Some(index)=(0..rows.len()).find(|i|crate::menu::model::RowKey::at(rows,*i)==Some(bookmark.row)) {
+        if let Some(index)=crate::menu::model::RowKey::all(rows).iter().position(|&key| key==bookmark.row) {
             model.selected[PLAYER]=index;
             model.scroll[PLAYER]=bookmark.scroll.min(rows.len().saturating_sub(1));
             model.pointer_pick=true;

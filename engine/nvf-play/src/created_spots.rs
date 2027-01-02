@@ -168,8 +168,7 @@ pub fn place(world: &mut World, refs: &RefTable, phys: &mut PhysState, actors: &
     phys.world.update_queries();
     // Characters, and the actors created before (most stand without a character).
     let mut taken: Vec<[f32; 3]> = phys.npcs.values().map(|b| b.ch.feet).collect();
-    let forms = world.forms;
-    taken.extend(world.created().filter(|(id, s)| !s.deleted() && !actors.contains(id) && fnv_game::ai::is_actor_base(forms, s.base)).map(|(_, s)| s.pos));
+    taken.extend(world.created_actors().into_iter().filter(|id| !actors.contains(id)).filter_map(|id| world.peek(id)).map(|s| s.pos));
     let mut out = Vec::new();
     for &actor in actors {
         let Some((cell, pos)) = world.peek(actor).map(|s| (s.cell, s.pos)) else { continue };

@@ -142,6 +142,8 @@ impl Pick {
 /// plain group (if any) first.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Stack {
+    // Actor-local token data belongs to the stack, not to groups transferred to another inventory.
+    token: Option<(f64, FormId)>,
     groups: Vec<(Extra, i32)>,
 }
 
@@ -159,9 +161,14 @@ impl Stack {
     }
 
     /// Take up to `n` of the units `pick` names, in removal order; returns what was taken.
-    fn take(&mut self, mut n: i32, pick: Pick) -> Vec<(Extra, i32)> {
+    fn take(&mut self, n: i32, pick: Pick) -> Vec<(Extra, i32)> {
+        self.take_in_order(n, pick, |e| (e.equipped, !e.is_plain()))
+    }
+
+    /// [`Stack::take`] in the order `key` gives, the lowest first.
+    fn take_in_order<K: Ord>(&mut self, mut n: i32, pick: Pick, key: impl Fn(&Extra) -> K) -> Vec<(Extra, i32)> {
         let mut order: Vec<usize> = (0..self.groups.len()).filter(|&i| self.groups[i].0.picked(pick)).collect();
-        order.sort_by_key(|&i| (self.groups[i].0.equipped, !self.groups[i].0.is_plain()));
+        order.sort_by_key(|&i| key(&self.groups[i].0));
         let mut out = Vec::new();
         for i in order {
             if n <= 0 {
@@ -192,7 +199,12 @@ pub struct Inventory {
 #[serde(untagged)]
 enum StackRepr {
     Plain(i32),
-    Detailed { count: i32, groups: Vec<GroupRepr> },
+    Detailed {
+        count: i32,
+        groups: Vec<GroupRepr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<(f64, FormId)>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -208,9 +220,10 @@ impl From<Inventory> for BTreeMap<FormId, StackRepr> {
             .into_iter()
             .map(|(id, s)| {
                 let r = match s.groups.as_slice() {
-                    [(e, n)] if e.is_plain() => StackRepr::Plain(*n),
+                    [(e, n)] if e.is_plain() && s.token.is_none() => StackRepr::Plain(*n),
                     g => StackRepr::Detailed {
                         count: s.total(),
+                        token: s.token,
                         groups: g.iter().map(|&(extra, count)| GroupRepr { count, extra }).collect(),
                     },
                 };
@@ -227,9 +240,12 @@ impl From<BTreeMap<FormId, StackRepr>> for Inventory {
             match r {
                 StackRepr::Plain(n) if n > 0 => inv.add(id, n),
                 StackRepr::Plain(_) => 0,
-                StackRepr::Detailed { groups, .. } => {
+                StackRepr::Detailed { groups, token, .. } => {
                     for g in groups.into_iter().filter(|g| g.count > 0) {
                         inv.add_extra(id, g.count, g.extra);
+                    }
+                    if let Some(stack) = inv.items.get_mut(&id) {
+                        stack.token = token;
                     }
                     0
                 }
@@ -405,6 +421,47 @@ impl Inventory {
         out
     }
 
+    /// Reserve exactly the displayed group, including its owner, magazine and
+    /// equipped state. A stale selection leaves the inventory untouched.
+    pub fn take_exact(&mut self, item: FormId, n: i32, extra: Extra) -> bool {
+        if n <= 0 || extra.live { return false; }
+        let Some(s) = self.items.get_mut(&item) else { return false };
+        let Some(g) = s.groups.iter_mut().find(|g| g.0 == extra && g.1 >= n) else { return false };
+        g.1 -= n;
+        s.groups.retain(|g| g.1 > 0);
+        if s.groups.is_empty() { self.items.remove(&item); }
+        if extra.equipped { self.sync_equipped(item); }
+        true
+    }
+
+    /// Remove up to `n` of `item`, the units most like `like` first; returns the groups
+    /// removed. First those that are `like` itself (worn or not, whatever rounds a stowed
+    /// weapon holds), then those with its mods and owner (its condition changed in use),
+    /// then any other; among equals the unworn ones first, as [`Inventory::take`] does
+    /// [design, #9521: a co-op guest's own modded gun is not taken for the one the host's
+    /// story gave].
+    pub fn take_like(&mut self, item: FormId, n: i32, like: Extra) -> Vec<(Extra, i32)> {
+        let Some(s) = self.items.get_mut(&item) else { return Vec::new() };
+        let bare = |e: &Extra| Extra { equipped: false, magazine: None, ..*e };
+        let out = s.take_in_order(n.max(0), Pick::ANY, |e| {
+            let unlike = if bare(e) == bare(&like) {
+                0
+            } else if e.mods == like.mods && e.owner == like.owner {
+                1
+            } else {
+                2
+            };
+            (unlike, e.equipped, !e.is_plain())
+        });
+        if s.groups.is_empty() {
+            self.items.remove(&item);
+        }
+        if out.iter().any(|g| g.0.equipped) {
+            self.sync_equipped(item);
+        }
+        out
+    }
+
     /// Remove up to `n` of `item`; returns how many were removed.
     pub fn remove(&mut self, item: FormId, n: i32) -> i32 {
         self.take(item, n).iter().map(|g| g.1).sum()
@@ -425,6 +482,22 @@ impl Inventory {
             }
         }
         equipped && remaining > 0
+    }
+
+    /// The saved pair for a unique token. No item is created for a missing stack.
+    pub fn token(&self, item: FormId) -> Option<(f64, FormId)> {
+        self.items.get(&item).filter(|s| s.total() == 1)?.token
+    }
+
+    /// Keep the pair until the last item leaves this inventory (ext-unlisted-rest.md).
+    pub fn set_token(&mut self, item: FormId, number: f64, form: FormId) {
+        if let Some(stack) = self.items.get_mut(&item).filter(|s| s.total() == 1 && number.is_finite()) {
+            stack.token = Some((number, form));
+        }
+    }
+
+    pub(crate) fn group_count(&self, item: FormId) -> usize {
+        self.items.get(&item).map_or(0, |stack| stack.groups.len())
     }
 
     /// Every unit of `item` carried, live ones ([`Extra::live`]) included.
@@ -780,6 +853,41 @@ pub fn unequipped(groups: Vec<(Extra, i32)>) -> Vec<(Extra, i32)> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn take_exact_never_substitutes_a_similar_unit() {
+        let gun = FormId(17);
+        let worn = Extra { magazine: Some(4), equipped: true, ..Default::default() };
+        let mut inv = Inventory::new();
+        inv.add(gun, 1);
+        inv.add_extra(gun, 1, worn);
+        assert!(!inv.take_exact(gun, 2, worn));
+        assert!(!inv.take_exact(gun, 1, Extra { magazine: None, ..worn }));
+        assert!(inv.is_equipped(gun));
+        assert!(inv.take_exact(gun, 1, worn));
+        assert!(!inv.is_equipped(gun));
+        assert_eq!(inv.groups().collect::<Vec<_>>(), [(gun, Extra::default(), 1)]);
+    }
+
+    /// #9521: the units like the one named go first, then those with its mods, worn last
+    /// among equals.
+    #[test]
+    fn take_like_leaves_the_units_unlike_it() {
+        let gun = FormId(0x10);
+        let at = |c: f32, mods: u8| Extra { condition: Some(c), mods, ..Extra::default() };
+        let mut inv = Inventory::new();
+        inv.add_extra(gun, 1, at(0.6, 5));
+        inv.add_extra(gun, 1, Extra { equipped: true, ..at(0.8, 0) });
+        inv.add_extra(gun, 2, at(0.9, 0));
+        inv.sync_equipped(gun);
+        assert_eq!(inv.take_like(gun, 1, at(0.9, 0)), vec![(at(0.9, 0), 1)]);
+        assert!(inv.is_equipped(gun));
+        // Its condition changed in use: the unmodded ones all the same, the worn one last.
+        assert_eq!(inv.take_like(gun, 2, at(1.0, 0)), vec![(at(0.9, 0), 1), (Extra { equipped: true, ..at(0.8, 0) }, 1)]);
+        assert!(!inv.is_equipped(gun));
+        assert_eq!(inv.take_like(gun, 5, at(1.0, 0)), vec![(at(0.6, 5), 1)], "then any other");
+        assert_eq!((inv.count(gun), inv.take_like(gun, 1, at(1.0, 0)).len()), (0, 0));
+    }
 
     #[test]
     fn perk_weight_rules_halve_light_items_and_heavy_weapons() {

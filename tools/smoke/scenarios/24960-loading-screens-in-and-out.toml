@@ -1,0 +1,21 @@
+[[scenario]]
+name = "loading-screens-in-and-out"
+source = "issue #11297, docs/spec-notes/loading-screens.md §4b: a travel into an interior shows the emblem alone; one that ends outside, and any save or start, changes its picture once if it is still up after 0.3 s. By eye: after the start and the way out the world and HUD fade up out of black in 0.25 s with no flash of the world before it; in the saloon both are there at once"
+areas = ["loading"]
+paths = ["engine/nvf-play/src/loading.rs", "engine/nvf-base/src/loading.rs", "engine/nvf-play/src/loading_look.rs", "crates/fnv-world/src/loadscreen.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "2.5", NVF_PLAY_TEST_CONSOLE = "12:coc GSProspectorSaloonInterior;22:cow WastelandNV 5 -9;34:close" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 36
+order = [[
+  "loading screen: the start is held until the world can be played",
+  { re = 'loading screen: its second picture after [\d.]+ s', label = "the start outside changes its picture" },
+  "loading screen down after",
+  { re = 'loading screen up: the emblem alone \(no picture\) for interior', label = "into the saloon: no picture" },
+  "loading screen down after",
+  { re = 'loading screen up: .*\.dds\) for worldspace 000DA726 \(5, -9\)', label = "out to Novac's square: a picture" },
+  { re = 'loading screen: its second picture after [\d.]+ s', label = "and its one change" },
+  "loading screen down after",
+]]
+expect = [
+  { text = "loading screen: its second picture after", count = 2, label = "once in each load that ends outside, none inside" },
+]

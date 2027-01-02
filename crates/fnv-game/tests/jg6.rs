@@ -83,8 +83,10 @@ fn plugin_bytes() -> Vec<u8> {
     let tact = [edid(b"TACT", 0x0002_0000, TACT_RADIO, "TestStation", &[]), edid(b"TACT", 0, TACT_SPEAKER, "TestSpeaker", &[])].concat();
     let efsh = edid(b"EFSH", 0, EFSH, "TestShader", &[]);
     let glob = edid(b"GLOB", 0, GLOB, "TestCount", &[sub(b"FNAM", vec![b's']), sub(b"FLTV", 0f32.to_le_bytes().to_vec())]);
+    let gmst = edid(b"GMST", 0, 0x970, "fDyingTimer", &[sub(b"DATA", 0.2f32.to_le_bytes().to_vec())]);
     [
         tes4(),
+        top(b"GMST", &gmst),
         top(b"GLOB", &glob),
         top(b"NPC_", &[npc_player, npc].concat()),
         top(b"MISC", &misc),
@@ -117,7 +119,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
+    fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
 }
 
 fn q(g: &mut Game, body: &str) -> XVal {
@@ -153,6 +155,18 @@ fn forms(g: &mut Game, expr: &str) -> Vec<u32> {
             v => panic!("{expr}[{i}]: {v:?}"),
         })
         .collect()
+}
+
+#[test]
+fn modifying_a_base_actor_value_keeps_the_existing_modifier() {
+    let f = fixture();
+    let mut g = game(&f);
+    let base = n(&mut g, "player.GetBaseActorValue Strength");
+    q(&mut g, "player.ModActorValueAlt 5 1");
+    let current = n(&mut g, "player.GetActorValue Strength");
+    q(&mut g, "player.ModBaseActorValue Strength 1");
+    assert_eq!(n(&mut g, "player.GetBaseActorValue Strength"), base + 1.0);
+    assert_eq!(n(&mut g, "player.GetActorValue Strength"), current + 1.0);
 }
 
 #[test]
@@ -209,10 +223,40 @@ fn karma_without_message() {
 fn actor_states() {
     let f = fixture();
     let mut g = game(&f);
-    // [documented: GetLifeState 0 alive, 3 unconscious, 5 restrained].
+    // [documented/observed: GetLifeState 0 alive/fatigue-knockout, 1 dying, 2 dead,
+    // 3 SetUnconscious (overrides dying/dead/restrained), 5 restrained, -1 non-actor].
+    assert_eq!(n(&mut g, "TestPlainRef.GetLifeState"), -1.0, "non-actor ref returns -1");
     assert_eq!(n(&mut g, "player.GetLifeState"), 0.0);
     q(&mut g, "player.SetRestrained 1");
     assert_eq!(n(&mut g, "player.GetLifeState"), 5.0);
+    q(&mut g, "player.SetUnconscious 1");
+    assert_eq!(n(&mut g, "player.GetLifeState"), 3.0, "SetUnconscious overrides restrained");
+    q(&mut g, "player.SetUnconscious 0\nplayer.SetRestrained 0");
+    assert_eq!(n(&mut g, "player.GetLifeState"), 0.0);
+    // Fatigue knockdown leaves GetLifeState at 0 (not 3).
+    g.extra.entry(FormId::PLAYER_REF).or_default().knocked_out = Some(fnv_game::unconscious::KnockOut {
+        cause: fnv_game::unconscious::Cause::Fatigue,
+        at: 0.0,
+        facing_up: None,
+        left_up: None,
+        held: false,
+        rising: None,
+        pushed: false,
+        shove: None,
+    });
+    assert_eq!(n(&mut g, "player.GetLifeState"), 0.0, "fatigue knockdown returns 0");
+    g.extra.entry(FormId::PLAYER_REF).or_default().knocked_out = None;
+    // Dying (fDyingTimer active) returns 1, dead (timer done) returns 2, SetUnconscious 1 on dead returns 3.
+    q(&mut g, "TestActorOn.Kill");
+    assert_eq!(n(&mut g, "TestActorOn.GetLifeState"), 1.0, "dying returns 1");
+    for _ in 0..30 {
+        g.tick();
+    }
+    assert_eq!(n(&mut g, "TestActorOn.GetLifeState"), 2.0, "dead returns 2");
+    q(&mut g, "TestActorOn.SetUnconscious 1");
+    assert_eq!(n(&mut g, "TestActorOn.GetLifeState"), 3.0, "SetUnconscious 1 on dead returns 3");
+    q(&mut g, "TestActorOn.SetUnconscious 0");
+    assert_eq!(n(&mut g, "TestActorOn.GetLifeState"), 0.0, "SetUnconscious 0 returns 0 (matches fix_ls_01_getlifestate u0=0)");
     assert_eq!(n(&mut g, "player.IsInDialogueWithPlayer"), 0.0);
     assert_eq!(n(&mut g, "player.GetCurrentFurnitureRef"), 0.0);
     assert_eq!(n(&mut g, "player.HasHealthDamageEffect"), 0.0);
@@ -266,7 +310,7 @@ fn radios_prompts_primitives_shaders() {
     assert_eq!(s(&mut g, "TestPlainRef.GetRefActivationPromptOverride"), "");
     q(&mut g, "TestPlainRef.SetRefActivationPromptOverride \"Go\"");
     assert_eq!(s(&mut g, "TestPlainRef.GetRefActivationPromptOverride"), "Go");
-    assert_eq!(fnv_game::nvse_jg6::activation_prompt(&g, FormId(REF_PLAIN)).as_deref(), Some("Go"));
+    assert_eq!(fnv_extender::nvse_jg6::activation_prompt(&g, FormId(REF_PLAIN)).as_deref(), Some("Go"));
     // [documented: GetPrimitiveType 1 box; RemovePrimitive 1 on success].
     assert_eq!(n(&mut g, "TestBoxRef.GetPrimitiveType"), 1.0);
     assert_eq!(n(&mut g, "TestPlainRef.GetPrimitiveType"), 0.0);
@@ -276,7 +320,9 @@ fn radios_prompts_primitives_shaders() {
     // [documented: GetPlayingEffectShaders; observed: w6d3p2_35 bare returns empty array].
     assert_eq!(n(&mut g, "ar_Size (GetPlayingEffectShaders)"), 0.0);
     assert_eq!(forms(&mut g, "TestPlainRef.GetPlayingEffectShaders"), Vec::<u32>::new());
+    assert_eq!(n(&mut g, "TestPlainRef.HasEffectShader TestShader"), 0.0);
     q(&mut g, "TestPlainRef.PlayMagicShaderVisuals TestShader");
+    assert_eq!(n(&mut g, "TestPlainRef.HasEffectShader TestShader"), 1.0);
     assert_eq!(forms(&mut g, "TestPlainRef.GetPlayingEffectShaders"), vec![EFSH]);
     assert_eq!(n(&mut g, "TestPlainRef.GetMineArmedEx"), 0.0);
 }

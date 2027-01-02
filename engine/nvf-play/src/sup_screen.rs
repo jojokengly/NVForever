@@ -1,4 +1,4 @@
-//! SUP batch 6's engine side (`fnv_game::nvse_sup6`; docs/spec-notes/ext-sup6.md): what
+//! SUP batch 6's engine side (`fnv_extender::nvse_sup6`; docs/spec-notes/ext-sup6.md): what
 //! only the engine knows goes into `Game::sup` each frame before the scripts (the mouse,
 //! the window's size, the fonts' heights, the lockpick menu, how long the throw is
 //! held), and the scripts' requests come back after them: FakeMouseMovement's moves (as
@@ -9,14 +9,17 @@ use crate::script::ScriptState;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseMotion, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use fnv_game::nvse_sup6::LockpickView;
+use fnv_extender::nvse_sup6::LockpickView;
 
 pub struct SupScreenPlugin;
 
 impl Plugin for SupScreenPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DrawnTexts>()
-            .add_systems(PreUpdate, tell.after(bevy::input::InputSystems).before(crate::script_input::ScriptInputSet))
+            // Before the scripts' hold on the pads is read off the same runtime: what the devices
+            // say first, then what the scripts take from them. Neither reads what the other
+            // writes, nor the pads that are let go at a lost focus (`crate::pad`).
+            .add_systems(PreUpdate, tell.after(bevy::input::InputSystems).before(crate::script_input::ScriptPadBlockSet).before(crate::script_input::ScriptInputSet))
             .add_systems(Update, take.after(crate::PlaySet::Scripts).before(crate::script_switches::sync))
             .add_systems(Update, draw_texts.after(crate::PlaySet::Scripts));
     }
@@ -139,7 +142,7 @@ fn take(
 
 /// The debug texts drawn, by name.
 #[derive(Resource, Default)]
-struct DrawnTexts(std::collections::HashMap<String, (Entity, fnv_game::nvse_sup6::DebugText)>);
+struct DrawnTexts(std::collections::HashMap<String, (Entity, fnv_extender::nvse_sup6::DebugText)>);
 
 #[derive(Component)]
 struct DebugTextNode;

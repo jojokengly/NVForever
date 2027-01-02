@@ -1,0 +1,20 @@
+[[scenario]]
+name = "itr-dialogue-camera"
+source = "docs/spec-notes/ext-itr.md §3 (SetDialogueCamera*), #10689"
+note = "Enables ITR dialogue camera in cycle mode via console, talks to Chet in GSGeneralStore, verifies the camera starts on his greeting, advances angle on the goodbye line, and returns both camera and exact vertical FOV when the conversation ends"
+areas = ["dialogue", "camera", "scripts"]
+paths = [
+  "crates/fnv-extender/src/nvse_itr1.rs",
+  "engine/nvf-play/src/dialogue_orbit.rs",
+  "engine/nvf-play/src/dialogue_zoom.rs",
+]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "5:SetDialogueCameraEnabled 1;SetDialogueCameraMode 0;5.2:close", NVF_PLAY_TEST_TALK = "11:GSChetRef=leave", NVF_PLAY_TEST_TALK_DELAY = "4" }
+args = ["--cell", "GSGeneralStore", "--play", "--no-voice", "--no-messages", "--size", "1280x720", "--fov", "75"]
+run_seconds = 40
+order = [[
+  { re = 'itr dialogue camera: started on \S+ \(mode 0, angle \d+\)', label = "the ITR dialogue camera takes over on the greeting" },
+  { re = 'itr dialogue camera: angle \d+ -> \d+ \(mode 0\)', label = "cycle mode changes angle on the next line" },
+  { re = 'dialogue: conversation with GSChetRef ended', label = "the conversation ends" },
+  { text = "itr dialogue camera: stopped (camera and field of view returned)", label = "the ITR dialogue camera stops" },
+  { re = 'dialogue zoom: out from \d+ units: the view is back at vertical (?P<n>[\d.]+)°', range = [59.8, 59.8], label = "the field of view is given back exactly" },
+]]

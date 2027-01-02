@@ -11,12 +11,17 @@
 //!
 //! The checks here, each [design]:
 //! - **Hit** ([`check_hit`]): `dealt` finite, at least 0 and at most [`HIT_DEALT_MAX`];
-//!   `location` -1 (no part), [`HitView::OBJECT`] or a body part, 0 to [`HIT_PART_MAX`];
+//!   `location` -1 (no part), [`HitView::OBJECT`], [`HitView::WEAPON`] (with no limb, blast or
+//!   poison) or a body part, 0 to [`HIT_PART_MAX`];
 //!   a limb's values finite, its health 0 to 100 percent; `weapon` 0 or one the host's
 //!   [`crate::guard::FormCheck::carriable`] takes; and `weapon` the guest's weapon in hand by its last
 //!   accepted state, or the one it held before for [`WEAPON_SWITCH_GRACE`] after a
-//!   switch (a shot fired before it may land after it). A guest with no accepted state
-//!   has no hits. What it names beyond its damage must be what it says: `ammo` 0 or an
+//!   switch (a shot fired before it may land after it). A blast's hit may name any weapon:
+//!   a charge goes off long after it left the hand, with its detonator there instead, and a
+//!   fuse can outlast the switch; what the blast deals is the game side's to bound. A guest
+//!   with no accepted state has no hits. A gas cloud's hit ([`hit_flag::GAS`]) is on an
+//!   object, deals nothing itself and names no limb; [`hit_flag::SPARK`] goes only with it.
+//!   What a hit names beyond its damage must be what it says: `ammo` 0 or an
 //!   ammunition ([`crate::guard::FormCheck::ammo`]), `blast` 0 or an explosion, `poison`
 //!   0 or an item a player can carry, and where it struck within [`BLAST_REACH`] of the
 //!   guest's feet. Whether the weapon loads that ammunition is the game side's, which
@@ -51,8 +56,9 @@
 //!   pose finite and within [`DROP_REACH`] of the guest's feet) and its disarm requests.
 //!   Only the host can confirm a disarm, return an item or start a fuse.
 //! - **Effects**: a guest's effects item holds the syncing screen's ask
-//!   (`Effect::Sync { done: false }`) alone; any other effect is the host's only. The
-//!   ask's rate is the guard's (one per 5 seconds).
+//!   (`Effect::Sync { done: false }`) or the end of a loading screen (the same with serial
+//!   0) alone; any other effect is the host's only. The rates are the guard's (an ask per
+//!   5 seconds; loading screens' ends apart, a burst of 4, one a second).
 //! - **Digest**: at most [`DIGEST_REFS_MAX`] references an item.
 //! - **Revive**: `by` is the sender (the session takes the sender as the reviver either
 //!   way; one that names another is a bad message). Another guest's revive is the host
@@ -71,7 +77,7 @@ use std::time::Duration;
 
 use crate::guard::{Ctx, Kind, LastState, Reason, Rule, Subject, Verdict};
 use crate::loot::{self, Loot};
-use crate::net::{HitView, Msg};
+use crate::net::{hit_flag, HitView, Msg};
 use crate::repl::{self, kind, Blast, Carry, Effect, Impact, Loose, Trap};
 
 /// The most damage one hit may deal [design: well above any vanilla weapon's critical
@@ -111,6 +117,7 @@ pub mod why {
     pub const HIT_BLAST_FORM: &str = "hit blast not an explosion";
     pub const HIT_POISON_FORM: &str = "hit poison not an item";
     pub const HIT_POINT: &str = "hit point out of reach";
+    pub const HIT_GAS: &str = "hit on gas that is none";
     pub const CARRY_REACH: &str = "carry out of reach";
     pub const DROP_COUNT: &str = "drop count out of bounds";
     pub const DROP_REACH: &str = "drop out of reach";
@@ -138,6 +145,7 @@ pub fn add_world_rules(add: &mut impl FnMut(Kind, Box<dyn Rule>)) {
     add(Kind::Item(kind::CARRY), Box::new(CarryRule));
     add(Kind::Item(kind::LOOSE), Box::new(LooseRule));
     add(Kind::Item(kind::LOOT), Box::new(LootRule));
+    add(Kind::Item(kind::VENDOR), Box::new(VendorRule));
     add(Kind::Item(kind::BLAST), Box::new(BlastRule));
     add(Kind::Item(kind::IMPACT), Box::new(ImpactRule));
     add(Kind::Item(kind::PERKS), Box::new(PerksRule));
@@ -171,13 +179,21 @@ pub fn check_hit(ctx: &Ctx, hit: &HitView) -> Verdict {
     if !(hit.dealt.is_finite() && (0.0..=HIT_DEALT_MAX).contains(&hit.dealt)) {
         return rule(why::HIT_DEALT);
     }
-    if !(hit.location == HitView::NO_PART || hit.location == HitView::OBJECT || (0..=HIT_PART_MAX).contains(&hit.location)) {
+    if !(hit.location == HitView::NO_PART || hit.location == HitView::OBJECT || hit.location == HitView::WEAPON || (0..=HIT_PART_MAX).contains(&hit.location)) {
         return rule(why::HIT_LOCATION);
     }
     if let Some(l) = hit.limb {
         if !(l.damage.is_finite() && l.health_percent.is_finite() && (0.0..=100.0).contains(&l.health_percent)) {
             return rule(why::HIT_LIMB);
         }
+    }
+    // A held weapon takes a shot or a blow, and nothing else of the hit counts (#11002).
+    if hit.location == HitView::WEAPON && (hit.limb.is_some() || hit.blast != 0 || hit.poison != 0) {
+        return rule(why::HIT_LOCATION);
+    }
+    let (gas, spark) = (hit.flags & hit_flag::GAS != 0, hit.flags & hit_flag::SPARK != 0);
+    if (spark && !gas) || (gas && (hit.location != HitView::OBJECT || hit.dealt != 0.0 || hit.limb.is_some())) {
+        return rule(why::HIT_GAS);
     }
     if hit.weapon != 0 && ctx.forms.is_some_and(|f| !f.carriable(hit.weapon)) {
         return rule(why::HIT_WEAPON_FORM);
@@ -194,7 +210,7 @@ pub fn check_hit(ctx: &Ctx, hit: &HitView) -> Verdict {
         }
     }
     let Some(last) = ctx.last else { return rule(why::NO_STATE) };
-    if !holds(&last, hit.weapon, ctx.now) {
+    if hit.blast == 0 && !holds(&last, hit.weapon, ctx.now) {
         return rule(why::HIT_WEAPON_HELD);
     }
     if hit.at.is_some_and(|at| distance(at.point, last.feet) > BLAST_REACH) {
@@ -305,7 +321,7 @@ pub fn check_impact(ctx: &Ctx, i: &Impact) -> Verdict {
 /// A guest's mine messages (module notes).
 pub fn check_trap(ctx: &Ctx, t: &Trap) -> Verdict {
     match *t {
-        Trap::Skills { .. } | Trap::Disarm { .. } => Verdict::Accept,
+        Trap::Skills { .. } | Trap::Disarm { .. } | Trap::Crossed { .. } => Verdict::Accept,
         Trap::Lay { proj, pos, heading, .. } => {
             if proj == 0 || !finite(&pos) || !heading.is_finite() {
                 return Verdict::Drop(Reason::Bounds);
@@ -449,6 +465,27 @@ impl Rule for LooseRule {
     }
 }
 
+struct VendorRule;
+
+impl Rule for VendorRule {
+    fn check(&self, ctx: &Ctx, subject: &Subject) -> Verdict {
+        use crate::vendor::Body;
+        let v = match item(subject, crate::vendor::unpack) {
+            Ok(v) => v,
+            Err(why) => return why,
+        };
+        let lines = match v.body {
+            Body::Open { .. } | Body::Close => return Verdict::Accept,
+            Body::Trade { lines, .. } | Body::Repair { lines, .. } => lines,
+            _ => return Verdict::Drop(Reason::HostOnly),
+        };
+        if ctx.forms.is_some_and(|f| lines.iter().any(|l| !f.vendor_item(l.base) || !f.item_data(l.base, &l.data))) {
+            return Verdict::Drop(Reason::Bounds);
+        }
+        Verdict::Accept
+    }
+}
+
 /// [`check_loot`] on [`kind::LOOT`] items.
 pub struct LootRule;
 
@@ -508,6 +545,7 @@ mod tests {
     const GUN: u32 = 0x0E37;
     const KNIFE: u32 = 0x0E38;
     const BAD: u32 = 0x0BAD;
+    const CARD: u32 = 0x0C01;
 
     struct Forms;
 
@@ -522,7 +560,10 @@ mod tests {
             true
         }
         fn item(&self, form: u32) -> bool {
-            form != BAD
+            form != BAD && form != CARD
+        }
+        fn vendor_item(&self, form: u32) -> bool {
+            self.item(form) || form == CARD
         }
         /// A gun has mod slots 1 and 2 only; a knife none.
         fn item_data(&self, form: u32, data: &ItemData) -> bool {
@@ -600,9 +641,21 @@ mod tests {
     fn a_hits_location_must_be_known() {
         let now = Instant::now();
         let c = ctx(Kind::Hit, Some(last(GUN, now)), now, Some(&Forms));
-        for location in [-2, -999, -1001, HIT_PART_MAX + 1, i32::MAX, i32::MIN] {
+        for location in [-2, -999, -1002, HIT_PART_MAX + 1, i32::MAX, i32::MIN] {
             assert_eq!(check_hit(&c, &HitView { location, ..hit() }), refused(why::HIT_LOCATION), "{location}");
         }
+    }
+
+    /// #11002: a hit on a held weapon names no limb, blast or poison.
+    #[test]
+    fn a_hit_on_a_held_weapon_is_that_alone() {
+        let now = Instant::now();
+        let c = ctx(Kind::Hit, Some(last(GUN, now)), now, Some(&Forms));
+        let on = HitView { location: HitView::WEAPON, limb: None, blast: 0, poison: 0, ..hit() };
+        assert_eq!(check_hit(&c, &on), Verdict::Accept);
+        let limb = Some(LimbView { condition: 25, health_percent: 50.0, damage: 1.0, points: false });
+        assert_eq!(check_hit(&c, &HitView { limb, ..on }), refused(why::HIT_LOCATION));
+        assert_eq!(check_hit(&c, &HitView { dealt: HIT_DEALT_MAX * 2.0, ..on }), refused(why::HIT_DEALT));
     }
 
     #[test]
@@ -652,6 +705,37 @@ mod tests {
         assert_eq!(at(WEAPON_SWITCH_GRACE + Duration::from_millis(1)), refused(why::HIT_WEAPON_HELD));
     }
 
+    /// #5574: a charge set off with the detonator in hand, long after it was laid.
+    #[test]
+    fn a_blast_may_come_long_after_its_weapon_left_the_hand() {
+        let now = Instant::now();
+        let c = ctx(Kind::Hit, Some(last(KNIFE, now)), now, Some(&Forms));
+        let blast = HitView { blast: 0x0001_540D, ..hit() };
+        assert_eq!(check_hit(&c, &blast), Verdict::Accept);
+        assert_eq!(check_hit(&c, &HitView { location: HitView::OBJECT, limb: None, ..blast }), Verdict::Accept);
+        assert_eq!(check_hit(&c, &hit()), refused(why::HIT_WEAPON_HELD), "a shot is of the hand");
+        assert_eq!(check_hit(&c, &HitView { weapon: BAD, ..blast }), refused(why::HIT_WEAPON_FORM));
+        assert_eq!(check_hit(&c, &HitView { blast: BAD, ..hit() }), refused(why::HIT_BLAST_FORM));
+    }
+
+    /// #5574: a gas cloud's hit is what the feature says and nothing else.
+    #[test]
+    fn a_gas_hit_is_on_an_object_and_deals_nothing() {
+        let now = Instant::now();
+        let c = ctx(Kind::Hit, Some(last(GUN, now)), now, Some(&Forms));
+        let gas = HitView { location: HitView::OBJECT, dealt: 0.0, limb: None, flags: hit_flag::GAS, ..hit() };
+        assert_eq!(check_hit(&c, &gas), Verdict::Accept);
+        assert_eq!(check_hit(&c, &HitView { flags: hit_flag::GAS | hit_flag::SPARK, blast: 0x0001_540D, ..gas }), Verdict::Accept);
+        for bad in [
+            HitView { flags: hit_flag::SPARK, ..gas },
+            HitView { dealt: 1.0, ..gas },
+            HitView { location: HitView::NO_PART, ..gas },
+            HitView { limb: hit().limb, ..gas },
+        ] {
+            assert_eq!(check_hit(&c, &bad), refused(why::HIT_GAS), "{bad:?}");
+        }
+    }
+
     #[test]
     fn a_carry_must_be_near_the_guest() {
         let now = Instant::now();
@@ -681,6 +765,7 @@ mod tests {
         assert_eq!(check_trap(&c, &Trap::Lay { proj: 0, cell: 0, pos: [0.0; 3], heading: 0.0 }), Verdict::Drop(Reason::Bounds), "no projectile");
         assert_eq!(check_trap(&ctx(Kind::Item(kind::TRAP), None, now, None), &lay([0.0; 3])), refused(why::NO_STATE));
         assert_eq!(check_trap(&c, &Trap::Skills { explosives: 255, light_step: true }), Verdict::Accept, "clamped by the host's game side");
+        assert_eq!(check_trap(&c, &Trap::Crossed { trap: 17, item: 18 }), Verdict::Accept, "judged by the host's game side");
         // Only the host gives a mine back or counts a fuse down.
         assert_eq!(check_trap(&c, &Trap::Disarm { reference: 17, pick_up: true }), Verdict::Accept);
         assert_eq!(check_trap(&c, &Trap::Disarmed { reference: 17, item: 1, owner: 0 }), Verdict::Drop(Reason::HostOnly));
@@ -711,7 +796,7 @@ mod tests {
         assert_eq!(check_loose(&c, &Loose::Took { reference: 0xFF00_0042 }), Verdict::Accept);
         assert_eq!(check_loose(&c, &Loose::Made { local: 1, host: 2 }), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_loose(&c, &Loose::Refused { reference: 1, base: 2, count: 3, data: ItemData::default() }), Verdict::Drop(Reason::HostOnly));
-        assert_eq!(check_loose(&c, &Loose::Granted { reference: 1 }), Verdict::Drop(Reason::HostOnly), "a guest cannot grant itself a pickup");
+        assert_eq!(check_loose(&c, &Loose::Granted { reference: 1, count: 1 }), Verdict::Drop(Reason::HostOnly), "a guest cannot grant itself a pickup");
     }
 
     #[test]
@@ -780,6 +865,8 @@ mod tests {
         assert_eq!(check_effects(&[Effect::Lobby { rows: vec![("friendly-fire".into(), "1".into())] }]), Verdict::Drop(Reason::HostOnly), "a guest cannot set the party's lobby settings");
         assert_eq!(check_effects(&[Effect::Standing { shared: true, reps: vec![(0x0011_E662, [0.0, 0.0])] }]), Verdict::Drop(Reason::HostOnly), "a guest cannot set the party's faction standing");
         assert_eq!(check_effects(&[Effect::Summon { interior: 1, world: 0, pos: [0.0; 3], yaw: 0.0 }]), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(check_effects(&[Effect::Shader { on: 1, shader: 2, millis: 0 }]), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(check_effects(&[Effect::ShaderStop { on: 1, shader: 2 }]), Verdict::Drop(Reason::HostOnly));
         // What a host's script shows or plays for one player alone is the host's to send.
         assert_eq!(check_effects(&[Effect::Shown { message: 0x0017_4AC6 }]), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_effects(&[Effect::Heard { sound: 0x0016_1FC6, system: false }]), Verdict::Drop(Reason::HostOnly));
@@ -804,7 +891,7 @@ mod tests {
     fn a_guests_blast_goes_off_near_it() {
         let now = Instant::now();
         let c = ctx(Kind::Item(kind::BLAST), Some(last(0, now)), now, Some(&Forms));
-        let at = |pos| Blast { explosion: 0x0001_540D, pos, look: Blast::OWN };
+        let at = |pos| Blast { explosion: 0x0001_540D, pos, look: Blast::OWN, turn: None };
         assert_eq!(check_blast(&c, &at([500.0, 0.0, 100.0])), Verdict::Accept);
         assert_eq!(check_blast(&c, &at([50_000.0, 0.0, 100.0])), refused(why::BLAST_REACH));
         assert_eq!(check_blast(&c, &at([20_000.0, 0.0, 100.0])), Verdict::Accept, "a long rocket flight is no one's fault");
@@ -937,6 +1024,29 @@ mod tests {
     }
 
     #[test]
+    fn vendor_orders_are_bounded_and_only_the_host_can_grant_them() {
+        use crate::vendor::{self, Body, Line, Vendor};
+        let now = Instant::now();
+        let mut g = guard(0, now);
+        let item = |body| vendor::pack(&Vendor { merchant: 12, id: 1, body });
+        let line = Line { base: GUN, count: 1, data: ItemData { condition: Some(0.5), mods: 1, ..Default::default() } };
+        let order = |lines| item(Body::Trade { skill: 50.0, discount: 0, paid: -10, lines });
+        let bytes = order(vec![line; vendor::LINES]);
+        assert!(bytes.len() <= crate::rel::ITEM_MAX);
+        assert_eq!(g.admit_item(1, &bytes, now), Verdict::Accept);
+        let card = Line { base: CARD, count: 1, data: ItemData::default() };
+        assert!(!Forms.item(CARD));
+        assert_eq!(g.admit_item(1, &order(vec![card]), now), Verdict::Accept);
+        assert_eq!(g.admit_item(1, &order(vec![Line { base: BAD, ..card }]), now), Verdict::Drop(Reason::Bounds));
+        assert!(vendor::unpack(&bytes[..bytes.len() - 1]).is_none());
+        assert!(vendor::unpack(&order(vec![line; vendor::LINES + 1])).is_none());
+        assert!(vendor::unpack(&order(vec![Line { count: i32::MIN, ..line }])).is_none());
+        assert_eq!(g.admit_item(1, &item(Body::Granted(vec![line])), now), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(g.admit_item(1, &item(Body::Prices(vec![(GUN, 1)])), now), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(g.admit_item(1, &item(Body::Stock { repair: None, barter: None, caps: 3, last: true, lines: vec![] }), now), Verdict::Drop(Reason::HostOnly));
+    }
+
+    #[test]
     fn shared_loot_items_go_through_the_guard() {
         let now = Instant::now();
         let mut g = guard(0, now);
@@ -969,6 +1079,27 @@ mod tests {
         assert_eq!(g.admit_item(1, &ask(1), now + Duration::from_secs(31)), Verdict::Accept);
         // Another guest has its own.
         assert_eq!(g.admit_item(2, &ask(1), now + Duration::from_secs(31)), Verdict::Accept);
+    }
+
+    /// A joining guest's loading screen ends and half a second later it asks for the host's
+    /// world: both reach the host, whichever came first and after several screens.
+    #[test]
+    fn a_loading_screens_end_does_not_use_up_the_syncing_ask() {
+        let now = Instant::now();
+        let mut g = guard(0, now);
+        let sync = |serial: u32| repl::pack_effects(&[Effect::Sync { serial, done: false }], 1100).remove(0);
+        let at = |s: f32| now + Duration::from_secs_f32(s);
+        // Its own save's screen, the trip beside the host, then the ask.
+        assert_eq!(g.admit_item(1, &sync(0), at(0.0)), Verdict::Accept);
+        assert_eq!(g.admit_item(1, &sync(0), at(2.5)), Verdict::Accept);
+        assert_eq!(g.admit_item(1, &sync(1), at(3.0)), Verdict::Accept);
+        // A door right after the ask.
+        assert_eq!(g.admit_item(1, &sync(0), at(4.0)), Verdict::Accept);
+        // The ask keeps its own cooldown, and the ends have a limit too.
+        assert_eq!(g.admit_item(1, &sync(2), at(5.0)), Verdict::Drop(Reason::Rate));
+        let passed = (0..100).filter(|_| g.admit_item(1, &sync(0), at(60.0)) == Verdict::Accept).count();
+        assert_eq!(passed, crate::guard::default_rate(Kind::LoadingEnded).unwrap().burst as usize);
+        assert_eq!(g.admit_item(1, &sync(3), at(60.0)), Verdict::Accept);
     }
 
     // ---- through the session -----------------------------------------------------
