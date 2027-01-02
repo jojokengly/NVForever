@@ -59,7 +59,8 @@ one is broken. Read §1–§4 for how the page works.
    `few_step_slider`): the renderer's rows' test and the start's log
    (`settings: N sliders checked, 0 with 7 or fewer values`) say so. A slider is for a
    quantity of many steps (volumes, distances, field of view). When a slider becomes a list,
-   its `load` still takes the older number (`settings::choice_of`, `nearest`).
+   its `load` still takes the older number (`settings::choice_of`, `nearest`). Frame Rate Limit
+   (`frame-cap`) is the single approved list-row exception that also accepts a typed numeric value.
 6. **A row that cannot apply** is greyed with its value kept and the reason in its note:
    name it in `settings_layout::NEEDS` (the row, the row it needs on, why) or `NEEDS_CHOICE`
    (the row, a list row and the choices it needs, why). Hide it instead, by
@@ -187,9 +188,10 @@ show ("91" on 60°–120° every 5° is 90°); past an end, the end. A text the 
 changes nothing (`settings::typed_slider`; the parse is `nvf_settings_layout::menu::Step::parse`,
 shared with the launcher, whose egui sliders take a typed value the same way). While the
 number has the keys, they are its own, as the search's are. A controller types nothing: A
-on a slider only chooses it, as before. List rows (7 or fewer values, §0.5) take no typed
-value: the Frame rate limit is such a list (Off, 30 … 144), so a limit between its choices
-is not offered.
+on a slider only chooses it, as before. Most list rows (7 or fewer values, §0.5) take no typed value; lists opted in with
+`settings::set_choice_typed` (such as Frame rate limit: presets Off, 30 … 144 plus any
+typed integer 15–1000 or 0/Off) accept both preset picks and direct numeric typing (clicking
+the value portion of the box, pressing Enter/Space, or typing a digit on the row).
 
 The earlier tables (#1953):
 

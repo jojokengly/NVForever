@@ -2269,7 +2269,8 @@ impl world_builder_v04::Host for Data {
             scale: spec.scale,
             stream_radius: spec.stream_radius,
         };
-        phase4c_world::validate_static_chunk_spec(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase4c_world::validate_static_chunk_spec(&spec))
+            .map_err(invalid_arg)?;
         let host = self.phase4c_world_host()?;
         let token = self.alloc_phase4b_handle(
             HandleKind::StaticChunk,
@@ -2419,7 +2420,8 @@ impl vfx_render_v04::Host for Data {
             cast_shadows: spec.cast_shadows,
             max_draw_distance: spec.max_draw_distance,
         };
-        phase4c_world::validate_static_batch_spec(&spec).map_err(invalid_arg)?;
+        self.gate_assets(|| phase4c_world::validate_static_batch_spec(&spec))
+            .map_err(invalid_arg)?;
         let host = self.phase4c_world_host()?;
         let token = self.alloc_phase4b_handle(
             HandleKind::StaticBatch,

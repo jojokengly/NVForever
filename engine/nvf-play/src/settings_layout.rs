@@ -466,6 +466,8 @@ mod shared_table_tests {
         ("dialogue-subtitles", "Gameplay"),
         ("general-subtitles", "Gameplay"),
         ("true-iron-sights", "Gameplay"),
+        ("unarmed-zoom", "Gameplay"),
+        ("unarmed-zoom-amount", "Gameplay"),
         ("aim-down-sights", "Gameplay"),
         ("sprint-mode", "Gameplay"),
         ("button-style", "Controller"),
@@ -999,6 +1001,9 @@ mod shared_table_tests {
         assert_eq!(at("upscaler"), "Display > Upscaling and Anti-Aliasing");
         assert_eq!(at("sky-clock"), "Debug", "[owner 2026-12-23, #9746]");
         assert_eq!(at("aim-down-sights"), "Controls > Combat");
+        assert_eq!(at("unarmed-zoom"), "Gameplay > Camera");
+        assert_eq!(at("unarmed-zoom-amount"), "Gameplay > Camera");
+        assert_eq!(needs("unarmed-zoom-amount"), vec![Rule { parent: "unarmed-zoom", choices: &[], why: "Needs Empty-hands zoom." }]);
         assert_eq!(at("field-of-view"), "Display > Screen");
         assert_eq!(at("dialogue-subtitles"), "Display > Interface");
         assert_eq!(at("grade"), "Graphics > Lighting and Effects");
@@ -1457,6 +1462,9 @@ mod android_profile_tests {
         assert_eq!(at("upscaler"), "Display > Upscaling and Anti-Aliasing");
         assert_eq!(at("sky-clock"), "Debug", "[owner 2026-12-23, #9746]");
         assert_eq!(at("aim-down-sights"), "Controls > Combat");
+        assert_eq!(at("unarmed-zoom"), "Gameplay > Camera");
+        assert_eq!(at("unarmed-zoom-amount"), "Gameplay > Camera");
+        assert_eq!(needs("unarmed-zoom-amount"), vec![Rule { parent: "unarmed-zoom", choices: &[], why: "Needs Empty-hands zoom." }]);
         assert_eq!(at("field-of-view"), "Display > Screen");
         assert_eq!(at("dialogue-subtitles"), "Display > Interface");
         assert_eq!(at("grade"), "Graphics > Lighting and Effects");
