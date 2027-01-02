@@ -2648,7 +2648,8 @@ pub(super) fn draw(
     // Header bar with title + clickable [Layout: ...], [Defaults], and [Back] buttons
     let back_lbl = tr("Back");
     let def_lbl = tr("Defaults");
-    let layout_lbl = trf("Layout: {mode}", &[("mode", state.layout_mode.short_label())]);
+    let mode_lbl = state.layout_mode.short_label();
+    let layout_lbl = trf("Layout: {mode}", &[("mode", &mode_lbl)]);
     let back_w = (f.small.font.width(back_lbl) + 24.0).clamp(72.0, 140.0);
     let def_w = (f.small.font.width(def_lbl) + 24.0).clamp(88.0, 170.0);
     let layout_w = (f.small.font.width(&layout_lbl) + 24.0).clamp(112.0, 220.0);
