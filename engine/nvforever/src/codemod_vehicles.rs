@@ -1233,7 +1233,7 @@ mod tests {
             );
             {
                 let mut phys = app.world_mut().resource_mut::<nvf_play::phys::PhysState>();
-                phys.stepper.accumulated = f64::from(phys.world.params.dt) * f64::from(alpha);
+                phys.stepper.accumulated = f64::from(phys.world.params.dt) * alpha;
             }
             app.update();
             assert_eq!(app.world().resource::<Log>().0, vec!["active", "body:third"]);
