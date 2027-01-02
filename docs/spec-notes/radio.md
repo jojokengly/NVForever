@@ -360,7 +360,8 @@ conditions are run on.
   `radio: Play Music off at exit; N songs begun unheard with it off`. Not covered: a
   Code Mod's own station (its stream is not known to be a song).
 - Pause: the Esc menu and loading screens hold sounds and programmes, as for placed
-  loops (audio.md §7), but for the Pip-Boy radio behind a travel's loading screen (§8).
+  loops (audio.md §7), but for the Pip-Boy radio in the Esc menu and behind a travel's
+  loading screen (§8).
 - No subtitles: a station's talk lines are heard and never subtitled (owner, list 5
   item 27; until then the loudest talk line was subtitled [design]).
 - Log: `radio: <station> says <topic> <info>: <file> <seconds> s`, `radio: <receiver>
@@ -440,14 +441,19 @@ No texts are printed.
   file, not the `_mono` copy [documented: Creating Radio Stations]; the song's static
   attenuation, DJ lines at full level, as for receivers. The station's programme is the
   one its receivers play (§6).
-- **The music** (#3311): while the Pip-Boy plays its station (received here, the
-  Radio volume above 0, not held by the Esc menu, a line or song of the station tuned
-  heard above zero level now or within 8 s), the place's music
-  is turned down to silence and fades back in, where it has got to, when it stops;
-  static alone leaves the music alone, battle music still plays over the radio, and
-  world receivers do not turn the music down [hypothesis: observer check 266; design:
-  the 8 s hold; audio.md §13.2 item 9]. With Play Music off the Pip-Boy's songs are
-  silent (§6), so they do not count as heard here; the music is silent then anyway.
+- **The music** (#3311, #11473): while the Pip-Boy radio is on and tuned neither the
+  place's music nor a battle's is heard; switched off, the place's track starts from its
+  beginning about 3 s later [observed: own run p320, Goodsprings; the 3 s seen once].
+  Ours goes by "on, and tuned to a station received here, at a volume above 0", whatever
+  the station says now, static included [design]. World receivers do not turn the music
+  down. All of it: audio.md §13.2 item 9.
+- **In the Esc menu** the station goes on [observed: own run p320]. Ours does it as through
+  a loading screen, below: the sound is not touched and the clock runs to the end of the
+  line or song; its end script and the next line wait until the menu is closed, so a menu
+  left open past the end of a song is silent, music included [design]. Placed radios are
+  held; one on the Pip-Boy's own station stops and joins it again after the menu. Under
+  the main menu and films the Pip-Boy is held as before. Log: `pipboy radio: <station>
+  goes on in the pause menu`.
 - **Through a loading screen** (#8039): behind the screen of a travel (a door, fast
   travel, a script moving the player, a seamless door's black) the Pip-Boy goes on with
   what it plays, with no gap, while its station is received; where it is not received at
@@ -464,9 +470,9 @@ No texts are printed.
   - Every other station stands still. Placed radios and actors made radios are held as
     before; one on the Pip-Boy's own station stops instead and joins it again after the
     screen, where it has got to.
-  - The Esc menu, a film, a save loading, the return to the main menu and the screen at the
+  - A film, a save loading, the return to the main menu and the screen at the
     start of a game hold or end the Pip-Boy radio as before.
-  - The place's music stays turned down under it. Other music already went on behind
+  - The place's music stays quiet under it. Other music already went on behind
     loading screens and is unchanged (audio.md §13).
   - In co-op each player's game does this for its own Pip-Boy; nothing is sent.
   - Log: `pipboy radio: <station> goes on through the loading screen`.
