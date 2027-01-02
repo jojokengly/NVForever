@@ -225,15 +225,26 @@ pub enum LightShadowMode {
 /// "basically not noticeable even at 4k native" [observed: a play test].
 pub const CHOICES: [&str; 3] = ["Off", "Performance", "Quality"];
 
-/// The ALC shadows row's choice: an index into [`CHOICES`] (0: off).
+/// The settings page's ALCS interior only row (`LightShadows::interior_only`).
+pub const INTERIOR_ONLY_KEY: &str = "light-shadows-interior-only";
+
+/// The ALC shadows row's choice: an index into [`CHOICES`] (0: off), and whether ALCS
+/// casts shadows only inside interior cells ([`INTERIOR_ONLY_KEY`]).
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LightShadows {
     pub choice: usize,
+    pub interior_only: bool,
 }
 
 impl LightShadows {
     pub fn of(mode: LightShadowMode) -> Self {
-        Self { choice: mode as usize }
+        Self { choice: mode as usize, interior_only: false }
+    }
+
+    /// The active ALCS choice for the current scene: 0 (Off) outdoors when
+    /// `interior_only` is enabled, otherwise `self.choice`.
+    pub fn active_choice(self, indoors: bool) -> usize {
+        if self.interior_only && !indoors { 0 } else { self.choice }
     }
 }
 
@@ -1001,8 +1012,13 @@ pub struct LightShadowsIdle {
 /// [`WIND_DOWN_FRAMES`] frames after it is off. With the row Off none of them runs (their
 /// run condition only), and the renderer's hold is inactive, upstream's paths
 /// (bevy_pbr `HoldLightShadowMaps::active`).
-pub fn live(settings: Res<LightShadows>, idle: Res<LightShadowsIdle>) -> bool {
-    runs(settings.choice, idle.frames)
+pub fn live(
+    settings: Res<LightShadows>,
+    streamer: Option<Res<crate::world::Streamer>>,
+    sky: Option<Res<crate::sky::SkyState>>,
+    idle: Res<LightShadowsIdle>,
+) -> bool {
+    runs(settings.active_choice(crate::sky::indoors(streamer.as_deref(), sky.as_deref())), idle.frames)
 }
 
 /// [`live`] for a row choice and the idle frames.
@@ -1970,6 +1986,7 @@ fn watch_body_casting(locks: Option<Res<nvf_play::control::ControlLocks>>, mut s
 fn classify_casters(
     mut commands: Commands,
     settings: Res<LightShadows>,
+    (streamer, sky): (Option<Res<crate::world::Streamer>>, Option<Res<crate::sky::SkyState>>),
     new: Query<NewShapes, NewShapesFilter>,
     every: Query<NewShapes, (With<Mesh3d>, Without<ShadowDynamic>)>,
     rigs: Query<Entity, NewRigs>,
@@ -1977,12 +1994,17 @@ fn classify_casters(
     parents: Query<&ChildOf>,
     children: Query<&Children>,
     shapes: Query<(), (With<Mesh3d>, Without<ShadowDynamic>)>,
+    mut was_active: Local<bool>,
 ) {
-    if settings.choice == 0 {
+    let active = settings.active_choice(crate::sky::indoors(streamer.as_deref(), sky.as_deref())) != 0;
+    if !active {
+        *was_active = false;
         return;
     }
-    // Switched on (or the game started with it on): every shape, not only the new ones.
-    let all = settings.is_changed();
+    // Switched on, entered an interior with interior-only on, or started with it on: every
+    // shape, not only the new ones.
+    let all = !*was_active || settings.is_changed();
+    *was_active = true;
     let body = body_layers();
     let mut marked = EntityHashSet::default();
     let mut look = |(e, skinned, layers): (Entity, bool, Option<&RenderLayers>)| {
@@ -2055,9 +2077,10 @@ type Outputs<'w> = (
 /// For a day (2026-11-25) this was a row of the settings page.
 pub const SHADOW_STRENGTH: f32 = 1.1;
 
-/// What the casting lights' log line was last written for: the choice, the point and spot
-/// lights casting, and the rooms of the near, far and spot pools.
-type Logged = (usize, usize, usize, u32, u32, u32);
+/// What the casting lights' log line was last written for: the active choice, whether ALCS is
+/// paused outdoors (interior only), the point and spot lights casting, and the rooms of the
+/// near, far and spot pools.
+type Logged = (usize, bool, usize, usize, u32, u32, u32);
 
 /// Choose the lights that cast, mark what changed in their maps, choose which draw this
 /// frame, and set them up for Bevy and the patched renderer.
@@ -2066,7 +2089,7 @@ fn shadow_lights(
     mut commands: Commands,
     time: Res<Time<Real>>,
     settings: Res<LightShadows>,
-    sky: Option<Res<crate::sky::SkyState>>,
+    (sky, streamer): (Option<Res<crate::sky::SkyState>>, Option<Res<crate::world::Streamer>>),
     directional: Option<Res<DirectionalLightShadowMap>>,
     mut cube: ResMut<PointLightShadowMap>,
     mut state: ResMut<LampShadowState>,
@@ -2081,7 +2104,9 @@ fn shadow_lights(
     mut logged: Local<Option<Logged>>,
 ) {
     let _timed = Timed::start(0);
-    let tune = tuning(settings.choice).map(|t| Tuning { refresh: refresh_override().unwrap_or(t.refresh), draws: draws_override().unwrap_or(t.draws), ..t });
+    let indoors = crate::sky::indoors(streamer.as_deref(), sky.as_deref());
+    let active_choice = settings.active_choice(indoors);
+    let tune = tuning(active_choice).map(|t| Tuning { refresh: refresh_override().unwrap_or(t.refresh), draws: draws_override().unwrap_or(t.draws), ..t });
     let reach = sky.as_ref().map_or(0.0, |s| s.shadow_distance * s.shadow_reach.max(1.0));
     let (at, view) = camera.iter().next().map_or((None, None), |(c, f)| (Some(c.translation()), f));
     let state = &mut *state;
@@ -2109,7 +2134,7 @@ fn shadow_lights(
             state.budget_seen = seen;
             state.budget_held = (state.capacity + state.far_capacity).saturating_sub(tune.map_or(0, |t| t.transients) as u32);
         }
-        let cube_mb = cube_texture_mb(cube_sides(settings.choice, 0).0, 1) * if cache_on { 2.0 } else { 1.0 };
+        let cube_mb = cube_texture_mb(cube_sides(active_choice, 0).0, 1) * if cache_on { 2.0 } else { 1.0 };
         tune.map(|t| budget_lights(t.lights, state.budget_held, grow_headroom_mb(seen).filter(|&h| h < cube_mb * t.lights as f64), cube_mb))
     };
     if let (Some(t), Some(cap)) = (tune, budget_cap) {
@@ -2165,10 +2190,10 @@ fn shadow_lights(
         }
         _ => (EntityHashSet::default(), EntityHashSet::default()),
     };
-    let (near_side, far_side) = cube_sides(settings.choice, directional.as_ref().map_or(2048, |d| d.size));
+    let (near_side, far_side) = cube_sides(active_choice, directional.as_ref().map_or(2048, |d| d.size));
     // A new mode starts with fresh windows and point pools sized to the new demand.
-    if state.choice_was != settings.choice {
-        (state.choice_was, state.capacity, state.far_capacity) = (settings.choice, 0, 0);
+    if state.choice_was != active_choice {
+        (state.choice_was, state.capacity, state.far_capacity) = (active_choice, 0, 0);
         state.point_shrink = PoolShrinkHysteresis::default();
         state.far_shrink = PoolShrinkHysteresis::default();
     }
@@ -2987,10 +3012,12 @@ fn shadow_lights(
     removed.clear();
     idle.frames = if tune.is_some() { 0 } else { idle.frames.saturating_add(1).min(WIND_DOWN_FRAMES) };
 
-    let now = (settings.choice, points, spots, state.capacity, state.far_capacity, state.spot_capacity);
+    let outdoors_paused = settings.choice != 0 && settings.interior_only && !indoors;
+    let now = (active_choice, outdoors_paused, points, spots, state.capacity, state.far_capacity, state.spot_capacity);
     if *logged != Some(now) {
         *logged = Some(now);
         match tune {
+            None if outdoors_paused => info!("light shadows: off outdoors (interior only)"),
             None => info!("light shadows: off"),
             Some(t) => info!(
                 "light shadows: {} cast ({points} point, {spots} spot lights) within {reach:.0} units, {} at most; cubes {}x{}, room for {}; far cubes {far_side}x{far_side}, room for {}; spot maps room for {}; transients (muzzle flashes, explosions) within {:.0} units, {} at most; static shadow cache {}",
@@ -4734,5 +4761,95 @@ mod tests {
         app.world_mut().resource_mut::<ControlLocks>().pov = false;
         app.update();
         assert_eq!(dirty(&app), ALL_FACES, "unlocked: drawn again with the body");
+    }
+
+    #[test]
+    fn interior_only_suppresses_alcs_choice_outdoors_only() {
+        for mode in [LightShadowMode::Off, LightShadowMode::Performance, LightShadowMode::Quality] {
+            let default_cfg = LightShadows::of(mode);
+            assert!(!default_cfg.interior_only, "off by default so existing behaviour is unchanged");
+            assert_eq!(default_cfg.active_choice(false), mode as usize);
+            assert_eq!(default_cfg.active_choice(true), mode as usize);
+
+            let interior_only = LightShadows { choice: mode as usize, interior_only: true };
+            assert_eq!(interior_only.active_choice(false), 0, "outdoors suppressed for {mode:?}");
+            assert_eq!(interior_only.active_choice(true), mode as usize, "indoors preserved for {mode:?}");
+        }
+    }
+
+    #[test]
+    fn interior_only_controls_alcs_casting_across_interior_transitions_and_live_toggles() {
+        for mode in [LightShadowMode::Performance, LightShadowMode::Quality] {
+            let mut sky = crate::sky::SkyState::default();
+            (sky.shadow_distance, sky.shadow_reach) = (4000.0, 1.0);
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .init_resource::<PointLightShadowMap>()
+                .insert_resource(sky)
+                .add_plugins(LightShadowsPlugin(mode));
+            let world = app.world_mut();
+            world.spawn((Camera3d::default(), crate::fly::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, GlobalTransform::default()));
+            let lamp = world
+                .spawn((
+                    PointLight { range: 600.0, intensity: 1000.0, ..default() },
+                    ShadowSource(SourceKind::Attached),
+                    GlobalTransform::from_translation(Vec3::new(0.0, 0.0, -300.0)),
+                    InheritedVisibility::VISIBLE,
+                    ViewVisibility::VISIBLE,
+                ))
+                .id();
+            let sun = world.spawn(DirectionalLight { shadow_maps_enabled: true, ..default() }).id();
+            let flashlight = world
+                .spawn((crate::flashlight::PlayerFlashlight, SpotLight { range: 1200.0, shadow_maps_enabled: true, ..default() }, GlobalTransform::default()))
+                .id();
+
+            // Default (`interior_only == false`): ALCS casts outdoors.
+            app.update();
+            assert!(app.world().get::<CastingLight>(lamp).is_some(), "{mode:?}: default casts outdoors");
+            assert!(app.world().resource::<HoldLightShadowMaps>().active);
+            assert!(app.world().resource::<LampShadowState>().lamps.contains_key(&lamp));
+
+            // Toggling `interior_only` ON while outdoors clears ALCS casters cleanly without
+            // touching sun or flashlight shadows.
+            app.world_mut().resource_mut::<LightShadows>().interior_only = true;
+            for _ in 0..=WIND_DOWN_FRAMES {
+                app.update();
+            }
+            assert!(app.world().get::<CastingLight>(lamp).is_none(), "{mode:?}: outdoors cleared");
+            assert!(!app.world().get::<PointLight>(lamp).unwrap().shadow_maps_enabled);
+            assert!(app.world().resource::<LampShadowState>().lamps.is_empty());
+            assert!(!app.world().resource::<HoldLightShadowMaps>().active);
+            assert_eq!(app.world().resource::<LightShadowsIdle>().frames, WIND_DOWN_FRAMES);
+            assert!(app.world().get::<DirectionalLight>(sun).unwrap().shadow_maps_enabled, "sun shadow untouched");
+            assert!(app.world().get::<SpotLight>(flashlight).unwrap().shadow_maps_enabled, "flashlight shadow untouched");
+
+            // Stepping indoors wakes ALCS back up immediately.
+            app.world_mut().resource_mut::<crate::sky::SkyState>().interior = Some(Default::default());
+            app.update();
+            assert!(app.world().get::<CastingLight>(lamp).is_some(), "{mode:?}: indoors re-enabled");
+            assert!(app.world().resource::<HoldLightShadowMaps>().active);
+            assert_eq!(app.world().resource::<LightShadowsIdle>().frames, 0);
+            assert!(app.world().resource::<LampShadowState>().lamps.contains_key(&lamp));
+
+            // Stepping back outdoors releases previously assigned ALCS casters cleanly.
+            app.world_mut().resource_mut::<crate::sky::SkyState>().interior = None;
+            for _ in 0..=WIND_DOWN_FRAMES {
+                app.update();
+            }
+            assert!(app.world().get::<CastingLight>(lamp).is_none(), "{mode:?}: interior -> exterior cleared");
+            assert!(!app.world().get::<PointLight>(lamp).unwrap().shadow_maps_enabled);
+            assert!(app.world().resource::<LampShadowState>().lamps.is_empty());
+            assert!(app.world().resource::<HoldLightShadowMaps>().slots.is_empty());
+            assert!(!app.world().resource::<HoldLightShadowMaps>().active);
+            assert_eq!(app.world().resource::<LightShadowsIdle>().frames, WIND_DOWN_FRAMES);
+
+            // Toggling `interior_only` OFF while outdoors re-enables ALCS immediately.
+            app.world_mut().resource_mut::<LightShadows>().interior_only = false;
+            app.update();
+            assert!(app.world().get::<CastingLight>(lamp).is_some(), "{mode:?}: toggled off outdoors re-enables");
+            assert!(app.world().resource::<HoldLightShadowMaps>().active);
+            assert!(app.world().get::<DirectionalLight>(sun).unwrap().shadow_maps_enabled);
+            assert!(app.world().get::<SpotLight>(flashlight).unwrap().shadow_maps_enabled);
+        }
     }
 }

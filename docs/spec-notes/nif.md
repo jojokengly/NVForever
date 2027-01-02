@@ -847,6 +847,7 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
     at night the Strip's adapter NVTheStripNightIS sets Emissive Mult 4 (the Mojave's
     1.5), and raised to the display gamma for additive shapes it took the beams ×8.7 in
     linear light, on top of their emittance (stripStreetLight (150, 198, 102) × fade 4).
+    The fade no longer counts since 2026-12-30 (world.md §8 "A light as the source").
     The gate lamp's beams (0x0015DB0B, 0x0015DB0E) then added +65 grey levels in the
     gate's box and blew out white, where the original's frames (owner's, 2026-10-25, and
     `fx_strip_b`) show no cone at all [observed]. Rule since 2026-10-25 [hypothesis]:
