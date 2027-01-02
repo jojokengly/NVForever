@@ -2420,6 +2420,16 @@ impl ControlInput<'_, '_> {
         c == Control::PipBoyGlance && self.free_cam.as_ref().is_some_and(|f| f.active) && !self.photo.as_ref().is_some_and(|p| p.on) && !self.live_tool_holds() && !self.captured()
     }
 
+    /// The one play control Photo Mode leaves to the player: **Toggle Visual Preset**, so
+    /// A/B comparisons against Default work directly inside Photo Mode (including while the
+    /// visual preset editor is open over it, unless a text field has the keys) [design].
+    pub fn photo_passes(&self, c: Control) -> bool {
+        c == Control::ToggleVisualPreset
+            && self.photo.as_ref().is_some_and(|p| p.on)
+            && !self.free_cam.as_ref().is_some_and(|f| f.active)
+            && !self.captured()
+    }
+
     /// A text field has the keyboard ([`KeyboardCapture`]).
     pub fn captured(&self) -> bool {
         self.capture.as_ref().is_some_and(|c| c.0) || self.platform_capture.as_ref().is_some_and(|p| !p.allows_actions())
@@ -2614,19 +2624,25 @@ impl ControlInput<'_, '_> {
     pub fn physical_mouse_pressed(&self, mouse:MouseButton)->bool {
         !self.suppressed() && self.open_button(mouse) && self.mouse.physical_pressed(mouse)
     }
-    fn physical_is(&self,c:Control,ask:Ask)->bool {
-        if self.suppressed() || self.held(c) {return false;}
-        let b=self.bindings.get(c);
-        b.key.is_some_and(|k|self.open_key(k) && match (self.tapped(c, true), ask) {
-            (Some(v), ask)=>virtual_is(v, ask),
-            (None, Ask::Pressed)=>self.keys.physical_pressed(k),
-            (None, Ask::JustPressed)=>self.keys.physical_just_pressed(k),
-            (None, Ask::JustReleased)=>self.keys.physical_just_released(k),
-        }) || b.mouse.is_some_and(|m|self.open_button(m) && match (self.tapped(c, false), ask) {
-            (Some(v), ask)=>virtual_is(v, ask),
-            (None, Ask::Pressed)=>self.mouse.physical_pressed(m),
-            (None, Ask::JustPressed)=>self.mouse.physical_just_pressed(m),
-            (None, Ask::JustReleased)=>self.mouse.physical_just_released(m),
+    fn physical_is(&self, c: Control, ask: Ask) -> bool {
+        if self.suppressed() || self.held(c) {
+            return false;
+        }
+        self.physical_input(c, ask)
+    }
+
+    fn physical_input(&self, c: Control, ask: Ask) -> bool {
+        let b = self.bindings.get(c);
+        b.key.is_some_and(|k| self.open_key(k) && match (self.tapped(c, true), ask) {
+            (Some(v), ask) => virtual_is(v, ask),
+            (None, Ask::Pressed) => self.keys.physical_pressed(k),
+            (None, Ask::JustPressed) => self.keys.physical_just_pressed(k),
+            (None, Ask::JustReleased) => self.keys.physical_just_released(k),
+        }) || b.mouse.is_some_and(|m| self.open_button(m) && match (self.tapped(c, false), ask) {
+            (Some(v), ask) => virtual_is(v, ask),
+            (None, Ask::Pressed) => self.mouse.physical_pressed(m),
+            (None, Ask::JustPressed) => self.mouse.physical_just_pressed(m),
+            (None, Ask::JustReleased) => self.mouse.physical_just_released(m),
         })
     }
 
@@ -2639,7 +2655,7 @@ impl ControlInput<'_, '_> {
     }
 
     pub fn just_pressed(&self, c: Control) -> bool {
-        if (self.suppressed() && !self.free_cam_passes(c)) || self.held(c) {
+        if (self.suppressed() && !self.free_cam_passes(c) && !self.photo_passes(c)) || self.held(c) {
             return false;
         }
         let b = self.bindings.get(c);
@@ -2648,7 +2664,7 @@ impl ControlInput<'_, '_> {
                 || b.mouse.is_some_and(|m| self.open_button(m) && self.tapped(c, false).map_or_else(|| self.mouse.just_pressed(m), VirtualButton::just_pressed))
         };
         if self.controller() {
-            return self.pad_is(c, Ask::JustPressed) || (keys_with_pad() && self.physical_just_pressed(c));
+            return self.pad_is(c, Ask::JustPressed) || (keys_with_pad() && self.physical_input(c, Ask::JustPressed));
         }
         keys() || self.touch_direction(c, Ask::JustPressed)
     }
@@ -3495,6 +3511,67 @@ Rumble=1"), "{text}");
         }
         app.world_mut().resource_mut::<crate::live_tool::LiveTool>().close();
         assert!(sys.get(app.world()).unwrap().suppressed(), "held for the rest of the closing frame");
+    }
+
+    /// Photo Mode leaves only Toggle Visual Preset open to keyboard, mouse, and controller
+    /// presses while keeping gameplay controls suppressed and still respecting text capture.
+    /// Outside Photo Mode a live tool still suppresses Toggle Visual Preset.
+    #[test]
+    fn photo_mode_passes_only_toggle_visual_preset() {
+        let mut app = App::new();
+        let mut b = Bindings::game_defaults();
+        b.set(Control::ToggleVisualPreset, Binding { key: Some(KeyCode::F11), mouse: Some(MouseButton::Middle) });
+        b.rebind_pad(Control::ToggleVisualPreset, PadInput::Button(GamepadButton::Select));
+        app.insert_resource(b)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<KeyboardCapture>()
+            .init_resource::<crate::live_tool::LiveTool>()
+            .insert_resource(crate::camera_hooks::PhotoModeState { on: true, active: true, coop: false });
+        let pad = app.world_mut().spawn(Gamepad::default()).id();
+        let mut sys = bevy::ecs::system::SystemState::<ControlInput>::new(app.world_mut());
+
+        // Keyboard press in Photo Mode: ToggleVisualPreset passes, Forward stays suppressed.
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F11);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyW);
+        let c = sys.get(app.world()).unwrap();
+        assert!(c.suppressed());
+        assert!(c.just_pressed(Control::ToggleVisualPreset));
+        assert!(!c.just_pressed(Control::Forward));
+
+        // Mouse button press in Photo Mode passes too.
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release_all();
+            keys.clear();
+        }
+        app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Middle);
+        assert!(sys.get(app.world()).unwrap().just_pressed(Control::ToggleVisualPreset));
+
+        // Controller press in Photo Mode passes too.
+        {
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.release_all();
+            mouse.clear();
+        }
+        app.world_mut().resource_mut::<Bindings>().device = InputDevice::Controller;
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().press(GamepadButton::Select);
+        assert!(sys.get(app.world()).unwrap().just_pressed(Control::ToggleVisualPreset));
+
+        // While a text field captures the keyboard, ToggleVisualPreset is blocked even in Photo Mode.
+        app.world_mut().resource_mut::<Bindings>().device = InputDevice::KeyboardMouse;
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F11);
+        app.world_mut().resource_mut::<KeyboardCapture>().0 = true;
+        assert!(!sys.get(app.world()).unwrap().just_pressed(Control::ToggleVisualPreset));
+        app.world_mut().resource_mut::<KeyboardCapture>().0 = false;
+
+        // With LiveTool open INSIDE Photo Mode (not typing), ToggleVisualPreset still passes.
+        app.world_mut().resource_mut::<crate::live_tool::LiveTool>().open("visual preset editor");
+        assert!(sys.get(app.world()).unwrap().just_pressed(Control::ToggleVisualPreset));
+
+        // With LiveTool open OUTSIDE Photo Mode, ToggleVisualPreset stays suppressed.
+        app.world_mut().resource_mut::<crate::camera_hooks::PhotoModeState>().on = false;
+        assert!(!sys.get(app.world()).unwrap().just_pressed(Control::ToggleVisualPreset));
     }
 
     #[test]

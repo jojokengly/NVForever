@@ -1,0 +1,106 @@
+unlit shapes: 66 models, 3352 references: 3230 dimmer (fade above 1), 122 brighter (below 1)
+lit shapes: 19 models, 617 references: 116 dimmer (fade above 1), 501 brighter (below 1)
+keyed by a clip shapes: 12 models, 2107 references: 2107 dimmer (fade above 1), 0 brighter (below 1)
+lit without light of its own shapes: 2 models, 7 references: 2 dimmer (fade above 1), 5 brighter (below 1)
+unlit and lit shapes, references whose light has a fade of 0 or below: 0
+lights that name such a light, unchanged: 1139 (fade above 1 1027, below 1 112)
+references that name a light of fade 1, unchanged: 1575; models not read: 0
+unlit meshes\effects\ambient\fxglowsimpfillrndflthalf.nif: 2 shapes, 886 references, fade above 1 883, below 1 3
+unlit meshes\effects\ambient\fxlightbeamw03.nif: 1 shapes, 456 references, fade above 1 433, below 1 23
+unlit meshes\effects\ambient\fxglowsimplefillhalf.nif: 2 shapes, 228 references, fade above 1 228, below 1 0
+unlit meshes\effects\ambient\fxlightbeamsuperwide01.nif: 1 shapes, 210 references, fade above 1 201, below 1 9
+unlit meshes\effects\ambient\fxglowsimpfillrndhalf.nif: 2 shapes, 169 references, fade above 1 169, below 1 0
+unlit meshes\effects\ambient\fxlightbeamw01.nif: 1 shapes, 144 references, fade above 1 133, below 1 11
+unlit meshes\effects\ambient\fxlightbeamw01dim.nif: 1 shapes, 130 references, fade above 1 130, below 1 0
+unlit meshes\effects\ambient\fxlightbeambrt03.nif: 1 shapes, 102 references, fade above 1 100, below 1 2
+unlit meshes\effects\ambient\fxlightbeambrtw01.nif: 1 shapes, 98 references, fade above 1 92, below 1 6
+unlit meshes\effects\ambient\fxglowsimplefillhalf02.nif: 2 shapes, 92 references, fade above 1 92, below 1 0
+unlit meshes\effects\ambient\fxsmokewisps01.nif: 1 shapes, 87 references, fade above 1 87, below 1 0
+unlit meshes\effects\ambient\fxlightbeambrt01.nif: 1 shapes, 67 references, fade above 1 63, below 1 4
+unlit meshes\effects\ambient\fxlightbeamnvstrip.nif: 2 shapes, 65 references, fade above 1 65, below 1 0
+unlit meshes\nvdlc03\dungeons\thesink\nvdlc03_sinkceilinglightscor.nif: 1 shapes, 60 references, fade above 1 40, below 1 20
+unlit meshes\effects\ambient\fxglowsimpfillrnd02.nif: 1 shapes, 57 references, fade above 1 57, below 1 0
+unlit meshes\effects\ambient\fxglowsimpfillrndhalf02.nif: 2 shapes, 42 references, fade above 1 42, below 1 0
+unlit meshes\clutter\lights\spherelight.nif: 1 shapes, 39 references, fade above 1 28, below 1 11
+unlit meshes\effects\ambient\fxlightbeamw02.nif: 1 shapes, 35 references, fade above 1 35, below 1 0
+unlit meshes\effects\ambient\fxlightbeambrtw03.nif: 1 shapes, 34 references, fade above 1 34, below 1 0
+unlit meshes\effects\ambient\fxbrightspotflat.nif: 1 shapes, 27 references, fade above 1 22, below 1 5
+unlit meshes\effects\ambient\fxlightbeam01.nif: 1 shapes, 25 references, fade above 1 23, below 1 2
+unlit meshes\effects\ambient\fxlightbeambrt04.nif: 1 shapes, 21 references, fade above 1 21, below 1 0
+unlit meshes\effects\ambient\fxmistlow01.nif: 1 shapes, 20 references, fade above 1 19, below 1 1
+unlit meshes\nvdlc01\clutter\lights\nvdlc01_suitessconceon.nif: 1 shapes, 16 references, fade above 1 5, below 1 11
+unlit meshes\effects\ambient\fxglowsimplefill.nif: 1 shapes, 15 references, fade above 1 15, below 1 0
+unlit meshes\nvdlc01\effects\nvdlc01fxlightbeamw01.nif: 1 shapes, 15 references, fade above 1 15, below 1 0
+unlit meshes\scol\freesidelightbeam.nif: 3 shapes, 15 references, fade above 1 15, below 1 0
+unlit meshes\effects\ambient\fxlightbeamsvaultwidow02.nif: 1 shapes, 14 references, fade above 1 14, below 1 0
+unlit meshes\dlcpitt\effects\dlcpittfxgroundsmoke01.nif: 1 shapes, 13 references, fade above 1 13, below 1 0
+unlit meshes\nvdlc01\dungeons\casino\restaurant\nvdlc01_smrestaurantkitchenceilinglights.nif: 1 shapes, 12 references, fade above 1 12, below 1 0
+unlit meshes\clutter\lights\floorlamp.nif: 1 shapes, 11 references, fade above 1 8, below 1 3
+unlit meshes\effects\ambient\fxglowsimpfillrndflt02.nif: 1 shapes, 10 references, fade above 1 10, below 1 0
+unlit meshes\nvdlc01\dungeons\casino\restaurant\nvdlc01_smrestaurantbathroomceilinglights.nif: 1 shapes, 10 references, fade above 1 10, below 1 0
+unlit meshes\nvdlc01\dungeons\casino\restaurant\nvdlc01_smrestaurantkitchenceilinglightscorner.nif: 1 shapes, 10 references, fade above 1 10, below 1 0
+unlit meshes\effects\ambient\fxglowsimpfillrnd.nif: 1 shapes, 9 references, fade above 1 9, below 1 0
+unlit meshes\effects\ambient\fxglowsimpfillrndflthalf02.nif: 2 shapes, 9 references, fade above 1 9, below 1 0
+unlit meshes\effects\ambient\fxlightbeam02.nif: 1 shapes, 8 references, fade above 1 8, below 1 0
+unlit meshes\effects\ambient\fxlightbeam04.nif: 1 shapes, 8 references, fade above 1 2, below 1 6
+unlit meshes\nvdlc01\dungeons\casino\restaurant\nvdlc01_smrestaurantbathroomceilinglightscorner.nif: 1 shapes, 8 references, fade above 1 8, below 1 0
+unlit meshes\effects\ambient\fxlightbeam03.nif: 1 shapes, 7 references, fade above 1 7, below 1 0
+unlit meshes\effects\ambient\fxmistlow02halfvis.nif: 1 shapes, 7 references, fade above 1 7, below 1 0
+unlit meshes\effects\ambient\fxmistlow02.nif: 1 shapes, 6 references, fade above 1 6, below 1 0
+unlit meshes\effects\ambient\fxsmokewisps03.nif: 1 shapes, 6 references, fade above 1 6, below 1 0
+unlit meshes\nvdlc03\dungeons\thesink\nvdlc03_sinkceilinglights.nif: 1 shapes, 6 references, fade above 1 4, below 1 2
+unlit meshes\effects\ambient\fxsprayjet01.nif: 1 shapes, 5 references, fade above 1 5, below 1 0
+unlit meshes\effects\ambient\fxlightbeambrtw02.nif: 1 shapes, 4 references, fade above 1 3, below 1 1
+unlit meshes\effects\ambient\fxglowsimplefill02.nif: 1 shapes, 3 references, fade above 1 3, below 1 0
+unlit meshes\effects\ambient\fxlightbeambrt05.nif: 1 shapes, 3 references, fade above 1 3, below 1 0
+unlit meshes\effects\ambient\fxsmokewispslg2x1.nif: 2 shapes, 3 references, fade above 1 3, below 1 0
+unlit meshes\effects\ambient\industrial\indfxlightraysleft01.nif: 1 shapes, 3 references, fade above 1 3, below 1 0
+unlit meshes\nvdlc03\dungeons\thesink\nvdlc03_sinkrmrotlight.nif: 1 shapes, 3 references, fade above 1 2, below 1 1
+unlit meshes\architecture\strip\ultraluxdome_glowswl_closerbackside.nif: 3 shapes, 2 references, fade above 1 2, below 1 0
+unlit meshes\effects\ambient\fxbrightspotbasic.nif: 1 shapes, 2 references, fade above 1 2, below 1 0
+unlit meshes\effects\ambient\fxsmokewispsbent02.nif: 1 shapes, 2 references, fade above 1 2, below 1 0
+unlit meshes\effects\ambient\industrial\indfxlightraysstrtwide01.nif: 1 shapes, 2 references, fade above 1 2, below 1 0
+unlit meshes\architecture\strip\nv_thetops-hotel_neonwlcloser02.nif: 1 shapes, 1 references, fade above 1 1, below 1 0
+unlit meshes\architecture\strip\ultraluxdome_glowsbackside.nif: 1 shapes, 1 references, fade above 1 1, below 1 0
+unlit meshes\dungeons\nvlucky38\nvlucky38rmhiwallelevator.nif: 1 shapes, 1 references, fade above 1 1, below 1 0
+unlit meshes\effects\ambient\fxglowsimpfillrndflt.nif: 1 shapes, 1 references, fade above 1 1, below 1 0
+unlit meshes\effects\ambient\fxlightbeambrt02.nif: 1 shapes, 1 references, fade above 1 1, below 1 0
+unlit meshes\effects\ambient\fxmistlow01halfvis.nif: 1 shapes, 1 references, fade above 1 1, below 1 0
+unlit meshes\effects\ambient\fxmistlow01long.nif: 1 shapes, 1 references, fade above 1 1, below 1 0
+unlit meshes\effects\ambient\fxsmokewisps02.nif: 4 shapes, 1 references, fade above 1 1, below 1 0
+unlit meshes\effects\ambient\industrial\indfxlightrays01.nif: 1 shapes, 1 references, fade above 1 1, below 1 0
+unlit meshes\effects\ambient\industrial\indfxlightraysstrtwide02.nif: 1 shapes, 1 references, fade above 1 1, below 1 0
+unlit meshes\nvdlc01\dungeons\casino\restaurant\nvdlc01_smrestaurant_receptionstand.nif: 2 shapes, 1 references, fade above 1 0, below 1 1
+lit meshes\dungeons\vault\lights\lightceilingvault01.nif: 1 shapes, 205 references, fade above 1 32, below 1 173
+lit meshes\dungeons\vaultruined\halls\vlightr03.nif: 1 shapes, 135 references, fade above 1 3, below 1 132
+lit meshes\dungeons\vaultruined\halls\nvvlightr01.nif: 1 shapes, 79 references, fade above 1 24, below 1 55
+lit meshes\dlc04\clutter\lights\dlc04lightwall01on.nif: 2 shapes, 47 references, fade above 1 2, below 1 45
+lit meshes\dungeons\vault\lights\lightceilingvault02.nif: 1 shapes, 40 references, fade above 1 0, below 1 40
+lit meshes\dlc05\dungeons\mz\lights\dlc05light01.nif: 1 shapes, 24 references, fade above 1 19, below 1 5
+lit meshes\nvdlc03\clutter\lights\nvdlc03floodlightsm01.nif: 1 shapes, 19 references, fade above 1 0, below 1 19
+lit meshes\dungeons\vaultruined\halls\nvvlightr03.nif: 1 shapes, 18 references, fade above 1 18, below 1 0
+lit meshes\dungeons\nv_casinolo\nv_ultralux\nv_ul_hanginglamp.nif: 1 shapes, 15 references, fade above 1 7, below 1 8
+lit meshes\dlc04\clutter\lights\dlc04lightceiling01on.nif: 2 shapes, 11 references, fade above 1 5, below 1 6
+lit meshes\dlc04\architecture\backwoodshacks\dlc04shackbarrack01.nif: 1 shapes, 7 references, fade above 1 1, below 1 6
+lit meshes\dlc04\architecture\backwoodshacks\dlc04shack03.nif: 1 shapes, 4 references, fade above 1 0, below 1 4
+lit meshes\nvdlc03\clutter\lights\nvdlc03floodlightsm02.nif: 1 shapes, 4 references, fade above 1 0, below 1 4
+lit meshes\dlc04\architecture\backwoodshacks\dlc04shack02.nif: 1 shapes, 2 references, fade above 1 0, below 1 2
+lit meshes\dungeons\industrial\rooms\indrmbgwallside01.nif: 1 shapes, 2 references, fade above 1 2, below 1 0
+lit meshes\dungeons\vaultruined\halls\nvvlightr04.nif: 1 shapes, 2 references, fade above 1 2, below 1 0
+lit meshes\dlc04\architecture\backwoodshacks\dlc04shack01.nif: 1 shapes, 1 references, fade above 1 0, below 1 1
+lit meshes\dlc04\clutter\lights\dlc04lightceiling01off.nif: 1 shapes, 1 references, fade above 1 0, below 1 1
+lit meshes\dungeons\industrial\rooms\indrmramp01.nif: 1 shapes, 1 references, fade above 1 1, below 1 0
+keyed by a clip meshes\landscape\plants\nvfungusstalk03.nif: 3 shapes, 577 references, fade above 1 577, below 1 0
+keyed by a clip meshes\landscape\plants\nvfungusstalk06.nif: 1 shapes, 381 references, fade above 1 381, below 1 0
+keyed by a clip meshes\landscape\plants\nvfungusstalk05.nif: 1 shapes, 370 references, fade above 1 370, below 1 0
+keyed by a clip meshes\landscape\plants\nvfungusstalk01.nif: 3 shapes, 286 references, fade above 1 286, below 1 0
+keyed by a clip meshes\landscape\plants\nvfungusstalk02.nif: 3 shapes, 283 references, fade above 1 283, below 1 0
+keyed by a clip meshes\landscape\plants\nvfungusstalk04.nif: 3 shapes, 178 references, fade above 1 178, below 1 0
+keyed by a clip meshes\nvdlc03\dungeons\x13\accessories\nvdlc03x13lasertripwire01-512.nif: 1 shapes, 16 references, fade above 1 16, below 1 0
+keyed by a clip meshes\architecture\strip\nvstriplightpollutiondim.nif: 1 shapes, 8 references, fade above 1 8, below 1 0
+keyed by a clip meshes\architecture\strip\imposter\fxglowsimplefillhalf01imposter.nif: 1 shapes, 2 references, fade above 1 2, below 1 0
+keyed by a clip meshes\architecture\strip\imposter\fxglowsimplefillhalf01imposter02.nif: 1 shapes, 2 references, fade above 1 2, below 1 0
+keyed by a clip meshes\architecture\strip\nvstriplightpollution.nif: 1 shapes, 2 references, fade above 1 2, below 1 0
+keyed by a clip meshes\architecture\strip\nvstriplightpollutionrounddim.nif: 1 shapes, 2 references, fade above 1 2, below 1 0
+lit without light of its own meshes\dlc05\dungeons\mz\lights\dlc05light01off.nif: 1 shapes, 5 references, fade above 1 0, below 1 5
+lit without light of its own meshes\dungeons\vaultruined\halls\nvvlightr01off.nif: 1 shapes, 2 references, fade above 1 2, below 1 0

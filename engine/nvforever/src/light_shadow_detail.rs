@@ -321,8 +321,10 @@ fn follow_fixtures(mut known: ResMut<KnownLamps>, new_fixtures: Query<(), NewFix
 /// from the lights' `radius`: until 2026-11-24 the radius carried the size, and the lighting
 /// read it too (a lamp's highlight grew and dimmed, and popped when the size was switched).
 /// Spot lamps get none: they keep the camera's shadow filter.
+#[allow(clippy::too_many_arguments)]
 fn soften(
     settings: Res<LightShadows>,
+    (streamer, sky): (Option<Res<crate::world::Streamer>>, Option<Res<crate::sky::SkyState>>),
     mut hold: ResMut<HoldLightShadowMaps>,
     lights: Query<Lit, Lamps>,
     mut search: LampSearch,
@@ -332,7 +334,7 @@ fn soften(
     let _timed = crate::light_shadows::Timed::start(2);
     let mut sizes: EntityHashMap<f32> = EntityHashMap::default();
     let started = crate::lamp_probe::on().then(std::time::Instant::now);
-    if detailed(settings.choice) {
+    if detailed(settings.active_choice(crate::sky::indoors(streamer.as_deref(), sky.as_deref()))) {
         {
             use crate::lamp_probe::{add, K};
             add(K::SoftenRuns, 1);
@@ -383,12 +385,14 @@ type Contacted<'a> = (&'a GlobalTransform, Option<&'a mut PointLight>, Option<&'
 fn contact(
     mut commands: Commands,
     settings: Res<LightShadows>,
+    streamer: Option<Res<crate::world::Streamer>>,
     sky: Option<Res<crate::sky::SkyState>>,
     cameras: Query<Cameras, crate::fly::WorldCamera>,
     mut lights: Query<Contacted, Lamps>,
     mut logged: Local<Option<(bool, usize)>>,
 ) {
     let _timed = crate::light_shadows::Timed::start(3);
+    let active_choice = settings.active_choice(crate::sky::indoors(streamer.as_deref(), sky.as_deref()));
     let mut on = false;
     let mut at = None;
     for (e, t, has, temporal) in &cameras {
@@ -398,7 +402,7 @@ fn contact(
         // DLSS the vendored march reads the depth of the main pass's viewport only
         // (raymarch.wesl `depth_uv_scale`): before that it threw hard-edged false shadows
         // (playtest videos 2026-11-18, the Prospector Saloon's porch).
-        on = detailed(settings.choice) && !contact_aid_off() && temporal;
+        on = detailed(active_choice) && !contact_aid_off() && temporal;
         if on && !has {
             commands.entity(e).insert((contact_settings(), DepthPrepass));
         } else if !on && has {
@@ -430,7 +434,7 @@ fn contact(
             }
         }
     }
-    let soft = detailed(settings.choice);
+    let soft = detailed(active_choice);
     if *logged != Some((on, count)) && (soft || logged.is_some()) {
         *logged = Some((on, count));
         match (soft, on) {

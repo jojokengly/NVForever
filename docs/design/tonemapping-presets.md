@@ -335,7 +335,10 @@ longer on disk falls back to Default.
   it again in Settings if the new name should also be saved to `NVForever.ini`.)
 - **Instant A/B toggle**: **Toggle Visual Preset** (Controls › Additional Features, unbound
   by default [design]) switches live between the active preset and **Default** for quick
-  side-by-side comparison. Picking a preset on the settings page clears bypass. Toggling
+  side-by-side comparison during play or inside Photo Mode (including while the Visual
+  Preset Editor is open over Photo Mode, unless typing into a text field; when Photo Mode's
+  panel is hidden with `H`, no HUD toast is drawn so before/after screenshots stay clean).
+  Picking a preset on the settings page clears bypass. Toggling
   a preset with a curve override switches the camera's `Tonemapping`; with no HDR camera
   the curve is part of the mesh pipelines' key [documented:
   `engine/vendor/bevy_pbr/src/render/mesh.rs`, `TONEMAP_IN_SHADER`], so that
@@ -375,4 +378,7 @@ The editor now exists (`engine/nvf-platform/src/preset_editor/`, #5831), drawn w
 kit (docs/design/live-tools.md), including an outdoor **Preview Hour** override (#7524)
 that temporarily scrubs the sky and time-of-day lighting without mutating the game
 simulation clock or rolling weather and restores the saved clock on reset, interior entry,
-or close; single-file import and export are still to come.
+or close; it also opens over Photo Mode (keeping Photo Mode frozen while handing cursor and
+input to the editor, with `Esc` closing the editor before Photo Mode, and disabling Preview
+Hour in co-op Photo Mode where the sky view is held); single-file import and export are
+still to come.

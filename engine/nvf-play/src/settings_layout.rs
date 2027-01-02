@@ -383,6 +383,8 @@ mod shared_table_tests {
         ("vanity-camera-distance", "Gameplay"),
         ("camera-recoil", "Gameplay"),
         ("gore-shake", "Gameplay"),
+        ("head-bob-walk", "Gameplay"),
+        ("head-bob-sprint", "Gameplay"),
         ("real-terminals", "Gameplay"),
         ("advanced-movement", "Gameplay"),
         ("movement-weight", "Gameplay"),
@@ -562,6 +564,7 @@ mod shared_table_tests {
         ("cloud-shadows", "Graphics"),
         ("terrain-shadows", "Graphics"),
         ("light-shadows", "Graphics"),
+        ("light-shadows-interior-only", "Graphics"),
         ("bloom", "Graphics"),
         ("glow", "Graphics"),
         ("eye-adaptation", "Graphics"),
@@ -1039,6 +1042,12 @@ mod shared_table_tests {
         assert_eq!(at("cloud-shadows"), "Graphics > Shadows", "after Longer sun shadows (#2670)");
         assert_eq!(at("terrain-shadows"), "Graphics > Shadows", "after Cloud shadows (#2671)");
         assert_eq!(at("light-shadows"), "Graphics > Shadows", "after Terrain shadows (light_shadows.rs)");
+        assert_eq!(at("light-shadows-interior-only"), "Graphics > Shadows", "right after ALCS (experimental)");
+        assert_eq!(after("light-shadows"), "light-shadows-interior-only", "right after ALCS (experimental)");
+        assert_eq!(
+            needs("light-shadows-interior-only"),
+            vec![Rule { parent: "light-shadows", choices: &["Performance", "Quality"], why: "Needs ALCS (experimental)." }]
+        );
         assert_eq!(at("sound-cover"), "Gameplay > Rules", "#2688");
         assert_eq!(at("poker-tables"), "NVF Features > Gameplay");
         assert_eq!(at("caravan-tips"), "Display > Interface");
@@ -1050,6 +1059,10 @@ mod shared_table_tests {
         assert_eq!(at("restart-prompt"), "Display > Interface", "#5091");
         assert_eq!(at("sneak-bounding-box"), "Gameplay > Rules", "#3845");
         assert_eq!(at("bed-lie-down"), "Gameplay > Rules", "#7423");
+        assert_eq!(at("head-bob-walk"), "Gameplay > Camera");
+        assert_eq!(at("head-bob-sprint"), "Gameplay > Camera");
+        assert_eq!(needs("head-bob-walk").iter().map(|r| r.parent).collect::<Vec<_>>(), ["advanced-movement", "camera-motion"]);
+        assert_eq!(needs("head-bob-sprint").iter().map(|r| r.parent).collect::<Vec<_>>(), ["advanced-movement", "camera-motion", "sprint"]);
         assert_eq!(at("real-terminals"), "NVF Features > Gameplay", "#10281, moved by the owner 2026-12-28 (#10519)");
         assert_eq!(at("volumetric-light"), "Graphics > Lighting and Effects", "with the other experimental effects (#3032)");
         assert_eq!(at("volumetric-light-strength"), "Graphics > Lighting and Effects", "right after its switch");
