@@ -375,6 +375,70 @@ pub(crate) struct VehicleBody {
     held: bool,
 }
 
+/// A sphere-sweep hit is only ground the wheel would roll on when a ray in the wheel's
+/// rolling plane corroborates it on the same surface. When a vehicle leans on flat or sloped
+/// ground, the center ray meets that same plane farther out by `sweep_r * (1 / cos_tilt - 1)`,
+/// so we extend the probe to reach the hit's tangent plane and compare perpendicular height
+/// against both the ray and sphere normals (zero on a shared plane at any lean, large when
+/// the sphere grazes a wall or ledge beside a wheel whose center ray hits the floor below).
+/// When the center ray misses completely (a narrow transverse road crack with a void beneath),
+/// fore and aft probes in the wheel's rolling plane corroborate the seam while an unsupported
+/// lateral ledge edge beside the wheel misses all centerline probes and is rejected.
+#[allow(clippy::too_many_arguments)]
+fn ball_hit_is_rollable_ground(
+    q: &crate::world::Queries<'_>,
+    origin_u: [f32; 3],
+    dir: [f32; 3],
+    fwd_w: Vector,
+    ray_len: f32,
+    ball_distance: f32,
+    contact_point: [f32; 3],
+    contact_normal: [f32; 3],
+    sweep_r: f32,
+    filter: &Filter,
+) -> bool {
+    let Some(n_ball) = Vector::new(contact_normal[0], contact_normal[1], contact_normal[2]).try_normalize() else {
+        return false;
+    };
+    let dir_v = Vector::new(dir[0], dir[1], dir[2]);
+    let cos_tilt = (-dir_v).dot(n_ball);
+    if cos_tilt <= 0.15 {
+        return false;
+    }
+    let tol = sweep_r * 0.75;
+    let plane_dist = ball_distance + sweep_r * (1.0 / cos_tilt - 1.0);
+    let probe_len = ray_len
+        .max(plane_dist + tol)
+        .min(ray_len + sweep_r * 4.0);
+    let matches_plane = |r: crate::world::RayHit| -> bool {
+        if r.normal[2] < 0.5 {
+            return false;
+        }
+        let Some(n_ray) = Vector::new(r.normal[0], r.normal[1], r.normal[2]).try_normalize() else {
+            return false;
+        };
+        let delta = Vector::new(
+            r.point[0] - contact_point[0],
+            r.point[1] - contact_point[1],
+            r.point[2] - contact_point[2],
+        );
+        delta.dot(n_ray).abs() <= tol && delta.dot(n_ball).abs() <= tol
+    };
+    match q.ray(origin_u, dir, probe_len, filter) {
+        Some(r) => matches_plane(r),
+        None => {
+            let fore_off = sweep_r * 0.6;
+            [fore_off, -fore_off].into_iter().any(|shift| {
+                let probe_origin = [
+                    origin_u[0] + fwd_w.x * shift,
+                    origin_u[1] + fwd_w.y * shift,
+                    origin_u[2] + fwd_w.z * shift,
+                ];
+                q.ray(probe_origin, dir, probe_len, filter).is_some_and(matches_plane)
+            })
+        }
+    }
+}
 /// Determine whether at least one rearward wheel is grounded using longitudinal mount geometry
 /// (`mount[1]`) rather than slice order in `spec.wheels`.
 fn rear_wheel_grounded(wheels: &[WheelSpec], wheel_hits: &[Option<crate::world::RayHit>]) -> bool {
@@ -1516,7 +1580,22 @@ impl PhysWorld {
                             // (`normal.z < 0.5`) at any distance and fall back to the single ray
                             // so low barriers, walls, posts, or neighboring cars cannot cause
                             // artificial compression or lift.
-                            Ok(Some(sh)) if sh.normal[2] >= 0.5 => {
+                            Ok(Some(sh))
+                                if sh.normal[2] >= 0.5
+                                    && sh.fraction > 1e-4
+                                    && ball_hit_is_rollable_ground(
+                                        &q,
+                                        [mount_m.x / k, mount_m.y / k, mount_m.z / k],
+                                        dir,
+                                        fwd_w,
+                                        ray_len,
+                                        sh.fraction * ray_len,
+                                        sh.point,
+                                        sh.normal,
+                                        sweep_r,
+                                        &filter,
+                                    ) =>
+                            {
                                 let distance = (sh.fraction * ray_len).clamp(0.0, ray_len);
                                 let material = if matches!(sh.owner, Owner::Terrain { .. }) {
                                     None
@@ -1561,6 +1640,10 @@ impl PhysWorld {
                                 q.ray(origin_u, dir, ray_len, &filter)
                             }
                         };
+                        // Reject vertical wall/side hits and rays that start embedded inside solid
+                        // geometry (which report distance 0 and a zero normal); neither is
+                        // rollable ground and either would otherwise compress the spring off a wall.
+                        let hit = hit.filter(|h| h.normal[2] >= 0.5);
                         wheel_hits.push(hit);
                     } else {
                         let probe_off = w.radius * 0.32;
@@ -4987,6 +5070,509 @@ mod tests {
         );
     }
 
+    /// A wheeled fixture plus the numbers the wall tests need: the wheel middle's |x| and the
+    /// wheel sweep-ball radius.
+    struct WallFixture {
+        name: &'static str,
+        spec: VehicleSpawnSpec,
+        wheel_x: f32,
+        ball_r: f32,
+        /// Ceilings for a wheel middle on or over a low ledge:
+        /// `(gap, parked, settling) -> (max sideways units, max tilt degrees)`.
+        ledge_bounds: fn(f32, bool, bool) -> (f32, f32),
+    }
+
+    /// The light 920 kg fixture perched with a wheel on a 30 u ledge. Measured (worst of the
+    /// phase): gap -2: 106.3 u / 61.4 deg settling, 98.7 u / 0.5 deg parked run, 1153.3 u /
+    /// 19.5 deg driving run (upright buggy driving along its post-ledge yaw); gap 0: 105.2 u /
+    /// 61.2 deg settling, 91.7 u / 0.8 deg parked run, 272.8 u / 15.5 deg driving run. Peak
+    /// tilt stays well below both rollover and the 93 deg 3-probe ray reference in every phase.
+    fn light_ledge_bounds(gap: f32, parked: bool, settling: bool) -> (f32, f32) {
+        if settling {
+            (130.0, 70.0)
+        } else if parked {
+            (120.0, 5.0)
+        } else if gap == 0.0 {
+            (350.0, 25.0)
+        } else {
+            (1300.0, 30.0)
+        }
+    }
+
+    fn generic_car_fixture() -> WallFixture {
+        let (spec, _) = calibrated_wheeled_spec(1200.0);
+        WallFixture {
+            name: "generic 1200 kg car",
+            spec,
+            wheel_x: 56.0,
+            ball_r: 9.6,
+            ledge_bounds: |_, parked, settling| {
+                if settling {
+                    (40.0, 32.0)
+                } else if parked {
+                    (20.0, 5.0)
+                } else {
+                    (180.0, 25.0)
+                }
+            },
+        }
+    }
+
+    /// Synthetic light off-road fixture with the physical parameters of the shipped example
+    /// buggy (920 kg, wheel mounts at +/-46, radius 22, travel 26, 38 kN/m), under a neutral
+    /// name: the tests use only these numbers, never the example's identity.
+    fn light_offroad_fixture() -> WallFixture {
+        let mk = |x: f32, y: f32, steerable: bool| WheelSpec {
+            mount: [x, y, -18.0],
+            radius: 22.0,
+            travel: 26.0,
+            stiffness: 38_000.0,
+            damping: 4_200.0,
+            steerable,
+            driven: true,
+            max_steer_rad: 0.55,
+            grip: 2.2,
+        };
+        let spec = VehicleSpawnSpec {
+            drive_kind: DriveKind::Wheeled,
+            mass: 920.0,
+            half_extents: [42.0, 84.0, 14.0],
+            com_offset: [0.0, 0.0, -10.0],
+            wheels: vec![
+                mk(-46.0, 72.0, true),
+                mk(46.0, 72.0, true),
+                mk(-46.0, -68.0, false),
+                mk(46.0, -68.0, false),
+            ],
+            tuning: VehicleTuning {
+                engine_force: 36_000.0,
+                brake_force: 28_000.0,
+                max_speed_units: 1600.0,
+                anti_roll: 5_200.0,
+                linear_drag: 0.12,
+                angular_drag: 1.8,
+                ..Default::default()
+            },
+            position: [0.0, 0.0, 64.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+        WallFixture { name: "light off-road buggy", spec, wheel_x: 46.0, ball_r: 8.8, ledge_bounds: light_ledge_bounds }
+    }
+
+    /// A straight wall (box) beside the left wheels: `gap` is the distance from the left wheel
+    /// middle to the wall face (negative: the wheel middle is inside the wall's footprint),
+    /// `y0..y1` its longitudinal extent.
+    #[derive(Clone, Copy)]
+    struct TestWall {
+        half_h: f32,
+        gap: f32,
+        y0: f32,
+        y1: f32,
+    }
+
+    const SETTLE_STEPS: usize = 90;
+    const RUN_STEPS: usize = 300;
+
+    /// One sample per step from spawn: x, y, z, tilt from upright (degrees), forward speed (m/s).
+    type Trace = Vec<[f32; 5]>;
+
+    fn run_wall_case(fx: &WallFixture, wall: Option<TestWall>, parked: bool, steps: usize) -> Trace {
+        let mut w = flat_ground_world();
+        if let Some(t) = wall {
+            let hx = 10.0;
+            let obj = static_box([hx, (t.y1 - t.y0) * 0.5, t.half_h], layers::STATIC);
+            w.add_ref(
+                &RefPose {
+                    form_id: 2,
+                    position: [-(fx.wheel_x + t.gap) - hx, (t.y0 + t.y1) * 0.5, t.half_h],
+                    rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                    scale: 1.0,
+                },
+                &[obj],
+            );
+            w.update_queries();
+        }
+        let vid = VEHICLE_PHYS_ID_BASE + 140;
+        w.add_vehicle(vid, fx.spec.clone()).unwrap();
+        w.set_vehicle_controls(vid, VehicleControls { handbrake: true, ..Default::default() });
+        let mut trace = Trace::with_capacity(SETTLE_STEPS + steps);
+        for i in 0..SETTLE_STEPS + steps {
+            if i == SETTLE_STEPS && !parked {
+                w.set_vehicle_controls(vid, VehicleControls { throttle: 0.5, ..Default::default() });
+            }
+            w.step();
+            let st = w.vehicle_state(vid).unwrap();
+            let tilt = quat_up_z(st.rot).clamp(-1.0, 1.0).acos().to_degrees();
+            trace.push([
+                st.pos[0],
+                st.pos[1],
+                st.pos[2],
+                tilt,
+                fwd_speed_mps(&st, w.params.units_per_metre),
+            ]);
+        }
+        trace
+    }
+
+    /// Worst deviation of `got` from the matched open-floor `ctl` over steps `range`:
+    /// (sideways units, height units, tilt degrees, speed lost in m/s).
+    fn deviation(got: &Trace, ctl: &Trace, range: std::ops::Range<usize>) -> [f32; 4] {
+        let mut d = [0.0_f32; 4];
+        for i in range {
+            d[0] = d[0].max((got[i][0] - ctl[i][0]).abs());
+            d[1] = d[1].max(got[i][2] - ctl[i][2]);
+            d[2] = d[2].max(got[i][3] - ctl[i][3]);
+            d[3] = d[3].max(ctl[i][4] - got[i][4]);
+        }
+        d
+    }
+
+    const MAX_SIDE_UNITS: f32 = 6.0;
+    const MAX_LIFT_UNITS: f32 = 4.0;
+    const MAX_EXTRA_TILT_DEG: f32 = 2.0;
+    const MAX_SPEED_LOSS_MPS: f32 = 1.5;
+
+    fn check_dev(label: &str, d: [f32; 4]) -> Result<(), String> {
+        if d[0] > MAX_SIDE_UNITS || d[1] > MAX_LIFT_UNITS || d[2] > MAX_EXTRA_TILT_DEG || d[3] > MAX_SPEED_LOSS_MPS {
+            Err(format!(
+                "{label}: side {:.2}u lift {:.2}u tilt {:.2}deg speed-loss {:.2}m/s",
+                d[0], d[1], d[2], d[3]
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// From the wheel middle inside the wall to past one ball radius, every 2 units. Faces 44,
+    /// 50 and 58 of the 46-unit-wheel fixture are gaps -2, +4 and +12.
+    const SWEEP_GAPS: [f32; 9] = [-2.0, 0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0];
+
+    /// Bounds for a wheel middle inside or on the face of a wall taller than the mount: that
+    /// wheel has no ground (its tyre is in the wall), so the car settles on the rest with a
+    /// bounded lean and slip, but it must never be thrown aside, climb, or roll over.
+    fn check_embedded(label: &str, d: [f32; 4]) -> Result<(), String> {
+        if d[0] > 20.0 || d[1] > MAX_LIFT_UNITS || d[2] > 12.0 || d[3] > 4.0 {
+            Err(format!(
+                "{label}: side {:.2}u lift {:.2}u tilt {:.2}deg speed-loss {:.2}m/s",
+                d[0], d[1], d[2], d[3]
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn sweep_wall(fx: &WallFixture, half_h: f32) {
+        // The sweep must reach past one ball radius from the wheel middle.
+        assert!(SWEEP_GAPS[SWEEP_GAPS.len() - 1] >= fx.ball_r);
+        let mut failures = Vec::new();
+        for parked in [true, false] {
+            let ctl = run_wall_case(fx, None, parked, RUN_STEPS);
+            for gap in SWEEP_GAPS {
+                let wall = TestWall { half_h, gap, y0: -3000.0, y1: 3000.0 };
+                let got = run_wall_case(fx, Some(wall), parked, RUN_STEPS);
+                for (phase, range) in
+                    [("settle", 0..SETTLE_STEPS), ("run", SETTLE_STEPS..SETTLE_STEPS + RUN_STEPS)]
+                {
+                    let d = deviation(&got, &ctl, range);
+                    let label = format!(
+                        "{} wall={}u gap={gap} parked={parked} {phase}",
+                        fx.name,
+                        half_h * 2.0
+                    );
+                    // Wheel middle clear of the wall (gap > 0): strict. Wheel middle on or in
+                    // a tall wall: bounded (no ground under that tyre). Wheel middle on or over
+                    // a low wall: the tyre stands on the ledge, bounded by its own dedicated test.
+                    let verdict = if gap > 0.0 {
+                        check_dev(&label, d)
+                    } else if half_h * 2.0 > 60.0 {
+                        check_embedded(&label, d)
+                    } else {
+                        continue;
+                    };
+                    if let Err(e) = verdict {
+                        failures.push(e);
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "wall sweep failures:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn generic_car_beside_low_wall_has_no_push_or_climb_at_any_distance() {
+        sweep_wall(&generic_car_fixture(), 15.0);
+    }
+
+    #[test]
+    fn generic_car_beside_tall_wall_has_no_push_or_climb_at_any_distance() {
+        sweep_wall(&generic_car_fixture(), 100.0);
+    }
+
+    #[test]
+    fn light_offroad_car_beside_low_wall_has_no_push_or_climb_at_any_distance() {
+        sweep_wall(&light_offroad_fixture(), 15.0);
+    }
+
+    #[test]
+    fn light_offroad_car_beside_tall_wall_has_no_push_or_climb_at_any_distance() {
+        sweep_wall(&light_offroad_fixture(), 100.0);
+    }
+
+    /// A wheel middle on or over a 30 u wall is over the wall's top, which is ground the tyre
+    /// can stand on (a single ray through the wheel middle reports the same ledge): the
+    /// mount is above the ledge, so the wheel is held up by it, that side of the car is raised
+    /// and leans onto the ledge, and the tyre then slides off its edge and lands back upright.
+    /// Every phase enforces lift <= 30 u (the ledge height, measured <= 21.9 u), sideways
+    /// bounds, and non-vacuous tilt ceilings well below rollover (generic car <= 25.3 deg;
+    /// light fixture <= 61.4 deg settling, <= 0.8 deg parked run, <= 19.5 deg driving run).
+    #[test]
+    fn wheel_middle_over_a_low_ledge_is_bounded_by_the_ledge_in_both_phases() {
+        for fx in [generic_car_fixture(), light_offroad_fixture()] {
+            for gap in [-2.0_f32, 0.0] {
+                for parked in [true, false] {
+                    let ctl = run_wall_case(&fx, None, parked, RUN_STEPS);
+                    let wall = TestWall { half_h: 15.0, gap, y0: -3000.0, y1: 3000.0 };
+                    let got = run_wall_case(&fx, Some(wall), parked, RUN_STEPS);
+                    assert!(got.iter().all(|s| s.iter().all(|v| v.is_finite())));
+                    for (phase, range) in
+                        [("settle", 0..SETTLE_STEPS), ("run", SETTLE_STEPS..got.len())]
+                    {
+                        let d = deviation(&got, &ctl, range);
+                        let label = format!("{} gap={gap} parked={parked} {phase}", fx.name);
+                        assert!(d[1] <= 30.0, "{label}: rose {:.1} u on a 30 u ledge", d[1]);
+                        let (side_max, tilt_max) = (fx.ledge_bounds)(gap, parked, phase == "settle");
+                        assert!(
+                            d[0] <= side_max,
+                            "{label}: slid {:.1} u (ceiling {side_max})",
+                            d[0]
+                        );
+                        assert!(
+                            d[2] <= tilt_max,
+                            "{label}: tilted {:.1} deg (ceiling {tilt_max})",
+                            d[2]
+                        );
+                    }
+                }
+            }
+        }
+    }
+    /// Drive from open floor, at about 30 km/h, past the near end of a 30 u wall whose face is
+    /// `gap` from the left wheel middle. Asserts the wheels really cross from clear ground to
+    /// beside the wall and that the car is not thrown, tilted, lifted or slowed.
+    /// Far beyond where the car can get in the run, so the far end is never reached.
+    const WALL_LEN: f32 = 12_000.0;
+
+    fn drive_past_wall_end(fx: &WallFixture, gap: f32) {
+        const ENTRY_MPS: f32 = 8.33;
+        let steps = 300;
+        let ctl = run_wall_case(fx, None, false, steps);
+        let f = if ctl[SETTLE_STEPS + steps - 1][1] >= ctl[0][1] { 1.0_f32 } else { -1.0 };
+        let lead_off = fx.spec.wheels.iter().map(|w| f * w.mount[1]).fold(f32::MIN, f32::max);
+        let tail_off = fx.spec.wheels.iter().map(|w| f * w.mount[1]).fold(f32::MAX, f32::min);
+        let i0 = (SETTLE_STEPS..ctl.len()).find(|&i| ctl[i][4] >= ENTRY_MPS).expect("reaches 30 km/h");
+        // The wall starts 40 u ahead of the lead wheel at the moment the control car is at speed.
+        let s_near = f * ctl[i0][1] + lead_off + 40.0;
+        let (y0, y1) = if f > 0.0 { (s_near, s_near + WALL_LEN) } else { (-(s_near + WALL_LEN), -s_near) };
+        let got = run_wall_case(fx, Some(TestWall { half_h: 15.0, gap, y0, y1 }), false, steps);
+        let label = format!("{} gap={gap} wall-end", fx.name);
+        // Clear at spawn, and the tail wheel ends beside the wall: the wheels really crossed.
+        assert!(f * got[0][1] + lead_off < s_near, "{label}: lead wheel must start clear of the wall");
+        let last = got.last().unwrap();
+        let s_far = s_near + WALL_LEN;
+        let tail_s = f * last[1] + tail_off;
+        assert!(
+            tail_s >= s_near && tail_s <= s_far,
+            "{label}: tail wheel must finish within the wall bounds ({s_near:.0}..={s_far:.0}), at {tail_s:.0}"
+        );
+        // The driven run itself (not just the control) is at speed when the lead wheel reaches
+        // the wall end.
+        let j = (SETTLE_STEPS..got.len())
+            .find(|&i| f * got[i][1] + lead_off >= s_near)
+            .unwrap_or_else(|| panic!("{label}: lead wheel never reached the wall end"));
+        assert!(
+            got[j][4] >= ENTRY_MPS * 0.9,
+            "{label}: wall run speed {:.2} m/s at the wall end, expected about 30 km/h",
+            got[j][4]
+        );
+        // Every sample, including settling, is compared with the matched open-floor control.
+        let d = deviation(&got, &ctl, 0..got.len());
+        if let Err(e) = check_dev(&label, d) {
+            panic!("{e} (entry speed {:.1} m/s at step {i0})", ctl[i0][4]);
+        }
+    }
+
+    #[test]
+    fn generic_car_driving_past_the_end_of_a_low_wall_is_not_thrown_sideways() {
+        let fx = generic_car_fixture();
+        for gap in [2.0_f32, 4.0, 6.0, 10.0] {
+            drive_past_wall_end(&fx, gap);
+        }
+    }
+
+    #[test]
+    fn light_offroad_car_driving_past_the_end_of_a_low_wall_is_not_thrown_sideways() {
+        let fx = light_offroad_fixture();
+        for gap in [2.0_f32, 4.0, 6.0, 10.0] {
+            drive_past_wall_end(&fx, gap);
+        }
+    }
+
+    /// Negative control for the "ray finds nothing" fallback: with no floor anywhere, a ledge
+    /// whose top edge sits beside the left wheels (offset along the axle, within ball reach)
+    /// must not ground them, even though the ball touches the edge with an upward-leaning
+    /// normal. The ledge under the wheel middle does ground them (positive control).
+    #[test]
+    fn unsupported_lateral_ledge_edge_does_not_ground_a_wheel() {
+        let grounded_left = |ledge_inner_x: f32| -> bool {
+            let mut w = PhysWorld::new(PhysParams::default());
+            let hx = 50.0;
+            w.add_ref(
+                &RefPose {
+                    form_id: 3,
+                    position: [ledge_inner_x - hx, 0.0, -20.0],
+                    rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                    scale: 1.0,
+                },
+                &[static_box([hx, 1200.0, 20.0], layers::STATIC)],
+            );
+            w.update_queries();
+            let (mut spec, eq_z) = calibrated_wheeled_spec(1200.0);
+            spec.position = [0.0, 0.0, eq_z];
+            let vid = VEHICLE_PHYS_ID_BASE + 141;
+            w.add_vehicle(vid, spec).unwrap();
+            w.step();
+            let st = w.vehicle_state(vid).unwrap();
+            st.wheels[0].grounded || st.wheels[2].grounded
+        };
+        // Ledge top z = 0, inner edge 5 u outboard of the left wheel middle (x = -56).
+        assert!(!grounded_left(-61.0), "a raised edge beside the wheel must not ground it");
+        // Ledge reaching under the wheel middle grounds it.
+        assert!(grounded_left(-40.0), "ground under the wheel middle must ground it");
+    }
+
+    /// Verify tilted-wheel ground corroboration, transverse void-seam bridging, and rejection
+    /// of vertical wall faces on fallback rays.
+    #[test]
+    fn tilted_wheel_corroborates_ground_and_seam_but_rejects_vertical_wall() {
+        let id_rot = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+        // 1. A car rolled 35 deg on flat ground near full suspension extension: the sphere touches
+        //    z = 0 within ray_len while the slanted center ray needs > ray_len to reach z = 0.
+        //    The downhill wheels must still ground cleanly instead of dropping out mid-lean.
+        {
+            let mut w = flat_ground_world();
+            let (mut spec, _) = calibrated_wheeled_spec(1200.0);
+            let roll = Rotation::from_axis_angle(Vector::Y, 35.0_f32.to_radians());
+            // Place right-wheel mount (x=+56, z=-20) at height 40.2 u so sphere hits z=0 at
+            // ball_distance ~47.0 (<= ray_len 48) while the 35-deg center ray reaches z=0 at ~49.1 u.
+            let right_mount = roll * Vector::new(56.0, 76.0, -20.0);
+            spec.position = [0.0, 0.0, 40.2 - right_mount.z];
+            spec.rotation = [roll.x, roll.y, roll.z, roll.w];
+            let vid = VEHICLE_PHYS_ID_BASE + 142;
+            w.add_vehicle(vid, spec).unwrap();
+            let dir = -(roll * Vector::Z);
+            let m_u = [right_mount.x, right_mount.y, 40.2];
+            assert!(
+                w.queries_no_hitvol()
+                    .ray(m_u, [dir.x, dir.y, dir.z], 48.0, &Filter { exclude: vec![Key::Ref(vid)], ..Filter::default() })
+                    .is_none(),
+                "precondition: slanted center ray within ray_len must miss flat ground"
+            );
+            w.step();
+            let st = w.vehicle_state(vid).unwrap();
+            assert!(
+                st.wheels[1].grounded && st.wheels[3].grounded,
+                "downhill wheels of a 35-deg leaning car on flat ground must stay grounded"
+            );
+        }
+
+        // 2. A narrow 6 u transverse road crack with open void underneath: the center ray misses
+        //    into the void, and fore/aft rolling-plane probes corroborate the seam even at 20 deg roll.
+        for roll_deg in [0.0_f32, 20.0_f32] {
+            let mut w = PhysWorld::new(PhysParams::default());
+            // Two road slabs separated by a 6 u crack centered at front-wheel mount y = 76.
+            w.add_ref(
+                &RefPose { form_id: 4, position: [0.0, -127.0, -20.0], rotation: id_rot, scale: 1.0 },
+                &[static_box([400.0, 200.0, 20.0], layers::GROUND)],
+            );
+            w.add_ref(
+                &RefPose { form_id: 5, position: [0.0, 279.0, -20.0], rotation: id_rot, scale: 1.0 },
+                &[static_box([400.0, 200.0, 20.0], layers::GROUND)],
+            );
+            w.update_queries();
+            let (mut spec, eq_z) = calibrated_wheeled_spec(1200.0);
+            let roll = Rotation::from_axis_angle(Vector::Y, roll_deg.to_radians());
+            let right_mount = roll * Vector::new(56.0, 76.0, -20.0);
+            spec.position = if roll_deg == 0.0 {
+                [0.0, 0.0, eq_z]
+            } else {
+                [0.0, 0.0, 38.0 - right_mount.z]
+            };
+            spec.rotation = [roll.x, roll.y, roll.z, roll.w];
+            let vid = VEHICLE_PHYS_ID_BASE + 143;
+            let mount_world = [
+                spec.position[0] + right_mount.x,
+                spec.position[1] + right_mount.y,
+                spec.position[2] + right_mount.z,
+            ];
+            let dir = -(roll * Vector::Z);
+            w.add_vehicle(vid, spec).unwrap();
+            assert!(
+                w.queries_no_hitvol()
+                    .ray(mount_world, [dir.x, dir.y, dir.z], 80.0, &Filter { exclude: vec![Key::Ref(vid)], ..Filter::default() })
+                    .is_none(),
+                "precondition: center ray at roll={roll_deg} deg must miss into the 6 u void crack"
+            );
+            w.step();
+            let st = w.vehicle_state(vid).unwrap();
+            assert!(
+                st.wheels[1].grounded,
+                "transverse 6 u void seam must stay grounded at roll={roll_deg} deg"
+            );
+        }
+
+        // 3. A rolled car whose wheel cast points into a vertical wall face (normal.z == 0) must
+        //    not ground off the vertical face via the single-ray fallback.
+        {
+            let mut w = PhysWorld::new(PhysParams::default());
+            // Vertical wall face at x = -40 (z = 0..200), no floor underneath.
+            w.add_ref(
+                &RefPose { form_id: 6, position: [-60.0, 0.0, 100.0], rotation: id_rot, scale: 1.0 },
+                &[static_box([20.0, 600.0, 100.0], layers::STATIC)],
+            );
+            w.update_queries();
+            let (mut spec, _) = calibrated_wheeled_spec(1200.0);
+            // Roll +55 deg so -up_w = (-sin 55, 0, -cos 55) points left-and-down into x = -40.
+            let roll = Rotation::from_axis_angle(Vector::Y, 55.0_f32.to_radians());
+            spec.position = [20.0, 0.0, 100.0];
+            spec.rotation = [roll.x, roll.y, roll.z, roll.w];
+            let left_mount = roll * Vector::new(-56.0, 76.0, -20.0);
+            let mount_world = [
+                spec.position[0] + left_mount.x,
+                spec.position[1] + left_mount.y,
+                spec.position[2] + left_mount.z,
+            ];
+            let dir = -(roll * Vector::Z);
+            let vid = VEHICLE_PHYS_ID_BASE + 144;
+            w.add_vehicle(vid, spec).unwrap();
+            let raw_hit = w.queries_no_hitvol().ray(
+                mount_world,
+                [dir.x, dir.y, dir.z],
+                48.0,
+                &Filter { exclude: vec![Key::Ref(vid)], ..Filter::default() },
+            );
+            assert!(
+                raw_hit.is_some_and(|h| h.normal[2] < 0.1),
+                "precondition: tilted wheel ray must strike the vertical wall face, got {raw_hit:?}"
+            );
+            w.step();
+            let st = w.vehicle_state(vid).unwrap();
+            assert!(
+                st.wheels.iter().all(|wh| !wh.grounded),
+                "tilted wheel ray striking a vertical wall face must not ground"
+            );
+        }
+    }
     #[test]
     fn buggy_drop_120_units_compresses_without_bottoming_out() {
         let mut w = flat_ground_world();
