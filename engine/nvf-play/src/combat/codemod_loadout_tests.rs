@@ -532,12 +532,23 @@ fn codemod_loadout_scales_player_spread_and_recoil_and_resets_when_cleared() {
             cy.phase = Phase::Ready;
         }
     }
+    // Step once with trigger released so the semi-auto cycle clears `held` before firing.
+    step(&mut a);
+    {
+        let c = a.world().resource::<Combat>();
+        assert_eq!(c.cycle.as_ref().map(|cy| cy.phase), Some(Phase::Ready));
+        assert_eq!(c.kick.climb_deg, 0.0);
+        assert_eq!(c.kick.bloom, 0.0);
+        assert_eq!(c.kick.burst, 0);
+    }
     a.world_mut().resource_mut::<PlayerControl>().trigger = true;
     step(&mut a);
     a.world_mut().resource_mut::<PlayerControl>().trigger = false;
     assert_eq!(a.world().resource::<Player>().pitch, 0.0);
     assert_eq!(a.world().resource::<Player>().heading, 0.0);
     let zero_recoil = a.world().resource::<Combat>();
+    assert_eq!(zero_recoil.kick.burst, 1);
+    assert!(zero_recoil.kick.bloom > 0.0);
     assert_eq!(zero_recoil.kick.climb_deg, 0.0);
     assert_eq!(zero_recoil.kick.climb_yaw_deg, 0.0);
     assert_eq!(zero_recoil.kick_left, [0.0; 2]);
