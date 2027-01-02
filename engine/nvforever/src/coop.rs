@@ -9045,7 +9045,7 @@ mod tests {
             nodes: vec![RigNode { name: Some("Cup".into()), parent: None, local: Transform::IDENTITY, hidden: false, billboard: None }],
             shapes: vec![RigShape { node: 0, mesh: default(), material: default(), skin: None, morph: None,
                 look: ("Cup".into(), [0.0; 3], 1.0, 1.0), refraction: 0.0, animated: false, external_emittance: false, block: 0 }],
-            idle: None, door: None, groups: Vec::new(), effect: None,
+            hidden_shapes: Vec::new(), idle: None, door: None, groups: Vec::new(), effect: None,
         }), ..default() };
         let mut empty = cup.clone();
         empty.rig.as_mut().unwrap().shapes.clear();

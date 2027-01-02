@@ -502,7 +502,7 @@ mod tests {
             ],
             shapes: vec![RigShape { node: 1, mesh: default(), material: default(), skin: None, morph: None,
                 look: ("Plate".into(), [0.0; 3], 1.0, 1.0), refraction: 0.0, external_emittance: false, animated: false, block: 0 }],
-            idle: None, door: None, groups: Vec::new(), effect: None,
+            hidden_shapes: Vec::new(), idle: None, door: None, groups: Vec::new(), effect: None,
         }), ..default() };
         let clip = |accum: Option<&str>| Arc::new(Clip::from_sequence(&Sequence {
             block: 0, name: Some("Eat".into()), start_time: 0.0, stop_time: 1.0,
@@ -599,7 +599,7 @@ mod tests {
             ],
             shapes: vec![RigShape { node: 1, mesh: default(), material: default(), skin: None, morph: None,
                 look: ("OwnedGlow".into(), [0.0; 3], 1.0, 1.0), refraction: 0.0, external_emittance: false, animated: true, block: 0 }],
-            idle: None, door: None, groups: Vec::new(), effect: None,
+            hidden_shapes: Vec::new(), idle: None, door: None, groups: Vec::new(), effect: None,
         }), ..default() };
         let mut queue = CommandQueue::default();
         let (root, nodes, bone) = attach_model(&mut Commands::new(&mut queue, &world), &rig, &prepared,
@@ -691,7 +691,7 @@ mod tests {
                 ],
                 shapes: vec![RigShape { node: 1, mesh: default(), material: default(), skin: None, morph: None,
                     look: ("OwnedGlow".into(), [0.0; 3], 1.0, 1.0), refraction: 0.0, external_emittance: false, animated: true, block: 0 }],
-                idle: None, door: None, groups: Vec::new(), effect: None,
+                hidden_shapes: Vec::new(), idle: None, door: None, groups: Vec::new(), effect: None,
             }), ..default() };
             let mut queue = CommandQueue::default();
             let (root, ..) = attach_model(&mut Commands::new(&mut queue, &world), &rig, &prepared,
@@ -750,7 +750,7 @@ mod tests {
             ],
             shapes: vec![RigShape { node: 1, mesh: default(), material: mat_handle.clone(), skin: None, morph: None,
                 look: ("ItemShape".into(), [0.0; 3], 1.0, 1.0), refraction: 0.0, external_emittance: false, animated: false, block: 0 }],
-            idle: None, door: None, groups: Vec::new(), effect: None,
+            hidden_shapes: Vec::new(), idle: None, door: None, groups: Vec::new(), effect: None,
         }), ..default() };
 
         // Case-insensitive Prn match + PlayerFirst layer + first_person/shade_light material flags.

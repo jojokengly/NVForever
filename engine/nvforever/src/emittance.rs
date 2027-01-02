@@ -655,7 +655,7 @@ mod tests {
         };
         let rig = nvf_assets::model::Rig {
             nodes: vec![], shapes: vec![shape(true, false), shape(false, false), shape(true, true)],
-            idle: None, door: None, groups: vec![], effect: None,
+            hidden_shapes: Vec::new(), idle: None, door: None, groups: vec![], effect: None,
         };
         let drawn = entities.clone();
         let driven = app

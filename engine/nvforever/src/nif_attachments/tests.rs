@@ -996,6 +996,7 @@ fn indexed_rig_spawn_preserves_group_rig_and_unrelated_prepared_materials() {
     authored.rig = Some(Rig {
         nodes,
         shapes,
+        hidden_shapes: Vec::new(),
         idle: Some(attached_clip),
         door: None,
         groups: Vec::new(),

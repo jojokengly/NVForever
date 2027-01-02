@@ -465,6 +465,7 @@ mod tests {
             rig: Some(Rig {
                 nodes: vec![node("Scene Root", None, Vec3::ZERO), node("Trunk", Some(0), Vec3::ZERO), node("Bip01 Head", Some(1), Vec3::new(0.0, 0.0, 10.0))],
                 shapes: Vec::new(),
+                hidden_shapes: Vec::new(),
                 idle: None,
                 door: None,
                 groups: vec![breathe, talking],
@@ -488,7 +489,7 @@ mod tests {
         let breathing = Playing::new("harold", &model.rig.as_ref().unwrap().groups[0], |n| nodes.get(n).copied());
         app.world_mut().entity_mut(root).insert((rig, breathing));
         // An object whose model has no Talking.
-        let plain = Arc::new(PreparedModel { rig: Some(Rig { nodes: Vec::new(), shapes: Vec::new(), idle: None, door: None, groups: vec![clip("Forward", 1.0, 0)], effect: None }), ..Default::default() });
+        let plain = Arc::new(PreparedModel { rig: Some(Rig { nodes: Vec::new(), shapes: Vec::new(), hidden_shapes: Vec::new(), idle: None, door: None, groups: vec![clip("Forward", 1.0, 0)], effect: None }), ..Default::default() });
         let other = app.world_mut().spawn(GroupRig::new(0x0001_0001, plain, "door.nif", HashMap::new())).id();
         app.update();
         assert!(app.world().get::<NoTalkClip>(other).is_some());

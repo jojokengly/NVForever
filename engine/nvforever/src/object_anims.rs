@@ -690,6 +690,7 @@ mod tests {
             rig: Some(nvf_assets::model::Rig {
                 nodes: Vec::new(),
                 shapes: Vec::new(),
+                hidden_shapes: Vec::new(),
                 idle,
                 door: None,
                 groups,

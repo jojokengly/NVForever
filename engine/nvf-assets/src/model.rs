@@ -474,11 +474,25 @@ pub struct DoorClips {
     pub close: Clip,
 }
 
+/// A permanently `APP_CULLED` shape preserved on a [`Rig`] for dynamic consumers
+/// (e.g. `DroppedRoot`) that may reveal hidden NIF nodes at runtime, kept out of
+/// [`Rig::shapes`] so ordinary world rigs and `model::geometry` contracts stay unchanged.
+#[derive(Debug, Clone)]
+pub struct RigHiddenShape {
+    pub shape: RigShape,
+    /// `true` when the shape itself carries `APP_CULLED` (flag bit 0), `false` when it
+    /// is hidden solely by an ancestor node.
+    pub self_hidden: bool,
+}
+
 /// An animated model's scene graph, spawned per reference.
 #[derive(Debug, Clone)]
 pub struct Rig {
     pub nodes: Vec<RigNode>,
     pub shapes: Vec<RigShape>,
+    /// Permanently `APP_CULLED` (`for_good`) shapes preserved for dynamic consumers
+    /// ([`Self::spawn_hidden_shapes`]), kept out of [`Self::shapes`].
+    pub hidden_shapes: Vec<RigHiddenShape>,
     /// The sequence played in a loop [hypothesis: placed objects play their embedded
     /// `Idle` sequence from load, else `SpecialIdle` (windmills); docs/spec-notes/nif.md
     /// §6].
@@ -555,6 +569,55 @@ impl Rig {
         (root, drawn, names)
     }
 
+    /// Attach a rig shape's mesh, material, optional morph and optional skin onto its
+    /// spawned rig node entity (`entities[shape.node]`).
+    fn attach_shape(commands: &mut Commands, entities: &[Entity], shape: &RigShape) -> Entity {
+        let e = entities[shape.node];
+        let mut cmd = commands.entity(e);
+        cmd.insert((Mesh3d(shape.mesh.clone()), MeshMaterial3d(shape.material.clone())));
+        if let Some(morph) = &shape.morph {
+            cmd.insert(crate::morph::PlayingMorph::new(entities[0], morph.clone()));
+        }
+        if let Some((binds, joints)) = &shape.skin {
+            let joints = joints.iter().map(|&j| entities[j]).collect();
+            cmd.insert((SkinnedMesh { inverse_bindposes: binds.clone(), joints }, DynamicSkinnedMeshBounds));
+        }
+        e
+    }
+
+    /// Attach permanently `APP_CULLED` shapes ([`Self::hidden_shapes`]) onto their exact
+    /// spawned rig node entities (from [`Self::spawn_indexed`]), returning the entities
+    /// that received meshes. Uses the same `self_hidden || !ancestor_hides` visibility
+    /// rule as static `hidden_shapes` consumers so revealing a hidden ancestor group
+    /// reveals its child meshes while self-hidden shapes stay `Visibility::Hidden`.
+    pub fn spawn_hidden_shapes(&self, commands: &mut Commands, entities: &[Entity]) -> Vec<Entity> {
+        let mut spawned = Vec::with_capacity(self.hidden_shapes.len());
+        for hidden in &self.hidden_shapes {
+            let s = &hidden.shape;
+            if s.node >= entities.len() {
+                continue;
+            }
+            let mut ancestor_hides = false;
+            let mut cur = self.nodes.get(s.node).and_then(|n| n.parent);
+            while let Some(idx) = cur {
+                if self.nodes[idx].hidden {
+                    ancestor_hides = true;
+                    break;
+                }
+                cur = self.nodes[idx].parent;
+            }
+            let vis = if hidden.self_hidden || !ancestor_hides {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            };
+            let e = Self::attach_shape(commands, entities, s);
+            commands.entity(e).insert(vis);
+            spawned.push(e);
+        }
+        spawned
+    }
+
     /// The existing rig producer plus its exact node vector, independent of names.
     pub fn spawn_indexed(
         &self, commands: &mut Commands, parent: Entity, transform: Transform,
@@ -580,17 +643,7 @@ impl Rig {
         }
         let mut drawn = Vec::with_capacity(self.shapes.len());
         for s in &self.shapes {
-            let e = entities[s.node];
-            let mut cmd = commands.entity(e);
-            cmd.insert((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone())));
-            if let Some(morph) = &s.morph {
-                cmd.insert(crate::morph::PlayingMorph::new(entities[0], morph.clone()));
-            }
-            if let Some((binds, joints)) = &s.skin {
-                let joints = joints.iter().map(|&j| entities[j]).collect();
-                cmd.insert((SkinnedMesh { inverse_bindposes: binds.clone(), joints }, DynamicSkinnedMeshBounds));
-            }
-            drawn.push(e);
+            drawn.push(Self::attach_shape(commands, &entities, s));
         }
         let mut by_name: HashMap<String, Entity> = HashMap::new();
         for (n, e) in self.nodes.iter().zip(&entities) {
@@ -1248,8 +1301,9 @@ impl ModelCache {
             self.forget_geometry(k);
             if let Some(Some(m)) = self.map.remove(k) {
                 let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.material);
+                let rig_hidden = m.rig.iter().flat_map(|r| &r.hidden_shapes).map(|s| &s.shape.material);
                 let hidden = m.hidden_shapes.iter().map(|s| &s.material);
-                for h in m.shapes.iter().map(|s| &s.material).chain(hidden).chain(rig) {
+                for h in m.shapes.iter().map(|s| &s.material).chain(hidden).chain(rig).chain(rig_hidden) {
                     hints.note(materials, h, *since, now);
                 }
             }
@@ -1318,8 +1372,9 @@ fn model_in_use(m: &Arc<PreparedModel>, mesh_copies: &HashMap<usize, usize>) -> 
         return true;
     }
     let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh);
+    let rig_hidden = m.rig.iter().flat_map(|r| &r.hidden_shapes).map(|s| &s.shape.mesh);
     let hidden = m.hidden_shapes.iter().map(|s| &s.mesh);
-    for mesh in m.shapes.iter().map(|s| &s.mesh).chain(hidden).chain(rig) {
+    for mesh in m.shapes.iter().map(|s| &s.mesh).chain(hidden).chain(rig).chain(rig_hidden) {
         if let Handle::Strong(a) = mesh {
             if Arc::strong_count(a) > mesh_copies.get(&(Arc::as_ptr(a) as usize)).copied().unwrap_or(0) {
                 return true;
@@ -1330,7 +1385,7 @@ fn model_in_use(m: &Arc<PreparedModel>, mesh_copies: &HashMap<usize, usize>) -> 
     for s in m.shapes.iter().chain(&m.hidden_shapes) {
         h.add(&s.material);
     }
-    for s in m.rig.iter().flat_map(|r| &r.shapes) {
+    for s in m.rig.iter().flat_map(|r| r.shapes.iter().chain(r.hidden_shapes.iter().map(|hs| &hs.shape))) {
         h.add(&s.material);
         if let Some((b, _)) = &s.skin {
             h.add(b);
@@ -1457,8 +1512,9 @@ impl ModelCache {
                     continue;
                 }
                 let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh);
+                let rig_hidden = m.rig.iter().flat_map(|r| &r.hidden_shapes).map(|s| &s.shape.mesh);
                 let hidden = m.hidden_shapes.iter().map(|s| &s.mesh);
-                if let Some(h) = m.shapes.iter().map(|s| &s.mesh).chain(hidden).chain(rig).find(|h| h.id() == *id) {
+                if let Some(h) = m.shapes.iter().map(|s| &s.mesh).chain(hidden).chain(rig).chain(rig_hidden).find(|h| h.id() == *id) {
                     offered.insert(*k, h.clone());
                 }
             }
@@ -1483,8 +1539,9 @@ impl ModelCache {
         let mut out = HashMap::new();
         for m in self.map.values().flatten() {
             let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh);
+            let rig_hidden = m.rig.iter().flat_map(|r| &r.hidden_shapes).map(|s| &s.shape.mesh);
             let hidden = m.hidden_shapes.iter().map(|s| &s.mesh);
-            for h in m.shapes.iter().map(|s| &s.mesh).chain(hidden).chain(rig) {
+            for h in m.shapes.iter().map(|s| &s.mesh).chain(hidden).chain(rig).chain(rig_hidden) {
                 if let Handle::Strong(a) = h {
                     *out.entry(Arc::as_ptr(a) as usize).or_insert(0) += 1;
                 }
@@ -2706,7 +2763,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
                 }
             })
             .collect();
-        Some((Rig { nodes, shapes: Vec::new(), idle, door, groups, effect }, index))
+        Some((Rig { nodes, shapes: Vec::new(), hidden_shapes: Vec::new(), idle, door, groups, effect }, index))
         })
         .flatten();
 
@@ -2816,29 +2873,36 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
         props.billboard = billboard;
         props.scale_animated = scaled;
         if props.is_helper(shaded) {
-            if props.is_bare() {
+            if !for_good && props.is_bare() {
                 editor_shapes.push(shape_name);
             }
             continue;
         }
         props.unseen = props.stored_unseen(&dec, path);
-        if props.unseen {
+        if !for_good && props.unseen {
             unseen_shapes.push(shape_name.clone());
         }
         if let Some(set) = swap_of.get(&o.block) {
-            if props.use_texture_set(set) > 0 {
+            if props.use_texture_set(set) > 0 && !for_good {
                 swapped.push(format!("{shape_name} → {}", props.textures.first().map_or("-", String::as_str)));
             }
         }
         if first_person {
-            first_textures += props.use_first_person_textures(|p| game.vfs.exists(p));
-            first_worn += props.first_person_texture_count();
+            let n = props.use_first_person_textures(|p| game.vfs.exists(p));
+            if !for_good {
+                first_textures += n;
+                first_worn += props.first_person_texture_count();
+            }
         }
         let Some(AdmittedShape { mut mesh, triangles: tris, skin, stored }) = rejected.admit(o.block, &dec, shape, data) else { continue };
         // A skinned shape is moved by its joints, which the shader's instance transform does
         // not show: it keeps its model-size fade distance (#8385).
         props.skinned = skin.is_some();
-        let managed_morph = managed_morphs.get(&o.block).filter(|m| m.num_vertices() == mesh.count_vertices()).cloned();
+        let managed_morph = if for_good {
+            None
+        } else {
+            managed_morphs.get(&o.block).filter(|m| m.num_vertices() == mesh.count_vertices()).cloned()
+        };
         if managed_morph.is_some() {
             // [design, #2685] Keep the source available for private rig mesh copies.
             mesh.asset_usage = RenderAssetUsages::all();
@@ -2860,7 +2924,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
         let (mut material, missing_diffuse) = shape_material_with(&props, &mut mesh, sink, crate::tangents::Tangents::Stored(&stored, crate::tangents::Shapes::Models));
         // An actor's part asks for this when it is put on (`ActorCtx::worn_cores`): the file is
         // read here, where the model is built, and the answer remembered.
-        if let (true, Some(core)) = (rig.is_some(), &material.extension.solid_core) {
+        if let (true, Some(core)) = (rig.is_some() && !for_good, &material.extension.solid_core) {
             sink.solid_texels(&core.texture);
         }
         // A billboard glow card's scale in its model (from below the root, which a placed
@@ -2923,9 +2987,11 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
         let drawn = mesh.indices().map_or(0, |i| i.len() / 3);
         let segments = segment_triangles(shape, tris).filter(|_| drawn == tris).unwrap_or_default();
         // The rig's copy of a skinned mesh carries the joint attributes; the static
-        // copy draws the bind pose without them.
+        // copy draws the bind pose without them. Permanently APP_CULLED shapes
+        // (`for_good`) are kept in `r.hidden_shapes` (and `out.hidden_shapes`), not in
+        // `r.shapes`, while still preserving their exact rig node and skin bindings.
         let rig_skinned = match (&rig, skin) {
-            (Some((_, index)), Some(skin)) => {
+            (Some((_, index)), Some(skin)) if index.contains_key(&o.block) => {
                 let joints: Option<Vec<usize>> = skin.bones.iter().map(|b| index.get(b).copied()).collect();
                 joints.map(|joints| {
                     let mut m = mesh.clone();
@@ -2957,7 +3023,12 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
                 let animated = animated_shapes.contains(&shape_name);
                 let (e, m) = props.emissive_parts();
                 let look = (shape_name.clone(), e, m, props.alpha_part());
-                r.shapes.push(RigShape { node, mesh, material: material.clone(), skin, look, refraction: props.refraction_part(), external_emittance: props.external_emittance(), animated, morph: managed_morph, block: o.block as u32 });
+                let rig_shape = RigShape { node, mesh, material: material.clone(), skin, look, refraction: props.refraction_part(), external_emittance: props.external_emittance(), animated, morph: managed_morph, block: o.block as u32 };
+                if for_good {
+                    r.hidden_shapes.push(RigHiddenShape { shape: rig_shape, self_hidden });
+                } else {
+                    r.shapes.push(rig_shape);
+                }
             }
         }
         let prepared = PreparedShape {
@@ -3153,7 +3224,7 @@ mod tests {
         assert!(forward.check().is_ok(), "a clip with no transform track still plays");
         assert_eq!(forward.emitters.iter().map(|e| e.system.as_str()).collect::<Vec<_>>(), ["PCloudRocks"]);
         assert!(particle_idle(&groups).is_none(), "silent until a script asks");
-        let rig = Rig { nodes: Vec::new(), shapes: Vec::new(), idle: None, door: None, groups, effect: None };
+        let rig = Rig { nodes: Vec::new(), shapes: Vec::new(), hidden_shapes: Vec::new(), idle: None, door: None, groups, effect: None };
         assert!(rig.has_script_groups(), "the reference is rigged for PlayGroup");
     }
 
@@ -4011,11 +4082,42 @@ mod bc5_model_tests {
         assert_eq!(lod_model.shapes.len(), 1);
         assert!(lod_model.hidden_shapes.is_empty());
 
-        // Rigged model: APP_CULLED shapes are also present in rig.shapes with hidden RigNodes.
+        // Rigged model: permanently APP_CULLED shapes without a visibility track stay out
+        // of rig.shapes (keeping world-rig and read_again contracts intact) while remaining
+        // preserved in rig.hidden_shapes, model.hidden_shapes, and flagged on RigNodes.
         let rigged_bytes = build_nif(true);
         let rigged_model = load("meshes\\props\\rigged.nif", &rigged_bytes);
         let rig = rigged_model.rig.as_ref().expect("model must be rigged");
-        assert_eq!(rig.shapes.len(), 3);
+        assert_eq!(rig.shapes.len(), 1);
+        assert_eq!(rig.shapes[0].look.0, "Body");
+        assert_eq!(rig.hidden_shapes.len(), 2);
+        let rig_glow = rig
+            .hidden_shapes
+            .iter()
+            .find(|h| h.shape.look.0 == "LampGlow")
+            .unwrap();
+        let rig_cone = rig
+            .hidden_shapes
+            .iter()
+            .find(|h| h.shape.look.0 == "ConeMesh")
+            .unwrap();
+        assert!(!rig_glow.self_hidden);
+        assert!(rig_cone.self_hidden);
+        assert_eq!(rig.nodes[rig_glow.shape.node].name.as_deref(), Some("LampGlow"));
+        assert_eq!(rig.nodes[rig_cone.shape.node].name.as_deref(), Some("ConeMesh"));
+        assert_eq!(rigged_model.hidden_shapes.len(), 2);
+        assert!(rigged_model
+            .hidden_shapes
+            .iter()
+            .any(|s| s.name.as_deref() == Some("LampGlow")));
+        assert!(rigged_model
+            .hidden_shapes
+            .iter()
+            .any(|s| s.name.as_deref() == Some("ConeMesh")));
+        assert!(rigged_model
+            .hidden_shapes
+            .iter()
+            .all(|s| s.name.as_deref() != Some("EditorMarker")));
         let lamp_node = rig
             .nodes
             .iter()

@@ -516,10 +516,7 @@ fn sync_drawn(
         // parts (`crate::mines::MineLight`).
         let spawned = match &model.rig {
             Some(rig) if rig.door.is_some() || rig.idle.as_ref().map_or(!rig.groups.is_empty(), |c| !c.only_free_motion()) => {
-                SpawnedShapes {
-                    visible: spawn_rigged_dropped_model(&mut commands, root, id, &path, &model.nodes, rig),
-                    hidden: 0,
-                }
+                spawn_rigged_dropped_model(&mut commands, root, id, &path, &model.nodes, rig)
             }
             _ => spawn_static_dropped_model(&mut commands, root, id, &model),
         };
@@ -530,10 +527,17 @@ fn sync_drawn(
             }
             batch.replace(&mut commands, id, old);
         }
-        info!(
-            "dropped reference 0x{id:08X} drawn: {path}, {} shapes, in {:?} at ({:.1}, {:.1}, {:.1})",
-            spawned.visible, w.cell, w.pos[0], w.pos[1], w.pos[2]
-        );
+        if spawned.hidden > 0 {
+            info!(
+                "dropped reference 0x{id:08X} drawn: {path}, {} shapes (+{} hidden), in {:?} at ({:.1}, {:.1}, {:.1})",
+                spawned.visible, spawned.hidden, w.cell, w.pos[0], w.pos[1], w.pos[2]
+            );
+        } else {
+            info!(
+                "dropped reference 0x{id:08X} drawn: {path}, {} shapes, in {:?} at ({:.1}, {:.1}, {:.1})",
+                spawned.visible, w.cell, w.pos[0], w.pos[1], w.pos[2]
+            );
+        }
         drawn.0.insert(id, DrawnRef { root, cell_entity: cell_e, at: w, base });
     }
     *last_sync = next_sync_key(
@@ -722,8 +726,10 @@ fn spawn_rigged_dropped_model(
     path: &str,
     model_nodes: &[nvf_assets::model::ModelNode],
     rig: &nvf_assets::model::Rig,
-) -> usize {
-    let (r, drawn_shapes, by_name) = rig.spawn_nodes(commands, root, Transform::IDENTITY, path, 0.0);
+) -> SpawnedShapes {
+    let (r, drawn_shapes, by_name, entities) =
+        rig.spawn_indexed(commands, root, Transform::IDENTITY, path, 0.0, rig.idle.as_ref());
+    let hidden_shapes = rig.spawn_hidden_shapes(commands, &entities);
     commands.entity(r).insert(RefVisual(id));
     // Named sequences: the groups scripts ask for play on it as on a reference a
     // script enabled (`crate::script_draw::ScriptDrawnRig`) [#8293: Mothership
@@ -747,7 +753,7 @@ fn spawn_rigged_dropped_model(
             nodes: by_name.clone(),
         });
     }
-    for e in &drawn_shapes {
+    for e in drawn_shapes.iter().chain(&hidden_shapes) {
         commands.entity(*e).insert(RefVisual(id));
     }
     // Its add-on nodes emit from its own nodes, as a placed reference's do
@@ -758,7 +764,7 @@ fn spawn_rigged_dropped_model(
             commands.entity(e).insert(AddonNode { reference: id, index });
         }
     }
-    drawn_shapes.len()
+    SpawnedShapes { visible: drawn_shapes.len(), hidden: hidden_shapes.len() }
 }
 
 #[cfg(test)]
@@ -794,6 +800,7 @@ mod dropped_nif_parts_tests {
                 },
             ],
             shapes: Vec::new(),
+            hidden_shapes: Vec::new(),
             idle: Some(clip.clone()),
             door: None,
             groups: vec![clip],
@@ -806,8 +813,8 @@ mod dropped_nif_parts_tests {
             .id();
         {
             let mut commands = world.commands();
-            let count = spawn_rigged_dropped_model(&mut commands, root, ref_id, path, &[], &rig);
-            assert_eq!(count, 0);
+            let spawned = spawn_rigged_dropped_model(&mut commands, root, ref_id, path, &[], &rig);
+            assert_eq!(spawned, SpawnedShapes { visible: 0, hidden: 0 });
         }
         world.flush();
 
@@ -944,5 +951,273 @@ mod dropped_nif_parts_tests {
         let hidden_e = ref_nodes.nodes["HiddenOnlyMesh"];
         assert_eq!(*world.get::<Visibility>(hidden_e).unwrap(), Visibility::Hidden);
         assert_eq!(world.get::<RefVisual>(hidden_e).map(|r| r.0), Some(ref_id));
+    }
+
+    #[test]
+    fn rigged_dropped_root_spawns_hidden_shapes_and_reveals_drawable_meshes() {
+        use bevy::camera::visibility::VisibilityPlugin;
+        use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
+        use nvf_assets::anim_play::Clip;
+        use nvf_assets::model::{Rig, RigHiddenShape, RigNode, RigShape};
+
+        let ref_id = 0xFF00_0126u32;
+        let path = "meshes/test/rigged_hidden.nif";
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::transform::TransformPlugin, VisibilityPlugin))
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<SkinnedMeshInverseBindposes>>()
+            .init_resource::<Assets<nvf_assets::nif_material::NifMaterial>>();
+
+        let body_mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::from(Cuboid::default()));
+        let lamp_mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::from(Cuboid::new(0.5, 0.5, 0.5)));
+        let cone_mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::from(Cuboid::new(0.25, 0.25, 0.25)));
+        let blink_mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::from(Cuboid::new(0.75, 0.75, 0.75)));
+        let skinned_mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::from(Cuboid::new(0.4, 0.4, 0.4)));
+        let sibling_mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::from(Cuboid::new(0.6, 0.6, 0.6)));
+        let binds = app
+            .world_mut()
+            .resource_mut::<Assets<SkinnedMeshInverseBindposes>>()
+            .add(SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY]));
+        let mat = app
+            .world_mut()
+            .resource_mut::<Assets<nvf_assets::nif_material::NifMaterial>>()
+            .add(nvf_assets::nif_material::nif_material(StandardMaterial::default()));
+
+        let rig_shape = |node: usize,
+                         mesh: Handle<Mesh>,
+                         name: &str,
+                         block: u32,
+                         skin: Option<(Handle<SkinnedMeshInverseBindposes>, Vec<usize>)>| RigShape {
+            node,
+            mesh,
+            material: mat.clone(),
+            skin,
+            look: (name.into(), [0.0; 3], 1.0, 1.0),
+            refraction: 0.0,
+            external_emittance: false,
+            animated: false,
+            morph: None,
+            block,
+        };
+
+        let sibling_node_pos = Vec3::new(10.0, 0.0, 0.0);
+        let sibling_shape_pos = Vec3::new(0.0, 25.0, 0.0);
+        let clip = Clip::from_controllers(Vec::new(), Vec::new(), Vec::new());
+        let rig = Rig {
+            nodes: vec![
+                RigNode {
+                    name: Some("SceneRoot".into()),
+                    parent: None,
+                    local: Transform::IDENTITY,
+                    hidden: false,
+                    billboard: None,
+                },
+                RigNode {
+                    name: Some("Body".into()),
+                    parent: Some(0),
+                    local: Transform::IDENTITY,
+                    hidden: false,
+                    billboard: None,
+                },
+                RigNode {
+                    name: Some("LampGroup".into()),
+                    parent: Some(0),
+                    local: Transform::from_xyz(0.0, 12.0, 4.0),
+                    hidden: true,
+                    billboard: None,
+                },
+                RigNode {
+                    name: Some("LampGlow".into()),
+                    parent: Some(2),
+                    local: Transform::IDENTITY,
+                    hidden: false,
+                    billboard: None,
+                },
+                RigNode {
+                    name: Some("ConeMesh".into()),
+                    parent: Some(0),
+                    local: Transform::from_xyz(0.0, 20.0, 4.0),
+                    hidden: true,
+                    billboard: None,
+                },
+                RigNode {
+                    name: Some("BlinkGroup".into()),
+                    parent: Some(0),
+                    local: Transform::IDENTITY,
+                    hidden: true,
+                    billboard: None,
+                },
+                RigNode {
+                    name: Some("Blink:0".into()),
+                    parent: Some(5),
+                    local: Transform::IDENTITY,
+                    hidden: false,
+                    billboard: None,
+                },
+                RigNode {
+                    name: Some("MovingJoint".into()),
+                    parent: Some(0),
+                    local: Transform::from_xyz(5.0, 0.0, 0.0),
+                    hidden: false,
+                    billboard: None,
+                },
+                RigNode {
+                    name: Some("HiddenSkinnedPart".into()),
+                    parent: Some(0),
+                    local: Transform::IDENTITY,
+                    hidden: true,
+                    billboard: None,
+                },
+                // Same-named sibling NiNode and hidden NiTriShape with distinct transforms.
+                RigNode {
+                    name: Some("SharedPart".into()),
+                    parent: Some(0),
+                    local: Transform::from_translation(sibling_node_pos),
+                    hidden: false,
+                    billboard: None,
+                },
+                RigNode {
+                    name: Some("SharedPart".into()),
+                    parent: Some(0),
+                    local: Transform::from_translation(sibling_shape_pos),
+                    hidden: true,
+                    billboard: None,
+                },
+            ],
+            shapes: vec![
+                rig_shape(1, body_mesh.clone(), "Body", 1, None),
+                rig_shape(6, blink_mesh.clone(), "Blink:0", 6, None),
+            ],
+            hidden_shapes: vec![
+                RigHiddenShape {
+                    shape: rig_shape(3, lamp_mesh.clone(), "LampGlow", 3, None),
+                    self_hidden: false,
+                },
+                RigHiddenShape {
+                    shape: rig_shape(4, cone_mesh.clone(), "ConeMesh", 4, None),
+                    self_hidden: true,
+                },
+                RigHiddenShape {
+                    shape: rig_shape(
+                        8,
+                        skinned_mesh.clone(),
+                        "HiddenSkinnedPart",
+                        8,
+                        Some((binds.clone(), vec![7])),
+                    ),
+                    self_hidden: true,
+                },
+                RigHiddenShape {
+                    shape: rig_shape(10, sibling_mesh.clone(), "SharedPart", 10, None),
+                    self_hidden: true,
+                },
+            ],
+            idle: Some(clip.clone()),
+            door: None,
+            groups: vec![clip],
+            effect: None,
+        };
+
+        let root = app
+            .world_mut()
+            .spawn((DroppedRoot(ref_id), Transform::IDENTITY, Visibility::Visible))
+            .id();
+        let spawned = {
+            let mut commands = app.world_mut().commands();
+            spawn_rigged_dropped_model(&mut commands, root, ref_id, path, &[], &rig)
+        };
+        app.world_mut().flush();
+        app.update();
+
+        assert_eq!(spawned, SpawnedShapes { visible: 2, hidden: 4 });
+
+        let ref_nodes = app
+            .world()
+            .get::<crate::RefNodes>(root)
+            .expect("rigged DroppedRoot must carry RefNodes")
+            .nodes
+            .clone();
+        let body_e = ref_nodes["Body"];
+        let blink_e = ref_nodes["Blink:0"];
+        let lamp_group_e = ref_nodes["LampGroup"];
+        let lamp_glow_e = ref_nodes["LampGlow"];
+        let cone_e = ref_nodes["ConeMesh"];
+        let moving_joint_e = ref_nodes["MovingJoint"];
+        let skinned_e = ref_nodes["HiddenSkinnedPart"];
+        let sibling_node_e = ref_nodes["SharedPart"];
+
+        assert!(app.world().get::<InheritedVisibility>(body_e).unwrap().get());
+        assert_eq!(app.world().get::<Mesh3d>(body_e).unwrap().0.id(), body_mesh.id());
+        assert_eq!(app.world().get::<Mesh3d>(blink_e).unwrap().0.id(), blink_mesh.id());
+
+        // Initially hidden: LampGlow inherits from hidden LampGroup; ConeMesh is self-hidden.
+        assert_eq!(*app.world().get::<Visibility>(lamp_group_e).unwrap(), Visibility::Hidden);
+        assert_eq!(*app.world().get::<Visibility>(lamp_glow_e).unwrap(), Visibility::Inherited);
+        assert_eq!(app.world().get::<ChildOf>(lamp_glow_e).unwrap().parent(), lamp_group_e);
+        assert!(!app.world().get::<InheritedVisibility>(lamp_glow_e).unwrap().get());
+        assert_eq!(app.world().get::<Mesh3d>(lamp_glow_e).unwrap().0.id(), lamp_mesh.id());
+        assert_eq!(app.world().get::<RefVisual>(lamp_glow_e).map(|r| r.0), Some(ref_id));
+
+        assert_eq!(*app.world().get::<Visibility>(cone_e).unwrap(), Visibility::Hidden);
+        assert!(!app.world().get::<InheritedVisibility>(cone_e).unwrap().get());
+        assert_eq!(app.world().get::<Mesh3d>(cone_e).unwrap().0.id(), cone_mesh.id());
+        assert_eq!(app.world().get::<RefVisual>(cone_e).map(|r| r.0), Some(ref_id));
+
+        // Skinned APP_CULLED shape retains SkinnedMesh bound to the live MovingJoint entity.
+        assert_eq!(*app.world().get::<Visibility>(skinned_e).unwrap(), Visibility::Hidden);
+        assert!(!app.world().get::<InheritedVisibility>(skinned_e).unwrap().get());
+        assert_eq!(app.world().get::<Mesh3d>(skinned_e).unwrap().0.id(), skinned_mesh.id());
+        let skin_comp = app
+            .world()
+            .get::<SkinnedMesh>(skinned_e)
+            .expect("skinned APP_CULLED shape must keep SkinnedMesh");
+        assert_eq!(skin_comp.inverse_bindposes.id(), binds.id());
+        assert_eq!(skin_comp.joints, vec![moving_joint_e]);
+        assert_eq!(app.world().get::<RefVisual>(skinned_e).map(|r| r.0), Some(ref_id));
+
+        // Same-named sibling NiNode keeps its transform with no mesh; the hidden shape
+        // attaches to its exact loader-derived RigNode entity and distinct transform.
+        assert!(app.world().get::<Mesh3d>(sibling_node_e).is_none());
+        assert_eq!(app.world().get::<Transform>(sibling_node_e).unwrap().translation, sibling_node_pos);
+        let mut sibling_query = app.world_mut().query::<(Entity, &Mesh3d, &Transform)>();
+        let (sibling_shape_e, _, sibling_tf) = sibling_query
+            .iter(app.world())
+            .find(|(_, m, _)| m.0.id() == sibling_mesh.id())
+            .expect("hidden sibling shape must be spawned");
+        assert_ne!(sibling_shape_e, sibling_node_e);
+        assert_eq!(sibling_tf.translation, sibling_shape_pos);
+        assert_eq!(*app.world().get::<Visibility>(sibling_shape_e).unwrap(), Visibility::Hidden);
+        assert!(!app.world().get::<InheritedVisibility>(sibling_shape_e).unwrap().get());
+        assert_eq!(app.world().get::<RefVisual>(sibling_shape_e).map(|r| r.0), Some(ref_id));
+
+        // Revealing the named nodes and sibling shape makes all drawable meshes visible.
+        *app.world_mut().get_mut::<Visibility>(lamp_group_e).unwrap() = Visibility::Visible;
+        *app.world_mut().get_mut::<Visibility>(cone_e).unwrap() = Visibility::Visible;
+        *app.world_mut().get_mut::<Visibility>(skinned_e).unwrap() = Visibility::Visible;
+        *app.world_mut().get_mut::<Visibility>(sibling_shape_e).unwrap() = Visibility::Visible;
+        app.update();
+
+        assert!(app.world().get::<InheritedVisibility>(lamp_glow_e).unwrap().get());
+        assert!(app.world().get::<InheritedVisibility>(cone_e).unwrap().get());
+        assert!(app.world().get::<InheritedVisibility>(skinned_e).unwrap().get());
+        assert!(app.world().get::<InheritedVisibility>(sibling_shape_e).unwrap().get());
     }
 }
