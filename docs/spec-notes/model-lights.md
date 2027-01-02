@@ -175,3 +175,77 @@ interiors are brighter overall (lit floors), and the owner prefers ours (2026-10
 Smoke scenario `fire-barrel-light`. The capture plugin's screenshots failed three times
 that day (`StretchBlt failed`, even with the game in front); the owner took the frames
 by hand.
+
+## 5. Lights a sequence moves without colouring them (the silo lift, #11392)
+
+Lonesome Road's second silo lift (`NVDLC04Silo2Elevator`, 010031BE) places ten LIGH
+references, `NVDLC04SiloElevatorLights01REF` to `06REF` with `02b` to `05b`, all at the one
+point (0, 2560, 1792), each with a model of its own
+(`nvdlc04\dungeons\silo\silo_elevator\nvdlc04_silo-elevator-shaft_lights*.nif`)
+[observed: `fnvtool world refs`]. Each model holds one `NiPointLight` below the nodes
+`LightHelper` and, under it, an `Omni…` node. Its sequences (`Forward`, `Backward`, `Left`,
+`Right`) move those nodes by `NiTransformController` tracks, thousands of units along the
+shaft, and have no light colour and no dimmer track [observed: `fnvtool nif decode`]. The
+lift's script plays them as the ride goes on.
+
+NVForever tied a light to its model only when a sequence drove its colour or dimmer, so
+these ten stayed at the references' point, 986 units from a player at the end of the ride.
+What each added there, as display values (colour × fade × (1 − (d / reach)²), reach with
+`FLAME_REACH` for the flickering ones, surfaces facing the light), against its place when
+`Right` has ended [computed from the files]:
+
+| Light | Radius (reach) | Added, left at the reference | Added, at its `Right` place |
+|---|---|---|---|
+| 01 | 512 (768) | 0 | 0 |
+| 02 | 1024 | 0.07 | 0 |
+| 02b | 1024 (1536) | 0.59 | 0 |
+| 03 | 1536 (2304) | 0.82 | 0.10 |
+| 03b | 1536 (2304) | 0.82 | 0 |
+| 04 | 1024 | 0.07 | 0 |
+| 04b | 1024 (1536) | 0.59 | 0 |
+| 05 | 1536 (2304) | 0.82 | 0 |
+| 05b | 1536 | 0.59 | 0 |
+| 06 | 600 (900) | 0 | disabled by the script |
+
+Together 4.4 times what shows as white, where the animated places leave 0.1. The lights
+meant for the hall are the end light `NVDLC04SiloElevatorLightsEndREF` (radius 400, colour
+(90, 83, 58), fade 2.5) and the two lamps on its walls (`BasementLightKickerWarm`,
+`BasementLightFillWarm`, radius 200).
+
+**Rule** [hypothesis, as for the klaxon's turning light of §1; the original's dim hall
+agrees with it]: a light whose own node, or a node above it, is moved by one of the
+model's sequences follows the model too (`nvf_assets::model` `moves_light`). Its colour
+stays the record's. Of the light models placed in the interiors and worldspaces of
+`FalloutNV.esm` and the four add-ons, it newly reaches these ten and one more: the
+floodlight of Freeside's south gate (`VFSSouthGateFloodlightREF`, 0011A1F9,
+`fxwashelvtrshaftlight01.nif`), whose sequences sink it 7,471 units; no script plays them,
+the gate's script only switches it on at 19:00 and off at 7:00. The others that move
+their light colour it as well, so they followed before: the klaxons, the electric arcs,
+`nukacolavendlightblink.nif`, `nvdlc04shackhanginglight.nif`, `nvdlc04_rocketsilo-light.nif`
+and the Divide's `nvdlc04_rockslidelightanim.nif` [observed: the files' controlled blocks
+and the compiled scripts].
+
+**Measured** (2027-01-02, whole picture, 0 to 255; NVForever: smoke scenario
+`silo-light-cone`, 1280×720; the original, 1.4.0.525: a whole ride started at the lift's
+controls, 512×288 pictures from the same place and heading, #11392) [observed]:
+
+| | End light | Mean | Median | Plain white |
+|---|---|---|---|---|
+| Original, 71 s into the ride, still moving | off | 39.9 | 25 | |
+| Original, 78 s, 3 s after the light came on | on | 67.5 | 61 | |
+| Original, 89 s, settled | on | 60.9 | 54 | |
+| Original, the light then disabled by hand | off | 37.4 | 29 | |
+| Original, enabled again, 1 s later | on | 86.6 | 79 | |
+| NVForever before the rule | on | 130 | 104 | 10.0 % |
+| NVForever with it, 10 s after the light came on | on | 72 | 73 | 0 |
+| NVForever with it | off | 37 | 29 | |
+
+In NVForever, with the rule and the end light on, light 03 off gives 66 / 67 and the two
+wall lamps off 63 / 64.
+
+With the light off the two agree. With it on and settled NVForever is some 11 brighter in
+the mean than the original (72 against 60.9). The cause is not known: the light flickers,
+so single pictures differ, and its reach (`FLAME_REACH`) and unused falloff exponent
+(world.md §8) are guesses. Nothing was changed for it. Darker pictures of the original
+(about 40 / 30 with the light enabled) came from switching the lift's parts by hand right
+after the cell load, not from a ride.

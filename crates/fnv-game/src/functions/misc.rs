@@ -1,7 +1,7 @@
 //! Messages, time, globals and numbers.
 
 use super::{none, yes, Args, Ctx};
-use crate::game::{menus, Game, LineLook, MessageBox};
+use crate::game::{menus, Game, LineLook, MessageBox, SayFlags};
 use crate::trace::EventKind;
 use fnv_script::vm::{ArgValue, Value};
 use fnv_sim::{clock, FormId};
@@ -21,7 +21,7 @@ pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     let m = a.form(0)?;
     let def = g.data.messages.get(&m).ok_or_else(|| format!("{} is not a message", g.data.name(m)))?;
     // SetMessageFlags' Message Box bit (`nvse_jip6`).
-    let (text, buttons, is_box) = (def.text.clone(), def.buttons.clone(), g.message_flags(m) & 1 != 0);
+    let (text, buttons, is_box) = (g.message_text(m).map(std::borrow::Cow::into_owned), def.buttons.clone(), g.message_flags(m) & 1 != 0);
     let (icon, seconds) = (def.icon, def.display_seconds);
     // "A disabled message will never be displayed by the game" [documented:
     // SetMessageDisabled].
@@ -42,7 +42,7 @@ pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
         None => None,
     };
     let hidden = g.hidden_buttons(m, ctx.self_ref);
-    // Run on another player's behalf (a perk trigger it walked into): a corner message
+    // Run on another player's behalf (a trigger it walked into): a corner message
     // without buttons or format arguments is that player's alone, shown on its screen
     // (`crate::coop`, the trigger notes). Message boxes, messages with buttons, and
     // messages with format arguments are out of scope and dropped instead of leaking onto
@@ -65,6 +65,7 @@ pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     if !buttons.is_empty() || (is_box && !choice_waits) {
         let owner = Some(MessageBox::owner_of(ctx.inst, &ctx.unit));
         g.message_box = Some(MessageBox { message: m, buttons: buttons.len(), pressed: None, owner, hidden: hidden.clone() });
+        g.message_box_vars = vars.clone();
     }
     // Player character string codes (`&PCName;` …) [documented: ext-format.md §6].
     let text = text.map(|t| g.expand_codes(&t));
@@ -79,11 +80,11 @@ pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
             g.show_box(m);
         }
     } else {
-        let icon = match icon.and_then(|i| crate::nvse::record_value(g, i, "ICON", "")) {
+        let icon = match icon.and_then(|i| crate::live_reads::record_value(g, i, "ICON", "")) {
             Some(fnv_script::vm::XVal::Str(p)) => p,
             _ => String::new(),
         };
-        g.queue_corner_message(&shown, &icon, seconds.map_or(crate::nvse_hud::CORNER_SECONDS, f64::from));
+        (crate::ext_calls::EXTENDER.queue_corner_message)(g, &shown, &icon, seconds.map_or(crate::ext_state::nvse_hud::CORNER_SECONDS, f64::from));
     }
     none()
 }
@@ -115,8 +116,8 @@ mod dlc_start_tests {
 /// compiled script passes them as one list (its `format_vars` trailer, `ArgValue::Vars`)
 /// followed by the duration (`Int32`), which is not a variable; source run as text passes
 /// plain values. Before, the list read as one 0, so every compiled ShowMessage printed 0
-/// for its numbers (the concealed mine's "Explosives 0 or higher required", owner's
-/// playtest 2026-10-31; the requirement it tests was 28).
+/// for its numbers (a concealed mine's refusal said that it needed a skill of 0, not the
+/// one it tests: owner's playtest 2026-10-31).
 fn message_vars(a: &Args) -> Vec<f64> {
     let mut out = Vec::new();
     for v in a.0.iter().skip(1) {
@@ -274,7 +275,11 @@ pub fn zero(_g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, String> {
 /// is any of the Pip-Boy's menus; a loading screen is a menu (1007) [hypothesis]; the
 /// codes: `Game::menu_open`, `game::menus`.
 pub fn menu_mode(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
-    Ok(Value::bool(match a.num(0).ok().filter(|c| *c != 0.0) {
+    let code = a.num(0).ok().filter(|c| *c != 0.0);
+    if g.party.menu.reading_button {
+        return Ok(Value::bool(code.is_none_or(|c| c == f64::from(menus::MESSAGE))));
+    }
+    Ok(Value::bool(match code {
         None => g.in_menu() || g.loading,
         Some(c) => c.fract() == 0.0 && (0.0..=u16::MAX as f64).contains(&c) && g.menu_open(c as u16),
     }))
@@ -304,11 +309,14 @@ pub fn say_to(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         g.coop_replay_say_to(speaker, target, topic);
         return none();
     }
-    if g.say_by_script(speaker, Some(target), topic, true).is_some() {
+    // [design] Only co-op binds flags before result scripts can replace the line.
+    if g.coop_game {
+        let flags = SayFlags { force: a.num_or(2, 0.0) != 0.0, two_d: false, no_target_look: a.num_or(3, 0.0) != 0.0 };
+        let _ = g.say_by_script_with(speaker, None, Some(target), topic, true, Some(flags));
+    } else if g.say_by_script(speaker, Some(target), topic, true).is_some() {
         if a.num_or(3, 0.0) != 0.0 {
             g.set_line_look(speaker, LineLook::Speaker);
         }
-        // forceSubtitleFlag as Say's ForceSubtitles (207 shipped calls pass 1).
         g.set_line_flags(speaker, a.num_or(2, 0.0) != 0.0, false);
     }
     none()
@@ -319,14 +327,22 @@ pub fn say_to(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// shows the line's subtitle even out of hearing (NVForever has no subtitle setting for
 /// it to override); is2D 1 plays it as a 2D sound: at full volume, not panned, heard
 /// wherever the player is (`Speech::force_subtitles`, `Speech::two_d`, read by
-/// `nvf_play::voice` and `script_hud`) [hypothesis: what the names mean; the shipped
-/// calls pass ForceSubtitles 1 and nothing after it, docs/design/script-function-params.md
-/// §3]. Actor and isVoice are not read: no page says what they do and no shipped script
-/// passes them.
+/// `nvf_play::voice` and `script_hud`) [hypothesis: what the names mean; the
+/// base game's calls pass ForceSubtitles 1 and nothing after it,
+/// docs/design/script-function-params.md §3]. Actor names an actor base an activator
+/// speaks as: its lines, in its voice, heard at the caller; for an actor it changes nothing
+/// ([`Game::say_by_script_as`], #10224, with the evidence). isVoice is not read: no page says what it does and no shipped
+/// script passes it.
 pub fn say(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let speaker = ctx.subject()?;
     let topic = a.form(0)?;
-    if g.say_by_script(speaker, None, topic, false).is_some() {
+    // An actor base; a placed actor named in its place speaks by its base [design].
+    let named = a.opt_form(2).map(|f| if matches!(g.data.sig(f).as_ref(), Some(b"NPC_" | b"CREA")) { f } else { crate::functions::base_of(g, f).unwrap_or(f) });
+    let named = named.filter(|&b| matches!(g.data.sig(b).as_ref(), Some(b"NPC_" | b"CREA")));
+    if g.coop_game {
+        let flags = SayFlags { force: a.num_or(1, 0.0) != 0.0, two_d: a.num_or(3, 0.0) != 0.0, no_target_look: false };
+        let _ = g.say_by_script_with(speaker, named, None, topic, false, Some(flags));
+    } else if g.say_by_script_as(speaker, named, None, topic, false).is_some() {
         g.set_line_flags(speaker, a.num_or(1, 0.0) != 0.0, a.num_or(3, 0.0) != 0.0);
     }
     none()
@@ -345,9 +361,15 @@ pub fn say(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// `Game::hold_force_greet`), or when the speaker has no line to say, does nothing
 /// [hypothesis]. With another actor as the target the two talk to each other and the
 /// player overhears them (`Game::start_actor_conversation`, docs/spec-notes/dialogue.md
-/// §5.1). There `headTrack` 0 turns nobody for the whole conversation [documented:
-/// "Enter 0 to disable" head tracking during the conversation; hypothesis: left out, it
-/// is on] (`Game::facings`). Both stand still while they talk unless `allowMovement` is 1
+/// §5.1). **Called on the player**, with somebody else as the target, it is the player's
+/// conversation with the target, which speaks first, as when the target calls it on the
+/// player; nobody walks up, as the one who would is the player [design, #9932: Arefu's
+/// Ewer door calls it on the player with its talking activator as the target; hypothesis:
+/// that the original opens the same menu].
+///
+/// In a conversation between actors `headTrack` 0 turns nobody for the whole conversation
+/// [documented: "Enter 0 to disable" head tracking during the conversation; hypothesis:
+/// left out, it is on] (`Game::facings`). Both stand still while they talk unless `allowMovement` is 1
 /// [documented: "Enter 1 to enable movement during conversation. Enter 0 to disable";
 /// hypothesis: left out, they stand, as before the parameter was read]
 /// (`Game::conversation_moves`). The location references are not read, nor are
@@ -360,16 +382,37 @@ pub fn start_conversation(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
     }
     let speaker = ctx.subject()?;
     let target = a.form(0)?;
-    if target != fnv_sim::FormId::PLAYER_REF {
-        // Refusals are not errors of the script, as below.
-        if g.start_actor_conversation(speaker, target, a.opt_form(1)).is_ok() {
-            if a.num_or(4, 1.0) == 0.0 {
-                g.set_line_look(speaker, LineLook::Nobody);
+    let player = fnv_sim::FormId::PLAYER_REF;
+    // The player calls it on somebody else: the player's conversation with that one, not
+    // a chat between two actors, in which the player would need a line (above).
+    if speaker == player && target != player {
+        if g.world.is_enabled(player).is_ok_and(|on| !on) {
+            return none();
+        }
+        if g.hold_force_greet(target, a.opt_form(1)) {
+            tracing::info!("dialogue: the player's StartConversation with {} is held until the running conversation closes", g.data.name(target));
+        } else if let Err(why) = g.force_greet(target, a.opt_form(1)) {
+            tracing::info!("dialogue: the player's StartConversation with {} refused: {why}", g.data.name(target));
+        }
+        return none();
+    }
+    if target != player {
+        // Refusals are not errors of the script, as below, but the reason is told.
+        match g.start_actor_conversation(speaker, target, a.opt_form(1)) {
+            Ok(_) => {
+                if a.num_or(4, 1.0) == 0.0 {
+                    g.set_line_look(speaker, LineLook::Nobody);
+                }
+                let talkers = [speaker, target];
+                g.moving_talkers.retain(|&r| !talkers.contains(&r) && g.speech.iter().any(|s| s.conversation.is_some() && (s.speaker == r || s.target == Some(r))));
+                // A speech holds nobody. Remembering its movement flag would let the
+                // speaker move in a later conversation started directly by AI.
+                if speaker != target && a.num_or(5, 0.0) != 0.0 {
+                    g.moving_talkers.extend(talkers);
+                }
             }
-            let talkers = [speaker, target];
-            g.moving_talkers.retain(|&r| !talkers.contains(&r) && g.speech.iter().any(|s| s.conversation.is_some() && (s.speaker == r || s.target == Some(r))));
-            if a.num_or(5, 0.0) != 0.0 {
-                g.moving_talkers.extend(talkers);
+            Err(why) => {
+                tracing::debug!("dialogue: StartConversation from {} refused: {why}", g.data.name(speaker));
             }
         }
         return none();
@@ -404,7 +447,7 @@ pub fn get_talked_to_pc(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Str
     Ok(Value::bool(g.extra.get(&who).is_some_and(|e| e.talked_to_pc)))
 }
 
-fn is_actor_ref(g: &Game, who: FormId) -> bool {
+pub(super) fn is_actor_ref(g: &Game, who: FormId) -> bool {
     who == FormId::PLAYER_REF
         || super::base_of(g, who)
             .and_then(|base| g.data.sig(g.unclone(base)))
@@ -482,8 +525,8 @@ pub fn show_barber_menu(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, St
 /// GECK wiki SetTagSkills] (`crate::chargen::TagSheet::for_menu`).
 pub fn set_tag_skills(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let n = a.num(0)?.max(0.0) as usize;
-    g.ui.set_tags = Some((n, a.num_or(1, 1.0) != 0.0));
-    open(g, menus::TAG_SKILLS)
+    super::ui::request_char_menu(g, super::ui::CharMenuRequest::SetTags(n, a.num_or(1, 1.0) != 0.0));
+    none()
 }
 
 /// ShowTraitMenu: the trait menu.
@@ -492,13 +535,19 @@ pub fn show_trait_menu(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, Str
 }
 
 /// `merchant.ShowBarterMenu [discount]`: the barter menu with the calling actor as the
-/// merchant (`Game::barter_requests`; the engine draws it and closes the menu). The
+/// merchant (`Game::barter_requests`; the engine draws it and closes the menu). From the
+/// begin script of a line it opens when the line is over (`Game::open_held_barter`). The
 /// discount is clamped to its documented range, -100 to 100 [documented: GECK wiki
 /// ShowBarterMenu].
 pub fn show_barter_menu(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let merchant = ctx.subject()?;
     let discount = a.num_or(0, 0.0).clamp(-100.0, 100.0) as i32;
-    g.barter_requests.push(crate::game::BarterRequest { merchant, discount, opened_in_game: true });
+    let request = crate::game::BarterRequest { merchant, discount, opened_in_game: true };
+    if g.line_beginning {
+        g.barter_after_line.push(request);
+        return none();
+    }
+    g.barter_requests.push(request);
     open(g, menus::BARTER)
 }
 
@@ -646,7 +695,10 @@ pub fn show_love_tester_menu(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value
 /// not an image space modifier is an error of the call.
 pub fn apply_image_space_modifier(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let m = a.form(0)?;
-    if !g.data.image_modifiers.contains_key(&m) {
+    let Some(base) = g.unclone_checked(m) else {
+        return Err(format!("{m} has cyclic clone ancestry"));
+    };
+    if !g.data.image_modifiers.contains_key(&base) {
         return Err(format!("{m} is not an image space modifier"));
     }
     g.apply_image_modifier(m);
@@ -711,7 +763,8 @@ pub fn trigger_screen_splatter(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Val
 pub const SPLATTER_MAX_FACTOR: f64 = 10.0;
 
 /// `ClearScreenSplatter`: the splats leave the screen [documented: GECK wiki
-/// ClearScreenSplatter, "Clears the screen splatter"]; calls not yet drawn go too.
+/// ClearScreenSplatter, "Clears the screen splatter"]; calls not yet drawn go too. The
+/// blood of the player's hurts stays [observed: screen-splatter.md §6].
 pub fn clear_screen_splatter(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     g.ui.splatter.triggers.clear();
     g.ui.splatter.clears += 1;
@@ -721,7 +774,7 @@ pub fn clear_screen_splatter(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Valu
 /// `SetScreenSplatterFade start fade`: from `start` (a share of each splat's time) the
 /// splats fade out, when `fade` is not 0 [hypothesis: the page is empty; the only
 /// caller passes 0.5 and 1 before its triggers (`QUST 0x00102037` stages 36 and 50
-/// [observed]), the game setting fBloodSplatterFadeStart is 0.4, and the Ex variant's
+/// [observed]), there is a game setting fBloodSplatterFadeStart, and the Ex variant's
 /// last parameter is an int `fade`; screen-splatter.md §2]. The original game quit at
 /// this call, made as the first splatter call of a session from a capture job's function
 /// script, twice [observed 2026-10-18, screen-splatter.md §5]; here it only records the
@@ -801,7 +854,7 @@ impl TextureSwaps {
     /// repeats the swap in place changes nothing, so `generation` stays: scripts that swap
     /// every frame (an ability's ScriptEffectUpdate, Securitrons On Alert's faces) do not
     /// make the engine redo its swaps each frame.
-    pub(crate) fn swap(&mut self, on: fnv_sim::FormId, shape: String, texture: String) {
+    pub fn swap(&mut self, on: fnv_sim::FormId, shape: String, texture: String) {
         let swaps = self.by_ref.entry(on).or_default();
         if swaps.iter().any(|(s, t)| *s == shape && *t == texture) {
             return;
@@ -935,6 +988,11 @@ pub struct FadeMove {
     pub marker: fnv_sim::FormId,
     pub offset: [f64; 3],
     pub at: f64,
+    /// The package that ended during the wait, or whose end script asked for the move: it is
+    /// not begun and ended again before the move (`Game::ended_before_its_move`, #11207).
+    /// Not saved: a load makes the move at once.
+    #[serde(skip)]
+    pub ended: Option<fnv_sim::FormId>,
 }
 
 impl ScriptLooks {
@@ -1075,6 +1133,13 @@ pub fn play_magic_shader_visuals(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Va
     let on = ctx.subject_or_player();
     let shader = a.form(0)?;
     let duration = a.num(1).ok().filter(|d| *d > 0.0);
+    if g.extra.get(&on).is_some_and(|e| e.critical_stage != 0) {
+        // The disintegration and goo shaders: every guest shows them as the host does
+        // (the stage itself goes with the actor, `nvf_coop::repl::Value::Critical`).
+        if let Some(out) = g.coop_effects.as_mut().filter(|o| o.len() < crate::sound::MAX_PENDING) {
+            out.push(crate::sound::CoopEffect::Shader { on, shader, millis: duration.map_or(0, |d| (d * 1000.0).round().clamp(1.0, 600_000.0) as u32) });
+        }
+    }
     let data = g.data;
     g.script_looks.play(on, shader, duration, |s| hologram_colour(&data.load_order, data.edid_of.get(&s).map(String::as_str), s));
     none()
@@ -1085,6 +1150,11 @@ pub fn play_magic_shader_visuals(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Va
 pub fn stop_magic_shader_visuals(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let on = ctx.subject_or_player();
     let shader = a.form(0)?;
+    if g.extra.get(&on).is_some_and(|e| e.critical_stage != 0) {
+        if let Some(out) = g.coop_effects.as_mut().filter(|o| o.len() < crate::sound::MAX_PENDING) {
+            out.push(crate::sound::CoopEffect::ShaderStop { on, shader });
+        }
+    }
     g.script_looks.stop(on, shader);
     none()
 }
@@ -1430,13 +1500,13 @@ mod tests {
 
     #[test]
     fn compiled_format_variables_are_unpacked_and_the_duration_skipped() {
-        // ShowMessage TrapLowSkillExplosivesMsg NQlvl.TRAPMineSkillReq, as compiled.
+        // A ShowMessage with one number, as a compiled script passes it.
         let compiled = [ArgValue::Value(Value::Ref(0x38888)), ArgValue::Vars(vec![Value::Num(28.0)]), ArgValue::Int32(0)];
         assert_eq!(message_vars(&Args(&compiled)), [28.0]);
         let text = [ArgValue::Value(Value::Ref(0x38888)), ArgValue::Value(Value::Num(3.0)), ArgValue::Value(Value::Num(5.0))];
         assert_eq!(message_vars(&Args(&text)), [3.0, 5.0]);
-        let msg = "(Explosives %.0f or higher required)";
-        assert_eq!(format_message(msg, &message_vars(&Args(&compiled))).as_deref(), Some("(Explosives 28 or higher required)"));
+        let msg = "Needs %.0f of something.";
+        assert_eq!(format_message(msg, &message_vars(&Args(&compiled))).as_deref(), Some("Needs 28 of something."));
     }
 
     #[test]

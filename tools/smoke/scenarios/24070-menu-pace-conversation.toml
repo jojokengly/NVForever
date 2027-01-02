@@ -1,0 +1,15 @@
+[[scenario]]
+name = "menu-pace-conversation"
+source = "#10478 (owner's report): a conversation was held to the frame rate play had in the second before it, low 30s at the REPCONN intercom just after its room had loaded, until it ended. Conversations are not held any more (engine/nvforever/src/menu_pace.rs); the pause menu still is"
+note = "RocketLabMid, vsync off and no page cap (--log-frame-times): the talk through REPCONMidToTopDoorIntercom at 8 s (as in intercom-goodbye-line, left at its first choice), then the pause menu from 30 to 36 s"
+areas = ["renderer", "dialogue", "menus"]
+paths = ["engine/nvforever/src/menu_pace.rs", "engine/nvforever/src/frame_pace.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_NEAR = "000CD684", NVF_PLAY_TEST_TALK = "8:REPCONMidToTopDoorIntercom=leave", NVF_PLAY_TEST_PAUSE = "30:36" }
+args = ["--cell", "RocketLabMid", "--play", "--hour", "12", "--log-frame-times", "5"]
+run_seconds = 40
+order = [[
+  { re = 'menu pace: no cap in the conversation \(play ', label = "the conversation is not held" },
+  { re = 'menu pace: [\d.]+ s in the conversation at \d+ fps', label = "and says what it ran at" },
+  "pause menu: open",
+  { re = 'menu pace: at most \d+ fps in the menu \(play ran at \d+ fps\)', label = "the pause menu is held to play's rate" },
+]]

@@ -7,7 +7,7 @@ use std::{
 };
 
 mod equipment;
-pub use equipment::Loadout;
+pub use equipment::{IdentifiedEquipment, Loadout};
 
 pub const MAX_WATCH: usize = 8;
 pub const MAX_NODES: usize = 512;
@@ -205,6 +205,7 @@ type Slot = (OwnerScope, HandleToken, BindingKind);
 #[derive(Default)]
 struct State {
     equipment: BTreeMap<OwnerScope, Loadout>,
+    identified: Vec<IdentifiedEquipment>,
     watchers: BTreeSet<(OwnerScope, u32)>,
     models: BTreeMap<u32, Arc<Model>>,
     points: BTreeMap<(String, String, OwnerScope), Attachment>,

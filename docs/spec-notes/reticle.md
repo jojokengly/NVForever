@@ -95,8 +95,14 @@ pixels (the font's glyphs start a little after their pen position).
 
 - **A door that leads elsewhere** shows "Open" and the place it leads to as the name
   [hypothesis: not on the screenshots].
-- **Locked things** keep NVForever's own words for the action, "Locked (Average)" and
-  "Unlock (key)" [hypothesis]; the original's wording is not on the screenshots.
+- **Locked things** keep the word they have unlocked, "Open" or a terminal's "Activate", and
+  the lock stands on a line of its own under the name, "[Locked - Average]", or
+  "[Requires Key]" for a lock no pick opens [observed: screen-strings-observed.md, "The screens
+  still missing", `screens3`]. "Unlock (key)", for a lock whose key the player carries, is
+  still NVForever's own [hypothesis].
+- **Furniture to sit on** says "Sit" [observed: a stool, same place; hypothesis: every other
+  seat], and a sink "Activate" [observed: same place]; the row under the sink, its health and
+  radiation, is not built. Open water keeps "Drink" [hypothesis].
 - **Weights** are written without trailing zeros ("2", "0.5", "0.25") and a weight of
   nothing as "--" (the bottle cap); a value of nothing as "--" as the barter menu does
   [hypothesis].
@@ -234,3 +240,38 @@ and unverified native/persistence limits. Other action labels retain their own r
 - Log: `reticle: gun dot`, `reticle: gun cross and dot`, `reticle: dot`, `reticle: no
   crosshair` and `…, fixed` beside §7's lines when what shows changes; `settings:
   crosshair preview <style>: …` when the preview shows or the look changes.
+
+## 9. Named moveable statics (#7011)
+
+- [observed: FalloutNV.esm, 2026-12-24, `fnvtool esm inventory FalloutNV.esm`, the
+  records whose `type` is MSTT and whose `full` is not blank] 16 of the 241 moveable statics (MSTT) carry a display name
+  (FULL); none of the 6785 statics (STAT) does. The 16, by
+  FormID and Editor ID:
+
+  | FormID | Editor ID | FormID | Editor ID |
+  |---|---|---|---|
+  | 0x000182B8 | RRVertibirdEffects01 | 0x000A48BA | Stool |
+  | 0x0006EE14 | TGVertibird01 | 0x000C8585 | MQ04MilkBottle |
+  | 0x000864A1 | MQ11VertEncountBridge | 0x000C8588 | MQ04GlassPitcher |
+  | 0x0008F8B5 | SubDiningChair | 0x000C8589 | MQ04DrinkingGlass |
+  | 0x00092021 | RepConFXDustMyst | 0x000C858A | MQ04CoffeeMug |
+  | 0x00092126 | DLCPittWeldingGun01 | 0x001375ED | NVTruckTrailer06Door |
+  | 0x00092127 | DLCPittShovel01 | 0x0016192C | WWSkeletonOwen |
+  | 0x0009212F | DLCPittFlint01 | 0x0016192D | WWSkeletonBeru |
+
+  The last two are the Wild Wasteland skeletons outside Nipton, placed as 0x00161989
+  (WWSkeletonOwen) and 0x00161988 (WWSkeletonBeru) under the enable parent 0x0016192E (an
+  XMarker whose own parent is WildWastelandEnabler 0x000ED563). An
+  MSTT's only other field is the "On Local Map" flag (DATA): nothing in it says what
+  activating one does.
+- [hypothesis: the player's report R-XMG6RJ8K, "the Skeletons should have names that
+  light up when looking at them"; not captured] The original shows a named moveable
+  static's name under the crosshair with no action, as it does a creature with nothing to
+  say. Observer check 7011-named-moveable-statics asks.
+- Built: a named MSTT is a base form (`fnv_sim::forms::BaseData::Static`; a nameless one,
+  or one with a blank name, is not, as before) and the crosshair shows its name alone
+  (`Action::Name`); E does nothing (`activate …: nothing to do (name only)`), and a
+  script's Activate on one has no default action (`NoDefault`), as before.
+- [design] Only the collision ray names one: its render box is no candidate, so a dust
+  cloud drawn without collision takes no crosshair, and a stool's box does not take it from
+  an item lying on the stool. Log: `target 0x00161989 Owen () by Collision at …`.

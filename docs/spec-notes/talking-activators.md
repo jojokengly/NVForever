@@ -16,6 +16,19 @@ package aimed at one: `a_dialogue_package_aimed_at_a_talking_activator_talks_to_
 `talking-activator-intercom`. Capture job: `tools/capture/probes/actor_changes.toml` ac6
 (run 2026-10-18 on nvftest: every answer the same as ours).
 
+## Party mode [design, #9950]
+
+The host runs a guest's use of a talking activator if its script handles activation,
+reads a button and does not open a separate screen menu. With feature
+9950 agreed, the guest gets the talk or box from the object's next GameMode run.
+[design] Once the host sees a downed guest it refuses new device uses, including
+a greeting through the device and a delayed trade button from an older guest.
+The host can offer the same box again without trading, and keeps its own pending
+activation when the guest trades. A talk can lead straight to one more talk.
+The guest finishes the previous lines first. A load discards old screens, trades
+and trait changes while keeping standalone item grants. See
+[the Party rules](../design/coop-quest-sync.md) §8.
+
 ## 1. What the data does [observed]
 
 - 87 TACT records in FalloutNV.esm: stations, intercoms ("Intercom", "Security
@@ -50,6 +63,11 @@ package aimed at one: `a_dialogue_package_aimed_at_a_talking_activator_talks_to_
   in GameMode once the message box is closed [observed: `fnvtool script decompile`], so
   it talks to the player after the module is installed (issue #1111; smoke
   `mq-old-world-blues-sink`). A reference never activated still does nothing.
+  In co-op a guest's game briefly runs that GameMode block after use if the script reads
+  no box's button. In Party mode the host looks for a matching activator near the guest
+  when the speaker is out of reach. The host plays the greeting and replies at that
+  activator, in the actor's voice, without running the lines' result scripts again
+  [design, #9917: coop-guest-services.md §3.1, coop-quest-sync.md §8].
 - **Who speaks**: the activator's talking actor while it lives, else the activator itself
   [documented: SetTalkingActivatorActor "makes a talking activator use the dialogue of a
   given actor; with no actor it reverts to normal behaviour"; hypothesis: a dead actor
@@ -119,6 +137,10 @@ package aimed at one: `a_dialogue_package_aimed_at_a_talking_activator_talks_to_
   hearing; the player tried again, got "Stop messing around with the intercom", and that
   conversation cut the silent line before its end script ran (owner playtest 2026-10-22;
   smoke `intercom-goodbye-line`).
+- **The actor's own Dialogue package** at the player is not finished by a talk through an
+  activator: he still comes to talk in person (Chris Haversam after both REPCONN intercoms)
+  [observed: p146_chris_after_both_intercoms_10301, packages.md §3, #10301; smoke
+  `haversam-greets-after-intercoms`].
 - **Say and SayTo on a talking activator** with a talking actor (the one set by
   SetTalkingActivatorActor, else the one its scripts name, as above) say that actor's
   lines: the line is chosen with the actor as the speaker (GetIsID, faction, voice type

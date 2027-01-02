@@ -1,6 +1,6 @@
 //! Code Mods 0.6 player loadout resolution and combat effect helpers.
 
-use fnv_codemod::phase5::{Loadout, Scene};
+use crate::codemod_hooks::{CodemodFxHooks, EquipmentLoadoutView};
 use fnv_sim::FormId;
 
 /// Default Sight FOV (degrees) when a custom optic is mounted on a weapon whose ESM
@@ -32,12 +32,12 @@ impl Default for EffectiveLoadout {
 }
 
 impl EffectiveLoadout {
-    pub(crate) fn from_phase5(loadout: Loadout) -> Self {
+    pub(crate) fn from_view(loadout: EquipmentLoadoutView) -> Self {
         Self {
             damage: safe_mult(loadout.damage),
             recoil: safe_mult(loadout.recoil),
             spread: safe_mult(loadout.spread),
-            custom_optic: loadout.optic.is_some(),
+            custom_optic: loadout.custom_optic,
             open_sight: loadout.open_sight,
             sight_fov: if loadout.sight_fov.is_finite() && loadout.sight_fov > 0.0 {
                 loadout.sight_fov
@@ -53,9 +53,9 @@ pub(crate) fn safe_mult(v: f32) -> f32 {
     if v.is_finite() { v.max(0.0) } else { 1.0 }
 }
 
-/// Query `Scene::loadout` lazily for the player's currently equipped `(weapon, mods)` pair.
+/// Query `CodemodFxHooks::equipment_loadout` lazily for the player's currently equipped `(weapon, mods)` pair.
 pub(crate) fn query_player_loadout(
-    scene: Option<&Scene>,
+    fx: Option<&CodemodFxHooks>,
     equipped: Option<Option<FormId>>,
     weapon: Option<FormId>,
     mods: u8,
@@ -64,7 +64,7 @@ pub(crate) fn query_player_loadout(
     if equipped.flatten() != Some(query_weapon) || weapon != Some(query_weapon) {
         return None;
     }
-    scene?.loadout(query_weapon.0, mods).map(EffectiveLoadout::from_phase5)
+    fx?.equipment_loadout(query_weapon.0, mods).map(EffectiveLoadout::from_view)
 }
 
 /// Effective Sight FOV (degrees) combining base WEAP stats, runtime `SetSightFOV` overrides,

@@ -116,7 +116,7 @@ impl Words {
     pub fn read(game: Option<&fnv_game::Game<'_>>) -> Words {
         let word = |name: &str| match game {
             Some(g) => fnv_game::ui_loading::game_string(g, name),
-            None => fnv_ui::strings::built_in(name).unwrap_or_default().to_owned(),
+            None => fnv_ui::strings::shown(name).unwrap_or_default().to_owned(),
         };
         Words { buttons: BUTTONS.map(word), hints: hints(crate::pad::labels()), manual: word(MANUAL) }
     }
@@ -218,7 +218,7 @@ pub(crate) fn pages_with(g: &fnv_game::Game<'_>, text: fn(&str) -> String, keys:
         .iter()
         .map(|&m| {
             let def = g.data.messages.get(&m);
-            let body = text(def.and_then(|d| d.text.as_deref()).unwrap_or_default());
+            let body = text(g.message_text(m).as_deref().unwrap_or_default());
             Page {
                 message: m,
                 title: def.and_then(|d| d.title.clone()).unwrap_or_default(),
@@ -892,7 +892,7 @@ mod tests {
     fn a_tutorial_page_names_the_keys_bound() {
         use fnv_esm::raw::{write_subrecords, Subrecord};
         use fnv_esm::{LoadOrder, Plugin, Schema};
-        use fnv_game::{Game, GameConfig, GameData};
+        use fnv_game::{GameConfig, GameData};
         use fnv_sim::{FormStore, RefTable, SimConfig, World};
         use fnv_sim::FormId;
 
@@ -921,7 +921,7 @@ mod tests {
 &-sUActnUse;: nvf hit &-sUActnBlock;: nvf hold
 &sDeviceMouse;: nvf look";
         data.messages.insert(page, fnv_game::data::MessageDef { title: Some("nvf page".into()), text: Some(text.into()), ..Default::default() });
-        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        let mut g = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
         g.tutorial.push(page);
 
         let keys = Bindings::game_defaults();
@@ -935,5 +935,8 @@ mod tests {
         // Block names its first key (the defaults: Left Alt, Right Mouse), as the lockpick
         // help does. Without bindings (none loaded yet) the text is as it was.
         assert!(pages_of(&g, None)[0].text.contains("&-sUActnUse;"));
+        // The text a script gave the message (SetFormDescription) is the page's.
+        g.field_overrides.insert((page, "DESC/".into()), fnv_script::vm::XVal::Str("nvf set".into()));
+        assert_eq!(pages_of(&g, None)[0].text, "nvf set");
     }
 }

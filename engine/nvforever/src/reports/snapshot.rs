@@ -69,7 +69,7 @@ pub fn build(g: &mut fnv_game::game::Game, defaults: &[(FormId, f32)], dt: Optio
         .held_perks(player)
         .into_iter()
         .map(|(id, rank)| {
-            let def = g.data.perks.get(&id);
+            let def = g.data.perk(id);
             let name = def.map(|d| d.name.clone()).filter(|n| !n.is_empty()).or_else(|| label(g, id));
             json!({ "perk": hex(id), "name": name, "rank": rank, "trait": def.is_some_and(|d| d.is_trait), "hidden": def.is_some_and(|d| d.hidden) })
         })
@@ -96,7 +96,7 @@ pub fn build(g: &mut fnv_game::game::Game, defaults: &[(FormId, f32)], dt: Optio
         .player
         .reputation
         .iter()
-        .map(|(f, [fame, infamy])| json!({ "faction": hex(*f), "name": label(g, *f), "fame": fame, "infamy": infamy }))
+        .map(|(f, values)| reputation(hex(*f), label(g, *f), *values))
         .collect();
     let quests: Vec<Value> = g
         .quests
@@ -154,7 +154,7 @@ pub fn build(g: &mut fnv_game::game::Game, defaults: &[(FormId, f32)], dt: Optio
             "ref": hex(id), "edid": label(g, id), "base": base.map(hex), "base_name": base.and_then(|b| label(g, b)),
             "distance": dist.round(), "pos": pos.map(|p| [p[0].round(), p[1].round(), p[2].round()]),
             "health": (health * 10.0).round() / 10.0,
-            "dead": x.is_some_and(|x| x.dead), "unconscious": x.is_some_and(|x| x.unconscious),
+            "dead": x.is_some_and(|x| x.dead), "unconscious": x.is_some_and(|x| x.set_unconscious()),
             "package": x.and_then(|x| x.current_package).map(hex),
             "combat_target": g.fighting_target_of(id).map(hex),
         }));
@@ -205,9 +205,22 @@ pub fn keep(mut v: Value) {
     *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = text;
 }
 
+/// One reputation of the snapshot. The game keeps infamy first, then fame
+/// (`PlayerState::reputation`); up to 0.10.2 the two were written under each other's name
+/// (#10154).
+fn reputation(faction: String, name: Option<String>, [infamy, fame]: [f64; 2]) -> Value {
+    json!({ "faction": faction, "name": name, "fame": fame, "infamy": infamy })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn infamy_and_fame_go_under_their_own_names() {
+        let v = reputation("00000001".into(), Some("Made up".into()), [30.0, 5.0]);
+        assert_eq!((v["infamy"].as_f64(), v["fame"].as_f64()), (Some(30.0), Some(5.0)));
+    }
 
     #[test]
     fn a_large_snapshot_is_cut_to_the_cap() {

@@ -39,6 +39,8 @@ const I_MENU: u32 = 0xA07;
 
 const ADD_ITEM: u16 = 0x1002;
 const REMOVE_ITEM: u16 = 0x1052;
+/// The condition function GetItemCount.
+const GET_ITEM_COUNT: u16 = 47;
 
 fn u32b(v: u32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
@@ -80,9 +82,21 @@ fn info(id: u32, flags: u16, text: &str, choices: &[u32], end: &[(u16, u32, i32)
 
 /// As [`info`], its end script naming the forms `named` too.
 fn info_naming(id: u32, flags: u16, text: &str, choices: &[u32], end: &[(u16, u32, i32)], named: &[u32]) -> Vec<u8> {
+    info_if(id, flags, text, choices, end, named, vec![])
+}
+
+/// A condition `GetItemCount item >= 1` run on the target (the player).
+fn carries(item: u32) -> Subrecord {
+    let d = [vec![0x60u8, 0, 0, 0], 1f32.to_le_bytes().to_vec(), le16(GET_ITEM_COUNT), vec![0; 2], u32b(item), vec![0; 4], u32b(1), vec![0; 4]].concat();
+    sub(b"CTDA", d)
+}
+
+/// As [`info_naming`], said only while `conds` hold.
+fn info_if(id: u32, flags: u16, text: &str, choices: &[u32], end: &[(u16, u32, i32)], named: &[u32], conds: Vec<Subrecord>) -> Vec<u8> {
     let trdt = [u32b(0), u32b(50), vec![0; 4], vec![1, 0, 0, 0], u32b(0), vec![0; 4]].concat();
     let mut s = vec![sub(b"DATA", vec![0, 0, flags as u8, (flags >> 8) as u8]), sub(b"QSTI", u32b(QC))];
     s.extend([sub(b"TRDT", trdt), sub(b"NAM1", z(text)), sub(b"NAM2", z("")), sub(b"NAM3", z(""))]);
+    s.extend(conds);
     s.extend(choices.iter().map(|t| sub(b"TCLT", u32b(*t))));
     s.extend(result(&[]));
     s.push(sub(b"NEXT", vec![]));
@@ -119,14 +133,16 @@ fn plugin_bytes_quest(vendor: bool, quest: &str) -> Vec<u8> {
 const QS: u32 = 0x901;
 
 fn plugin_bytes_starting(vendor: bool, quest: &str, starts: Option<&str>) -> Vec<u8> {
-    plugin_bytes_full(vendor, false, quest, starts)
+    plugin_bytes_full(vendor, false, false, quest, starts)
 }
 
 /// `both`, with `vendor`: the greeting offers the exchange as its choice, and the cash-in
 /// and menu topics are top-level too, as a cashier in the game's cashier faction gets the
-/// vanilla cashiers' top-level exchange topics [hypothesis].
-fn plugin_bytes_full(vendor: bool, both: bool, quest: &str, starts: Option<&str>) -> Vec<u8> {
-    let misc = record(b"MISC", 0, CASH, &[sub(b"EDID", z("TestCash")), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
+/// vanilla cashiers' top-level exchange topics [hypothesis]. `chips_asked`: the cash-in line
+/// is said only to a player that carries chips, as the casino cashiers' is [observed:
+/// FalloutNV.esm INFO 0x00145C75].
+fn plugin_bytes_full(vendor: bool, both: bool, chips_asked: bool, quest: &str, starts: Option<&str>) -> Vec<u8> {
+    let money = record(b"CMNY", 0, CASH, &[sub(b"EDID", z("TestCash")), sub(b"DATA", 1i32.to_le_bytes().to_vec())]);
     let chip = record(b"CHIP", 0, CHIP, &[sub(b"EDID", z("TestChip"))]);
     let suit = record(b"ARMO", 0, SUIT, &[sub(b"EDID", z("TestSuit")), sub(b"BMDT", [u32s(&[1 << 2]), vec![0; 4]].concat()), sub(b"DATA", [u32s(&[1, 100]), 1f32.to_le_bytes().to_vec()].concat())]);
     let qust = |id: u32, edid: &str| record(b"QUST", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [vec![1u8, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat())]);
@@ -147,7 +163,7 @@ fn plugin_bytes_full(vendor: bool, both: bool, quest: &str, starts: Option<&str>
         topic(GOODBYE, "GOODBYE", topic_type::CONVERSATION, 0, info(I_BYE, info_flag::GOODBYE, "Enjoy your stay", &[], &[])),
         // Chips for cash, and cash for chips: the exchange.
         topic(T_BUY, "TestBuy", topic_type::TOPIC, 0, info(I_BUY, 0, "Here are your chips", &[], &[(REMOVE_ITEM, CASH, 10), (ADD_ITEM, CHIP, 10)])),
-        topic(T_CASH_IN, "TestCashIn", topic_type::TOPIC, exchange_level, info(I_CASH_IN, 0, "Here is your money", &[], &[(REMOVE_ITEM, CHIP, 4), (ADD_ITEM, CASH, 4)])),
+        topic(T_CASH_IN, "TestCashIn", topic_type::TOPIC, exchange_level, info_if(I_CASH_IN, 0, "Here is your money", &[], &[(REMOVE_ITEM, CHIP, 4), (ADD_ITEM, CASH, 4)], &[], if chips_asked { vec![carries(CHIP)] } else { vec![] })),
         // A line that leads to the exchange: the guest gets it too.
         topic(T_MENU, "TestMenu", topic_type::TOPIC, exchange_level, info(I_MENU, 0, "How many chips?", &[T_BUY], &[])),
         // A quest line, and a line that only hands chips out (a comp, not an exchange).
@@ -160,7 +176,7 @@ fn plugin_bytes_full(vendor: bool, both: bool, quest: &str, starts: Option<&str>
     let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &placed));
     [
         tes4(),
-        top(b"MISC", &misc),
+        top(b"CMNY", &money),
         top(b"CHIP", &chip),
         top(b"ARMO", &suit),
         top(b"NPC_", &npc),
@@ -197,7 +213,7 @@ fn fixture_of(bytes: Vec<u8>) -> Fixture {
 
 fn game(f: &Fixture, guest: bool) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.new_game();
     g.coop_guest = guest;
     g
@@ -254,7 +270,7 @@ fn a_host_keeps_its_story_gear_across_a_save_and_load() {
     // Through the save file's own form, as a load reads it.
     let s: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
     let world = World::restore(&f.forms, &f.refs, &s.sim).unwrap();
-    let loaded = Game::restore(&f.data, world, GameConfig { strict: true, ..GameConfig::default() }, &s).unwrap();
+    let loaded = fnv_extender::restore(&f.data, world, GameConfig { strict: true, ..GameConfig::default() }, &s).unwrap();
     assert_eq!(loaded.story_gear(), vec![(suit, true)], "sent to the guests as before the load");
 }
 
@@ -331,11 +347,12 @@ fn a_scripts_activate_player_on_a_story_npc_is_not_held() {
     // By hand: no scripted talk is noted, and the talk waits.
     g.activate(FormId::PLAYER_REF, cashier, fnv_game::game::ActMode::Hand).unwrap();
     assert!(g.script_talks.is_empty(), "the player's hand is not a script's");
-    assert!(g.start_dialogue(cashier, None).is_err());
+    assert!(g.start_activated_dialogue(cashier).is_err());
     // A script's Activate with the player: noted, and its conversation opens.
     g.activate(FormId::PLAYER_REF, cashier, fnv_game::game::ActMode::Default).unwrap();
     assert_eq!(g.script_talks, vec![cashier]);
-    assert!(g.start_script_dialogue(cashier, None).is_ok());
+    assert!(g.start_activated_dialogue(cashier).is_ok());
+    assert!(g.script_talks.is_empty());
     assert!(g.dialogue.is_some());
 }
 
@@ -402,6 +419,167 @@ fn an_npcs_held_greet_is_shown_only_at_first() {
     assert!(shown(&g));
 }
 
+/// The held talk is offered to the far guests while it lasts: the far players are measured
+/// again (a guest that came near is no longer waited for), and a host that stopped asking
+/// ends it.
+#[test]
+fn the_waited_for_players_are_measured_again_and_the_wait_lapses() {
+    let f = fixture_of(plugin_bytes_quest(false, "NVDLC02MQ99"));
+    let mut g = game(&f, false);
+    let cashier = FormId(CASHIER_REF);
+    let cell = Some(FormId(CELL));
+    g.world.get(cashier).unwrap().cell = cell;
+    let far = g.world.place(FormId::PLAYER_BASE, cell, [3000.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+    g.coop_actors.insert(far, "P2".into());
+    assert_eq!(g.story_wait_live(), None, "nothing asked yet");
+    assert!(g.start_dialogue(cashier, None).is_err());
+    assert_eq!(g.story_wait_live(), Some((cashier, vec![far])));
+    // The guest walks up: no one is waited for, though the hold was not asked again.
+    g.world.get(far).unwrap().pos = [100.0, 0.0, 0.0];
+    assert_eq!(g.story_wait_live(), None);
+    // Far again, but the host's last ask is old: the offer lapses.
+    g.world.get(far).unwrap().pos = [3000.0, 0.0, 0.0];
+    assert!(g.story_wait_live().is_some());
+    g.time += fnv_game::coop::STORY_WAIT_LIVE + 1.0;
+    assert_eq!(g.story_wait_live(), None);
+    // Asked again: offered again.
+    assert!(g.story_gate(cashier));
+    assert_eq!(g.story_wait_live(), Some((cashier, vec![far])));
+}
+
+/// A guest that was near when the host asked and walked off since is offered the teleport
+/// too: the far players are measured again, all of them, not only those far at the ask
+/// (review on #6240: the wait filtered by its old far list).
+#[test]
+fn a_guest_that_walks_off_after_the_ask_is_waited_for_too() {
+    let f = fixture_of(plugin_bytes_quest(false, "NVDLC02MQ99"));
+    let mut g = game(&f, false);
+    let cashier = FormId(CASHIER_REF);
+    let cell = Some(FormId(CELL));
+    g.world.get(cashier).unwrap().cell = cell;
+    let far = g.world.place(FormId::PLAYER_BASE, cell, [3000.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+    let near = g.world.place(FormId::PLAYER_BASE, cell, [100.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+    g.coop_actors.insert(far, "P2".into());
+    g.coop_actors.insert(near, "P3".into());
+    assert!(g.start_dialogue(cashier, None).is_err());
+    assert_eq!(g.story_wait_live(), Some((cashier, vec![far])));
+    // The near guest walks off; the host has not asked again.
+    g.world.get(near).unwrap().pos = [0.0, 3000.0, 0.0];
+    let (npc, mut waited) = g.story_wait_live().expect("still held");
+    waited.sort();
+    let mut both = vec![far, near];
+    both.sort();
+    assert_eq!((npc, waited), (cashier, both));
+}
+
+/// An NPC's greet that keeps asking for longer than the time its banner shows still offers
+/// the far guest the teleport: the host stays held, so the guest is still waited for.
+#[test]
+fn a_greet_held_past_the_banner_time_still_offers_the_teleport() {
+    let f = fixture_of(plugin_bytes_starting(false, "QCashier", Some("NVDLC02MQ01")));
+    let mut g = game(&f, false);
+    let cashier = FormId(CASHIER_REF);
+    let cell = Some(FormId(CELL));
+    g.world.get(cashier).unwrap().cell = cell;
+    let far = g.world.place(FormId::PLAYER_BASE, cell, [3000.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+    g.coop_actors.insert(far, "P2".into());
+    assert!(g.story_gate_npc(cashier));
+    assert_eq!(g.story_wait_live(), Some((cashier, vec![far])));
+    // Its package asks every update for 12 s, twice the time the banner shows.
+    for _ in 0..24 {
+        g.time += 0.5;
+        assert!(g.story_gate_npc(cashier));
+    }
+    assert!(!g.coop_story_wait.as_ref().unwrap().shown(g.time), "the host's banner is gone");
+    assert_eq!(g.story_wait_live(), Some((cashier, vec![far])), "the guest is still offered the teleport");
+    // The greet stops asking: the offer lapses after STORY_WAIT_LIVE.
+    g.time += fnv_game::coop::STORY_WAIT_LIVE + 1.0;
+    assert_eq!(g.story_wait_live(), None);
+}
+
+/// #9673: a soft-lock finding on a co-op host whose controls a scene holds names the story
+/// NPC whose greeting waits for the other players, and only while it does.
+#[test]
+fn a_held_host_is_told_who_waits_for_the_other_players() {
+    use fnv_game::softlock::{Limits, Outside, Watchdog};
+    let f = fixture_of(plugin_bytes_starting(false, "QCashier", Some("NVDLC02MQ01")));
+    let mut g = game(&f, false);
+    let cashier = FormId(CASHIER_REF);
+    let cell = Some(FormId(CELL));
+    g.world.get(cashier).unwrap().cell = cell;
+    let other = g.world.place(FormId::PLAYER_BASE, cell, [3000.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+    g.coop_actors.insert(other, "P2".into());
+    g.player.controls_disabled[0] = true;
+    let found = |g: &fnv_game::Game| {
+        let mut dog = Watchdog::new(Limits { controls: 1.0, ..Limits::default() });
+        (0..30).find_map(|_| dog.step(g, 0.1, Outside::default())).expect("held").text
+    };
+    assert!(!found(&g).contains("talk waits for"), "nobody asked yet");
+    assert!(g.story_gate_npc(cashier));
+    let said = found(&g);
+    assert!(said.contains("'s talk waits for 1 other player(s)"), "{said}");
+    g.world.get(other).unwrap().pos = [100.0, 0.0, 0.0];
+    assert!(!g.story_gate_npc(cashier));
+    assert!(!found(&g).contains("talk waits for"), "everyone is near");
+}
+
+/// #9673: in a story scene that holds the host, a far player that is down is waited
+/// for a while only: it cannot come, and the host cannot go to it. One that is up is waited
+/// for however long, one behind a loading screen (its stand-in out of the world) too, and so is one that is down while the host is free.
+#[test]
+fn a_held_host_does_not_wait_for_good_for_a_player_that_cannot_come() {
+    let f = fixture_of(plugin_bytes_starting(false, "QCashier", Some("NVDLC02MQ01")));
+    let mut g = game(&f, false);
+    let cashier = FormId(CASHIER_REF);
+    let cell = Some(FormId(CELL));
+    g.world.get(cashier).unwrap().cell = cell;
+    let other = g.world.place(FormId::PLAYER_BASE, cell, [3000.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+    g.coop_actors.insert(other, "P2".into());
+    // Asked twice a second, as a package does: how long until the talk may start.
+    fn waits(g: &mut fnv_game::Game, npc: FormId, most: f64) -> Option<f64> {
+        let from = g.time;
+        while g.time - from < most {
+            if !g.story_gate_npc(npc) {
+                return Some(g.time - from);
+            }
+            g.time += 0.5;
+        }
+        None
+    }
+    let hold = |g: &mut fnv_game::Game, on: bool| {
+        g.player.controls_disabled[0] = on;
+        g.story_locked[0] = on;
+    };
+    hold(&mut g, true);
+    assert_eq!(waits(&mut g, cashier, 120.0), None, "up: waited for");
+    g.extra.entry(other).or_default().dead = true;
+    let down = waits(&mut g, cashier, 120.0).expect("the talk goes on");
+    assert!((10.0..=20.0).contains(&down), "{down}");
+    assert!(!g.story_gate_npc(cashier), "and stays free to begin");
+    // Up again: waited for again.
+    g.extra.entry(other).or_default().dead = false;
+    assert_eq!(waits(&mut g, cashier, 30.0), None);
+    // On its way, behind a loading screen: its stand-in is out of the world.
+    g.world.set_enabled(other, false).unwrap();
+    assert_eq!(waits(&mut g, cashier, 120.0), None, "loading: waited for");
+    g.world.set_enabled(other, true).unwrap();
+    // On its character picker (#10895): it cannot come, so the held host does not wait, at
+    // once; it is waited for again when it is in the world, and while the host is free.
+    g.coop_away.insert(other);
+    assert_eq!(waits(&mut g, cashier, 1.0), Some(0.0));
+    assert!(g.coop_story_wait.is_none(), "nothing left to show or to summon it for");
+    hold(&mut g, false);
+    assert_eq!(waits(&mut g, cashier, 30.0), None);
+    hold(&mut g, true);
+    g.coop_away.clear();
+    assert_eq!(waits(&mut g, cashier, 30.0), None);
+    assert_eq!(g.story_wait_live(), Some((cashier, vec![other])), "summoned as any late player");
+    // Down, but the host is free to go to it: as before.
+    g.extra.entry(other).or_default().dead = true;
+    hold(&mut g, false);
+    assert_eq!(waits(&mut g, cashier, 120.0), None);
+}
+
 /// Party mode: an ordinary NPC's own greet of the host (a Dialogue package's force greet
 /// or Say To line) waits for every player too, as a story NPC's does; the host's own try
 /// to talk to it does not [design, 2026-12-11: with Party mode on, guests must be
@@ -424,7 +602,9 @@ fn party_mode_holds_any_npcs_own_greet_for_far_players() {
     g.party.on = true;
     assert!(g.story_gate_npc(cashier));
     assert_eq!(g.coop_story_wait.as_ref().map(|w| w.far.clone()), Some(vec![other]));
+    assert_eq!(g.story_wait_live(), Some((cashier, vec![other])));
     assert!(!g.story_gate(cashier));
+    assert_eq!(g.story_wait_live(), None);
     // The player comes near: the greet goes on.
     g.world.get(other).unwrap().pos = [100.0, 0.0, 0.0];
     assert!(!g.story_gate_npc(cashier));
@@ -440,4 +620,233 @@ fn no_story_wait_alone_or_for_a_guest() {
     let mut g = game(&f, true);
     g.coop_actors.insert(FormId(0xFF00_0001), "Host".into());
     assert!(!g.story_gate(FormId(CASHIER_REF)));
+}
+
+// ---- a guest at a casino cashier (#9070) ---------------------------------------------
+
+/// What the player of `g` carries of `item`.
+fn carried(g: &mut Game, item: u32) -> i32 {
+    g.world.item_count(FormId::PLAYER_REF, FormId(item)).unwrap()
+}
+
+/// The choices the conversation of `g` shows.
+fn shown(g: &Game) -> Vec<FormId> {
+    g.dialogue.as_ref().map(|c| c.choices.iter().map(|c| c.info).collect()).unwrap_or_default()
+}
+
+/// Every response of the line being said is clicked through, to the choices or the end.
+fn say_out(g: &mut Game) {
+    for _ in 0..16 {
+        if !g.dialogue.as_ref().is_some_and(|c| c.line.is_some()) {
+            return;
+        }
+        g.skip_response();
+    }
+    panic!("the line never ended");
+}
+
+/// The player of `g` picks the line `info` from what is shown, a moment after the last pick
+/// (`coop_party::MIN_GAP`), and hears it out.
+fn pick(g: &mut Game, info: u32) {
+    let at = shown(g).iter().position(|&i| i == FormId(info)).unwrap_or_else(|| panic!("{info:#x} is not offered: {:?}", shown(g)));
+    g.party.clock += 1.0;
+    g.choose(at).unwrap();
+    say_out(g);
+}
+
+/// A cashier in the host's world with a guest's actor beside it, Party mode on.
+fn host_at_cashier(f: &Fixture) -> (Game<'_>, FormId) {
+    let mut host = game(f, false);
+    host.party.on = true;
+    let cell = Some(FormId(CELL));
+    host.world.get(FormId(CASHIER_REF)).unwrap().cell = cell;
+    let stand_in = host.world.place(FormId::PLAYER_BASE, cell, [100.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+    host.coop_actors.insert(stand_in, "Guest".into());
+    (host, stand_in)
+}
+
+/// A guest's game carrying 20 cash and 4 chips.
+fn guest_with_money(f: &Fixture) -> Game<'_> {
+    let mut g = game(f, true);
+    g.world.get(FormId(CASHIER_REF)).unwrap().cell = Some(FormId(CELL));
+    g.world.add_item(FormId::PLAYER_REF, FormId(CASH), 20).unwrap();
+    g.world.add_item(FormId::PLAYER_REF, FormId(CHIP), 4).unwrap();
+    g
+}
+
+/// Report R-637RJRDR: in Party mode a guest at a casino cashier could neither buy nor turn in
+/// chips. The exchange lines run on the guest's own game (`Game::guest_lines`), but after one
+/// was said the list it was picked from came back instead of the line's own choices, so
+/// the line that asks for an amount never reached the amounts, and the one that hands chips
+/// in never the payout. Now
+/// the line's choices follow, the exchange changes the guest's own cash and chips, and the
+/// host's list is back after it; the host, holding no chips, keeps its items.
+#[test]
+fn a_party_guest_buys_and_cashes_in_chips_with_its_own_items() {
+    let f = fixture();
+    let (mut host, stand_in) = host_at_cashier(&f);
+    let mut guest = guest_with_money(&f);
+    guest.party.remote = true;
+    let cashier = FormId(CASHIER_REF);
+    guest.start_dialogue(cashier, None).unwrap();
+    // The host runs the greeting with the guest's items in the player's place.
+    let items: std::collections::BTreeMap<FormId, i32> = [(FormId(CASH), 20), (FormId(CHIP), 4)].into();
+    guest.party_reply(host.party_open(1, Some(stand_in), &items, cashier));
+    say_out(&mut guest);
+    let top = shown(&guest);
+    assert!(top.contains(&FormId(I_MENU)) && top.contains(&FormId(I_CASH_IN)), "{top:?}");
+    guest.party.out.clear();
+    // Buying: the menu line offers the amounts, and the amount is paid in the guest's cash.
+    pick(&mut guest, I_MENU);
+    assert!(shown(&guest).contains(&FormId(I_BUY)), "the menu line's own choices: {:?}", shown(&guest));
+    pick(&mut guest, I_BUY);
+    assert_eq!((carried(&mut guest, CASH), carried(&mut guest, CHIP)), (10, 14));
+    assert_eq!(shown(&guest), top, "the host's list is back after the exchange");
+    // Turning in.
+    pick(&mut guest, I_CASH_IN);
+    assert_eq!((carried(&mut guest, CASH), carried(&mut guest, CHIP)), (14, 10));
+    assert_eq!(shown(&guest), top);
+    // The guest's own game ran it all; the host was asked nothing and its player has nothing.
+    assert!(guest.party.out.is_empty(), "{:?}", guest.party.out);
+    assert_eq!((carried(&mut host, CASH), carried(&mut host, CHIP)), (0, 0));
+}
+
+/// #10935: what the host buys or cashes in with faction money and chips is its own, as with
+/// caps: nothing of the exchange is handed out to the guests.
+#[test]
+fn a_hosts_exchange_at_the_cashier_hands_nothing_out() {
+    let f = fixture();
+    let mut host = game(&f, false);
+    host.coop_rewards.on = true;
+    host.world.get(FormId(CASHIER_REF)).unwrap().cell = Some(FormId(CELL));
+    host.world.add_item(FormId::PLAYER_REF, FormId(CASH), 20).unwrap();
+    host.world.add_item(FormId::PLAYER_REF, FormId(CHIP), 4).unwrap();
+    host.start_dialogue(FormId(CASHIER_REF), None).unwrap();
+    say_out(&mut host);
+    host.coop_rewards.gifts.clear();
+    pick(&mut host, I_MENU);
+    pick(&mut host, I_BUY);
+    assert_eq!((carried(&mut host, CASH), carried(&mut host, CHIP)), (10, 14));
+    assert!(host.coop_rewards.gifts.is_empty(), "chips for money: {:?}", host.coop_rewards.gifts);
+    host.end_dialogue();
+    host.start_dialogue(FormId(CASHIER_REF), None).unwrap();
+    say_out(&mut host);
+    pick(&mut host, I_CASH_IN);
+    assert_eq!((carried(&mut host, CASH), carried(&mut host, CHIP)), (14, 10));
+    assert!(host.coop_rewards.gifts.is_empty(), "money for chips: {:?}", host.coop_rewards.gifts);
+}
+
+#[test]
+fn a_listener_refresh_waits_for_the_guests_cashier_submenu() {
+    let f = fixture();
+    let (mut host, stand_in) = host_at_cashier(&f);
+    let mut guest = guest_with_money(&f);
+    guest.party.remote = true;
+    let cashier = FormId(CASHIER_REF);
+    guest.start_dialogue(cashier, None).unwrap();
+    let items = [(FormId(CASH), 20), (FormId(CHIP), 4)].into();
+    guest.party_reply(host.party_open(1, Some(stand_in), &items, cashier));
+    say_out(&mut guest);
+    guest.party.out.clear();
+    pick(&mut guest, I_MENU);
+    assert!(shown(&guest).contains(&FormId(I_BUY)));
+    guest.coop_listen_boost.insert(fnv_game::actor_values::SPEECH, 80.0);
+    assert!(!guest.refresh_listen_choices());
+    assert!(guest.party.out.is_empty());
+    pick(&mut guest, I_BUY);
+    assert_eq!(carried(&mut guest, CHIP), 14);
+    assert!(guest.refresh_listen_choices());
+}
+
+/// A guest with no chips buys some from a cashier whose cash-in line asks for chips
+/// carried: the line is on offer when the host's list comes back, before the way out, and
+/// goes again with the last chip. The host's own lines stay as they were.
+#[test]
+fn a_party_guests_list_follows_its_chips_after_each_exchange() {
+    let f = fixture_of(plugin_bytes_full(false, false, true, "QCashier", None));
+    let (mut host, stand_in) = host_at_cashier(&f);
+    let mut guest = guest_with_money(&f);
+    guest.world.remove_item(FormId::PLAYER_REF, FormId(CHIP), 4).unwrap();
+    guest.party.remote = true;
+    let cashier = FormId(CASHIER_REF);
+    guest.start_dialogue(cashier, None).unwrap();
+    let items: std::collections::BTreeMap<FormId, i32> = [(FormId(CASH), 20)].into();
+    guest.party_reply(host.party_open(1, Some(stand_in), &items, cashier));
+    say_out(&mut guest);
+    let top = shown(&guest);
+    assert!(top.contains(&FormId(I_MENU)) && top.contains(&FormId(I_STORY)) && !top.contains(&FormId(I_CASH_IN)), "{top:?}");
+    // The first chips: the way back is offered at once.
+    pick(&mut guest, I_MENU);
+    pick(&mut guest, I_BUY);
+    assert_eq!(carried(&mut guest, CHIP), 10);
+    let with_chips = shown(&guest);
+    let mut want = top.clone();
+    want.insert(top.iter().position(|&i| i == FormId(I_BYE)).expect("a way out"), FormId(I_CASH_IN));
+    assert_eq!(with_chips, want);
+    // Some left: it stays, once.
+    pick(&mut guest, I_CASH_IN);
+    assert_eq!(carried(&mut guest, CHIP), 6);
+    assert_eq!(shown(&guest), with_chips);
+    // The last of them: gone.
+    guest.world.remove_item(FormId::PLAYER_REF, FormId(CHIP), 2).unwrap();
+    pick(&mut guest, I_CASH_IN);
+    assert_eq!(carried(&mut guest, CHIP), 0);
+    assert_eq!(shown(&guest), top);
+}
+
+/// The host's list offers a line of the guest's own that the guest's game never would (its
+/// story stands elsewhere): the host's word stands, and an exchange takes nothing away.
+#[test]
+fn an_exchange_leaves_the_hosts_lines_the_guests_game_never_agreed_with() {
+    let f = fixture_of(plugin_bytes_full(false, false, true, "QCashier", None));
+    let (mut host, stand_in) = host_at_cashier(&f);
+    let mut guest = guest_with_money(&f);
+    guest.world.remove_item(FormId::PLAYER_REF, FormId(CHIP), 4).unwrap();
+    guest.world.remove_item(FormId::PLAYER_REF, FormId(CASH), 20).unwrap();
+    guest.party.remote = true;
+    let cashier = FormId(CASHIER_REF);
+    guest.start_dialogue(cashier, None).unwrap();
+    // The host is told of chips the guest's own game does not have.
+    let items: std::collections::BTreeMap<FormId, i32> = [(FormId(CHIP), 4)].into();
+    guest.party_reply(host.party_open(1, Some(stand_in), &items, cashier));
+    say_out(&mut guest);
+    let top = shown(&guest);
+    assert!(top.contains(&FormId(I_CASH_IN)), "{top:?}");
+    // A line of its own is over, still with no chips.
+    pick(&mut guest, I_CASH_IN);
+    assert_eq!(carried(&mut guest, CHIP), 0);
+    assert_eq!(shown(&guest), top);
+}
+
+#[test]
+fn a_listener_cannot_reopen_the_previous_cashier_submenu() {
+    let f = fixture();
+    let mut guest = guest_with_money(&f);
+    let cashier = FormId(CASHIER_REF);
+    guest.start_dialogue(cashier, None).unwrap();
+    let opening = shown(&guest);
+    pick(&mut guest, I_MENU);
+    assert!(shown(&guest).contains(&FormId(I_BUY)));
+    assert_ne!(shown(&guest), opening);
+    assert!(guest.end_dialogue());
+    guest.start_dialogue(cashier, None).unwrap();
+    assert_eq!(shown(&guest), opening);
+    guest.coop_listen_boost.insert(fnv_game::actor_values::SPEECH, 80.0);
+    guest.refresh_listen_choices();
+    assert_eq!(shown(&guest), opening);
+}
+
+/// Without Party mode the guest's own game runs the whole talk: the same exchange.
+#[test]
+fn a_default_guest_buys_and_cashes_in_chips_with_its_own_items() {
+    let f = fixture();
+    let mut guest = guest_with_money(&f);
+    guest.start_dialogue(FormId(CASHIER_REF), None).unwrap();
+    say_out(&mut guest);
+    pick(&mut guest, I_MENU);
+    assert!(shown(&guest).contains(&FormId(I_BUY)), "{:?}", shown(&guest));
+    pick(&mut guest, I_BUY);
+    assert_eq!((carried(&mut guest, CASH), carried(&mut guest, CHIP)), (10, 14));
+    pick(&mut guest, I_CASH_IN);
+    assert_eq!((carried(&mut guest, CASH), carried(&mut guest, CHIP)), (14, 10));
 }

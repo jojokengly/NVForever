@@ -25,6 +25,7 @@
 //! in the ten New Vegas masters sets only "Use Map Data"; Tale of Two Wastelands' Megaton,
 //! Oasis, Paradise Falls and the DC roof worlds set more.
 
+use fnv_extender::traits::*;
 use crate::lod::{GenState, LodState};
 use crate::sky::{self, CloudLayer, MoonDisc, SkyDome, SkyState, Stars, Sun};
 use crate::water::DistantWater;
@@ -74,7 +75,64 @@ pub(crate) fn carry_climate_sky(from: &SkyState, s: &mut SkyState, global_value:
     s.carry_region_placement(from);
 }
 
-/// The climate the scripts want (ForceClimate, SetCurrentClimate; `fnv_game::nvse_jip12`)
+/// Whether `script_sky` must rebuild the active outdoor `SkyState` to apply session
+/// climate overrides from `RefreshCurrentClimate`.
+///
+/// Storing `applied` on `SkyState` itself (reset to `None` on every fresh `SkyState::new`
+/// during worldspace travel) ensures a `refresh -> travel away -> return` cycle reapplies
+/// session climate edits even when the returned worldspace has the same climate FormID.
+pub(crate) fn climate_refresh_needed(applied: Option<u64>, current_gen: u64) -> bool {
+    current_gen > 0 && applied != Some(current_gen)
+}
+
+/// Apply script-driven climate changes or `RefreshCurrentClimate` rebuilds to `sky`.
+///
+/// Tracks `applied_climate_refresh_gen` and `failed_climate_refresh` directly on `SkyState`
+/// so:
+/// - a failed rebuild for `(climate, refresh_gen)` is not retried on subsequent frames until
+///   a new `RefreshCurrentClimate` increments `refresh_gen` or `SkyState` is replaced; and
+/// - replacing `SkyState` on worldspace travel resets both fields so returning to a
+///   worldspace reapplies active session climate overrides.
+pub(crate) fn apply_script_climate_with(
+    sky: &mut SkyState,
+    wanted: Option<u32>,
+    own: Option<u32>,
+    refresh_gen: u64,
+    mut build: impl FnMut(u32, &SkyState) -> Result<SkyState, String>,
+) -> bool {
+    let refresh_requested = climate_refresh_needed(sky.applied_climate_refresh_gen, refresh_gen);
+    let climate = if sky.interior.is_some() { None } else { wanted.or(own) };
+    let Some(c) = climate.filter(|&c| (c != sky.climate.form_id || refresh_requested) && sky.failed_climate_refresh != Some((c, refresh_gen))) else {
+        return false;
+    };
+    match build(c, sky) {
+        Ok(mut s) => {
+            s.applied_climate_refresh_gen = (refresh_gen > 0).then_some(refresh_gen);
+            s.failed_climate_refresh = None;
+            info!(
+                "sky: climate {:08X} -> {c:08X}{}: {}",
+                sky.climate.form_id,
+                if refresh_requested {
+                    " (refreshed)"
+                } else if wanted.is_some() {
+                    " (a script's)"
+                } else {
+                    ""
+                },
+                s.describe()
+            );
+            *sky = s;
+            true
+        }
+        Err(e) => {
+            warn!("sky: climate {c:08X}: {e}; keeping {:08X}", sky.climate.form_id);
+            sky.failed_climate_refresh = Some((c, refresh_gen));
+            false
+        }
+    }
+}
+
+/// The climate the scripts want (ForceClimate, SetCurrentClimate; `fnv_extender::nvse_jip12`)
 /// and their moon textures (SetMoonTexture): the sky is made again with them, keeping its
 /// weather when the climate changes [hypothesis: the original goes on to the new
 /// climate's weathers from there]. Outdoors only; the worldspace's own climate comes back
@@ -88,45 +146,37 @@ pub fn script_sky(
     mut sky: ResMut<SkyState>,
     sky_entities: Query<Entity, SkyEntity>,
     args: Res<Args>,
-    mut failed: Local<Option<u32>>,
 ) {
     let Some(g) = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game) else { return };
     let moons = g.moon_textures();
     let wanted = g.script_climate().map(|c| c.0);
-    let own = || {
-        let ws = world.index.worldspaces.get(&world.world)?;
-        ws.climate.or_else(|| ws.parent.and_then(|p| world.index.worldspaces.get(&p)).and_then(|p| p.climate))
-    };
-    let climate = if sky.interior.is_some() { None } else { wanted.or_else(own) };
-    let mut remake = false;
-    if let Some(c) = climate.filter(|&c| c != sky.climate.form_id && *failed != Some(c)) {
-        let weather = sky.weather.edid.clone();
-        match SkyState::with_climate(&world, c, args.weather.as_deref(), weather.as_deref(), sky.real_hour(), sky.rng) {
-            Ok(mut s) => {
-                // Preserve live SetWorldspaceImagespace / exterior SetCellImageSpace across
-                // same-worldspace climate rebuilds before carry_climate_sky runs.
-                let active_space = sky
-                    .world_image_space_id
-                    .filter(|&id| Some(id) != s.world_image_space_id)
-                    .or_else(|| crate::world::effective_worldspace_image_space_id(&world, Some(g)));
-                if active_space != s.world_image_space_id {
-                    s.world_image_space_id = active_space;
-                    s.image_space = active_space.and_then(|id| crate::world::effective_image_space(&world, Some(g), id));
-                }
-                carry_climate_sky(&sky, &mut s, |id| sim.world.global(fnv_sim::FormId(id)).ok());
-                if sky.is_previewing_hour() {
-                    s.set_preview_hour(sky.hour);
-                }
-                info!("sky: climate {:08X} -> {c:08X}{}: {}", sky.climate.form_id, if wanted.is_some() { " (a script's)" } else { "" }, s.describe());
-                *sky = s;
-                remake = true;
-            }
-            Err(e) => {
-                warn!("sky: climate {c:08X}: {e}; keeping {:08X}", sky.climate.form_id);
-                *failed = Some(c);
-            }
+    let refresh_gen = g.climate_refresh_gen();
+    let own = world
+        .index
+        .worldspaces
+        .get(&world.world)
+        .and_then(|ws| ws.climate.or_else(|| ws.parent.and_then(|p| world.index.worldspaces.get(&p)).and_then(|p| p.climate)));
+    let mut remake = apply_script_climate_with(&mut sky, wanted, own, refresh_gen, |c, current| {
+        let weather = current.weather.edid.clone();
+        let clim = fnv_world::sky::climate(world.lo, world.schema, c).ok_or_else(|| "climate unreadable".to_string())?;
+        let effective = g.session_climate_data(fnv_sim::FormId(c), clim);
+        let mut s = SkyState::with_climate_data(&world, effective, args.weather.as_deref(), weather.as_deref(), current.real_hour(), current.rng)?;
+        // Preserve live SetWorldspaceImagespace / exterior SetCellImageSpace across
+        // same-worldspace climate rebuilds before carry_climate_sky runs.
+        let active_space = current
+            .world_image_space_id
+            .filter(|&id| Some(id) != s.world_image_space_id)
+            .or_else(|| crate::world::effective_worldspace_image_space_id(&world, Some(g)));
+        if active_space != s.world_image_space_id {
+            s.world_image_space_id = active_space;
+            s.image_space = active_space.and_then(|id| crate::world::effective_image_space(&world, Some(g), id));
         }
-    }
+        carry_climate_sky(current, &mut s, |id| sim.world.global(fnv_sim::FormId(id)).ok());
+        if current.is_previewing_hour() {
+            s.set_preview_hour(current.hour);
+        }
+        Ok(s)
+    });
     if sky.moon_textures != moons {
         info!("sky: moon textures set by a script: {:?}", moons.iter().enumerate().filter_map(|(k, t)| Some((k, t.as_deref()?))).collect::<Vec<_>>());
         sky.moon_textures = moons;
@@ -227,8 +277,97 @@ pub(crate) fn switch_to<S: Into<Option<SkyState>>>(
             }
         }
     };
-    *lod = LodState::new(world, crate::lod_settings(args), !args.no_lod, gen).with_origin(crate::lod::grid_origin(game, world));
+    *lod = LodState::new(world, crate::lod_settings(args), !args.no_lod, gen).with_grids(crate::lod::lod_grids(game, world));
 
     water.clear(commands);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fnv_extender::traits::NvseJip12Game;
+    use fnv_sim::FormId;
+
+    fn sky_with(climate: fnv_world::sky::Climate) -> SkyState {
+        let mut s = SkyState::default();
+        s.climate = climate;
+        s
+    }
+
+    #[test]
+    fn refresh_persists_across_worldspace_travel_away_and_return() {
+        const CLMT_A: u32 = 0x000A_0001;
+        const CLMT_B: u32 = 0x000A_0002;
+        let authored_a = || fnv_world::sky::Climate { form_id: CLMT_A, sunrise: (6.0, 8.0), volatility: 0, ..Default::default() };
+        let authored_b = || fnv_world::sky::Climate { form_id: CLMT_B, sunrise: (7.0, 9.0), volatility: 5, ..Default::default() };
+
+        let mut script = nvf_play::script::ScriptState::over_plugins(&[]);
+        let g = &mut script.rt.as_mut().unwrap().game;
+        // Apply session overrides to CLMT_A (sunrise_begin = 30 -> 5.0h, volatility = 42)
+        // and bump RefreshCurrentClimate generation to 1.
+        g.field_overrides.insert((FormId(CLMT_A), "TNAM/sunrise_begin".into()), fnv_script::vm::XVal::Num(30.0));
+        g.field_overrides.insert((FormId(CLMT_A), "TNAM/volatility".into()), fnv_script::vm::XVal::Num(42.0));
+        g.other.jip12.climate_refresh_gen = 1;
+
+        let build_for = |g: &fnv_game::Game<'_>, c: u32| -> Result<SkyState, String> {
+            let base = if c == CLMT_A { authored_a() } else { authored_b() };
+            Ok(sky_with(g.session_climate_data(FormId(c), base)))
+        };
+
+        // 1. In worldspace A with authored CLMT_A: RefreshCurrentClimate triggers rebuild and overlays edits.
+        let mut sky = sky_with(authored_a());
+        assert!(apply_script_climate_with(&mut sky, None, Some(CLMT_A), g.climate_refresh_gen(), |c, _| build_for(g, c)));
+        assert_eq!(sky.climate.sunrise.0, 5.0);
+        assert_eq!(sky.climate.volatility, 42);
+        // Subsequent frame with same gen=1 does not rebuild again.
+        assert!(!apply_script_climate_with(&mut sky, None, Some(CLMT_A), g.climate_refresh_gen(), |c, _| build_for(g, c)));
+
+        // 2. Travel away to worldspace B: switch_to replaces SkyState with authored CLMT_B.
+        sky = sky_with(authored_b());
+        assert!(apply_script_climate_with(&mut sky, None, Some(CLMT_B), g.climate_refresh_gen(), |c, _| build_for(g, c)));
+        assert_eq!(sky.climate.form_id, CLMT_B);
+        assert_eq!(sky.climate.sunrise.0, 7.0);
+
+        // 3. Return to worldspace A: switch_to replaces SkyState with fresh authored CLMT_A
+        // (applied_climate_refresh_gen == None). Even though refresh_gen is still 1 and
+        // climate.form_id == CLMT_A, script_sky rebuilds and reapplies session_climate_data.
+        sky = sky_with(authored_a());
+        assert!(apply_script_climate_with(&mut sky, None, Some(CLMT_A), g.climate_refresh_gen(), |c, _| build_for(g, c)));
+        assert_eq!(sky.climate.sunrise.0, 5.0);
+        assert_eq!(sky.climate.volatility, 42);
+    }
+
+    #[test]
+    fn failed_climate_refresh_does_not_retry_every_frame_until_new_refresh_or_travel() {
+        const CLMT_BAD: u32 = 0x000B_0001;
+        let mut sky = sky_with(fnv_world::sky::Climate { form_id: CLMT_BAD, ..Default::default() });
+        let mut attempts = 0usize;
+
+        // First attempt at gen=1 fails once; subsequent ticks at gen=1 do NOT retry.
+        for _ in 0..3 {
+            assert!(!apply_script_climate_with(&mut sky, None, Some(CLMT_BAD), 1, |_, _| {
+                attempts += 1;
+                Err("unreadable climate".into())
+            }));
+        }
+        assert_eq!(attempts, 1, "failed refresh must not retry every frame for the same generation");
+
+        // A new RefreshCurrentClimate (gen=2) retries once, then holds again.
+        for _ in 0..3 {
+            assert!(!apply_script_climate_with(&mut sky, None, Some(CLMT_BAD), 2, |_, _| {
+                attempts += 1;
+                Err("still unreadable".into())
+            }));
+        }
+        assert_eq!(attempts, 2, "new refresh generation retries once");
+
+        // Replacing SkyState (worldspace travel) clears failed_climate_refresh so it retries once.
+        sky = sky_with(fnv_world::sky::Climate { form_id: CLMT_BAD, ..Default::default() });
+        assert!(!apply_script_climate_with(&mut sky, None, Some(CLMT_BAD), 2, |_, _| {
+            attempts += 1;
+            Err("unreadable after travel".into())
+        }));
+        assert_eq!(attempts, 3, "fresh SkyState after travel retries once");
+    }
 }

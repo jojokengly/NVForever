@@ -244,10 +244,14 @@ struct Game {
 
 impl Game {
     fn new(name: &str) -> Game {
+        Self::with_room(name, room(15).0)
+    }
+
+    fn with_room(name: &str, bytes: Vec<u8>) -> Game {
         let dir = std::env::temp_dir().join(format!("nvf-read-again-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("meshes")).unwrap();
-        std::fs::write(dir.join("meshes/room.nif"), room(15).0).unwrap();
+        std::fs::write(dir.join("meshes/room.nif"), bytes).unwrap();
         std::fs::write(dir.join("meshes/gone.nif"), room(14).0).unwrap();
         std::fs::create_dir_all(dir.join("textures")).unwrap();
         std::fs::write(dir.join("textures/wall.dds"), wall()).unwrap();
@@ -383,11 +387,40 @@ fn a_shapes_arrays_are_the_loaders() {
     }
 }
 
-/// Every variant of the file is found with the same blocks, and a mesh that two lists (or two
+#[test]
+fn attachment_retains_script_revealable_geometry() {
+    let _turn = turn();
+    let mut nif = Nif::default();
+    nif.add("BSFadeNode", vec![]);
+    let plain = lit(&mut nif, 0);
+    let data = corners(&mut nif, 1.0, true, None, LIST);
+    let leaf = nif.shape("Leaf", 14, &[plain], data, NONE);
+    let marker = nif.shape("EditorMarkerGuide", 14, &[plain], data, NONE);
+    let folded = nif.node("Fold", 15, NONE, &[leaf, marker]);
+    let parent = nif.add("NiNode", folded);
+    let latch = nif.shape("Latch", 15, &[plain], data, NONE);
+    let base = nif.shape("Base", 14, &[plain], data, NONE);
+    nif.blocks[0].1 = nif.node("Frame", 14, NONE, &[parent, latch, base]);
+    let mut game = Game::with_room("reveal", made_nif::nif(&nif.blocks, &nif.strings));
+
+    let ordinary = game.stores();
+    assert_eq!(ordinary.shapes.len(), 1);
+    assert_eq!(ordinary.shapes[0].block, base);
+    let attached = game.ctx(|c| c.model_for_attachment(PATH)).unwrap();
+    let object = |name: &str| attached.objects.iter().find(|o| o.name.as_deref() == Some(name)).unwrap();
+    assert_eq!(object("Fold").flags & 1, 1);
+    assert_eq!(object("Latch").flags & 1, 1);
+    assert_eq!(attached.shapes[object("Leaf").shape.unwrap()].block, leaf);
+    assert_eq!(attached.shapes[object("Latch").shape.unwrap()].block, latch);
+    assert!(object("EditorMarkerGuide").shape.is_none());
+    assert_eq!(attached.shapes.len(), 3);
+}
+
+/// Every variant shares the ordinary drawable blocks. A mesh that two lists (or two
 /// variants) share once. None of these variants changes a drawn mesh's arrays, so they share
 /// every mesh but the rig's skinned copy, which each makes for itself (`model::SharedGeometry`).
 #[test]
-fn every_variant_names_the_same_blocks() {
+fn every_variant_names_the_shared_blocks() {
     let _turn = turn();
     let mut game = Game::new("variants");
     let swap = AltTexture { shape: "Opaque:0".into(), index: -1, texture_set: 1, textures: Default::default() };
@@ -404,11 +437,30 @@ fn every_variant_names_the_same_blocks() {
         ]
     });
     let all: Vec<_> = models.iter().map(|m| meshes(m.as_ref().expect("the model loads"))).collect();
-    assert!(all.iter().all(|m| m.iter().map(|(_, block, name)| (block, name)).eq(all[0].iter().map(|(_, block, name)| (block, name)))), "the same shapes in the same order");
+    for (model, drawn) in models.iter().zip(&all) {
+        let model = model.as_ref().unwrap();
+        let mut extra = Vec::new();
+        let common = drawn.iter().enumerate().filter_map(|(i, (_, block, name))| {
+            // Both lists retain script-revealable shapes. The blinking shape already
+            // occurs in every rig, but only the attachment retains its static entry.
+            if matches!(name.as_str(), "Hidden:0" | "Gone:0") || (i < model.shapes.len() && name == "Blink:0") {
+                extra.push(name.as_str());
+                None
+            } else {
+                Some((block, name))
+            }
+        });
+        assert!(common.eq(all[0].iter().map(|(_, block, name)| (block, name))), "shared shapes in the same order");
+        if model.objects.is_empty() {
+            assert!(extra.is_empty());
+        } else {
+            assert_eq!(extra, ["Hidden:0", "Gone:0", "Blink:0", "Hidden:0", "Gone:0"]);
+        }
+    }
     let expected: HashMap<_, _> = all.iter().flatten().map(|(id, block, name)| (*id, Some(MeshSource { path: PATH.into(), block: *block, name: name.clone() }))).collect();
     let skinned: HashSet<_> = models.iter().flatten().flat_map(|m| m.rig.iter().flat_map(|r| &r.shapes)).filter(|s| s.skin.is_some()).map(|s| s.mesh.id()).collect();
     assert_eq!(skinned.len(), 7, "the skinned copy is each variant's own");
-    assert_eq!(expected.len(), 7 + 7, "the seven shapes' meshes are shared by every variant, plus the seven skinned copies");
+    assert_eq!(expected.len(), 7 + 7 + 2, "seven shared meshes, seven skinned copies and two attachment-only meshes");
     assert_eq!(game.sources(&expected.keys().copied().collect()), expected);
     assert!(game.sources(&HashSet::new()).is_empty());
 }
@@ -595,4 +647,92 @@ fn reading_again_changes_nothing() {
     assert_eq!(log, "");
     assert_eq!(counters(), loaded);
     assert_eq!(stores(&game.world), before);
+}
+
+/// #10622: a weapon's `##` part whose own controller (Active, no manager, clamped) ends
+/// hidden is not drawn on a model nobody holds. It stays in the model for the clips of the
+/// hand that holds it, and it is no clip: a gun or a mine does not become an animated rig.
+#[test]
+fn weapon_parts_whose_controller_ends_hidden_lie_hidden() {
+    const ACTIVE: u16 = 8;
+    const CLAMP: u16 = 4;
+    const MANAGED: u16 = 0x20;
+    let _turn = turn();
+    let mut nif = Nif::default();
+    nif.add("BSFadeNode", vec![]);
+    let plain = lit(&mut nif, 0);
+    let data = corners(&mut nif, 1.0, true, None, LIST);
+    // Node, shape, its controller's flags and its keys (none: a value of its own).
+    type Part = (&'static str, &'static str, Option<(u16, &'static [(f32, bool)])>);
+    const HIDES: &[(f32, bool)] = &[(0.0, true), (0.5, false), (1.0, false)];
+    const SHOWS: &[(f32, bool)] = &[(0.0, false), (0.5, true)];
+    let parts: [Part; 9] = [
+        ("##Bolts", "Bolts:0", Some((ACTIVE | CLAMP, HIDES))),
+        ("##Flame", "Flame:0", Some((ACTIVE | CLAMP, &[]))),
+        ("##Body", "Body:0", Some((ACTIVE | CLAMP, SHOWS))),
+        ("##Slide", "Slide:0", None),
+        ("##Blinks", "Blinks:0", Some((ACTIVE, HIDES))),
+        ("##Managed", "Managed:0", Some((ACTIVE | CLAMP | MANAGED, HIDES))),
+        ("##Asleep", "Asleep:0", Some((CLAMP, HIDES))),
+        // A second part of the first one's name, without a controller.
+        ("##Bolts", "Bolts:1", None),
+        ("Frame", "Frame:0", None),
+    ];
+    let mut children = Vec::new();
+    for (node, shape, controller) in parts {
+        // Two nodes deep: the controller's node need not be the shape's own parent.
+        let shape = nif.shape(shape, 14, &[plain], data, NONE);
+        let inner = nif.node("Inner", 14, NONE, &[shape]);
+        let inner = nif.add("NiNode", inner);
+        let mut own = NONE;
+        if let Some((flags, keys)) = controller {
+            let stored = if keys.is_empty() {
+                NONE
+            } else {
+                let mut out = vec![];
+                words(&mut out, &[keys.len() as u32, 5]); // constant keys
+                for &(time, shown) in keys {
+                    floats(&mut out, &[time]);
+                    out.push(u8::from(shown));
+                }
+                nif.add("NiBoolData", out)
+            };
+            let interpolator = nif.add("NiBoolInterpolator", [vec![0], stored.to_le_bytes().to_vec()].concat());
+            let mut out = vec![];
+            words(&mut out, &[NONE]);
+            halves(&mut out, &[flags]);
+            floats(&mut out, &[1.0, 0.0, 0.0, 1.0]);
+            words(&mut out, &[nif.blocks.len() as u32 + 1, interpolator]);
+            own = nif.add("NiVisController", out);
+        }
+        let node = nif.node(node, 14, own, &[inner]);
+        children.push(nif.add("NiNode", node));
+    }
+    nif.blocks[0].1 = nif.node("Gun", 14, NONE, &children);
+    let mut game = Game::with_room("at-rest", made_nif::nif(&nif.blocks, &nif.strings));
+
+    let model = game.stores();
+    let names = |shapes: Vec<&nvf_assets::model::PreparedShape>| shapes.iter().map(|s| s.name.clone().unwrap()).collect::<Vec<_>>();
+    let all = parts.map(|(_, shape, _)| shape);
+    assert_eq!(names(model.shapes.iter().collect()), all, "a hand's weapon has every part, for its clips to show");
+    let resting = ["Body:0", "Slide:0", "Blinks:0", "Managed:0", "Asleep:0", "Bolts:1", "Frame:0"];
+    assert_eq!(names(model.shapes_at_rest().map(|(_, s)| s).collect()), resting);
+    // The places are those in the whole list.
+    assert!(model.shapes_at_rest().all(|(i, s)| model.shapes[i].name == s.name));
+
+    // Not played: nothing to make the model a rig of its own on the ground, and where one is
+    // drawn for another reason, the part is hidden there and the others are not.
+    let rig = model.rig.as_ref().expect("the controllers play when the file is an effect");
+    assert!(rig.idle.is_none() && rig.door.is_none() && rig.groups.is_empty());
+    let hidden: Vec<usize> = (0..rig.nodes.len()).filter(|&i| rig.nodes[i].hidden).collect();
+    assert_eq!(hidden.iter().map(|&i| rig.nodes[i].name.as_deref().unwrap()).collect::<Vec<_>>(), ["##Bolts", "##Flame"]);
+
+    // The same when a worker thread prepared it; a script's
+    // attachment keeps the file's own flags.
+    drop(game);
+    let mut game = Game::with_room("at-rest-worker", made_nif::nif(&nif.blocks, &nif.strings));
+    let model = game.deferred();
+    assert_eq!(names(model.shapes_at_rest().map(|(_, s)| s).collect()), resting);
+    let attached = game.ctx(|c| c.model_for_attachment(PATH)).unwrap();
+    assert_eq!(attached.shapes_at_rest().count(), all.len());
 }

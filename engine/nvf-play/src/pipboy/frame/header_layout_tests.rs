@@ -75,7 +75,7 @@ fn check_screen_page(
     let mut app = App::new();
     let camera = app.world_mut().spawn_empty().id();
     let mut pip = PipBoy {
-        frame: super::super::frame_for(true, true),
+        frame: super::super::frame_for(true, true, false),
         page,
         ..default()
     };

@@ -1,0 +1,732 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "jippp_5754_opcodes_observed",
+  "description": "Isolated-staging console-only clean-room probes capturing JIP PP LN 57.54 runtime node queries (base forms, placed refs including InsertNode mode 3, sparse target paths), active effect filters and flags, sparse NIF block paths, SetNifBlockTranslation modes (via standard array GetNifBlockTranslation), UpdateNifBlock preservation, multi-tick position synchronization on static XMarker refs (same-tick vs next-tick X/Y/Z and angle Z for Player, 3rd-person Bip01 Head, named node, NoSuchNodeXYZ, array arg3, and omitted arg3; modes 1..8; arg4 0/1/10/50; ModSynchronizedPosition node landing, rotation preservation, mode 0/1/2, and classic replacement), GetSynchronizedChildren controls, weapon degradation controls (invalid/null ammo, COND), and self-contained CompileScript arity checks (zero file writes or save mutations).",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "xNVSE": "6.4.9",
+    "JIP PP LN": "57.54"
+  },
+  "batches": [
+    {
+      "id": "jippp_5754_core_and_nif",
+      "title": "JIP PP LN 57.54 Opcodes, ActiveEffect Flags, Sparse NIF Paths, and Sync",
+      "extender": "xNVSE 6.4.9 + JIP PP LN 57.54",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "jippp_01_has_and_get_runtime_nodes",
+          "bucket": "runtime_nodes",
+          "extender": "JIP PP LN 57.54",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": true,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-jippp.md",
+          "spec_line": 44,
+          "functions_tested": [
+            "InsertNode",
+            "AttachModel",
+            "HasRuntimeNode",
+            "GetRuntimeNodes"
+          ],
+          "claim": "Verify GetRuntimeNodes returns ar_Null when empty and a StringMap mapping \\<target><what> to 3 (InsertNode) or 2 (AttachModel), and verify HasRuntimeNode on base forms (plain and sparse target paths) and placed references (Player with mode 1 and mode 3, and placed weapon prop): omitted mode returns 0, explicit mode 0 matches exact case-sensitive RHS inserted node names (caret stripped, not substrings/LHS/full/AttachModel), and modes 1 and 2 match exact specs.",
+          "expected": "Verbatim harness.py emit console output recorded in docs/spec-notes/ext-jippp.md.",
+          "script_lines": [
+            "ref r10mm = GetFormFromMod \"FalloutNV.esm\" \"0000434F\"",
+            "ref rProp = Player.PlaceAtMe r10mm 1",
+            "array_var aEmpty = GetRuntimeNodes r10mm",
+            "int szEmpty = ar_Size aEmpty",
+            "InsertNode r10mm 1 \"Bip01 Spine|TestGRN\"",
+            "InsertNode r10mm 1 \"Bip01 Spine|^ParentGRN\"",
+            "AttachModel r10mm 1 \"Bip01 Spine|weapons\\1handmelee\\combatknife.nif\"",
+            "int defRhs = HasRuntimeNode r10mm \"TestGRN\"",
+            "int defFull = HasRuntimeNode r10mm \"Bip01 Spine|TestGRN\"",
+            "int m1 = HasRuntimeNode r10mm \"Bip01 Spine|TestGRN\" 1",
+            "int m1Lower = HasRuntimeNode r10mm \"bip01 spine|testgrn\" 1",
+            "int m2Att = HasRuntimeNode r10mm \"Bip01 Spine|weapons\\1handmelee\\combatknife.nif\" 2",
+            "int m0Rhs = HasRuntimeNode r10mm \"TestGRN\" 0",
+            "int m0Par = HasRuntimeNode r10mm \"ParentGRN\" 0",
+            "int m0Caret = HasRuntimeNode r10mm \"^ParentGRN\" 0",
+            "int m0Sub = HasRuntimeNode r10mm \"Test\" 0",
+            "int m0Low = HasRuntimeNode r10mm \"testgrn\" 0",
+            "int m0Full = HasRuntimeNode r10mm \"Bip01 Spine|TestGRN\" 0",
+            "int m0Lhs = HasRuntimeNode r10mm \"Bip01 Spine\" 0",
+            "int m0AttRhs = HasRuntimeNode r10mm \"weapons\\1handmelee\\combatknife.nif\" 0",
+            "array_var aPop = GetRuntimeNodes r10mm",
+            "int szPop = ar_Size aPop",
+            "int vIns = aPop[\"\\Bip01 SpineTestGRN\"]",
+            "int vPar = aPop[\"\\Bip01 Spine^ParentGRN\"]",
+            "int vAtt = aPop[\"\\Bip01 Spineweapons\\1handmelee\\combatknife.nif\"]",
+            "InsertNode r10mm 0 \"Bip01 Spine|TestGRN\"",
+            "InsertNode r10mm 0 \"Bip01 Spine|^ParentGRN\"",
+            "AttachModel r10mm 0 \"Bip01 Spine|weapons\\1handmelee\\combatknife.nif\"",
+            "InsertNode r10mm 1 \"Bip01\\Bip01 Head|TestSparse\"",
+            "int spDef = HasRuntimeNode r10mm \"TestSparse\"",
+            "int spM0Rhs = HasRuntimeNode r10mm \"TestSparse\" 0",
+            "int spM0Lhs = HasRuntimeNode r10mm \"Bip01\\Bip01 Head\" 0",
+            "int spM0Anc = HasRuntimeNode r10mm \"Bip01\" 0",
+            "int spM0Full = HasRuntimeNode r10mm \"Bip01\\Bip01 Head|TestSparse\" 0",
+            "int spM1 = HasRuntimeNode r10mm \"Bip01\\Bip01 Head|TestSparse\" 1",
+            "InsertNode r10mm 0 \"Bip01\\Bip01 Head|TestSparse\"",
+            "int insPl = InsertNode Player 1 \"Bip01|TestPlRef\"",
+            "int hasPl0 = HasRuntimeNode Player \"TestPlRef\" 0",
+            "int hasPl1 = HasRuntimeNode Player \"Bip01|TestPlRef\" 1",
+            "InsertNode Player 0 \"Bip01|TestPlRef\"",
+            "int insPl3 = InsertNode Player 3 \"Bip01|TestPlM3\"",
+            "int hasPl3_0 = HasRuntimeNode Player \"TestPlM3\" 0",
+            "int hasPl3_1 = HasRuntimeNode Player \"Bip01|TestPlM3\" 1",
+            "InsertNode Player 0 \"Bip01|TestPlM3\"",
+            "int insPr = InsertNode rProp 1 \"ProjectileNode|TestPropRef\"",
+            "int hasPr0 = HasRuntimeNode rProp \"TestPropRef\" 0",
+            "int hasPr1 = HasRuntimeNode rProp \"ProjectileNode|TestPropRef\" 1",
+            "InsertNode rProp 0 \"ProjectileNode|TestPropRef\"",
+            "rProp.Disable",
+            "rProp.MarkForDelete",
+            "PrintToConsole \"PROBE|jippp_01_has_and_get_runtime_nodes|empty=%g|pop=%g|v=%g/%g/%g|def=%g/%g\" szEmpty szPop vIns vPar vAtt defRhs defFull",
+            "PrintToConsole \"PROBE|jippp_01_has_and_get_runtime_nodes|m1=%g/%g|m2=%g|m0=%g/%g/%g/%g/%g/%g/%g/%g\" m1 m1Lower m2Att m0Rhs m0Par m0Caret m0Sub m0Low m0Full m0Lhs m0AttRhs",
+            "PrintToConsole \"PROBE|jippp_01_has_and_get_runtime_nodes|sp=%g/%g/%g/%g/%g/%g|pl=%g/%g/%g|pl3=%g/%g/%g\" spDef spM0Rhs spM0Lhs spM0Anc spM0Full spM1 insPl hasPl0 hasPl1 insPl3 hasPl3_0 hasPl3_1",
+            "PrintToConsole \"PROBE|jippp_01_has_and_get_runtime_nodes|pr=%g/%g/%g\" insPr hasPr0 hasPr1"
+          ],
+          "wait_ticks_after": 1,
+          "extra_steps": []
+        },
+        {
+          "id": "jippp_02_active_effects_info_flags",
+          "bucket": "active_effects",
+          "extender": "JIP PP LN 57.54",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": true,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-jippp.md",
+          "spec_line": 65,
+          "functions_tested": [
+            "GetActiveEffectsInfo",
+            "SetActiveEffectsInfo"
+          ],
+          "claim": "Verify GetActiveEffectsInfo returns ar_Null when empty, filters by effectFilter (1/2/3/form/baseEffect) and tempFilter (0/1/2), and round-trips Magnitude, Duration, TimeLeft (clamped to Duration), and 32-bit Flags through SetActiveEffectsInfo.",
+          "expected": "Verbatim harness.py emit console output recorded in docs/spec-notes/ext-jippp.md.",
+          "script_lines": [
+            "int f1 = ar_Size (Player.GetActiveEffectsInfo 1 2)",
+            "int f2 = ar_Size (Player.GetActiveEffectsInfo 2 2)",
+            "int t0 = ar_Size (Player.GetActiveEffectsInfo 0 0)",
+            "ref rAid = GetFormFromMod \"FalloutNV.esm\" \"00015164\"",
+            "Player.CIOS rAid",
+            "int f3 = ar_Size (Player.GetActiveEffectsInfo 3 2)",
+            "array_var aEff = Player.GetActiveEffectsInfo 0 1",
+            "int sz = ar_Size aEff",
+            "int bySrc = ar_Size (Player.GetActiveEffectsInfo rAid 2)",
+            "int byMgef = -1",
+            "float oldMag = 0",
+            "float newMag = 0",
+            "int oldFlags = 0",
+            "int newFlags = 0",
+            "float newDur = 0",
+            "float newLeft = 0",
+            "if sz > 0",
+            "  ref rMgef = aEff[0][\"BaseEffect\"]",
+            "  let byMgef := ar_Size (Player.GetActiveEffectsInfo rMgef 2)",
+            "  let oldMag := aEff[0][\"Magnitude\"]",
+            "  let oldFlags := aEff[0][\"Flags\"]",
+            "  let aEff[0][\"Magnitude\"] := 8.0",
+            "  let aEff[0][\"Duration\"] := 50.0",
+            "  let aEff[0][\"TimeLeft\"] := 60.0",
+            "  let aEff[0][\"Flags\"] := 6",
+            "  Player.SetActiveEffectsInfo aEff",
+            "  array_var aAfter = Player.GetActiveEffectsInfo 0 1",
+            "  let newMag := aAfter[0][\"Magnitude\"]",
+            "  let newFlags := aAfter[0][\"Flags\"]",
+            "  let newDur := aAfter[0][\"Duration\"]",
+            "  let newLeft := aAfter[0][\"TimeLeft\"]",
+            "endif",
+            "PrintToConsole \"PROBE|jippp_02_active_effects_info_flags|f1=%g|f2=%g|f3=%g|t0=%g|t1=%g|bySrc=%g|byMgef=%g\" f1 f2 f3 t0 sz bySrc byMgef",
+            "PrintToConsole \"PROBE|jippp_02_active_effects_info_flags|mag=%.2f->%.2f|flags=%g->%g|dur=%.2f|left=%.2f\" oldMag newMag oldFlags newFlags newDur newLeft"
+          ],
+          "wait_ticks_after": 1,
+          "extra_steps": []
+        },
+        {
+          "id": "jippp_03_sparse_nif_paths_and_translation_modes",
+          "bucket": "nif_blocks",
+          "extender": "JIP PP LN 57.54",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": true,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-jippp.md",
+          "spec_line": 92,
+          "functions_tested": [
+            "ModelHasBlock",
+            "GetNifBlockTranslation",
+            "SetNifBlockTranslation",
+            "GetNifBlockScale",
+            "SetNifBlockScale",
+            "UpdateNifBlock",
+            "UpdatePlayerScopeModel"
+          ],
+          "claim": "Verify JIP PP LN sparse Ancestor\\Leaf paths in ModelHasBlock and standard array-returning GetNifBlockTranslation, verify SetNifBlockTranslation 6th mode arg (0 local set, 1 additive local, 2 world-to-local) on a placed non-animated weapon ProjectileNode block, and verify UpdateNifBlock and UpdatePlayerScopeModel return 0 without reverting modified block scale or translation.",
+          "expected": "Verbatim harness.py emit console output recorded in docs/spec-notes/ext-jippp.md.",
+          "script_lines": [
+            "int mhbPlain = ModelHasBlock Player \"Bip01 Head\"",
+            "int mhbSparse = ModelHasBlock Player \"Bip01\\Bip01 Head\"",
+            "int mhbBad = ModelHasBlock Player \"NoSuchParent\\Bip01 Head\"",
+            "array_var aHead = Player.GetNifBlockTranslation \"Bip01\\Bip01 Head\" 0 1",
+            "float headX = aHead[0]",
+            "ref r10mm = GetFormFromMod \"FalloutNV.esm\" \"0000434F\"",
+            "ref rProp = Player.PlaceAtMe r10mm 1",
+            "Player.AuxVarSetRef \"*jp3_prop\" rProp",
+            "int rUps = UpdatePlayerScopeModel",
+            "PrintToConsole \"PROBE|jippp_03_sparse_nif_paths_and_translation_modes|mhb=%g/%g/%g|headX=%.2f|ups=%g\" mhbPlain mhbSparse mhbBad headX rUps"
+          ],
+          "wait_ticks_after": 1,
+          "extra_steps": [
+            {
+              "suffix": "rprop_3d",
+              "wait_ticks": 0,
+              "script_lines": [
+                "ref rProp = Player.AuxVarGetRef \"*jp3_prop\"",
+                "array_var aL0 = rProp.GetNifBlockTranslation \"ProjectileNode\" 0",
+                "array_var aW0 = rProp.GetNifBlockTranslation \"ProjectileNode\" 1",
+                "float lx0 = aL0[0]",
+                "float ly0 = aL0[1]",
+                "float lz0 = aL0[2]",
+                "float wx0 = aW0[0]",
+                "float wy0 = aW0[1]",
+                "float wz0 = aW0[2]",
+                "rProp.SetNifBlockTranslation \"ProjectileNode\" 10 20 30 0 0",
+                "array_var aM0 = rProp.GetNifBlockTranslation \"ProjectileNode\" 0",
+                "float m0x = aM0[0]",
+                "float m0y = aM0[1]",
+                "float m0z = aM0[2]",
+                "rProp.SetNifBlockTranslation \"ProjectileNode\" 5 -5 10 0 1",
+                "array_var aM1 = rProp.GetNifBlockTranslation \"ProjectileNode\" 0",
+                "float m1x = aM1[0]",
+                "float m1y = aM1[1]",
+                "float m1z = aM1[2]",
+                "rProp.SetNifBlockTranslation \"ProjectileNode\" (wx0 + 10) (wy0 + 20) (wz0 + 30) 0 2",
+                "array_var aM2W = rProp.GetNifBlockTranslation \"ProjectileNode\" 1",
+                "float dwx = (aM2W[0]) - wx0",
+                "float dwy = (aM2W[1]) - wy0",
+                "float dwz = (aM2W[2]) - wz0",
+                "rProp.SetNifBlockScale \"ProjectileNode\" 1.5 0",
+                "rProp.SetNifBlockTranslation \"ProjectileNode\" 12 0 0 0 0",
+                "int rUnb = rProp.UpdateNifBlock \"ProjectileNode\" 0 0",
+                "float scAfter = rProp.GetNifBlockScale \"ProjectileNode\" 0",
+                "array_var aTrAfter = rProp.GetNifBlockTranslation \"ProjectileNode\" 0",
+                "float xAfter = aTrAfter[0]",
+                "rProp.SetNifBlockTranslation \"ProjectileNode\" lx0 ly0 lz0 0 0",
+                "rProp.Disable",
+                "rProp.MarkForDelete",
+                "PrintToConsole \"PROBE|jippp_03_sparse_nif_paths_and_translation_modes|unb=%g|sc=%.2f|x=%.2f\" rUnb scAfter xAfter",
+                "PrintToConsole \"PROBE|jippp_03_sparse_nif_paths_and_translation_modes|m0=%.2f,%.2f,%.2f|m1=%.2f,%.2f,%.2f|dw=%.2f,%.2f,%.2f\" m0x m0y m0z m1x m1y m1z dwx dwy dwz"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "jippp_04_sync_position_alt_and_degradation_cond",
+          "bucket": "sync_and_combat",
+          "extender": "JIP PP LN 57.54",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": true,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-jippp.md",
+          "spec_line": 95,
+          "functions_tested": [
+            "SynchronizePositionAlt",
+            "SynchronizePosition",
+            "ModSynchronizedPosition",
+            "IsSynchronized",
+            "GetSynchronizedChildren",
+            "GetCalculatedWeaponDegradation",
+            "GetCalculatedWeaponDegradationCOND"
+          ],
+          "claim": "Verify GetCalculatedWeaponDegradationCOND matches equipped weapon degradation, non-WEAP falls back to equipped weapon, non-AMMO falls back to weapon wear while explicit null ammo returns 0.00000, GetSynchronizedChildren returns 0 on parent/child/bare/classic calls, SynchronizePositionAlt attach/detach semantics (0-arg, mode 0 synced vs detached, null target), and ModSynchronizedPosition mode 0 (lands at 3rd-person Bip01 Head + offset preserving rotation) vs mode 1 (detaches without moving or rotating) on static XMarker refs settled for 1 tick.",
+          "expected": "Verbatim harness.py emit console output recorded in docs/spec-notes/ext-jippp.md.",
+          "script_lines": [
+            "ref rWeap = GetFormFromMod \"FalloutNV.esm\" \"0000434F\"",
+            "ref rMarker = GetFormFromMod \"FalloutNV.esm\" \"0000003B\"",
+            "ref rNull = 0",
+            "Player.AddItem rWeap 1 1",
+            "Player.EquipItem rWeap 0 1",
+            "float degCond = Player.GetCalculatedWeaponDegradationCOND",
+            "float degExp = Player.GetCalculatedWeaponDegradation rWeap",
+            "float degBadW = Player.GetCalculatedWeaponDegradation rMarker",
+            "float degBadA = Player.GetCalculatedWeaponDegradation rWeap rMarker",
+            "float degNullA = Player.GetCalculatedWeaponDegradation rWeap rNull",
+            "ref rChild = Player.PlaceAtMe rMarker 1",
+            "ref rChild1 = Player.PlaceAtMe rMarker 1",
+            "Player.AuxVarSetRef \"*jp4_c0\" rChild",
+            "Player.AuxVarSetRef \"*jp4_c1\" rChild1",
+            "int s0 = rChild.IsSynchronized",
+            "int rOn = rChild.SynchronizePositionAlt 4 Player \"Bip01 Head\" 0",
+            "int s1 = rChild.IsSynchronized",
+            "int gscP = Player.GetSynchronizedChildren",
+            "int gscC = rChild.GetSynchronizedChildren",
+            "int gscB = GetSynchronizedChildren",
+            "int rDet1 = rChild.SynchronizePositionAlt",
+            "int rDet2 = rChild.SynchronizePositionAlt",
+            "int s2 = rChild.IsSynchronized",
+            "rChild.SynchronizePositionAlt 4 Player \"Bip01 Head\" 0",
+            "int rF0S = rChild.SynchronizePositionAlt 0 Player \"Bip01 Head\" 0",
+            "int sF0 = rChild.IsSynchronized",
+            "int rF0D = rChild.SynchronizePositionAlt 0 Player \"Bip01 Head\" 0",
+            "rChild.SynchronizePositionAlt 4 Player \"Bip01 Head\" 0",
+            "int rNoTgt = rChild.SynchronizePositionAlt 4 rNull",
+            "int sNoTgt = rChild.IsSynchronized",
+            "rChild.SynchronizePositionAlt",
+            "rChild.SynchronizePosition Player 1 0 \"Bip01 Head\"",
+            "int gscCl = Player.GetSynchronizedChildren",
+            "rChild.SynchronizePosition",
+            "rChild.SetAngle Z 33",
+            "rChild1.SetAngle Z 33",
+            "rChild.SynchronizePositionAlt 4 Player \"Bip01 Head\" 0",
+            "rChild1.SynchronizePositionAlt 4 Player \"Bip01 Head\" 0",
+            "PrintToConsole \"PROBE|jippp_04_sync_position_alt_and_degradation_cond|deg=%.5f/%.5f/%.5f/%.5f/%.5f|gsc=%g/%g/%g/%g\" degCond degExp degBadW degBadA degNullA gscP gscC gscB gscCl",
+            "PrintToConsole \"PROBE|jippp_04_sync_position_alt_and_degradation_cond|sync=%g/%g/%g/%g/%g|ret=%g/%g/%g/%g/%g/%g\" s0 s1 s2 sF0 sNoTgt rOn rDet1 rDet2 rF0S rF0D rNoTgt"
+          ],
+          "wait_ticks_after": 1,
+          "extra_steps": [
+            {
+              "suffix": "msp_settled",
+              "wait_ticks": 0,
+              "script_lines": [
+                "ref rChild = Player.AuxVarGetRef \"*jp4_c0\"",
+                "ref rChild1 = Player.AuxVarGetRef \"*jp4_c1\"",
+                "array_var aH3 = Player.GetNifBlockTranslation \"Bip01 Head\" 1 1",
+                "float hx = aH3[0]",
+                "float hy = aH3[1]",
+                "float hz = aH3[2]",
+                "float ang0Pre = rChild.GetAngle Z",
+                "int rm0 = rChild.ModSynchronizedPosition 100 20 30 0",
+                "float dxH0 = (rChild.GetPos X) - hx",
+                "float dyH0 = (rChild.GetPos Y) - hy",
+                "float dzH0 = (rChild.GetPos Z) - hz",
+                "float dAng0 = (rChild.GetAngle Z) - ang0Pre",
+                "int sM0 = rChild.IsSynchronized",
+                "float x1Pre = rChild1.GetPos X",
+                "float y1Pre = rChild1.GetPos Y",
+                "float z1Pre = rChild1.GetPos Z",
+                "float ang1Pre = rChild1.GetAngle Z",
+                "int rm1 = rChild1.ModSynchronizedPosition 100 20 30 1",
+                "float dx1 = (rChild1.GetPos X) - x1Pre",
+                "float dy1 = (rChild1.GetPos Y) - y1Pre",
+                "float dz1 = (rChild1.GetPos Z) - z1Pre",
+                "float dAng1 = (rChild1.GetAngle Z) - ang1Pre",
+                "int sM1 = rChild1.IsSynchronized",
+                "rChild.Disable",
+                "rChild.MarkForDelete",
+                "rChild1.Disable",
+                "rChild1.MarkForDelete",
+                "PrintToConsole \"PROBE|jippp_04_sync_position_alt_and_degradation_cond|msp0=r%g,is%g,h=%.1f,%.1f,%.1f,dA=%.1f|msp1=r%g,is%g,d=%.1f,%.1f,%.1f,dA=%.1f\" rm0 sM0 dxH0 dyH0 dzH0 dAng0 rm1 sM1 dx1 dy1 dz1 dAng1"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "jippp_05_sync_modes_rotation_and_arg4",
+          "bucket": "sync_and_combat",
+          "extender": "JIP PP LN 57.54",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": true,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-jippp.md",
+          "spec_line": 97,
+          "functions_tested": [
+            "SynchronizePositionAlt",
+            "ModSynchronizedPosition",
+            "SynchronizePosition",
+            "IsSynchronized"
+          ],
+          "claim": "Multi-tick verification on static XMarker refs (no Havok wobble) of SynchronizePositionAlt same-tick root jump (preserving angle) vs next-tick 3rd-person Bip01 Head / root tracking (preserving angle across all modes 1..8, NoSuchNodeXYZ, array arg3, omitted arg3, and arg4 0/1/10/50), plus ModSynchronizedPosition mode 2 and classic +5 -> +25 replacement.",
+          "expected": "Verbatim harness.py emit console output recorded in docs/spec-notes/ext-jippp.md.",
+          "script_lines": [
+            "ref rMk = GetFormFromMod \"FalloutNV.esm\" \"0000003B\"",
+            "ref rC1 = Player.PlaceAtMe rMk 1",
+            "ref rC2 = Player.PlaceAtMe rMk 1",
+            "ref rC3 = Player.PlaceAtMe rMk 1",
+            "ref rC4 = Player.PlaceAtMe rMk 1",
+            "Player.AuxVarSetRef \"*jp5_c1\" rC1",
+            "Player.AuxVarSetRef \"*jp5_c2\" rC2",
+            "Player.AuxVarSetRef \"*jp5_c3\" rC3",
+            "Player.AuxVarSetRef \"*jp5_c4\" rC4",
+            "Player.SetAngle Z 75",
+            "rC1.SetAngle Z 33",
+            "rC2.SetAngle Z 33",
+            "rC3.SetAngle Z 33",
+            "rC4.SetAngle Z 33",
+            "PrintToConsole \"PROBE|jippp_05_sync_modes_rotation_and_arg4|setup|p=%.1f,%.1f,%.1f,az=%.1f\" (Player.GetPos X) (Player.GetPos Y) (Player.GetPos Z) (Player.GetAngle Z)"
+          ],
+          "wait_ticks_after": 1,
+          "extra_steps": [
+            {
+              "suffix": "same_tick",
+              "wait_ticks": 1,
+              "script_lines": [
+                "ref rC1 = Player.AuxVarGetRef \"*jp5_c1\"",
+                "ref rC2 = Player.AuxVarGetRef \"*jp5_c2\"",
+                "ref rC3 = Player.AuxVarGetRef \"*jp5_c3\"",
+                "ref rC4 = Player.AuxVarGetRef \"*jp5_c4\"",
+                "float px = Player.GetPos X",
+                "float py = Player.GetPos Y",
+                "float pz = Player.GetPos Z",
+                "float paz = Player.GetAngle Z",
+                "array_var aH3 = Player.GetNifBlockTranslation \"Bip01 Head\" 1 1",
+                "float hx = aH3[0]",
+                "float hy = aH3[1]",
+                "float hz = aH3[2]",
+                "rC1.SetPos X (px + 200)",
+                "rC1.SetPos Y (py + 50)",
+                "rC1.SetPos Z (pz + 10)",
+                "rC2.SetPos X (px + 200)",
+                "rC2.SetPos Y (py + 50)",
+                "rC2.SetPos Z (pz + 10)",
+                "rC3.SetPos X (px + 200)",
+                "rC3.SetPos Y (py + 50)",
+                "rC3.SetPos Z (pz + 10)",
+                "rC4.SetPos X (px + 200)",
+                "rC4.SetPos Y (py + 50)",
+                "rC4.SetPos Z (pz + 10)",
+                "int r1 = rC1.SynchronizePositionAlt 4 Player \"Bip01 Head\" 0",
+                "int r2 = rC2.SynchronizePositionAlt 4 Player \"NoSuchNodeXYZ\" 0",
+                "array_var aOff = ar_List 10, 20, 30",
+                "int r3 = rC3.SynchronizePositionAlt 4 Player aOff",
+                "int r4 = rC4.SynchronizePositionAlt 4 Player",
+                "PrintToConsole \"PROBE|jippp_05_sync_modes_rotation_and_arg4|same_ref|p=%.1f,%.1f,%.1f,az=%.1f|h3=%.1f,%.1f,%.1f|r=%g/%g/%g/%g\" px py pz paz hx hy hz r1 r2 r3 r4",
+                "PrintToConsole \"PROBE|jippp_05_sync_modes_rotation_and_arg4|same_c12|c1=%.1f,%.1f,%.1f,az=%.1f|c2=%.1f,%.1f,%.1f,az=%.1f\" (rC1.GetPos X) (rC1.GetPos Y) (rC1.GetPos Z) (rC1.GetAngle Z) (rC2.GetPos X) (rC2.GetPos Y) (rC2.GetPos Z) (rC2.GetAngle Z)",
+                "PrintToConsole \"PROBE|jippp_05_sync_modes_rotation_and_arg4|same_c34|c3=%.1f,%.1f,%.1f,az=%.1f|c4=%.1f,%.1f,%.1f,az=%.1f\" (rC3.GetPos X) (rC3.GetPos Y) (rC3.GetPos Z) (rC3.GetAngle Z) (rC4.GetPos X) (rC4.GetPos Y) (rC4.GetPos Z) (rC4.GetAngle Z)"
+              ]
+            },
+            {
+              "suffix": "next_tick",
+              "wait_ticks": 1,
+              "script_lines": [
+                "ref rC1 = Player.AuxVarGetRef \"*jp5_c1\"",
+                "ref rC2 = Player.AuxVarGetRef \"*jp5_c2\"",
+                "ref rC3 = Player.AuxVarGetRef \"*jp5_c3\"",
+                "ref rC4 = Player.AuxVarGetRef \"*jp5_c4\"",
+                "float px = Player.GetPos X",
+                "float py = Player.GetPos Y",
+                "float pz = Player.GetPos Z",
+                "float paz = Player.GetAngle Z",
+                "array_var aH3 = Player.GetNifBlockTranslation \"Bip01 Head\" 1 1",
+                "float hx = aH3[0]",
+                "float hy = aH3[1]",
+                "float hz = aH3[2]",
+                "PrintToConsole \"PROBE|jippp_05_sync_modes_rotation_and_arg4|next_ref|p=%.1f,%.1f,%.1f,az=%.1f|h3=%.1f,%.1f,%.1f\" px py pz paz hx hy hz",
+                "PrintToConsole \"PROBE|jippp_05_sync_modes_rotation_and_arg4|next_c12|c1=is%g,%.1f,%.1f,%.1f,az=%.1f|c2=is%g,%.1f,%.1f,%.1f,az=%.1f\" (rC1.IsSynchronized) (rC1.GetPos X) (rC1.GetPos Y) (rC1.GetPos Z) (rC1.GetAngle Z) (rC2.IsSynchronized) (rC2.GetPos X) (rC2.GetPos Y) (rC2.GetPos Z) (rC2.GetAngle Z)",
+                "PrintToConsole \"PROBE|jippp_05_sync_modes_rotation_and_arg4|next_c34|c3=is%g,%.1f,%.1f,%.1f,az=%.1f|c4=is%g,%.1f,%.1f,%.1f,az=%.1f\" (rC3.IsSynchronized) (rC3.GetPos X) (rC3.GetPos Y) (rC3.GetPos Z) (rC3.GetAngle Z) (rC4.IsSynchronized) (rC4.GetPos X) (rC4.GetPos Y) (rC4.GetPos Z) (rC4.GetAngle Z)",
+                "rC1.SynchronizePositionAlt 1 Player \"Bip01 Head\" 0",
+                "rC2.SynchronizePositionAlt 2 Player \"Bip01 Head\" 0",
+                "rC3.SynchronizePositionAlt 3 Player \"Bip01 Head\" 0"
+              ]
+            },
+            {
+              "suffix": "modes_123",
+              "wait_ticks": 1,
+              "script_lines": [
+                "ref rC1 = Player.AuxVarGetRef \"*jp5_c1\"",
+                "ref rC2 = Player.AuxVarGetRef \"*jp5_c2\"",
+                "ref rC3 = Player.AuxVarGetRef \"*jp5_c3\"",
+                "float pz = Player.GetPos Z",
+                "PrintToConsole \"PROBE|jippp_05_sync_modes_rotation_and_arg4|m123|m1=is%g,dz%.1f,az%.1f|m2=is%g,dz%.1f,az%.1f|m3=is%g,dz%.1f,az%.1f\" (rC1.IsSynchronized) ((rC1.GetPos Z) - pz) (rC1.GetAngle Z) (rC2.IsSynchronized) ((rC2.GetPos Z) - pz) (rC2.GetAngle Z) (rC3.IsSynchronized) ((rC3.GetPos Z) - pz) (rC3.GetAngle Z)",
+                "rC1.SynchronizePositionAlt 5 Player \"Bip01 Head\" 0",
+                "rC2.SynchronizePositionAlt 6 Player \"Bip01 Head\" 0",
+                "rC3.SynchronizePositionAlt 7 Player \"Bip01 Head\" 0"
+              ]
+            },
+            {
+              "suffix": "modes_567",
+              "wait_ticks": 1,
+              "script_lines": [
+                "ref rC1 = Player.AuxVarGetRef \"*jp5_c1\"",
+                "ref rC2 = Player.AuxVarGetRef \"*jp5_c2\"",
+                "ref rC3 = Player.AuxVarGetRef \"*jp5_c3\"",
+                "float pz = Player.GetPos Z",
+                "PrintToConsole \"PROBE|jippp_05_sync_modes_rotation_and_arg4|m567|m5=is%g,dz%.1f,az%.1f|m6=is%g,dz%.1f,az%.1f|m7=is%g,dz%.1f,az%.1f\" (rC1.IsSynchronized) ((rC1.GetPos Z) - pz) (rC1.GetAngle Z) (rC2.IsSynchronized) ((rC2.GetPos Z) - pz) (rC2.GetAngle Z) (rC3.IsSynchronized) ((rC3.GetPos Z) - pz) (rC3.GetAngle Z)",
+                "rC1.SynchronizePositionAlt 4 Player \"Bip01 Head\" 0",
+                "rC2.SynchronizePositionAlt 4 Player \"Bip01 Head\" 1",
+                "rC3.SynchronizePositionAlt 4 Player \"Bip01 Head\" 10"
+              ]
+            },
+            {
+              "suffix": "arg4_0_1_10",
+              "wait_ticks": 1,
+              "script_lines": [
+                "ref rC1 = Player.AuxVarGetRef \"*jp5_c1\"",
+                "ref rC2 = Player.AuxVarGetRef \"*jp5_c2\"",
+                "ref rC3 = Player.AuxVarGetRef \"*jp5_c3\"",
+                "float z0 = rC1.GetPos Z",
+                "float a0 = rC1.GetAngle Z",
+                "PrintToConsole \"PROBE|jippp_05_sync_modes_rotation_and_arg4|arg4a|a1_dZ=%.1f,dA=%.1f|a10_dZ=%.1f,dA=%.1f\" ((rC2.GetPos Z) - z0) ((rC2.GetAngle Z) - a0) ((rC3.GetPos Z) - z0) ((rC3.GetAngle Z) - a0)",
+                "rC1.SynchronizePositionAlt 8 Player \"Bip01 Head\" 0",
+                "rC2.SynchronizePositionAlt 4 Player \"Bip01 Head\" 50",
+                "rC3.SynchronizePosition Player 1 5 \"Bip01 Head\""
+              ]
+            },
+            {
+              "suffix": "modes_and_msp",
+              "wait_ticks": 1,
+              "script_lines": [
+                "ref rC1 = Player.AuxVarGetRef \"*jp5_c1\"",
+                "ref rC2 = Player.AuxVarGetRef \"*jp5_c2\"",
+                "ref rC3 = Player.AuxVarGetRef \"*jp5_c3\"",
+                "ref rC4 = Player.AuxVarGetRef \"*jp5_c4\"",
+                "float pz = Player.GetPos Z",
+                "float dZ50 = (rC2.GetPos Z) - (rC1.GetPos Z)",
+                "float dA50 = (rC2.GetAngle Z) - (rC1.GetAngle Z)",
+                "int isM8 = rC1.IsSynchronized",
+                "float dzM8 = (rC1.GetPos Z) - pz",
+                "float azM8 = rC1.GetAngle Z",
+                "float yBefore = rC1.GetPos Y",
+                "rC1.ModSynchronizedPosition 0 50 0 2",
+                "float dyM2 = (rC1.GetPos Y) - yBefore",
+                "int isM2 = rC1.IsSynchronized",
+                "float zCl = rC3.GetPos Z",
+                "rC3.ModSynchronizedPosition 0 0 25 0",
+                "float dzCl = (rC3.GetPos Z) - zCl",
+                "PrintToConsole \"PROBE|jippp_05_sync_modes_rotation_and_arg4|final|m8=is%g,dz%.1f,az%.1f|a50=dZ%.1f,dA%.1f|dyM2=%.1f,is=%g|dzCl=%.1f\" isM8 dzM8 azM8 dZ50 dA50 dyM2 isM2 dzCl",
+                "rC2.SynchronizePositionAlt",
+                "rC4.SynchronizePositionAlt"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "jippp_06_compile_arity_matrix",
+          "bucket": "compile_signatures",
+          "extender": "JIP PP LN 57.54",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": true,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-jippp.md",
+          "spec_line": 94,
+          "functions_tested": [
+            "GetSynchronizedChildren",
+            "SynchronizePositionAlt",
+            "ModSynchronizedPosition",
+            "UpdateNifBlock",
+            "UpdatePlayerScopeModel",
+            "GetCalculatedWeaponDegradation",
+            "GetCalculatedWeaponDegradationCOND"
+          ],
+          "claim": "Verify xNVSE CompileScript arity and return-type acceptance for JIP PP LN 57.54 commands via self-contained helper_scripts (with a positive baseline control proving helper staging works): GetSynchronizedChildren accepts 0-arg numeric assignment only (rejecting 1 arg and array_var/string_var assignment), UpdateNifBlock accepts 1..3 args (rejecting 0 and 4), UpdatePlayerScopeModel compiles at 0 args (and does not reject trailing args in 57.54), ModSynchronizedPosition accepts 3..4 args (rejecting 0..2 and 5), SynchronizePositionAlt accepts 0..4 args (rejecting 5), GetCalculatedWeaponDegradation requires a weapon arg (0 rejected, 1 accepted), GetCalculatedWeaponDegradationCOND accepts 0 args (rejecting 1..2), and EraseRuntimeNode fails to compile.",
+          "expected": "Verbatim harness.py emit console output recorded in docs/spec-notes/ext-jippp.md.",
+          "script_lines": [
+            "ref ctrl = CompileScript \"nvseprobe_r13_ctrl.gek\"",
+            "ref g0i = CompileScript \"nvseprobe_r13_g0i.gek\"",
+            "ref g0a = CompileScript \"nvseprobe_r13_g0a.gek\"",
+            "ref g1i = CompileScript \"nvseprobe_r13_g1i.gek\"",
+            "ref gr1 = CompileScript \"nvseprobe_r13_gr1.gek\"",
+            "ref gra = CompileScript \"nvseprobe_r13_gra.gek\"",
+            "ref grs = CompileScript \"nvseprobe_r13_grs.gek\"",
+            "ref unb0 = CompileScript \"nvseprobe_r13_unb0.gek\"",
+            "ref unb1 = CompileScript \"nvseprobe_r13_unb1.gek\"",
+            "ref unb2 = CompileScript \"nvseprobe_r13_unb2.gek\"",
+            "ref unb3 = CompileScript \"nvseprobe_r13_unb3.gek\"",
+            "ref unb4 = CompileScript \"nvseprobe_r13_unb4.gek\"",
+            "ref ups0 = CompileScript \"nvseprobe_r13_ups0.gek\"",
+            "ref ups1 = CompileScript \"nvseprobe_r13_ups1.gek\"",
+            "ref msp0 = CompileScript \"nvseprobe_r13_msp0.gek\"",
+            "ref msp1 = CompileScript \"nvseprobe_r13_msp1.gek\"",
+            "ref msp2 = CompileScript \"nvseprobe_r13_msp2.gek\"",
+            "ref msp3 = CompileScript \"nvseprobe_r13_msp3.gek\"",
+            "ref msp4 = CompileScript \"nvseprobe_r13_msp4.gek\"",
+            "ref msp5 = CompileScript \"nvseprobe_r13_msp5.gek\"",
+            "ref spa0 = CompileScript \"nvseprobe_r13_spa0.gek\"",
+            "ref spa1 = CompileScript \"nvseprobe_r13_spa1.gek\"",
+            "ref spa2 = CompileScript \"nvseprobe_r13_spa2.gek\"",
+            "ref spa3 = CompileScript \"nvseprobe_r13_spa3.gek\"",
+            "ref spa4 = CompileScript \"nvseprobe_r13_spa4.gek\"",
+            "ref spa5 = CompileScript \"nvseprobe_r13_spa5.gek\"",
+            "ref deg0 = CompileScript \"nvseprobe_r13_deg0.gek\"",
+            "ref deg1 = CompileScript \"nvseprobe_r13_deg1.gek\"",
+            "ref degc0 = CompileScript \"nvseprobe_r13_degc0.gek\"",
+            "ref degc1 = CompileScript \"nvseprobe_r13_degc1.gek\"",
+            "ref degc2 = CompileScript \"nvseprobe_r13_degc2.gek\"",
+            "ref ern = CompileScript \"nvseprobe_r13_erase.gek\"",
+            "PrintToConsole \"PROBE|jippp_06_compile_arity_matrix|ctrl=%i|gsc=%i/%i/%i/%i/%i/%i|unb=%i/%i/%i/%i/%i\" ctrl g0i g0a g1i gr1 gra grs unb0 unb1 unb2 unb3 unb4",
+            "PrintToConsole \"PROBE|jippp_06_compile_arity_matrix|ups=%i/%i|msp=%i/%i/%i/%i/%i/%i|deg=%i/%i\" ups0 ups1 msp0 msp1 msp2 msp3 msp4 msp5 deg0 deg1",
+            "PrintToConsole \"PROBE|jippp_06_compile_arity_matrix|spa=%i/%i/%i/%i/%i/%i|degc=%i/%i/%i|ern=%i\" spa0 spa1 spa2 spa3 spa4 spa5 degc0 degc1 degc2 ern"
+          ],
+          "wait_ticks_after": 1,
+          "extra_steps": [],
+          "helper_scripts": {
+            "nvseprobe_r13_ctrl.gek": [
+              "begin Function {}",
+              "int x = 1"
+            ],
+            "nvseprobe_r13_g0i.gek": [
+              "begin Function {}",
+              "int v = Player.GetSynchronizedChildren"
+            ],
+            "nvseprobe_r13_g0a.gek": [
+              "begin Function {}",
+              "array_var a = Player.GetSynchronizedChildren"
+            ],
+            "nvseprobe_r13_g1i.gek": [
+              "begin Function {}",
+              "int v = Player.GetSynchronizedChildren 1"
+            ],
+            "nvseprobe_r13_gr1.gek": [
+              "begin Function {}",
+              "int v = GetSynchronizedChildren 1"
+            ],
+            "nvseprobe_r13_gra.gek": [
+              "begin Function {}",
+              "array_var a = GetSynchronizedChildren"
+            ],
+            "nvseprobe_r13_grs.gek": [
+              "begin Function {}",
+              "string_var s = GetSynchronizedChildren"
+            ],
+            "nvseprobe_r13_unb0.gek": [
+              "begin Function {}",
+              "Player.UpdateNifBlock"
+            ],
+            "nvseprobe_r13_unb1.gek": [
+              "begin Function {}",
+              "Player.UpdateNifBlock \"Bip01 Head\""
+            ],
+            "nvseprobe_r13_unb2.gek": [
+              "begin Function {}",
+              "Player.UpdateNifBlock \"Bip01 Head\" 0"
+            ],
+            "nvseprobe_r13_unb3.gek": [
+              "begin Function {}",
+              "Player.UpdateNifBlock \"Bip01 Head\" 0 0"
+            ],
+            "nvseprobe_r13_unb4.gek": [
+              "begin Function {}",
+              "Player.UpdateNifBlock \"Bip01 Head\" 0 0 0"
+            ],
+            "nvseprobe_r13_ups0.gek": [
+              "begin Function {}",
+              "UpdatePlayerScopeModel"
+            ],
+            "nvseprobe_r13_ups1.gek": [
+              "begin Function {}",
+              "UpdatePlayerScopeModel 1"
+            ],
+            "nvseprobe_r13_msp0.gek": [
+              "begin Function {}",
+              "Player.ModSynchronizedPosition"
+            ],
+            "nvseprobe_r13_msp1.gek": [
+              "begin Function {}",
+              "Player.ModSynchronizedPosition 1"
+            ],
+            "nvseprobe_r13_msp2.gek": [
+              "begin Function {}",
+              "Player.ModSynchronizedPosition 1 2"
+            ],
+            "nvseprobe_r13_msp3.gek": [
+              "begin Function {}",
+              "Player.ModSynchronizedPosition 1 2 3"
+            ],
+            "nvseprobe_r13_msp4.gek": [
+              "begin Function {}",
+              "Player.ModSynchronizedPosition 1 2 3 0"
+            ],
+            "nvseprobe_r13_msp5.gek": [
+              "begin Function {}",
+              "Player.ModSynchronizedPosition 1 2 3 0 0"
+            ],
+            "nvseprobe_r13_spa0.gek": [
+              "begin Function {}",
+              "Player.SynchronizePositionAlt"
+            ],
+            "nvseprobe_r13_spa1.gek": [
+              "begin Function {}",
+              "Player.SynchronizePositionAlt 4"
+            ],
+            "nvseprobe_r13_spa2.gek": [
+              "begin Function {}",
+              "Player.SynchronizePositionAlt 4 Player"
+            ],
+            "nvseprobe_r13_spa3.gek": [
+              "begin Function {}",
+              "Player.SynchronizePositionAlt 4 Player \"Bip01 Head\""
+            ],
+            "nvseprobe_r13_spa4.gek": [
+              "begin Function {}",
+              "Player.SynchronizePositionAlt 4 Player \"Bip01 Head\" 0"
+            ],
+            "nvseprobe_r13_spa5.gek": [
+              "begin Function {}",
+              "Player.SynchronizePositionAlt 4 Player \"Bip01 Head\" 0 0"
+            ],
+            "nvseprobe_r13_deg0.gek": [
+              "begin Function {}",
+              "float d = Player.GetCalculatedWeaponDegradation"
+            ],
+            "nvseprobe_r13_deg1.gek": [
+              "begin Function {}",
+              "ref rW = GetFormFromMod \"FalloutNV.esm\" \"0000434F\"",
+              "float d = Player.GetCalculatedWeaponDegradation rW"
+            ],
+            "nvseprobe_r13_degc0.gek": [
+              "begin Function {}",
+              "float d = Player.GetCalculatedWeaponDegradationCOND"
+            ],
+            "nvseprobe_r13_degc1.gek": [
+              "begin Function {}",
+              "float d = Player.GetCalculatedWeaponDegradationCOND Player"
+            ],
+            "nvseprobe_r13_degc2.gek": [
+              "begin Function {}",
+              "float d = Player.GetCalculatedWeaponDegradationCOND Player 1"
+            ],
+            "nvseprobe_r13_erase.gek": [
+              "begin Function {}",
+              "EraseRuntimeNode Player \"Bip01|X\""
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

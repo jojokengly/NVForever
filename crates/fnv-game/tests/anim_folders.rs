@@ -5,6 +5,7 @@
 
 mod common;
 
+use fnv_extender::traits::*;
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::game::{Game, GameConfig};
@@ -77,7 +78,8 @@ fn files() {
 }
 
 fn write_files() {
-    use fnv_game::mod_files::{set_roots, Roots};
+    use fnv_game::mod_files::{set_archive_paths, set_roots, Roots};
+    use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("nvf-anim-folders-{}", std::process::id()));
     let ago = dir.join("Meshes/AnimGroupOverride");
     for f in [
@@ -108,6 +110,7 @@ fn write_files() {
         "Everyone/_Male/Locomotion/mtidle.kf",
         "Polled/_1stPerson/mtfastforward.kf",
         "Keyworded/_Male/Locomotion/mtforward.kf",
+        "Packed/_1stPerson/2hrAim.kf",
     ] {
         let p = ago.join(f);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -140,7 +143,9 @@ fn write_files() {
             {"mod": "Folders.esm", "form": "805", "folder": "DirectPack"},
             {"mod": "Folders.esm", "form": "805", "folder": "DirectPack\\SubCond", "condition": "TestFlag == 1", "priority": 1},
             {"mod": "Folders.esm", "form": "806", "folder": "ChancesPack"},
-            {"mod": "Folders.esm", "form": "806", "folder": "AuthorNotesPack", "condition": "TestFlag == 1", "priority": 1}
+            {"mod": "Folders.esm", "form": "806", "folder": "AuthorNotesPack", "condition": "TestFlag == 1", "priority": 1},
+            {"mod": "Folders.esm", "form": "810", "folder": "Packed"},
+            {"mod": "Folders.esm", "form": "810", "folder": "OnlyPacked"}
         ]"#,
     )
     .unwrap();
@@ -149,7 +154,53 @@ fn write_files() {
     std::fs::write(ago.join("keyworded.json"), r#"{"folder": "Keyworded", "condition": "HasKeyWord (this.GBO) \"OwnedKnvseTag\"", "pollCondition": true}"#).unwrap();
     std::fs::write(ago.join("Empty.json"), "").unwrap();
     std::fs::write(ago.join("Broken.json"), "[{").unwrap();
-    set_roots(Roots { read: vec![dir], ..Roots::default() });
+    set_roots(Roots {
+        read: vec![dir],
+        lookup: Some(Arc::new(|p: &str| if packed(p).is_some() { 2 } else { 0 })),
+        reader: Some(Arc::new(|p: &str| packed(p).map(|text| text.as_bytes().to_vec()))),
+        ..Roots::default()
+    });
+    set_archive_paths(Some(Arc::new(|keep: &dyn Fn(&str) -> bool| PACKED.iter().map(|(p, _)| *p).filter(|p| keep(p)).map(str::to_string).collect())));
+}
+
+/// What a made-up archive holds: a set beside one loose file of its own, a set with no
+/// loose file, and a script's folder.
+const PACKED: [(&str, &str); 7] = [
+    (r"meshes\animgroupoverride\packed\_1stperson\2hraim.kf", "kf"),
+    (r"meshes\animgroupoverride\packed\_1stperson\2hrattack3.kf", "kf"),
+    (r"meshes\animgroupoverride\packed\_male\2hajamf.kf", "kf"),
+    (r"meshes\animgroupoverride\packed\_male\2hajamf_a.kf", "kf"),
+    (r"meshes\animgroupoverride\packed\_male\chances.txt", "2haJamF.kf = 0\n2haJamF_a.kf = 100\n"),
+    (r"meshes\animgroupoverride\onlypacked\_male\mtidle.kf", "kf"),
+    (r"meshes\scripted\packed\mtidle.kf", "kf"),
+];
+
+fn packed(path: &str) -> Option<&'static str> {
+    let path = path.replace('/', "\\").to_ascii_lowercase();
+    PACKED.iter().find(|(p, _)| *p == path).map(|(_, text)| *text)
+}
+
+/// A set whose files are in an archive, its JSON file loose, is read as a loose one: its
+/// animations, its weights, and a loose file before the archived one of the same path.
+#[test]
+fn sets_in_an_archive_are_read_with_the_loose_ones() {
+    files();
+    let f = fixture();
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
+    g.player_entered(Some(FormId(ROOM)));
+    g.tick();
+    let set = |folder: &str| g.anim_folders.entries.iter().find(|e| e.folder == folder).unwrap_or_else(|| panic!("{folder} is not read"));
+    let e = set("Packed");
+    // `2hrAim.kf` once, as the loose file spells it.
+    assert_eq!(e.first, ["AnimGroupOverride\\Packed\\_1stPerson\\2hrAim.kf", "AnimGroupOverride\\Packed\\_1stperson\\2hrattack3.kf"]);
+    assert!(e.third.is_empty(), "{:?}", e.third);
+    assert_eq!(e.third_weighted.len(), 1);
+    assert_eq!(e.third_weighted[0].candidates, [("AnimGroupOverride\\Packed\\_male\\2hajamf_a.kf".to_string(), 100.0)]);
+    // A set with no loose file at all.
+    assert_eq!(set("OnlyPacked").third, ["AnimGroupOverride\\OnlyPacked\\_male\\mtidle.kf"]);
+    // A script's folder, in either spelling.
+    assert_eq!(fnv_extender::nvse_anim::kf_files("Scripted/Packed/"), ["Scripted\\Packed\\mtidle.kf"]);
 }
 
 fn q(g: &mut Game, body: &str) {
@@ -161,12 +212,13 @@ fn folder_overrides_follow_the_weapon_and_the_condition() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
     // Valid entries kept in file-name order without regard to case: everyone's, the
     // polled entries, the gun's and its conditioned sub-set, the plugin's forms' entry
-    // (a plugin and no form, #8613), plus the mod-only, direct-KF and chances packs.
+    // (a plugin and no form, #8613), plus the mod-only, direct-KF and chances packs and
+    // the two in an archive.
     let folders: Vec<&str> = g.anim_folders.entries.iter().map(|e| e.folder.as_str()).collect();
     assert_eq!(
         folders,
@@ -182,6 +234,8 @@ fn folder_overrides_follow_the_weapon_and_the_condition() {
             "DirectPack\\SubCond",
             "ChancesPack",
             "AuthorNotesPack",
+            "Packed",
+            "OnlyPacked",
         ]
     );
     // The Mod* files, hidden `.mohidden` folder and text file are not in the base list.
@@ -221,6 +275,60 @@ fn folder_overrides_follow_the_weapon_and_the_condition() {
     assert!(g.anim_folders.entries.iter().filter(|e| e.forms.contains(&FormId(WEAPON))).all(|e| e.forms.contains(&FormId(OTHER_GUN))));
 }
 
+/// The player's sets with a condition are given to the engine to read before the condition
+/// holds: once, and again when the weapon brings others. An unconditioned set is not (it
+/// applies at once), nor another weapon's.
+#[test]
+fn files_of_a_set_with_a_condition_are_read_ahead() {
+    files();
+    let f = fixture();
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
+    g.player_entered(Some(FormId(ROOM)));
+    g.tick();
+    g.refresh_anim_folders();
+    let took = |g: &mut Game| g.anim_folders.ahead.take().map(|l| l.into_iter().map(|p| p.replace(char::from(92), "/")).collect::<Vec<_>>());
+    let first = took(&mut g).expect("a list at the start");
+    assert!(first.iter().any(|p| p.ends_with("Polled/_1stPerson/mtfastforward.kf")), "a polled set, its condition false: {first:?}");
+    assert!(!first.iter().any(|p| p.contains("Gun/Flag")), "no gun in hand: {first:?}");
+    q(&mut g, "player.AddItem TestGun 1\nplayer.EquipItem TestGun");
+    g.refresh_anim_folders();
+    let gun = took(&mut g).expect("a list for the gun");
+    assert!(gun.iter().any(|p| p.ends_with("Gun/Flag/_1stperson/2hrAttack3.kf")), "the gun's set, TestFlag 0: {gun:?}");
+    assert!(g.anim_overrides(FormId::PLAYER_REF, true).iter().all(|p| !p.contains("Flag")), "read, not played");
+    // The condition turning true asks for nothing more.
+    q(&mut g, "set TestFlag to 1");
+    g.refresh_anim_folders();
+    assert!(took(&mut g).is_none());
+    assert!(g.anim_overrides(FormId::PLAYER_REF, true).iter().any(|p| p.contains("Flag")));
+    // The gun put away for good: a new list without its files, which ends the old one.
+    q(&mut g, "player.UnequipItem TestGun\nplayer.RemoveItem TestGun 1");
+    g.refresh_anim_folders();
+    let without = took(&mut g).expect("a list without the gun");
+    assert!(!without.iter().any(|p| p.contains("Gun/Flag")), "{without:?}");
+}
+
+/// The folders read ahead on their own thread are the folders read at the first use: the
+/// same entries, in the same order, with the same files.
+#[test]
+fn folders_read_ahead_are_the_folders_read_at_first_use() {
+    files();
+    let f = fixture();
+    let read = |prefetch: bool| {
+        let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+        if prefetch {
+            g.prefetch_anim_folders();
+            g.prefetch_anim_folders(); // a second call while the read runs starts none
+        }
+        g.player_entered(Some(FormId(ROOM)));
+        g.tick();
+        g.anim_folders.entries.iter().map(|e| format!("{} {:?} {:?} {:?} {:?}", e.folder, e.forms, e.condition, e.first, e.third)).collect::<Vec<_>>()
+    };
+    let at_use = read(false);
+    assert!(!at_use.is_empty());
+    assert_eq!(read(true), at_use);
+}
+
 /// SetActorAnimationPath takes a folder (its KF files) and a condition function: the
 /// path applies only while the condition holds [documented: SetActorAnimationPath].
 #[test]
@@ -228,7 +336,7 @@ fn script_paths_take_folders_and_conditions() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
     let gun = |v: Vec<String>| v.into_iter().map(|p| p.replace(char::from(92), "/")).filter(|p| p.contains("Gun")).collect::<Vec<_>>();
@@ -256,7 +364,7 @@ fn a_folder_path_is_read_again_when_its_files_change() {
     std::fs::write(folder.join("one.kf"), "x").unwrap();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
     let kept = |g: &mut Game| {
@@ -282,7 +390,7 @@ fn weapon_paths_follow_the_weapon_in_hand() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
     let gun = |v: Vec<String>| v.into_iter().map(|p| p.replace(char::from(92), "/")).filter(|p| p.contains("Gun/_male")).collect::<Vec<_>>();
@@ -303,7 +411,7 @@ fn activate_anim_sequences_stay_until_taken_back() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     q(&mut g, "player.PlayAnimationPath \"AnimGroupOverride/Gun/_male/2hrAttack3.kf\"
 player.ActivateAnim \"AnimGroupOverride/Gun/_1stPerson/2hrAttack3.kf\"");
@@ -326,7 +434,7 @@ fn polled_folder_conditions_poll_only_polled_entries_and_keep_non_polled_on_15_f
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     q(&mut g, "player.AddItem TestGun 1\nplayer.EquipItem TestGun");
 
@@ -435,11 +543,11 @@ fn one_arg_has_keyword_is_limited_to_knvse_json_conditions() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
     let order = g.anim_folders.entries.len();
-    g.anim_folders.entries.push(fnv_game::nvse_anim_folders::FolderEntry {
+    g.anim_folders.entries.push(fnv_extender::nvse_anim_folders::FolderEntry {
         forms: Vec::new(),
         plugins: Vec::new(),
         folder: "OneArgKw".into(),
@@ -482,7 +590,7 @@ fn weapon_mod_subfolders_follow_equipped_mod_flags_and_fallback() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
 
@@ -595,7 +703,7 @@ fn direct_kf_subfolders_resolve_and_isolate_nested_sets() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
 
@@ -652,7 +760,7 @@ fn chances_txt_pick_is_stable_across_unchanged_polls_and_leaves_game_rng_untouch
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { seed: 2026, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { seed: 2026, ..GameConfig::default() });
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
 
@@ -727,7 +835,7 @@ fn chances_txt_weighted_selection_distribution_and_zero_exclusion() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { seed: 2026, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { seed: 2026, ..GameConfig::default() });
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
 
@@ -765,7 +873,7 @@ fn chances_txt_weighted_selection_distribution_and_zero_exclusion() {
     // Deterministic reproducibility: a fresh Game with the same seed draws the same sequence.
     let draw_sequence = || {
         let world = World::new(&f.forms, &f.refs, SimConfig::default());
-        let mut game = Game::new(&f.data, world, GameConfig { seed: 2026, ..GameConfig::default() });
+        let mut game = fnv_extender::new_game(&f.data, world, GameConfig { seed: 2026, ..GameConfig::default() });
         game.player_entered(Some(FormId(ROOM)));
         game.tick();
         q(&mut game, "player.AddItem ChancesGun 1\nplayer.AddItem VanillaGun 1");
@@ -805,7 +913,7 @@ fn vanilla_weapon_without_overrides_is_unchanged() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { seed: 77, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { seed: 77, ..GameConfig::default() });
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
 

@@ -192,12 +192,15 @@ impl<'a> LoadOrderIndex<'a> {
 ///   `FalloutNV.esm` defines `0x0000000A` as `Lockpick`, not `BobbyPin`), matching the
 ///   MCM Extender 1.6.3 (Nexus mod 93642) `NVSE/user_defined_functions/MCMExtender/OnRestart.gek`
 ///   reference to `BobbyPin` with no plugin defining `BobbyPin`.
-const BUILT_IN: [(&str, u32, [u8; 4]); 2] = [
+const BUILT_IN: [(&str, u32, [u8; 4]); 3] = [
     ("MapMarker", 0x0000_0010, *b"STAT"),
     ("BobbyPin", 0x0000_000A, *b"MISC"),
+    // [hypothesis: Healing Systems.esp, UMON and SCRO 0x14F, aid-items.md §5.1]
+    ("UMON", 0x0000_014F, *b"MGEF"),
 ];
 
-fn built_in(editor_id: &str) -> Option<FormInfo> {
+/// Built-in names available even without an editor ID in the loaded records.
+pub fn built_in(editor_id: &str) -> Option<FormInfo> {
     BUILT_IN.iter().find(|b| b.0.eq_ignore_ascii_case(editor_id)).map(|b| FormInfo { form: b.1, sig: b.2 })
 }
 

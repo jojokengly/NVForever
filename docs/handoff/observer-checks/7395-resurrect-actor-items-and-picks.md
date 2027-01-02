@@ -1,6 +1,6 @@
 # What do ResurrectActor 0 and 1 do to a placed actor's items and to a leveled actor's picks?
 
-Priority: P2 (steps 1 and 2 answered; step 3, the leveled actor, is open)
+Priority: P2 (steps 1 and 2 answered; step 3, the leveled actor, and step 4, rs1 again, are open)
 Needs: any save with a placed, unimportant NPC in reach (a Goodsprings settler, say);
 unattended (console reads) or a person at the keyboard; a screenshot after each raise
 for the leveled actor's looks
@@ -67,3 +67,18 @@ check KNOWN until this is read. Repeat rs1 as its scenario does: `RemoveAllItems
 `AddItem 00015169 3`, `KillActor`, take one Stimpak from the corpse (`RemoveItem 00015169
 1`), `ResurrectActor 0`, then `GetItemCount 00015169` and `GetItemCount Caps001`. Report
 both counts, and whether Ringo's own record lists Stimpaks (`fnvtool esm decode`).
+
+## Step 4: rs1 again (added 2026-12-29, for the smoke scene resurrect-actor)
+
+4. **A placed reference's given items, taken from the corpse, flag 0.** rs1 (2026-10-17) and
+   step 1 (o43) disagree: rs1's Ringo kept given Stimpaks through `ResurrectActor 0`, and
+   Easy Pete lost his given caps. On Ringo (GSRingo, 0x00104C7D, in the Goodsprings gas
+   station): `RemoveAllItems`, `AddItem 00015169 3`, `GetItemCount 00015169` (3),
+   `KillActor`, `RemoveItem 00015169 1` on the corpse, `ResurrectActor 0`, then
+   `GetItemCount 00015169`. 2 means given items stay (rs1); 0, or his own list's count,
+   means they are taken back (o43). Do it twice, and once with Easy Pete's caps the same
+   way, so the two captures can be told apart: the kind of item, the taking from the
+   corpse, or the actor.
+
+The smoke scene `resurrect-actor` keeps its check of 2 marked known_failing until this is
+answered (tools/smoke/scenarios/10290-resurrect-actor.toml).

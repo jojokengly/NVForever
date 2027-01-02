@@ -13,7 +13,7 @@ wiki export `[documented]` or the game `[observed]`.
 - **Pure functions** (strings, arrays, math, conversions) stay in the script VM,
   `crates/fnv-script/src/vm.rs` (and `vm/jip.rs` for JIP).
 - **Functions on the game** (records, inventories, lists, references, settings) go in
-  `crates/fnv-game/src/nvse.rs`, reached by name: a function the VM does not build is
+  `crates/fnv-extender/src/nvse.rs`, reached by name: a function the VM does not build is
   passed to `Host::ext_call(name, on, args)`, which the game answers from `nvse::call`.
   A new family can be its own file next to it, so two sessions do not edit one file.
 - Record fields come from `GameData::record_fields` (schema-decoded subrecords, enums as
@@ -297,8 +297,13 @@ Probed first in the original game (set nvse-sixth of tools/capture/jip_probes.py
   `iSize H:Display` read the live window's size once the engine tells it, above the INI
   text (the original sizes its window from them; NVForever does not) [design]. Not built:
   SetStringGameSettingEx (the original refuses it at compile: it is deprecated).
-- **Tokens** (`nvse_tokens.rs`): the five functions, with no item a token (a carried
-  stimpak keeps 0 in the game; the Category:Tokens page is missing). GetPaired: not built.
+  `fMouseSensitivity:Controls` scales the mouse's look at once, by the script's value over
+  the files' one (`IniState::mouse_scale`) [hypothesis: mods that slow the look for a while
+  set a multiple of it and divide it again after]; the player's own sensitivity stays
+  NVForever's setting [design]. An INI without it reads 0.0020.
+- **Tokens** (`nvse_tokens.rs`): the five accessors use unique held items with health
+  (a carried stimpak still reads 0). See docs/spec-notes/ext-unlisted-rest.md.
+  GetPaired: not built.
 - **Event-handler lists** (`nvse_handler_lists.rs`): GetEventHandlers (StringMap /
   priority Map / ar_Null for an event nobody knows), DumpEventHandlers,
   GetHigher/LowerPriorityEventHandlers, IsEventHandlerFirst/Last.
@@ -311,3 +316,10 @@ Probed first in the original game (set nvse-sixth of tools/capture/jip_probes.py
   DumpCommandWikiDoc: owner decision J9), CompileScript, PrintVar/DebugPrintVar (need the
   variable's name from the compiler).
 - **Quaternion Ex forms** (vm/quat.rs): the nine, writing the variables given.
+
+### JohnnyGuitar accuracy overrides
+
+[design] GetExtraAccuracyPenaltyMult, SetExtraAccuracyPenaltyMult and
+RemoveExtraAccuracyPenaltyMult use per-actor session values. Only the unnamed
+value affects NPC gun spread. Named keys are stored only. See
+`docs/spec-notes/ext-unlisted-rest.md` for probe limits and return values.

@@ -84,9 +84,11 @@ def main() -> None:
         env["NVF_ANDROID_BUILD_DIR"] = str(args.gradle_build_dir)
     if args.tests and not args.check:
         parser.error("--tests requires --check; Android test execution needs a device")
-    package = "nvforever" if args.tests else "nvf-android"
-    command = ["cargo", "check" if args.check else "build", "--manifest-path", "engine/Cargo.toml",
-               "-p", package, "--lib", "--target", TARGET, "--locked"]
+    packages = ["nvforever", "nvf-touch"] if args.tests else ["nvf-android"]
+    command = ["cargo", "check" if args.check else "build", "--manifest-path", "engine/Cargo.toml"]
+    for package in packages:
+        command.extend(["-p", package])
+    command.extend(["--lib", "--target", TARGET, "--locked"])
     if args.tests:
         command.append("--tests")
     if args.release:

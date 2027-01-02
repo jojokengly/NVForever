@@ -1,0 +1,117 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "stubs-a-stop-sound-alt",
+  "description": "Isolated clean-room staging multi-tick probes for StopSoundAlt per-reference stopping and fade on non-Loop SOUN records (0xA538B) vs Loop-flagged SOUN control (0x174325).",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "johnnyguitar.dll": "528",
+    "jip_nvse.dll": "57.30"
+  },
+  "batches": [
+    {
+      "id": "stubs_a_stop_sound_alt",
+      "title": "Stubs Group A: StopSoundAlt per-reference stopping and Loop-flag reconciliation",
+      "extender": "xNVSE 6.4.9 + JohnnyGuitar 528 + JIP LN 57.30",
+      "required_plugins": [
+        "johnnyguitar.dll",
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "sa_03_stop_sound_alt_per_ref",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9 + JohnnyGuitar 528 + JIP LN 57.30",
+          "required_plugins": [
+            "johnnyguitar.dll",
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/audio.md",
+          "spec_line": 1738,
+          "functions_tested": [
+            "StopSoundAlt",
+            "StopSound",
+            "IsSoundPlaying",
+            "PlaySound3D"
+          ],
+          "claim": "Verify StopSoundAlt stops only the targeted source reference (with optional fade) on non-Loop SOUN 0xA538B while leaving sibling ref 0x104C0F active, and returns 0 without stopping Loop-flagged SOUN 0x174325 (which JIP StopSound stops).",
+          "expected": "Verbatim harness.py emit output: start(idle=0), pre(p=1,d=1,l=1)|ret(sP=1,sP2=1,sL=0), mid(p=0,d=1,l=1)|fadeD=1, end(p=0,d=0,l=0).",
+          "script_lines": [
+            "ref rFnt = GetFormFromMod \"FalloutNV.esm\" \"A538B\"",
+            "ref rLoop = GetFormFromMod \"FalloutNV.esm\" \"174325\"",
+            "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+            "int iIdle = StopSoundAlt rFnt Player",
+            "Player.PlaySound3D rFnt",
+            "rDoc.PlaySound3D rFnt",
+            "Player.PlaySound3D rLoop",
+            "PrintToConsole \"PROBE|sa_03_stop_sound_alt_per_ref|start(idle=%g)\" iIdle"
+          ],
+          "wait_ticks_after": 3,
+          "extra_steps": [
+            {
+              "suffix": "stop_player",
+              "wait_ticks": 3,
+              "script_lines": [
+                "ref rFnt = GetFormFromMod \"FalloutNV.esm\" \"A538B\"",
+                "ref rLoop = GetFormFromMod \"FalloutNV.esm\" \"174325\"",
+                "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+                "int preP = IsSoundPlaying rFnt Player",
+                "int preD = IsSoundPlaying rFnt rDoc",
+                "int preL = IsSoundPlaying rLoop Player",
+                "int sP = StopSoundAlt rFnt Player",
+                "int sP2 = StopSoundAlt rFnt Player",
+                "int sL = StopSoundAlt rLoop Player",
+                "PrintToConsole \"PROBE|sa_03_stop_sound_alt_per_ref|pre(p=%g,d=%g,l=%g)|ret(sP=%g,sP2=%g,sL=%g)\" preP preD preL sP sP2 sL"
+              ]
+            },
+            {
+              "suffix": "check_and_fade_doc",
+              "wait_ticks": 5,
+              "script_lines": [
+                "ref rFnt = GetFormFromMod \"FalloutNV.esm\" \"A538B\"",
+                "ref rLoop = GetFormFromMod \"FalloutNV.esm\" \"174325\"",
+                "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+                "int midP = IsSoundPlaying rFnt Player",
+                "int midD = IsSoundPlaying rFnt rDoc",
+                "int midL = IsSoundPlaying rLoop Player",
+                "int sDFade = StopSoundAlt rFnt rDoc 0.05",
+                "StopSound rLoop",
+                "PrintToConsole \"PROBE|sa_03_stop_sound_alt_per_ref|mid(p=%g,d=%g,l=%g)|fadeD=%g\" midP midD midL sDFade"
+              ]
+            },
+            {
+              "suffix": "final",
+              "wait_ticks": 3,
+              "script_lines": [
+                "ref rFnt = GetFormFromMod \"FalloutNV.esm\" \"A538B\"",
+                "ref rLoop = GetFormFromMod \"FalloutNV.esm\" \"174325\"",
+                "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+                "int endP = IsSoundPlaying rFnt Player",
+                "int endD = IsSoundPlaying rFnt rDoc",
+                "int endL = IsSoundPlaying rLoop Player",
+                "PrintToConsole \"PROBE|sa_03_stop_sound_alt_per_ref|end(p=%g,d=%g,l=%g)\" endP endD endL"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

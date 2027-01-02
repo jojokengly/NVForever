@@ -13,7 +13,8 @@ home's `logs/` folder. See [Windows launch console](../spec-notes/windows-launch
 
 On a Windows laptop with an NVIDIA GPU beside the integrated one (Optimus), the launcher
 asks to run on the NVIDIA GPU, as the game does (#7986): `nvforever-launcher.exe` exports
-`NvOptimusEnablement = 1` (`src/main.rs`, exported by `build.rs`) [documented: NVIDIA
+`NvOptimusEnablement = 1` (`src/main.rs`, exported by `build.rs`; `nvforever.exe` the same
+and AMD's `AmdPowerXpressRequestHighPerformance` since #9135, `engine/nvforever/build.rs`) [documented: NVIDIA
 GameWorks, "NVIDIA Optimus", driver release 302 and later]. Its window is OpenGL, and an
 integrated GPU's OpenGL driver can draw nothing: on a Radeon 780M with AMD Software 26.11.2
 the window stayed white, and so did a bare WGL window [observed: 2026-12-13]. With a second
@@ -25,10 +26,11 @@ Graphics, the launcher on High performance [design].
 - **Home**: news posts. First the site's `https://nv-forever.com/news.json`
   (`{"posts":[{"title","date","author","image","body" (Markdown),"url"}]}`, see
   `src/news.rs`), and while the site has none, this repository's GitHub releases (title, date,
-  notes). The last list is kept in the home's cache folder (`launcher-news.json`) for offline
+  notes; only those tagged as a game version, `v1.2.3`, since others just hold files for our
+  own builds). The last list is kept in the home's cache folder (`launcher-news.json`) for offline
   starts. "Fetch news" (`[Launcher] News=0/1`) turns every request off.
 - **Settings**: the game's own menu, never a copy that can drift [design: owner 2026-11-16]:
-  four of the game's tabs, **Gameplay, Display, Graphics and Tweaks** (`src/catalog.rs`
+  the game's tabs **Gameplay, Display, Graphics, Co-op and Tweaks** (`src/catalog.rs`
   `LAUNCHER_TABS`; Audio, Controls, NVF Features and Debug are set in the game only, owner
   2026-11-16), with the same categories and rows in the same order, the Tweaks tab's
   groups too (as "Group › Category" headings). The game writes its page beside the INI at every start
@@ -43,15 +45,15 @@ Graphics, the launcher on High performance [design].
   the tabs, categories, rows and rules) are the launcher's (`src/catalog.rs`): dev builds
   between releases share a version, the stamp keeps one from showing another build's rows.
   Another build's file still lends its words to the built-in copy (below): a row's label,
-  note, kind and default, and a tab's label, where the key is the same and the label is a
-  real name, not the key; the built-in rows, order and rules stay (`Catalog::load`,
-  `with_game_words`).
+  note, and a tab's label, where the key is the same and the label is a
+  real name, not the key; the built-in rows, order, rules, kinds and defaults stay
+  (`Catalog::load`, `with_game_words`).
   Rows are hidden and greyed as the game's page does it, by
   the same tables (`nvf_settings_layout::SHOWN_WITH`, `NEEDS`, `NEEDS_CHOICE`, the
   controller's rows by `[Controls] Input Device`), live as rows are changed on the page; a
   greyed row keeps its value and says why ("Greyed out: Needs Sun Shadows."). A rule's row
   the INI does not hold yet counts as the game's default for it (the menu file's); with no
-  default known (the built-in copy) the rule holds, so the launcher never greys or hides a row
+  default known the rule holds, so the launcher never greys or hides a row
   the game may not. No tab the launcher shows can have every row hidden (only the game's
   Controls tab can). Greying the game decides from the machine (the
   GPU, DLSS's files, a run's command line) is the game's alone. One hint stands in for it
@@ -60,26 +62,45 @@ Graphics, the launcher on High performance [design].
   `rt-ignore-known-crash` where it may apply, the rows not greyed
   (`nvf_settings_layout::known_crash::hint_applies`: a Windows build not under Wine, the key
   off, the card the game will use AMD's). The launcher lists cards by PCI IDs and cannot tell
-  integrated from discrete, so the line also shows for a lone discrete AMD card; a choice that is an action, not a value (Download DLSS… on
+  integrated from discrete, so the line also shows for a lone discrete AMD card. Blend meshes
+  into ground has a line of its own in the same way (#8607, `known_crash::mesh_blend`), shown for
+  the cards its rule lists by device ID; the launcher does not know the driver's version, so the
+  line names the versions; a choice that is an action, not a value (Download DLSS… on
   the Upscaler row), is not in it. A row whose INI value the game's row takes is drawn from the
   game's row before the launcher's own lists (`src/display.rs`), which stay for the rows the INI
   keeps by another word than the choice's name (Display sync `variable`, Language `en`, …). Before the game has written one (a first start, a game
   older than the file, an update not started yet) it shows its built-in copy: the tabs,
   categories and order from the game's own table (`crates/nvf-settings-layout`, `SECTIONS`,
   which the game's pause menu draws from), the labels and notes from
-  `docs/settings-reference.md` (a test in the game holds the reference to the table; a
-  Tweaks row the reference does not name is shown only while the INI holds it, labelled in
-  sentence case from its key, `tweak-aiming-draws-weapon` as "Aiming draws weapon",
-  `readable_tweak`). A row with no kind
-  from the game goes by the value in the INI: `1`/`0` a switch, `0.50` a
+  `docs/settings-reference.md` (a test in the game holds the reference to the table), and
+  each row's kind, choices and default, with a Tweaks row's words, from a generated file
+  (`crates/nvf-settings-layout/default-menu.json`, #9903): the page as a player's start on a
+  fresh install registers it. A test of the game builds that registry without game data and
+  fails when the file is not it, saying how to write it again
+  (`engine/nvforever/src/platform_rows/default_menu.rs`). A row in neither goes by the value in the INI: `1`/`0` a switch, `0.50` a
   slider (as a percentage, or the step's words for Difficulty; the words can be typed into it too), anything else text; Kill camera, V.A.T.S. style and the Display rows (Resolution as a Window and a Full screen
   list of the chosen display's sizes, Monitor from the displays Windows lists, Display sync,
   Frame rate limit; `src/display.rs`, words and values the game's)
   get their choices as a list (a test checks the engine still has them). A
-  row the game has not written yet shows "game default". There is no tab of the launcher's own: a
+  row the INI does not hold shows its control on the game's default, marked "default", and can
+  be changed like any other; one put back to the default is not written. The rows whose value
+  only this PC, the game's files or the player's answer gives (`defaults::LEFT_OUT`: Quality,
+  the display and language where the launcher cannot list them, sending reports) say "set by
+  the game" with the reason until the INI holds them; in particular **the launcher never offers
+  the reports switch before the player has answered the game's question**. There is no tab of the launcher's own: a
   `[Settings]` key the game's menu does not place (an older build's) is not shown. A slider the player
   moves is fitted onto its steps as the game fits it (from 0, to the thousandth); one only
   drawn keeps the INI's value, so opening a tab changes nothing. Save writes only the changed keys over the file as it is on disk then.
+  **The INI at the first launch** [design: #9903]. A launcher started with no `NVForever.ini`
+  in the home makes it (`launch::ensure_ini`) before it reads anything, so the settings can be
+  changed before the game has been started. It is the text the game's own first write makes
+  (`Config::to_ini`: the heading, `Path=`, `FirstStart=1`) and holds no settings: the defaults
+  stay the game's, a Steam Deck's first start still takes its preset, and nothing in it counts
+  as an answer about reports. An INI that is there, even an empty one, is not touched (the
+  file is opened only if none exists). On Windows a home of an earlier build
+  (`%LOCALAPPDATA%\NVForever`) with settings or saves in it is brought over first as the game
+  does it (`adopt_legacy`), which the game no longer does once the INI is there. A home that
+  cannot be written says so in the message line.
 - **Mods**: two panes, the mod list on the left and tabs on the right, with a splitter between
   them (`[Launcher] ModsSplit`: the list's share of the width in percent, written when the drag
   ends and put back by a double-click; a value that is not a finite number is read as the
@@ -189,9 +210,8 @@ Graphics, the launcher on High performance [design].
   prints one `benchmark upload: …` line a run, which the card shows under that run's result for
   the runs of this session.
 - **Code Mods** (shown to everyone, unhidden in #8655; `src/codemods/view.rs`,
-  `view/store.rs`; #8187) [design]: a store page with two tabs. **Browse** is a grid of cards,
-  3 across, or 2 while the page is narrower than 800 points (the 900×560 window): a picture area (the mod's initial until
-  catalogs carry pictures), name, authors, two lines of description, the source badge (a
+  `view/store.rs`, `view/pictures.rs`; #8187, #8189) [design]: a store page with two tabs. **Browse** is a grid of cards,
+  3 across, or 2 while the page is narrower than 800 points (the 900×560 window): a picture area (an optional author picture, or the mod's initial when none is present or ready), name, authors, two lines of description, up to three canonical tags (with `+N` when a mod has more), the source badge (a
   third party's names `owner/repo`) and one status (Hotfix available, Update available, Changed
   without a new version, Installed x.y.z, Needs a newer NVForever, or none). An entry this build
   can't read is greyed and does not open.
@@ -230,11 +250,33 @@ Graphics, the launcher on High performance [design].
   hides the others. **Files**: `codemod_sources.toml` is as before (`deny_unknown_fields`, so a
   launcher from before reads it); which sources are off is `.codemod-browser/sources-off.json`, which
   such a launcher never opens (it then lists a source this one switched off, as it always did) [hypothesis] (no older launcher was run; the registry file is tested byte for byte).
-  **Finding** [design]: search (names, descriptions, authors) and the source and status filters
-  and the order (name or source) are always above the grid; **More filters** opens a pop-up with
-  the tier and the permission: the permissions some mod on the tab has (and the one selected),
-  each with the number of the tab's mods that have it. The filter row is one row at 900x560: the
-  source, status and order boxes have a fixed width and cut their text, shown whole on hover.
+  **Extras: pictures, tags and permission reasons** (#8189; `src/codemods.rs`, `view/pictures.rs`) [design]:
+  each source may publish an optional sidecar `codemods-extras.json` (`schema_version: 1`, at most 1 MiB)
+  beside `codemods-index.json` (which stays unchanged at `schema_version: 1`). A missing (HTTP 404),
+  corrupt or unreadable extras file never fails or hides the catalog. Each mod entry may carry:
+  - an optional **picture** (PNG or JPEG only, at most 512 KiB, 4096 px per side and 8 MP, decoded with
+    a 128 MiB memory budget and shrunk to at most 640 px with EXIF orientation and premultiplied alpha),
+    hosted on the source's own GitHub release and verified against its exact `size_bytes` and `sha256`.
+    Verified bytes are cached in `.codemod-browser/pictures/<sha256>.img` (up to 256 files / 64 MiB),
+    and decoded textures are LRU-capped at 64 in memory. Cards show the picture in the 64 pt frame
+    (`Fit::Contain`) over `p.button`, and Details show it in a 16:9 frame up to 280 pt wide. Offline
+    sources only read the local picture cache and never start remote picture downloads;
+  - up to 5 fixed canonical **tags** (`Visuals`, `Animation`, `Audio`, `Interface`, `Gameplay`, `Combat`,
+    `Companions`, `Quests`, `World`, `Vehicles`, `Tools`, matched case-insensitively with aliases).
+    Unrecognised tags are hidden on cards, counted as `N tag(s) not recognised` in Details, and a mod
+    with no recognised tags matches **Untagged**;
+  - optional **permission reasons** per declared permission, sanitised (whitespace normalised, control
+    and Unicode bidi override characters stripped, capped at 200 characters) and shown indented beneath
+    the launcher's own permission wording as `Author says: …` in Details and in the Turn-on prompt (for
+    browser-installed mods).
+  Saved copies of `codemods-extras.json` live in `.codemod-browser/extras/<owner>~<repo>.json` for
+  offline use and are removed when a source is removed or drops its extras file.
+  **Finding** [design]: search (names, descriptions, authors) and the source, tag (`All tags`,
+  `Untagged` and the 11 canonical tags), status and order (name or source) filters are always above
+  the grid; **More filters** opens a pop-up with the tier and the permission: the permissions some mod
+  on the tab has (and the one selected), each with the number of the tab's mods that have it. The
+  filter row is one row at 900x560: the four combo boxes have fixed widths and cut their text, shown
+  whole on hover.
   **Clear filters** shows while one is set. Official mods come first in every order. A third
   party's mod whose ID an official mod also uses is left out unless that one is installed; the
   page says how many were left out, and **Show third-party copies** (off at every start) lists them.
@@ -266,6 +308,40 @@ Graphics, the launcher on High performance [design].
   The entry is greyed only when no release is readable. A bad value in any release (a bad
   hash, a foreign URL, a version that doesn't parse) still rejects the whole source, and `js`
   stays refused. A too-new release is never installable.
+  **Large and multi-part packages** (#8481; `src/codemods.rs`, `src/codemods/install.rs`,
+  `view.rs`) [design]: `codemods-index.json` stays at `schema_version: 1` with optional
+  `expanded_bytes` and `parts` (additional part files beyond Part 1, each with `filename`,
+  `sha256`, and `size_bytes`). Part 1 metadata stays in the top-level release fields and
+  within 32 MiB so older launchers grey out only the multi-part release rather than rejecting
+  the whole source.
+  - **Limits and why each number was chosen:**
+    - *Legacy releases without `expanded_bytes`:* 64 MiB expanded and 1,024 files, with no
+      compression-ratio check, preserving compatibility with previously published deflated
+      packages that contain highly compressible files.
+    - *Releases with `expanded_bytes`:* no fixed total byte cap (bounded by exact
+      `expanded_bytes` match and available disk space), up to **100,000 paths** (bounds
+      central-directory memory while fitting large asset packs), up to **128 parts** (well
+      under GitHub's 1,000-asset release limit; `generate_index.py` defaults Parts 2+ to
+      **1.9 GiB** so each stays below GitHub's 2 GiB single-asset limit), and a **100×**
+      compression-ratio cap with a **4 KiB floor** (stops zip bombs while exempting tiny
+      text files; enforced per entry and archive-wide alongside header `compressed_size`
+      bounds against the real file length).
+    - *Confirmation and free space:* packages whose download or expanded size exceeds
+      **256 MiB** ask for confirmation with disk-space status and the keep-downloads toggle
+      (avoids prompts on small mods while warning before heavy asset packs), reserving
+      **64 MiB headroom** above the working footprint (prevents hitting zero bytes during
+      atomic writes and receipts). If free disk space cannot be queried, only packages over
+      256 MiB are blocked.
+  - **Kept downloads** (`.codemod-browser/keep-downloads.json`, off by default): when
+    enabled, downloaded parts are kept under `downloads/codemods/<id>/<version>/<filename>`
+    and re-verified by size and SHA-256 before reuse.
+  - **Streaming, locks, and recovery:** downloads stream through `STREAM_AGENT` with
+    per-phase/per-read timeouts (15 s connect/send/per-read, 30 s response headers) and no
+    total body cap so multi-GiB parts never trip the 35 s metadata timeout. Staging,
+    download, and unpack hold `.codemod-browser/install.lock` while `lock(home)` is taken
+    only for the commit swap (never blocking Settings saves or the game during downloads).
+    `recover_pending` acquires `install.lock` non-blockingly before `home.lock` and skips
+    cleanup whenever another launcher window holds an active install lock.
   **On and off** (`src/codemods/needs.rs`, `view/toggle.rs`) [design]: a button on the card of
   the Installed tab and in the details. It writes `codemods.ini` as the game does (switch `1`,
   approval the sorted permissions joined by `", "`, or switch `0`) by the game's own reading
@@ -334,10 +410,33 @@ Graphics, the launcher on High performance [design].
   the process, one reads its stderr to the end (so the game never blocks on the pipe), and
   the window only polls, never waits. A game that ended for a lost graphics device (the
   engine's own log lines for it, or a crash report it wrote since the start) is said as a
-  graphics driver error, in our own words. A program the game started that keeps the pipe
+  graphics driver error, in our own words; one that crashed inside an overlay another program
+  put into it (ReShade, RivaTuner, GPU Tweak III) names it and says what to do (#9767), and so
+  does one that crashed inside Qualcomm's graphics driver on Windows on Arm (#10017); one that
+  ended with `0xC0000006` says that a file could not be read back from the disk and to check
+  the drive (#9936). A program the game started that keeps the pipe
   open delays the end by at most 2 s. While only the game runs the window is not woken
   every second; the watch asks for a repaint when the game ends (#6520 [hypothesis]: a
   window drawing through OpenGL while the driver is reset for the game may stop answering).
+
+## Spacing
+
+[design] Without a custom style, the launcher keeps little empty space, so that more of a page shows
+at once and all ten entries of the side bar fit in the smallest window (900x560).
+
+- Rows are 6 points apart; a card has 12 points at its sides and 10 above and below.
+- The top bar is one row, the side bar is 180 points wide and the page's margin is 12 by 8.
+- Controls that belong together share one row, which wraps when the window is too narrow
+  (`app::control_row`).
+- The Code Mods page has "Refresh" beside its search box and keeps room there for "Checking…", so that
+  nothing below moves while it shows.
+
+## Style spacing
+
+[design] A built-in style sets its own sizes (its `metrics`): a
+top bar of 64, a side bar of 190 and a page margin of 16 to 20, the least that its frames need. A
+label on a style's button stays 3 points off the frame, or 1 in a row that sets its buttons close
+together (`button_look::room`).
 
 ## Fonts
 
@@ -349,7 +448,7 @@ line-height setting for Markdown text, so the room comes from the font and its s
 
 ## Themes
 
-Three looks, picked from a small dropdown under the top bar's "NVForever" title and switched
+Three looks, picked from a small dropdown beside the top bar's "NVForever" title and switched
 live: **Classic** (the site's gold on dark blue, the default), **Mojave amber** and
 **Phosphor green** (square corners, capital headings, a soft glow and optional scanlines)
 [design: launcher-themes.md, #6749]. The same dropdown holds **Scanlines** (Off, Subtle,
@@ -361,9 +460,71 @@ passes the same contrast tests (`src/theme.rs`); the Android launcher stays Clas
 theme editor: **Simple** (a Background and an Accent; the rest is worked out to stay readable) or
 **Advanced** (every colour and the look switches), **Show** to see the edits across the launcher,
 **Save & Apply** to keep them. Player themes live in `<home>\themes\<name>\theme.json`, are listed
-in the dropdown and kept across updates; `[Launcher] Theme=custom:<name>`. While one is in use a
-**Reset** button beside the dropdown goes back to the built-in it was made from
+in the dropdown and kept across updates; `[Launcher] Theme=custom:<name>`. While one is in use
+**Back to …** in the dropdown goes back to the built-in it was made from
 [design: launcher-custom-themes.md, #6949]. The player page is `docs/launcher-themes.md`.
+
+**Styles** in the same dropdown are looks: frames, bars, buttons and icons, drawn in the colours of
+the theme in use. A theme and a style are picked apart: picking one never changes the other's setting.
+On screen they meet half way, the theme's colours leaning to the style and the style's pictures to
+the theme (launcher-custom-themes.md, "Phase 4"). One style or
+none is on, and clicking the ticked one turns it off: `[Launcher] Style=<id>` (missing, empty or
+unknown: none, the default). The group is hidden while no style is built in (`src/skin.rs`). While
+one is on, a player theme's background and button pictures rest; while the theme editor's **Show** is
+on, the style does [design: #6949].
+
+### Adding to the launcher
+
+What is added to the launcher has to look right in every theme, in every style and without one. That
+works by itself when each thing is made in its one place. The guard is what stops a change that goes
+round it: clippy, the compiler or a test [design: #6949].
+
+| Added | Make it with | Guard |
+|---|---|---|
+| Button, choice, "…" menu | `theme::button`, `theme::selectable`, `theme::selectable_value`, `theme::menu_button` | `clippy.toml` |
+| Text box in one line | `theme::text_line` (one with more lines: add a wrapper beside it) | `clippy.toml` |
+| Page heading | `skin_paint::heading`; `skin_paint::name` for one that is a name, such as a mod's | `clippy.toml` |
+| Colour on a page | `theme::p()` | test `the_pages_have_no_colours_of_their_own` |
+| Colour of the palette | a field of `Palette`, in `fields!` (`src/theme.rs`) and in a group in `blend.rs` | the compiler |
+| Something to click that draws itself | `motion::of`: how far it is lit, pressed and on ("Under the mouse") | none, see below |
+| Entry of the side bar | `nav_pages` or `NAV_LINKS` (`src/app.rs`) | test `nav_icons_have_a_key_each` |
+| Part of a style | `PARTS` (`src/skin.rs`) and a picture in every built-in style | tests in `src/skin.rs` |
+| Theme or style | `THEMES`, `STYLES` | the tests run over all of them |
+
+- An entry of the side bar without a picture is drawn like the others, in one line and without the
+  picture, so nothing breaks before the art is there. The test asks for the picture or for the entry's
+  name in `WITHOUT_PICTURE`.
+- A choice (`theme::selectable`, `theme::selectable_value`) wears a page button's pictures in a style that
+  has none for a regular button that is on, so the one that is made is the bright one.
+- No guard watches these, so look for them in a review: a card is `skin_paint::card`, the small title
+  over a group `skin_paint::section`, a warning on a page `skin_paint::warning`, and words on a bar go
+  through `skin_paint::words`, which picks a colour that can be read on the bar's picture. What draws
+  itself and can be clicked asks `src/motion.rs` how it looks this frame, not only whether the mouse is on it.
+- A style dresses the pages and the bars only. The same wrappers draw plain in dialogs, menus, popups
+  and the theme editor, so they can be used everywhere.
+- Look at a change without a style and in every style, at the usual window size and at the smallest.
+
+### Under the mouse
+
+What can be clicked answers the mouse in the same way in every theme, in every style and without one
+(`src/motion.rs`) [design: #11005]:
+
+- **Under the mouse** it lights up and its frame grows by a point at each side (0.10 s; 0.26 s to go dark).
+  **Pressed** it sinks in, to a point less than its place (0.05 s; 0.16 s to come up). **On**, the open page's
+  tab and a choice that is made, it fades over (0.16 s; 0.26 s to fade back). The triangle on Play leans
+  towards its words, the picture beside a page's name grows with its button, a switch's knob swells, and the
+  triangle of a group in the mod list turns.
+- How it looks at those ends is what it was: the theme's colours for a hovered and a pressed button, or a
+  picture's own `hover`, `pressed` and `selected` ones, or the light and the shade a picture gets without them.
+  At rest it is drawn as before, and tests compare it with egui's own button.
+- egui leaves a button that brings its own colours alone. Here a gold one goes to `gold_hover`, a red one a
+  little away from the colour of its words, and a closed tab lights up like any other button. The open tab
+  stays as it is, since a click on it does nothing.
+- Words stay where they are and no button takes more room. A label on a picture keeps 4.5:1 on the way too.
+- A new frame is asked for only while something is on its way, so a launcher that nobody touches draws no more
+  often than before. With egui's `animation_time` at 0 everything is there at once: a switch for the launcher's
+  animations (#9517) sets that.
+- The tick boxes, round choices, dropdowns, sliders and links are egui's own and light up at once, as before.
 
 ## Rules it keeps
 
@@ -433,13 +594,15 @@ on fixture folders and a fixture zip/tar.gz (no real release is downloaded by an
 
 - **Check.** Only while "Fetch news" is on (`[Launcher] News`): the release list is fetched
   with the news, so turning news off turns update checks off too. The newest release is the
-  highest version of the list, drafts left out (every release so far is a pre-release, so
+  highest version of the list, drafts and tags that are no game version left out (every release so far is a pre-release, so
   `releases/latest` answers 404); it counts when it is later than the launcher's own version
   (the workspace version, the same as the game's in a release archive).
 - **Which file.** The archive for this build's target, by the exact name the release workflow
   packs (`.github/workflows/release.yml`): `NVForever-<tag>-x86_64-pc-windows-msvc.zip` on
   Windows, `NVForever-<tag>-x86_64-unknown-linux-gnu.tar.gz` on Linux. Another system, or a
-  release without that file, gets the release page only.
+  release without that file, gets the release page only. A launcher that runs from the AppImage
+  takes `NVForever-x86_64.AppImage`, which is not unpacked: the file itself is replaced, by the
+  steps in linux-appimage.md, "Self-update", in place of the swap below.
 - **Integrity.** Every release carries `SHA256SUMS.txt` (the publish job's `sha256sum *`). The
   launcher reads it first, hashes the archive as it arrives and compares; no list, no line for
   the archive, or a different hash: nothing is installed (the partial file is deleted). This
@@ -448,7 +611,10 @@ on fixture folders and a fixture zip/tar.gz (no real release is downloaded by an
   the archive and the list to this project is their address: both must be files of that very
   release of this repository, named as the asset is
   (`https://github.com/LootJunkieAzza/NVForever/releases/download/<tag>/<asset name>`,
-  `update::fetchable`), or the update is refused.
+  `update::fetchable`), or the update is refused. The same address under `Forever-Engine/NVForever`
+  is taken too: the repository is to move to that organisation (#9647), and GitHub then
+  redirects the release list but names the files in it under the new owner
+  [observed: spf13/hugo, now gohugoio/hugo, 2026-12-22].
 - **Staging.** `<cache>/updates/<tag>/` in NVForever's cache folder (`EngineHome::cache`, the
   local data folder on Windows): `<archive>.part` while it downloads, the archive once checked
   (a second Update now with a checked archive there skips the download), `unpacked/`. The
@@ -534,7 +700,7 @@ on fixture folders and a fixture zip/tar.gz (no real release is downloaded by an
   a launcher that is not the one the key asks for hands over to the other when it is
   installed (`hand_over_to_wanted_channel`; never after `--channel`, `--updated` or
   `--rolled-back`). On Nightly the version is the build id (`20261212.1`), shown as
-  "Nightly 12 Dec 2026" with a NIGHTLY mark; its updater compares build ids and keeps one
+  "Nightly 12 Dec 2026" in the theme's accent colour with a hover note; its updater compares build ids and keeps one
   previous nightly as `update/previous/v<build id>/`. The nightly's Version card also has
   **Choose a nightly…** (#8081): every nightly still published on NVForever-Nightly (the
   newest 7), newest first, the running one marked; the kept one rolls back at once, any other

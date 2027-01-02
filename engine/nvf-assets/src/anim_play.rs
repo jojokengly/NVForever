@@ -49,6 +49,23 @@ pub struct Clip {
     /// Tracks on a light of the model: its colour and dimmer (`NiLightColorController`,
     /// `NiLightDimmerController`; docs/spec-notes/model-lights.md).
     pub lights: Vec<LightTrack>,
+    /// The `HeadTrack` float on the head bone and its track's priority: whether head
+    /// tracking may turn the head while the clip plays ([`BlendPlayer::head_track`]).
+    pub head_track: Option<(Arc<ValueTrack>, i32)>,
+}
+
+/// The bone whose `NiFloatExtraDataController` track is a clip's `HeadTrack` float
+/// [observed: docs/spec-notes/actors.md §7.6].
+const HEAD_TRACK_BONE: &str = "Bip01 Head";
+
+/// The `HeadTrack` float of a sequence's track, if it is that one.
+fn head_track_of(t: &fnv_nif::anim::Track) -> Option<(Arc<ValueTrack>, i32)> {
+    let on_head = t.node_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(HEAD_TRACK_BONE));
+    if !on_head || t.controller_type.as_deref() != Some("NiFloatExtraDataController") {
+        return None;
+    }
+    let values = t.values.clone().filter(|v| matches!(v, ValueTrack::Float(_)))?;
+    Some((Arc::new(values), t.priority.unwrap_or(0) as i32))
 }
 
 /// A clip's tracks on one particle system's emitter controller (`NiPSysEmitterCtlr`),
@@ -259,6 +276,13 @@ fn cycle_ok(c: &OwnCycle) -> bool {
     [c.start, c.stop, c.phase].iter().all(|v| v.is_finite()) && frequency_ok(c.frequency)
 }
 
+/// [`Clip::moves`]: how many even steps of the cycle are looked at, the least way (units)
+/// and the least turn (1 less the quaternions' dot product, about 0.5 degrees) that count
+/// [design: well under the smallest bob in the files, 0.18 units, animation.md §9.5].
+const MOVES_SAMPLES: u32 = 32;
+const MOVES_UNITS: f32 = 0.02;
+const MOVES_TURN: f32 = 1e-5;
+
 impl Clip {
     pub fn from_sequence(seq: &Sequence) -> Clip {
         let mut tracks = Vec::new();
@@ -323,6 +347,7 @@ impl Clip {
             free: Vec::new(),
             free_visibility: Vec::new(),
             lights,
+            head_track: seq.tracks.iter().find_map(head_track_of),
         }
     }
 
@@ -374,6 +399,7 @@ impl Clip {
             materials: tracks,
             free,
             free_visibility: shows,
+            head_track: None,
             lights: Vec::new(),
         }
     }
@@ -425,6 +451,27 @@ impl Clip {
             (Some(a), Some(b)) => b - a,
             _ => Vec2::ZERO,
         }
+    }
+
+    /// Whether the clip moves the named node over its cycle: its track's place or turn
+    /// differs somewhere from where it starts, by more than rounding ([`MOVES_UNITS`],
+    /// [`MOVES_TURN`]). No for a node without a track and for one held still by its keys.
+    pub fn moves(&self, node: &str) -> bool {
+        let Some((_, t)) = self.tracks.iter().find(|(n, _)| n.eq_ignore_ascii_case(node)) else {
+            return false;
+        };
+        let at = |k: u32| {
+            let s = self.start + (self.stop - self.start) * k as f32 / MOVES_SAMPLES as f32;
+            (t.translation.sample(s), t.rotation_at(s))
+        };
+        let (place, turn) = at(0);
+        (1..=MOVES_SAMPLES).any(|k| {
+            let (p, r) = at(k);
+            let moved = matches!((p, place), (Some(a), Some(b)) if Vec3::from(a).distance(Vec3::from(b)) > MOVES_UNITS);
+            // `q` and `-q` are one turn.
+            let turned = matches!((r, turn), (Some(a), Some(b)) if 1.0 - Vec4::from(a).dot(Vec4::from(b)).abs() > MOVES_TURN);
+            moved || turned
+        })
     }
 
     /// The transform track of the accumulation root, if one drives it.
@@ -627,6 +674,15 @@ impl Playing {
     }
 }
 
+/// What of a hit reaction's sideways movement [`BoundClip::drift`] adds to its
+/// accumulation root's.
+#[derive(Debug, Clone, Default)]
+pub struct Drift {
+    /// The track of the root's child that carries the body (`Bip01 NonAccum`), if the clip
+    /// moves it along the ground: many creatures' reactions do, with the root still.
+    pub body: Option<Arc<TransformTrack>>,
+}
+
 /// A clip's tracks bound to a skeleton's node indices, shared by every actor of that
 /// skeleton, with the accumulation-root rule of docs/spec-notes/actors.md §8.2.
 #[derive(Debug)]
@@ -657,6 +713,10 @@ pub struct BoundClip {
     /// [hypothesis, #2352] A darting move's drawn root stays at this starting x/y;
     /// [design] unlike `carried`, this gives no travel to the actor. See actors.md §8.2.
     pub hold_xy: Option<Vec2>,
+    /// A hit reaction (#10463): sampling keeps the body over the place it starts at, and
+    /// whoever plays the clip moves the actor by [`BoundClip::drift`] instead, so a wall
+    /// stops the stagger. Set by [`BoundClip::drifting`]; see actors.md §8.13.
+    pub drifts: Option<Drift>,
     /// The tracks whose node the skeleton lacks: (node name, track, priority). A player
     /// with nodes of its own beyond the skeleton's drives those it has by name
     /// ([`BlendPlayer::add_part_node`]: a creature part's `Buzzsawblad`, which Mister
@@ -711,7 +771,7 @@ impl BoundClip {
             .filter(|(_, (n, _))| node(n).is_none())
             .map(|(k, (n, t))| (n.clone(), t.clone(), clip.priorities.get(k).copied().unwrap_or(0)))
             .collect();
-        BoundClip { clip, tracks, root, root_track, carried: None, hold_xy: None, unbound: Arc::new(unbound) }
+        BoundClip { clip, tracks, root, root_track, carried: None, hold_xy: None, drifts: None, unbound: Arc::new(unbound) }
     }
 
     /// [hypothesis, #2352] Remove a back-and-forth move's full horizontal excursion
@@ -759,6 +819,48 @@ impl BoundClip {
             return Vec2::ZERO;
         }
         self.clip.root_travel(from, to)
+    }
+
+    /// This clip handing its body's sideways movement to its actor ([`BoundClip::drifts`]).
+    pub fn drifting(mut self) -> BoundClip {
+        if self.root.is_some() {
+            let body = self.clip.accum_root.as_deref().and_then(|r| self.clip.tracks.iter().find(|(n, _)| n.strip_prefix(r) == Some(" NonAccum")));
+            self.drifts = Some(Drift { body: body.map(|(_, t)| t.clone()) });
+        }
+        self
+    }
+
+    /// How far a [`BoundClip::drifting`] clip has moved the body along the ground `secs`
+    /// into it (clamped to its length) from where it starts: x and y in the actor's axes
+    /// (+y forward, +x right), unscaled. It is the movement the pose would show by §8.2's
+    /// rule, so in the open the stagger looks the same either way. Zero for any other clip.
+    pub fn drift(&self, secs: f32) -> Vec2 {
+        let (root, body, turn) = self.drift_parts(secs);
+        root + (turn * body).truncate()
+    }
+
+    /// [`BoundClip::drift`]'s two parts, which sampling takes out of the two tracks: the
+    /// accumulation root's movement along the ground, and the body track's as a vector in
+    /// the root's axes; and the root's turn then, which takes that into the actor's axes.
+    fn drift_parts(&self, secs: f32) -> (Vec2, Vec3, Quat) {
+        let none = (Vec2::ZERO, Vec3::ZERO, Quat::IDENTITY);
+        let Some(d) = &self.drifts else { return none };
+        let len = self.clip.length();
+        let secs = secs.clamp(0.0, len);
+        let time = self.clip.start + secs;
+        let (mut root, mut turn) = (Vec2::ZERO, Quat::IDENTITY);
+        if let Some((j, per_cycle, _, start_rot)) = self.root_track {
+            let phase = if len > 0.0 { secs / len } else { 0.0 };
+            root = self.clip.root_travel(0.0, secs) - per_cycle.truncate() * phase;
+            if let Some([w, x, y, z]) = self.tracks[j].1.rotation_at(time) {
+                turn = (start_rot.inverse() * Quat::from_xyzw(x, y, z, w)).normalize();
+            }
+        }
+        let body = d.body.as_ref().and_then(|t| Some(Vec3::from_array(t.translation.sample(time)?) - Vec3::from_array(t.translation.sample(self.clip.start)?))).map_or(Vec3::ZERO, |by| {
+            // Only along the ground: how far it sinks or rises stays in the pose.
+            turn.inverse() * (turn * by).truncate().extend(0.0)
+        });
+        if root.is_finite() && body.is_finite() && turn.is_finite() { (root, body, turn) } else { none }
     }
 
     /// Sequence time at `phase` (0–1 of the cycle).
@@ -1122,6 +1224,30 @@ impl BlendPlayer {
         self.rest.iter().find(|(n, _)| *n == i).map_or_else(|| self.bind.get(i).copied().unwrap_or_default(), |(_, p)| *p)
     }
 
+    /// The `HeadTrack` float of the clips as they are layered now (docs/spec-notes/actors.md
+    /// §12.2): blended by priority and weight as the head bone's own tracks are
+    /// [hypothesis: the original blends it so], the weight no clip fills counting 0.
+    /// `None` when no playing clip has the float. The extender's script layers
+    /// ([`Self::script_layers`]) are not asked [design].
+    pub fn head_track(&self) -> Option<f32> {
+        let mut c = [CONTRIB_NONE; MAX_LAYERS];
+        let mut n = 0;
+        for (k, l) in self.layers.iter().enumerate() {
+            let Some(l) = l.as_ref().filter(|l| l.weight > 0.0 && l.weight.is_finite()) else { continue };
+            let Some((track, p)) = &l.clip.clip.head_track else { continue };
+            let clip = &l.clip.clip;
+            let at = if l.phase.is_finite() { l.phase } else { 0.0 };
+            let Some([v, ..]) = track.at(cycle_time(l.clip.time_at(at), clip.start, clip.stop, clip.cycle_type)).filter(|v| v[0].is_finite()) else { continue };
+            c[n] = Contrib { t: Vec3::X * v, w: l.weight, p: *p, k: k as u8, ..CONTRIB_NONE };
+            n += 1;
+        }
+        if n == 0 {
+            return None;
+        }
+        lift_over_movement(&mut c[..n], self.over_movement);
+        Some(blend_by_priority(&mut c[..n], Transform::IDENTITY).translation.x)
+    }
+
     fn add(&mut self, i: usize, c: Contrib) {
         let Some((slots, n)) = self.contribs.get_mut(i) else { return };
         if *n == 0 {
@@ -1151,6 +1277,7 @@ impl BlendPlayer {
             let phase = if bc.clip.stop > bc.clip.start { (time - bc.clip.start) / (bc.clip.stop - bc.clip.start) } else { 0.0 };
             // Whole cycles count only for a looping clip (cycle type 0).
             let cycles = if bc.clip.cycle_type == 0 { self.loops[k].cycles } else { 0 };
+            let drift = bc.drifts.is_some().then(|| bc.drift_parts(time - bc.clip.start));
             for (j, (i, track, p)) in bc.tracks.iter().enumerate() {
                 if k == MAX_LAYERS && self.pose_only_mask.as_ref().is_some_and(|m| m.tracks.get(j) != Some(&true)) {
                     continue;
@@ -1174,6 +1301,14 @@ impl BlendPlayer {
                             }
                         }
                         t.z -= start_z;
+                    }
+                }
+                // A hit reaction's movement is its actor's too (#10463).
+                if let Some((d, (root, body, _))) = bc.drifts.as_ref().zip(drift) {
+                    if turn_out.is_some() {
+                        t -= root.extend(0.0);
+                    } else if d.body.as_ref().is_some_and(|b| Arc::ptr_eq(b, track)) {
+                        t -= body;
                     }
                 }
                 let r = track.rotation_after(time, cycles).map_or(b.rotation, |[w, x, y, z]| Quat::from_xyzw(x, y, z, w).normalize());
@@ -1556,6 +1691,74 @@ mod tests {
     use fnv_nif::anim::{Channel, Key, KeyKind, Keys, Track};
     use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
+    /// A clip with the `HeadTrack` float at these linear keys, bound to a one-bone skeleton.
+    fn head_track_clip(p: i32, keys: &[(f32, f32)]) -> Arc<BoundClip> {
+        let keys = keys.iter().map(|&(time, v)| Key { time, value: [v], forward: [0.0], backward: [0.0], tbc: [0.0; 3] }).collect();
+        let track = |node: &str, controller: &str, values| Track {
+            node_name: Some(node.into()),
+            controller_type: Some(controller.into()),
+            priority: Some(p.into()),
+            data: fnv_nif::anim::TrackData::Other("NiFloatInterpolator".into()),
+            bools: None,
+            controller_id: None,
+            values: Some(values),
+            interpolator_id: None,
+        };
+        let other = ValueTrack::Float(Channel::Static(Some([7.0])));
+        let seq = Sequence {
+            block: 0,
+            name: None,
+            start_time: 0.0,
+            stop_time: 2.0,
+            frequency: 1.0,
+            cycle_type: 0,
+            accum_root_name: None,
+            text_keys: Vec::new(),
+            tracks: vec![
+                // Neither another controller on the head nor the float on another node.
+                track("Bip01 Head", "NiAlphaController", other.clone()),
+                track("Bip01 Spine", "NiFloatExtraDataController", other),
+                track("bip01 head", "NiFloatExtraDataController", ValueTrack::Float(Channel::Keys(Keys { kind: KeyKind::Linear, keys }))),
+            ],
+        };
+        Arc::new(BoundClip::bind(Arc::new(Clip::from_sequence(&seq)), |_| Some(0)))
+    }
+
+    #[test]
+    fn the_head_track_float_follows_the_clip_and_blends_as_the_head_does() {
+        let mut p = BlendPlayer::new(vec![Entity::PLACEHOLDER], Arc::new(vec![Transform::IDENTITY]));
+        let layer = |clip: &Arc<BoundClip>, phase, weight| Some(Layer { clip: clip.clone(), phase, weight });
+        let near = |a: Option<f32>, b: f32| a.is_some_and(|a| (a - b).abs() < 1e-3);
+        assert_eq!(p.head_track(), None);
+        let without = Arc::new(BoundClip::bind(Arc::new(Clip::from_controllers(Vec::new(), Vec::new(), Vec::new())), |_| None));
+        p.layers[2] = layer(&without, 0.5, 1.0);
+        assert_eq!(p.head_track(), None, "a clip without the float says nothing");
+        // Read at the clip's own time.
+        let ramp = head_track_clip(30, &[(0.0, 0.0), (2.0, 80.0)]);
+        p.layers[0] = layer(&ramp, 0.25, 1.0);
+        assert!(near(p.head_track(), 20.0), "{:?}", p.head_track());
+        // Two clips of one priority cross-fade by weight.
+        let high = head_track_clip(30, &[(0.0, 96.0)]);
+        (p.layers[0], p.layers[1]) = (layer(&high, 0.0, 0.75), layer(&ramp, 0.0, 0.25));
+        assert!(near(p.head_track(), 72.0), "{:?}", p.head_track());
+        // A higher priority wins; a lower one shows under what it leaves.
+        let over = head_track_clip(40, &[(0.0, 10.0)]);
+        (p.layers[0], p.layers[1], p.layers[4]) = (layer(&high, 0.0, 1.0), None, layer(&over, 0.0, 1.0));
+        assert!(near(p.head_track(), 10.0), "{:?}", p.head_track());
+        p.layers[4] = layer(&over, 0.0, 0.5);
+        assert!(near(p.head_track(), 53.0), "{:?}", p.head_track());
+        // A standing actor's idle shows over its base idle whatever the priorities.
+        let under = head_track_clip(20, &[(0.0, 10.0)]);
+        p.layers[4] = layer(&under, 0.0, 1.0);
+        assert!(near(p.head_track(), 96.0));
+        p.over_movement = 1 << 4;
+        assert!(near(p.head_track(), 10.0));
+        // Broken numbers are no layer.
+        p.layers = Default::default();
+        p.layers[0] = layer(&high, 0.0, f32::NAN);
+        assert_eq!(p.head_track(), None);
+    }
+
     #[test]
     fn a_clip_with_a_nan_key_is_refused() {
         let track = |x: f32| TransformTrack {
@@ -1769,6 +1972,7 @@ mod tests {
             materials: Vec::new(),
             free: Vec::new(),
             free_visibility: Vec::new(),
+            head_track: None,
             lights: Vec::new(),
         })
     }
@@ -1813,6 +2017,25 @@ mod tests {
         p.layers[0] = None;
         p.sample(&mut out);
         assert_eq!(out.iter().find(|(i, _)| *i == 4).map(|x| x.1), Some(rest));
+    }
+
+    #[test]
+    fn a_clip_moves_a_node_only_when_its_place_or_turn_changes() {
+        let places = |z: f32| Channel::Keys(Keys { kind: KeyKind::Linear, keys: vec![key3(0.0, [0.0, 0.0, -118.0]), key3(0.5, [0.0, 0.0, z]), key3(1.0, [0.0, 0.0, -118.0])] });
+        let turns = |deg: f32| {
+            let r = Quat::from_rotation_z(deg.to_radians());
+            let key = |time: f32, value: [f32; 4]| Key { time, value, forward: [0.0; 4], backward: [0.0; 4], tbc: [0.0; 3] };
+            Channel::Keys(Keys { kind: KeyKind::Linear, keys: vec![key(0.0, [1.0, 0.0, 0.0, 0.0]), key(0.5, [r.w, r.x, r.y, r.z]), key(1.0, [1.0, 0.0, 0.0, 0.0])] })
+        };
+        let still = || Channel::Static(None);
+        let moves = |t: Arc<TransformTrack>| clip(1.0, vec![("Arms", t)]).moves("Arms");
+        assert!(moves(track(places(-117.8), still())), "a bob of 0.2 units");
+        assert!(moves(track(Channel::Static(None), turns(2.0))), "a turn of 2 degrees");
+        assert!(!moves(track(places(-118.0), turns(0.0))), "keys that hold it still");
+        assert!(!moves(track(Channel::Static(Some([0.0, 0.0, -118.0])), still())), "a static place");
+        let other = clip(1.0, vec![("Camera1st", track(places(-117.8), still()))]);
+        assert!(!other.moves("Arms"), "another node's track");
+        assert!(other.moves("camera1st"), "names match in any case");
     }
 
     #[test]
@@ -2321,6 +2544,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_hit_reaction_hands_its_movement_to_its_actor() {
+        let xy = |keys: &[(f32, [f32; 3])]| Channel::Keys(Keys { kind: KeyKind::Linear, keys: keys.iter().map(|&(time, value)| Key { time, value, forward: [0.0; 3], backward: [0.0; 3], tbc: [0.0; 3] }).collect() });
+        let still = || Channel::Static(Some([1.0, 0.0, 0.0, 0.0]));
+        let ix = player().1;
+        let at = |bc: &Arc<BoundClip>, phase: f32| {
+            let mut player = player().0;
+            player.layers[0] = Some(Layer { clip: bc.clone(), phase, weight: 1.0 });
+            let mut out = Vec::new();
+            player.sample(&mut out);
+            let of = |i: usize| out.iter().find(|(k, _)| *k == i).map_or(Vec3::ZERO, |(_, t)| t.translation);
+            of(1) + of(2)
+        };
+        // The root goes back 50 and ends 20 back; the body under it sinks and leans right.
+        let root = track(xy(&[(0.0, [1.0, -6.0, 0.0]), (1.0, [1.0, -56.0, 0.0]), (2.0, [1.0, -26.0, 0.0])]), still());
+        let body = track(xy(&[(0.0, [0.0, 0.0, 70.0]), (1.0, [12.0, 0.0, 50.0]), (2.0, [0.0, 0.0, 70.0])]), still());
+        let c = clip(2.0, vec![("Bip01", root), ("Bip01 NonAccum", body.clone())]);
+        let plain = Arc::new(BoundClip::bind(c.clone(), &ix));
+        let drifting = Arc::new(BoundClip::bind(c, &ix).drifting());
+        assert_eq!(plain.drift(1.0), Vec2::ZERO);
+        assert!((drifting.drift(1.0) - Vec2::new(12.0, -40.0)).length() < 1e-3, "{}", drifting.drift(1.0));
+        assert!(drifting.drift(2.0).length() < 1e-3 && drifting.drift(-1.0).length() < 1e-3);
+        for phase in [0.0, 0.25, 0.5, 0.8] {
+            // Pose and movement together are what the pose alone showed before.
+            let (p, d) = (at(&drifting, phase), drifting.drift(2.0 * phase));
+            assert!((p + d.extend(0.0) - at(&plain, phase)).length() < 1e-3, "phase {phase}");
+            assert!((p.truncate() - Vec2::new(1.0, -6.0)).length() < 1e-3, "the body stays over its actor");
+        }
+        // A creature's, with no root track: the body's movement alone.
+        let c = Arc::new(Clip { accum_root: Some("Bip01".into()), ..Arc::unwrap_or_clone(clip(2.0, vec![("Bip01 NonAccum", body)])) });
+        let legs = Arc::new(BoundClip::bind(c, &ix).drifting());
+        assert!((legs.drift(1.0) - Vec2::new(12.0, 0.0)).length() < 1e-3);
+        assert!((at(&legs, 0.5) - Vec3::new(0.0, 0.0, 50.0)).length() < 1e-3);
     }
 
     #[test]

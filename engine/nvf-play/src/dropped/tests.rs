@@ -54,7 +54,7 @@ fn with_flags(s: &RefState, enabled: bool, deleted: bool) -> RefState {
 
 #[test]
 fn zero_esp_created_props_follow_render_and_physics_residency() {
-    use fnv_codemod::phase3b::{CODEMOD_INTERIOR_CELL_FORM_BASE as FIRST, CODEMOD_INTERIOR_CELL_FORM_END as END};
+    use crate::codemod_hooks::consts::{CODEMOD_INTERIOR_CELL_FORM_BASE as FIRST, CODEMOD_INTERIOR_CELL_FORM_END as END};
 
     let ix = index();
     for id in [FIRST, END - 1] {
@@ -122,7 +122,7 @@ fn a_drop_becomes_a_spawn_and_a_take_a_despawn() {
 
 #[test]
 fn a_shots_reference_is_neither_drawn_nor_collided() {
-    // A shot's reference for scripts (`fnv_game::nvse_proj`, #2186): its flying model is
+    // A shot's reference for scripts (`fnv_extender::nvse_proj`, #2186): its flying model is
     // `shot_fx`'s, so the reference itself is not a dropped item; one put back from a save
     // keeps the mark.
     let ix = index();
@@ -251,9 +251,13 @@ fn a_dynamic_drop_falls_settles_and_is_written_back() {
     // When it came to rest is kept (`phys::sinking`, #2753); no terrain here, so no sinking.
     assert!(phys.created[&DROPPED].rested_at.is_some_and(|r| r > 0.0));
     assert!(!phys.created[&DROPPED].sank);
-    // At rest nothing more is written.
+    // At rest nothing more is written, and the created items' change count
+    // (`World::non_actor_created_gen`, what `sync_drawn` keys its plan on) stays: a pose
+    // compared each frame is no change.
+    let gen = sim.non_actor_created_gen();
     phys.world.step();
     assert!(phys.settle_created(&ix, WORLD, &mut sim).is_empty());
+    assert_eq!(sim.non_actor_created_gen(), gen, "a resting item is not counted as changed");
     // A snapshot keeps where it came to rest.
     let again = World::restore(sim.forms, sim.placed, &sim.snapshot()).unwrap();
     assert_eq!(again.peek(FormId(DROPPED)).unwrap().pos, s.pos);
@@ -378,6 +382,7 @@ fn a_dropped_modded_weapon_draws_its_mods_model() {
         held_world_model: None,
         grip: None,
         hide_backpack: false,
+        no_first_person_is: false,
         addons: Vec::new(),
     };
     w.mod_models[1] = Some(r"Weapons\2HandRifle\VarmintRifleScp.NIF".into());

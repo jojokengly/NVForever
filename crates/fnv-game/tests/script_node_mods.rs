@@ -2,7 +2,7 @@
 //! ISControl): JohnnyGuitar's RenderUpdate handlers read the frame's time, InsertNode's
 //! nodes go into models drawn after the call, and GetReticleRange tells nothing under the
 //! crosshair apart. Authored scene trees and scripts; no installed data.
-use crate::common::model_has_block::*;
+use crate::model_queries::*;
 use fnv_game::nif_blocks::{ModelView, SceneEdit, SceneNode};
 use fnv_script::vm::XVal;
 use fnv_sim::FormId;
@@ -69,6 +69,68 @@ fn insert_node_on_the_player_goes_into_each_model_with_the_target() {
         assert!(g.scene.node_for_model(FormId::PLAYER_REF, ModelView::ThirdPerson, "OwnedCam").is_none(), "no Camera1st there");
         assert!(g.scene.node_for_model(FormId::PLAYER_REF, ModelView::ThirdPerson, "OwnedHead").is_some());
         assert_eq!(inserts(&g.scene.take_edits()), 2);
+    });
+}
+
+fn removals(edits: &[SceneEdit]) -> usize {
+    edits.iter().filter(|e| matches!((*e).clone().into_model().1, SceneEdit::RemoveInserted { .. })).count()
+}
+
+/// Mode 2 takes the node out of each of the player's drawn models, and what it stood above
+/// hangs where it did before; it can be put in again.
+#[test]
+fn insert_node_mode_2_takes_the_node_out_at_once() {
+    with_game(|g| {
+        g.scene.use_separate_player_models();
+        for view in [ModelView::FirstPerson, ModelView::ThirdPerson] {
+            g.scene.set_tree_for(FormId::PLAYER_REF, view, nodes(&["Scene Root", "Bip01 Spine", "Bip01 Head"]));
+        }
+        query(g, "InsertNode PlayerREF 3 \"Bip01 Spine|^OwnedAbove\"\nInsertNode PlayerREF 3 \"Bip01 Head|OwnedUnder\"");
+        assert_eq!(inserts(&g.scene.take_edits()), 4);
+        query(g, "InsertNode PlayerREF 2 \"Bip01 Spine|^OwnedAbove\"");
+        for view in [ModelView::FirstPerson, ModelView::ThirdPerson] {
+            assert!(g.scene.node_for_model(FormId::PLAYER_REF, view, "OwnedAbove").is_none(), "{view:?}");
+            assert!(g.scene.node_for_model(FormId::PLAYER_REF, view, "Bip01 Spine").is_some_and(|n| n.parent == Some(0)), "{view:?}: under the root again");
+            assert!(g.scene.node_for_model(FormId::PLAYER_REF, view, "OwnedUnder").is_some(), "{view:?}: the other node stays");
+        }
+        g.tick();
+        let edits = g.scene.take_edits();
+        assert_eq!((removals(&edits), inserts(&edits)), (2, 0), "taken out of both models and not put in again");
+        query(g, "InsertNode PlayerREF 3 \"Bip01 Spine|^OwnedAbove\"");
+        assert_eq!(inserts(&g.scene.take_edits()), 2);
+    });
+}
+
+/// Mode 0 waits for the model to be drawn anew.
+#[test]
+fn insert_node_mode_0_leaves_the_drawn_model_until_it_is_drawn_anew() {
+    with_game(|g| {
+        g.scene.set_tree(FIRST, tree("OwnedRoot"));
+        query(g, "InsertNode OwnedRefA 3 \"OwnedRoot|Added\"");
+        g.scene.take_edits();
+        query(g, "InsertNode OwnedRefA 0 \"OwnedRoot|Added\"");
+        g.tick();
+        assert_eq!(removals(&g.scene.take_edits()), 0);
+        assert_eq!(has(g, "OwnedRefA", "Added"), XVal::Num(1.0));
+        g.scene.set_tree(FIRST, tree("OwnedRoot"));
+        g.tick();
+        assert_eq!(inserts(&g.scene.take_edits()), 0);
+        assert_eq!(has(g, "OwnedRefA", "Added"), XVal::Num(0.0));
+    });
+}
+
+/// Only what InsertNode put there goes, and only once nothing else asks for it.
+#[test]
+fn insert_node_mode_2_leaves_the_models_own_nodes_and_shared_ones() {
+    with_game(|g| {
+        g.scene.set_tree(FIRST, nodes(&["OwnedRoot", "Native"]));
+        query(g, "InsertNode OwnedRefA 3 \"OwnedRoot|Native\"\nInsertNode OwnedRefA 2 \"OwnedRoot|Native\"");
+        assert_eq!(has(g, "OwnedRefA", "Native"), XVal::Num(1.0));
+        query(g, "InsertNode OwnedRefA 3 \"OwnedRoot|Shared\"\nInsertNode OwnedRefA 3 \"Native|Shared\"\nInsertNode OwnedRefA 2 \"OwnedRoot|Shared\"");
+        assert_eq!(has(g, "OwnedRefA", "Shared"), XVal::Num(1.0), "the second entry asks for it");
+        query(g, "InsertNode OwnedRefA 2 \"Native|Shared\"");
+        assert_eq!(has(g, "OwnedRefA", "Shared"), XVal::Num(0.0));
+        assert_eq!(removals(&g.scene.take_edits()), 1);
     });
 }
 
@@ -208,7 +270,7 @@ fn many_undrawn_lists(g: &mut fnv_game::game::Game<'_>, count: u32) {
     for i in 0..count {
         g.jippp.nodes.insert(
             FormId(0x0100_0000 + i),
-            vec![fnv_game::nvse_jippp::RuntimeNode { attached: false, spec: "OwnedRoot|^OwnedBulk".into(), plugin: "owned.esp".into() }],
+            vec![fnv_extender::nvse_jippp::RuntimeNode { attached: false, spec: "OwnedRoot|^OwnedBulk".into(), plugin: "owned.esp".into() }],
         );
     }
 }
@@ -255,7 +317,7 @@ fn a_reference_drawn_after_its_insert_node_gets_the_node() {
     // A list that arrived without a script call (a session's lists after a load, a copy):
     // watched from the next frame, as before.
     with_game(|g| {
-        g.jippp.nodes.insert(SECOND, vec![fnv_game::nvse_jippp::RuntimeNode { attached: false, spec: "OwnedRoot|Added".into(), plugin: "owned.esp".into() }]);
+        g.jippp.nodes.insert(SECOND, vec![fnv_extender::nvse_jippp::RuntimeNode { attached: false, spec: "OwnedRoot|Added".into(), plugin: "owned.esp".into() }]);
         assert!(!g.scene.is_watched(SECOND));
         g.tick();
         assert!(g.scene.is_watched(SECOND));
@@ -329,9 +391,9 @@ fn get_point_ray_cast_pos_uses_right_handed_angles_and_writes_endpoint_on_miss()
     use fnv_game::ray::{with_caster, CastKind, Hit};
     with_game(|g| {
         type CastLog = Vec<([f32; 3], [f32; 3], CastKind)>;
-        let captured: std::cell::RefCell<CastLog> = Default::default();
+        let captured: std::sync::Mutex<CastLog> = Default::default();
         let miss_caster = |from: [f32; 3], to: [f32; 3], kind: CastKind| -> Option<Hit> {
-            captured.borrow_mut().push((from, to, kind));
+            captured.lock().unwrap().push((from, to, kind));
             None
         };
         with_caster(&miss_caster, || {
@@ -376,18 +438,18 @@ fn get_point_ray_cast_pos_uses_right_handed_angles_and_writes_endpoint_on_miss()
                 let XVal::Num(dist) = query(g, "SetFunctionValue (OwnedRefA.AuxVarGetFlt \"*rd\")") else { panic!("distance") };
                 assert!((dist - 300.0).abs() < 1e-2, "angles ({rx}, {rz}) miss distance: {dist}");
             }
-            assert!(captured.borrow().iter().all(|(_, _, k)| *k == CastKind::CameraClearance), "flag 19 maps to CameraClearance");
+            assert!(captured.lock().unwrap().iter().all(|(_, _, k)| *k == CastKind::CameraClearance), "flag 19 maps to CameraClearance");
 
             // Explicit maxRange = 0 yields origin (reach = 0, no physics cast); explicit -1 casts
             // backward 1 unit; omitted maxRange (8-arg and 9-arg) defaults to 50_000 [observed: w6_02].
-            captured.borrow_mut().clear();
+            captured.lock().unwrap().clear();
             let r0 = query(
                 g,
                 "float fX = 111\nfloat fY = 222\nfloat fZ = 333\nint ok = GetPointRayCastPos 10 20 100 90 0 fX fY fZ 19 0\n\
                  OwnedRefA.AuxVarSetFlt \"*rx\" fX\nOwnedRefA.AuxVarSetFlt \"*ry\" fY\nOwnedRefA.AuxVarSetFlt \"*rz\" fZ\nSetFunctionValue ok",
             );
             assert_eq!(r0, XVal::Num(1.0));
-            assert!(captured.borrow().is_empty(), "maxRange=0 must not invoke zero-length cast");
+            assert!(captured.lock().unwrap().is_empty(), "maxRange=0 must not invoke zero-length cast");
             assert_eq!(query(g, "SetFunctionValue (OwnedRefA.AuxVarGetFlt \"*rx\")"), XVal::Num(10.0));
             assert_eq!(query(g, "SetFunctionValue (OwnedRefA.AuxVarGetFlt \"*ry\")"), XVal::Num(20.0));
             assert_eq!(query(g, "SetFunctionValue (OwnedRefA.AuxVarGetFlt \"*rz\")"), XVal::Num(100.0));
@@ -417,7 +479,7 @@ fn get_point_ray_cast_pos_uses_right_handed_angles_and_writes_endpoint_on_miss()
             assert_eq!(query(g, "SetFunctionValue (OwnedRefA.AuxVarGetFlt \"*rz\")"), XVal::Num(50_100.0));
 
             // collisionFlag routing [observed: w6_03]: 0/1/6/-1/omitted -> World; 8/19 -> CameraClearance.
-            captured.borrow_mut().clear();
+            captured.lock().unwrap().clear();
             for (flag, expected_kind) in [
                 (0, CastKind::World),
                 (1, CastKind::World),
@@ -430,7 +492,7 @@ fn get_point_ray_cast_pos_uses_right_handed_angles_and_writes_endpoint_on_miss()
                     g,
                     &format!("float fX\nfloat fY\nfloat fZ\nGetPointRayCastPos 0 0 100 (-90) 0 fX fY fZ ({flag}) 300"),
                 );
-                let got_kind = captured.borrow().last().unwrap().2;
+                let got_kind = captured.lock().unwrap().last().unwrap().2;
                 assert_eq!(got_kind, expected_kind, "collisionFlag {flag}");
             }
         });
@@ -649,12 +711,13 @@ end) 0 4
             }
         });
         query(g, "PlayerREF.SetAngle Z 90");
-        // Mirror root rotation for East-facing player (`posed_root` = Rz(-90 deg), matching
-        // `nif_mirror` `root_told` = Rz(-90) * Rz(-90) = Rz(-180) stored as transpose +180),
+        // Mirror root rotation for East-facing player (`posed_root` = Rz(-90 deg), which is
+        // how a reference at Z 90 is drawn, so `nif_mirror::root_in_reference` tells it
+        // unturned, #9109),
         // published under a new model identity (101) so `insert_runtime_nodes` also exercises
         // re-inserting the lean nodes after a player-body rebuild.
         let east_nodes = vec![
-            SceneNode { name: "Scene Root".into(), parent: None, translation: [0.0; 3], rotation: [0.0, 0.0, 180.0], scale: 1.0, flags: 0, material: None, info: None },
+            SceneNode { name: "Scene Root".into(), parent: None, translation: [0.0; 3], rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None },
             SceneNode { name: "Bip01".into(), parent: Some(0), translation: [0.0; 3], rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None },
             SceneNode { name: "Bip01 NonAccum".into(), parent: Some(1), translation: [0.0; 3], rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None },
             SceneNode { name: "Bip01 Looking".into(), parent: Some(2), translation: [0.0, 0.0, 118.0], rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None },

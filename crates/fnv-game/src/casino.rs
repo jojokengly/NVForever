@@ -118,7 +118,7 @@ pub fn script_winnings_level(g: &Game<'_>, casino: FormId) -> i32 {
 /// Source-name `SetCasinoWinningsLevel` (blackjack.md §4): a no-op on an untouched
 /// casino, and on a tracked casino sets net earnings to `level * max_winnings / 4`
 /// alongside the saved standing [observed: 2026-11-22 live probe, #3474].
-pub(crate) fn set_winnings_level(g: &mut Game, args: &[fnv_script::vm::XVal]) -> Result<fnv_script::vm::XVal, String> {
+pub fn set_winnings_level(g: &mut Game, args: &[fnv_script::vm::XVal]) -> Result<fnv_script::vm::XVal, String> {
     use fnv_script::vm::XVal;
     let casino = args.first().and_then(|v| v.value().ok()?.as_form()).map(FormId).ok_or("casino is not a form")?;
     let level = args.get(1).ok_or("winnings level is missing")?.num().map_err(|e| e.to_string())?;
@@ -136,33 +136,59 @@ pub(crate) fn set_winnings_level(g: &mut Game, args: &[fnv_script::vm::XVal]) ->
     let target_earnings = level_earnings(level, max);
     g.player.casino_earnings.insert(casino, target_earnings);
     let before = g.player.casino_levels.insert(casino, level).unwrap_or(0);
+    note_level(g, casino);
     if before < 4 && level == 4 && max > 0 {
-        g.itr_queue_casino_ban(casino);
+        (crate::ext_calls::EXTENDER.itr_queue_casino_ban)(g, casino);
     }
-    start_winnings_quest(g, casino);
     Ok(XVal::Num(0.0))
 }
 
-/// The casino's winnings quest (CSNO DATA `casino_winnings_quest`) is started when the
-/// player's winnings level there is 1 or more and the quest is not running (blackjack.md
-/// §4 "The winnings quest"). Its script gives the comp of each level once (its own
-/// `smallfry`, `bigwinner`, `whale` and `banned` flags), and the comp lines' end scripts
-/// stop it, so the next level's comp needs it running again [hypothesis, #7219: no script
-/// in FalloutNV.esm starts the Atomic Wrangler's and Vikki & Vance's winnings quests (not
-/// Start Game Enabled), nor starts any of them again after a comp line's StopQuest
-/// [observed: fnvtool script decompile]; the original's comps at every level are the
-/// observer check 7219-comp-quest-restart]. Returns the quest started.
-pub fn start_winnings_quest(g: &mut Game, casino: FormId) -> Option<FormId> {
+/// The casino's winnings quest (CSNO DATA `casino_winnings_quest`) is started by the first
+/// round won at each winnings level from 1 up ([`add_earnings`]). A lost round, no round, the
+/// scripts' setters and a second win at the same level start nothing [observed, #7219, #10997,
+/// jobs p395, p398, p402 and p403, levels 1 to 3: blackjack.md §4 "The winnings quest";
+/// hypothesis: level 4, and a level lowered by a script and won again starting nothing]. Its
+/// script gives the comp of each level once (its own `smallfry`, `bigwinner`, `whale` and `banned` flags), and the
+/// comp lines' end scripts stop it. Returns the quest started.
+fn start_winnings_quest(g: &mut Game, casino: FormId) -> Option<FormId> {
     let level = g.player.casino_levels.get(&casino).copied().unwrap_or(0);
-    if level < 1 {
+    if level < 1 || g.player.casino_comp_levels.get(&casino).is_some_and(|&l| l >= level) {
         return None;
     }
     let quest = g.data.casinos.get(&casino)?.quest?;
+    // Also when it still runs from the level before, or from the start of the game: its script
+    // sees this level by itself [hypothesis].
+    g.player.casino_comp_levels.insert(casino, level);
     if g.quest_state(quest).running || !g.start_quest(quest) {
         return None;
     }
     tracing::info!("casino: {} at winnings level {level}: its winnings quest {} starts", g.data.name(casino), g.data.name(quest));
     Some(quest)
+}
+
+/// A winnings level is written for the casino: from here on `PlayerState::casino_comp_levels`
+/// has an entry for it, so a level without one is an older save's.
+pub fn note_level(g: &mut Game, casino: FormId) {
+    g.player.casino_comp_levels.entry(casino).or_insert(0);
+}
+
+/// A save from before `PlayerState::casino_comp_levels`: a casino's winnings quest counts as
+/// started for the level the player has there when its script has run or the quest runs, as
+/// builds from #7299 on started it after any round from level 1 up. Started once more, it could
+/// give a reward twice: at Vikki & Vance the floor manager can hand over level 2 before the script
+/// has marked it (blackjack.md §4). Where the script never ran it has given nothing, and the
+/// next win starts it. The cost: builds up to 0.9.2 never started it, so a save of theirs at
+/// level 2 of a casino whose quest runs from the start of the game (The Tops, Gomorrah, the
+/// Ultra-Luxe) may miss that level's reward; it looks the same as one that had it [design].
+pub(crate) fn read_older_save(g: &mut Game) {
+    let older: Vec<(FormId, i32)> =
+        g.player.casino_levels.iter().filter(|(c, _)| !g.player.casino_comp_levels.contains_key(c)).map(|(&c, &l)| (c, l)).collect();
+    for (casino, level) in older {
+        let used = g.data.casinos.get(&casino).and_then(|c| c.quest).is_some_and(|quest| {
+            g.quest_state(quest).running || g.instances.get(&crate::game::InstKey::Quest { quest }).is_some_and(|i| i.run_last.is_some())
+        });
+        g.player.casino_comp_levels.insert(casino, if used { level } else { 0 });
+    }
 }
 
 /// Net winnings corresponding to `SetCasinoWinningsLevel casino level`: `level * max / 4`
@@ -182,10 +208,13 @@ pub fn add_earnings(g: &mut Game, casino: FormId, net: i64, max: u32) -> i64 {
     let l = g.player.casino_levels.entry(casino).or_insert(0);
     let crossed = *l < 4 && level == 4;
     *l = (*l).max(level);
+    note_level(g, casino);
     if crossed {
-        g.itr_queue_casino_ban(casino);
+        (crate::ext_calls::EXTENDER.itr_queue_casino_ban)(g, casino);
     }
-    start_winnings_quest(g, casino);
+    if net > 0 {
+        start_winnings_quest(g, casino);
+    }
     earnings
 }
 
@@ -201,7 +230,7 @@ pub fn max_winnings(g: &Game, casino: FormId, asked: u32) -> u32 {
     if asked > 0 {
         return asked;
     }
-    crate::nvse_lutana::casino(g, casino).map_or(0, |c| c.max_winnings)
+    crate::live_reads::casino(g, casino).map_or(0, |c| c.max_winnings)
 }
 
 /// Why the menu does not open.
@@ -242,54 +271,53 @@ pub fn closed_line(c: Closed, casino: &str) -> String {
     }
 }
 
-/// Luck at which the casino games play straight: no tilt either way (casino-luck.md §3)
-/// [design: the middle of the 1-10 range, so an average character sees the plain odds].
-pub const LUCK_NEUTRAL: f64 = 5.0;
-/// How much each point of Luck away from [`LUCK_NEUTRAL`] tilts a casino game: the chance
-/// that an outcome on the wrong side for the player's Luck is drawn once more
-/// (casino-luck.md §3). The data says only that Luck has a small effect on how gambling
-/// games turn out [observed: `fnvtool esm decode --edid LuckLoadScreen09`, FalloutNV.esm
-/// LSCR 0x0002B39D, its DESC]; how much is not in the data. 0 until the observer check
-/// docs/handoff/observer-checks/6600-luck-at-the-casino-games.md answers (the owner's
-/// ruling, 2026-12-11): Luck is read and logged, nothing is tilted.
-pub const LUCK_TILT_PER_POINT: f64 = 0.0;
+/// Luck when it cannot be read: a level at which blackjack plays straight (casino-luck.md §3).
+pub const LUCK_DEFAULT: f64 = 5.0;
 
-/// A step made up for the tests (not the game's): the mechanism's tests tilt with it.
-#[cfg(test)]
-pub(crate) const TEST_STEP: f64 = 0.02;
-
-/// The tilt for a Luck: positive helps the player (a losing outcome may be drawn again),
-/// negative helps the house (a winning one may be). Luck is held to 1-10 (S.P.E.C.I.A.L.'s
-/// range the game calculates with [documented: GECK wiki GetThresholdedActorValue]).
-pub fn luck_tilt(luck: f64) -> f64 {
-    luck_tilt_by(luck, LUCK_TILT_PER_POINT)
-}
-
-/// [`luck_tilt`] with `per_point` for the step instead of [`LUCK_TILT_PER_POINT`].
-pub fn luck_tilt_by(luck: f64, per_point: f64) -> f64 {
+/// The Luck level the casino games play by, 1 to 10: Luck above 10 counts as 10 [observed:
+/// casino-luck.md §2], and the range is S.P.E.C.I.A.L.'s, as the game calculates with it
+/// [documented: GECK wiki GetThresholdedActorValue]; a part of a point does not count
+/// [design].
+pub fn luck_level(luck: f64) -> u8 {
     if !luck.is_finite() {
-        return 0.0;
+        return LUCK_DEFAULT as u8;
     }
-    (luck.clamp(1.0, 10.0) - LUCK_NEUTRAL) * per_point
+    luck.clamp(1.0, 10.0) as u8
 }
 
-/// The player's Luck tilt now (the current value, buffs and drugs included [hypothesis]).
+/// The player's Luck level now (the current value: a trait's bonus counts [observed: casino-luck.md §2], drugs and apparel
+/// likewise [hypothesis]).
 /// Reads the player from `g.world`: the engine calls it with the play world swapped in.
-pub fn player_luck_tilt(g: &mut Game) -> f64 {
-    let luck = crate::functions::actor::actor_value(g, FormId::PLAYER_REF, crate::actor_values::LUCK).unwrap_or(LUCK_NEUTRAL);
-    luck_tilt(luck)
+pub fn player_luck_level(g: &mut Game) -> u8 {
+    luck_level(crate::functions::actor::actor_value(g, FormId::PLAYER_REF, crate::actor_values::LUCK).unwrap_or(LUCK_DEFAULT))
 }
 
-/// Whether an outcome is drawn once more for Luck: a loss (`good` false) with a positive
-/// tilt, or a win (`good` true) with a negative one, each with the tilt's chance. Rolls
-/// the generator only then, so at neutral Luck a game draws exactly as it did before.
-pub fn luck_redraws(tilt: f64, good: bool, rng: &mut rand_chacha::ChaCha8Rng) -> bool {
-    use rand_core::RngCore;
-    let chance = if good { -tilt } else { tilt };
-    if chance <= 0.0 {
-        return false;
+/// How the status line of a round can open (casino-luck.md §2, #10500).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feel {
+    /// Before a win.
+    Lucky,
+    /// Before a loss.
+    Unlucky,
+}
+
+impl Feel {
+    /// The words, a key of the language files [observed: the status line of the original's
+    /// slots, blackjack and roulette menus in the running game, 2026-12-28].
+    pub fn words(self) -> &'static str {
+        match self {
+            Feel::Lucky => "You feel lucky.",
+            Feel::Unlucky => "You feel unlucky.",
+        }
     }
-    (rng.next_u32() as f64 / (u32::MAX as f64 + 1.0)) < chance
+}
+
+/// A round's line on the screen, opened with how the player feels, if anything is said.
+pub fn with_feel(feel: Option<Feel>, line: String) -> String {
+    match feel {
+        Some(f) => format!("{} {line}", fnv_util::words::tr(f.words())),
+        None => line,
+    }
 }
 
 #[cfg(test)]
@@ -297,34 +325,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn luck_tilts_the_games_slightly_and_not_at_five() {
-        use rand_core::SeedableRng;
-        // Until the observer check answers, no Luck tilts the games.
-        for luck in [1.0, 5.0, 10.0] {
-            assert_eq!(luck_tilt(luck), 0.0, "{luck}");
-        }
-        // The mechanism, with the tests' made-up step.
-        let tilt = |luck: f64| luck_tilt_by(luck, TEST_STEP);
-        assert_eq!(tilt(5.0), 0.0);
-        assert!((tilt(10.0) - 0.10).abs() < 1e-9);
-        assert!((tilt(1.0) + 0.08).abs() < 1e-9);
-        // Held to the 1-10 range; nonsense plays straight.
-        assert_eq!(tilt(25.0), tilt(10.0));
-        assert_eq!(tilt(-3.0), tilt(1.0));
-        assert_eq!(tilt(f64::NAN), 0.0);
-        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(9);
-        let before = rng.clone();
-        // No tilt, or a tilt on the outcome's own side: nothing drawn, the generator untouched.
-        assert!(!luck_redraws(0.0, false, &mut rng));
-        assert!(!luck_redraws(0.1, true, &mut rng));
-        assert!(!luck_redraws(-0.1, false, &mut rng));
-        assert_eq!(rng, before);
-        // A high Luck redraws about a tenth of the losses, a low one 8% of the wins.
-        let n = 100_000;
-        let high = (0..n).filter(|_| luck_redraws(tilt(10.0), false, &mut rng)).count() as f64 / n as f64;
-        let low = (0..n).filter(|_| luck_redraws(tilt(1.0), true, &mut rng)).count() as f64 / n as f64;
-        assert!((high - 0.10).abs() < 0.005, "{high}");
-        assert!((low - 0.08).abs() < 0.005, "{low}");
+    fn luck_is_held_to_ten_levels() {
+        assert_eq!([1.0, 5.0, 10.0].map(luck_level), [1, 5, 10]);
+        assert_eq!([-3.0, 0.0, 25.0].map(luck_level), [1, 1, 10]);
+        assert_eq!(luck_level(6.9), 6);
+        assert_eq!(luck_level(f64::NAN), 5);
     }
 
     #[test]

@@ -169,9 +169,14 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
     playtest 2026-11-05), and the sign is not resolved. The mouse wheel at the top of
     the list moved neither. Following the row means the pointer on a row turns it too [design].
   - Absolute `bind × rotation` on the shape's own transform, after the arm is posed; a rebuilt
-    rig's shapes take a bind of their own. Only rigid shapes of the size of the game's own
-    male and female arm turn: a replacement model can share the names with other pivots,
-    axes or skinning, so others are left still, said once ("pipboy: needle left still: …").
+    rig's shapes take a bind of their own. Rigid shapes of the size of the game's own male and
+    female arm turn, and so does a replacement model's rigid shape made about the same pivot
+    and axis, judged from its vertices whatever its size (#9502) [design]: the needle's
+    pointer from the origin along +X, flat across Z, or its hub round about Z; the tab knob's flat base
+    centred on the shaft; the wheel round about X. A shape that is skinned, off its pivot or on
+    another axis is left still, said once with the model's file and the archive or mod folder
+    it is from ("pipboy: needle left still: …"). That the original turns a replacement's
+    controls is [hypothesis] (observer check 9502-replacer-pipboy-controls).
     Only the arms rig: the third-person model's controls stay still and NPCs' arms are not
     touched [design]. Off the arm a control finishes travelling to the last reading, then
     holds [hypothesis]; the first reading is taken at once. Logged "pipboy: needle settled at …",
@@ -441,7 +446,11 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
   defines each, and its text there is the word of that place, 2026-11-08]. The English
   masters define none of them [observed: FalloutNV.esm and the add-ons], so an English
   install shows NVForever's own words; a plugin that defines one is drawn with its
-  text (`pipboy::labels`) [design].
+  text (`pipboy::labels`) [design]. An armour's class on the item card reads
+  `sArmorWeightLight`, `sArmorWeightMedium` or `sArmorWeightHeavy` the same way
+  [documented: the names, GECK wiki "Settings"; hypothesis: that the original's card reads
+  them, and that a localized install's plugin defines them], else NVForever's own word
+  from the language files (#3399) [design].
 - **The hints' words** (#1896, #1897). The ITEMS and DATA hints and the mod menu's read
   their settings the same way: `sInventoryRepair`, `sMaintainItem`, `sInventoryMod`,
   `sExit`, `sChallengeToggle` with the pages' own words beside them ("Repair",
@@ -449,8 +458,8 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
   `sShowActiveNotes`, `sShowAllNotes`, `sNextChallenge`, `sInventoryEquip`,
   `sInventoryDrop`, `sInventoryHotKey`, `sTravel`, `sMakeActiveQuest`, `sPlayAudio`,
   `sStopAudio`, `sTune` with NVForever's labels in the game strings table
-  (`fnv_ui::strings`: "Place Marker", "Show Location", "Active Notes", "All Notes", "Next
-  Challenge", "Equip", "Drop", "Hotkey", "Travel", "Set Active", "Play", "Stop", "Tune
+  (`fnv_ui::strings`: "Place Marker", "Show Location", "Show Active Quest Notes", "Show All
+  Notes", "Next Challenge", "Equip", "Drop", "Hotkey", "Travel", "Set Active", "Play", "Stop", "Tune
   In"; `labels::built_in_label`) [documented: the setting names and the menus that use
   them, as that table cites them; design: the words]. "Use" (aid, books) and "Unequip"
   (what is worn) have no setting named and stay NVForever's own words [design].
@@ -472,6 +481,17 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
     and 128 in the list drawn from the menu file; only in the player's inventory, not in a
     container's or a trade's columns [design]. Not observed: a holstered weapon (ours
     treats it as equipped), dropping a dim row or putting it on a hotkey (ours allows both).
+  - **Choosing an ammo row** that the weapon in hand fires loads it, the row already loaded
+    too (#10053): the loaded mark is on it at once, the magazine reads 0 and its rounds are
+    back in the reserve. With the weapon out one reload plays when the Pip-Boy closes, with
+    the last row chosen; put away, none plays, and none within about 5 s of drawing it. A
+    dim row does nothing and shows no message [observed: capture `p58f_ammo_tab_10053`,
+    2026-12-26, base game, .357 Magnum Revolver; results on #10053]. What starts the reload
+    of a weapon emptied while put away was not tried: ours is firing or the reload key
+    [design]. The sound was not heard either: ours is the item's own as it is put on
+    [design]. It is remembered over a weapon switch only under Keep Chosen Ammo [design]
+    (`Combat::load_chosen`, `Cycle::empty_put_away`). Ammo Swap with the weapon put away
+    (a tweak of ours) still reloads once it is out.
   - Added 2026-10-23 (owner's playtest list 7, items 5, 6, 15, 20, 33):
     - **HP** is the STATS page's health out of its whole; **DT** the threshold a hit on
       the player meets (worn armour at its condition plus the Damage Threshold actor
@@ -584,7 +604,9 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
 
     Dim also: the equip action when Enter would do nothing,
     by the game's own checks (`menu::model::enter_acts`: `World::equip_check`, which
-    `World::equip_at` runs, and `World::unequip_check`): misc and ammo, a book that
+    `World::equip_at` runs, and `World::unequip_check`): misc, ammo the weapon in hand
+    cannot fire (bright on the loaded kind, which can be chosen again, #10053 [hypothesis:
+    the original's hint there was not looked at]), a book that
     teaches nothing, a broken weapon not worn, what a script locked; the hotkey on what a
     hotkey cannot hold (misc, ammo; weapon-wheel.md); drop on a quest item or a folder
     row; every hint on an empty tab [design]. [documented: `IM_DropButton`'s X; observed:
@@ -700,11 +722,26 @@ is the top left 85 × 92 of `head.dds`) [observed].
     #1898] The middle hint uses `sSwitchLimbs` through `ui_loading::game_string`,
     with the repository's string table as fallback (NVForever's own label) [design:
     `crates/fnv-ui/src/strings.rs`, entry `sSwitchLimbs`]. Its labels follow the other
-    hints: keyboard X, Xbox X, PlayStation Square. Pressing it or clicking its hint
-    cycles body → head → torso → left arm → right arm → left leg → right leg → body.
-    A pointer still on a limb is cleared when cycling so the chosen limb takes effect,
+    hints: keyboard X, Xbox X, PlayStation Square. It is a controller's only (the limb mode below): with
+    the keyboard and mouse there is no hint, the Doctor's Bag keeps its place under the gap
+    [observed: the original's CND, `tools/capture/menu_words`, 2026-12-31] and X does nothing
+    [hypothesis] (#11160).
+    A pointer still on a limb is cleared when a key chooses one, so the chosen limb takes effect,
     and a limb's bar redrawn under the unmoved pointer right after does not take it
     back; other redraws leave a limb under the unmoved pointer hovered.
+    **The controller's limb mode** (#10068): the hint reads "Limbs X)"; X goes into the limbs
+    and it reads "Body B)"; CND, RAD, EFF and the page's tabs dim; the chosen part and its bar
+    fade out and in; the left stick moves the choice round the body; B goes back to the body,
+    the hint and the buttons as before [observed: #10068, the reporter's video of the original
+    with a controller]. NVForever's choices, all [hypothesis] (observer check
+    10068-limbs-on-a-controller): it begins at the head; the stick goes by where the parts stand
+    on the screen (`LIMB_STEPS`: down from the head the torso, from the torso the left leg; to
+    the sides the arms; an arm down to the leg under it), the D-pad with it; A uses a Stimpak
+    and Y a Doctor's Bag as outside the mode, on the part chosen; LT and RT do nothing; one
+    fade takes a second. The chosen part has no box there. Taking up the keyboard and mouse,
+    or leaving the page, ends the mode. Start still opens the pause menu.
+    [design: `stats/mod.rs::StatsView::limb_mode`, `pipboy.rs::close_keys` and `keys`,
+    `tiles/stats_menu.rs::show_limb_mode`; both drawings.]
     [design: `engine/nvf-play/src/pipboy.rs::keys`, `stats/mod.rs::hint_pressed`,
     `stats/mod.rs::use_hints`; #1899] On RAD, keyboard A and controller A/Cross both
     belong to RadAway while its hint is shown: use one carried item through the inventory's
@@ -724,7 +761,7 @@ is the top left 85 × 92 of `head.dds`) [observed].
     placed from it as the file gives; a bracket (`vats_*_divider.dds`, 38 high) with a
     solid bar (77 × 14 at 25 or 51, 24) at each of six body parts, the bar as long as the
     part's condition (actor values 25–30, current over permanent) [documented]. A part at
-    0 shows "Crippled" in place of its bracket [documented: the text's visibility;
+    0 shows "CRIPPLED" in place of its bracket [documented: the text's visibility;
     hypothesis: the word] and its `*_broken.dds` piece [hypothesis: the name]. The face
     is `face_00.dds` always [hypothesis; when 01–04 and 10 show is not known]. Under him
     "<name> - Level <n>" centred on the area's foot [observed: "Loot - Level 1"].
@@ -746,9 +783,32 @@ is the top left 85 × 92 of `head.dds`) [observed].
     with the actor values' short names (AVIF `ANAM`) [observed: the screenshot and the
     records], read from the game's active effects (aid-items.md §13): an effect whose
     conditions fail or that a Dispel took off is not listed [design: #2495]; then aid
-    items (ALCH) with active effects. A detrimental effect (MGEF flag)
-    is written with a minus [hypothesis]. "No Effects" when there is none [hypothesis:
-    the words].
+    items (ALCH) and actor effects (SPEL: Well Rested, diseases, addictions) with active
+    effects. Of a SPEL of type Ability only one with the SPIT flag "PC Start Effect" (0x04;
+    xEdit's name) is listed (#10476). The original lists none of nine abilities of perks,
+    traits and implants (`0x00079AE3` Bloody Mess, `0x001718B7`, `0x00031D85`, `0x00094EC0`,
+    `0x0006AA60`, `0x00135EC2`, `0x00137B01`, `0x0014C12B`, `0x0014CCE0`), though eight of
+    them change a value, and lists Well Rested as the ability `0x00062696` and as the actor
+    effect `0x00062697` [observed: `p163b_eff_list_abilities_10476`, one run]. Of the ten
+    abilities only `0x00062696` has the flag [observed: `fnvtool esm decode`, FalloutNV.esm].
+    Nor does it list `EDERadioBroadcast` (`0x0015F8DA`), an ability without the flag whose
+    effect is shown by its name (MGEF flag Display Name Only), so what the original goes by is
+    not whether an effect is shown by its name [observed: `p163c_eff_list_unflagged_10476`, one
+    run]. That it goes by the flag is a [hypothesis] that all eleven abilities fit: ten without
+    it not listed, one with it listed. `0x00062696` is the only ability with the flag in
+    FalloutNV.esm, its four story add-ons and Fallout3.esm [observed: `fnvtool esm decode`,
+    reported in #10476]. Not tried: an ability without the flag whose effect has a condition
+    that holds. `HeadCrippleEffect` (`0x00067572`) is not listed with a whole head, but its
+    condition failed there, which says nothing of the flag [observed: `p163c`]. A disease is
+    listed: `Radiation200` (`0x00032DEE`) by its name with the change to Endurance, and no text
+    for its other effect, Regeneration [observed: `p163c`], which is conditional on the perk
+    Rad Child (aid-items.md). Of what the
+    engine gives the player, radiation sickness and the Hardcore stages at 200 to 800 are of
+    type Disease and the withdrawals of type Addiction, so they are listed; the lethal 1000
+    stages (`0x00033597`, `0x0015FA20`, `0x0015FA25`, `0x0015FA2A`) are abilities without the
+    flag and are not [observed: the same]. A detrimental effect (MGEF flag)
+    is written with a minus [hypothesis]. "NO STATUS EFFECTS" when there is none [observed:
+    screen-strings-observed.md, `screens2`].
 - **Lists** (S.P.E.C.I.A.L., Skills, Perks): 35, 110, 325 / 350 / 420 wide (25 / 50 more
   when a row is marked), nine rows of 51; the row 52 in (scroll bar 32 and 20), its name
   15 in and 20 down, its number right-aligned 10 before a right buffer of 20 (55 when
@@ -787,8 +847,8 @@ is the top left 85 × 92 of `head.dds`) [observed].
   The list 500 wide from 40, 100, nine rows [hypothesis: the file's height, 542 from
   100, would reach the tab line]. Reputations: those with fame or infamy [hypothesis],
   the selected one's picture (REPU ICON, zoom 150) and its title by the levels of fame
-  and infamy, in NVForever's own words (`crate::reputation::TITLES`) [design, #2982;
-  the data holds no title setting], and
+  and infamy, in the original's words as seen on its screen (`crate::reputation::TITLES`)
+  [observed: screen-strings-observed.md, #10912; the data holds no title setting], and
   "Fame n, Infamy n" [design]. Statistics: the 43 New Vegas names [documented: GECK wiki
   GetPCMiscStat] in the order of their codes [observed: the owner's screenshot of the
   original's list, 2026-10-14] with their counters (docs/spec-notes/misc-stats.md; "--"
@@ -1006,7 +1066,9 @@ not written into `screen()`, because other menus share the tree [design].
   not isolated.
 - 960 / window height (`resolution_converter`) is what the shared tree holds, and the original
   reads the same with the Pip-Boy open, above. So lines differ from the hand-built `THICK` of 2
-  behind the switch.
+  behind the switch. The converter is that while the Pip-Boy is the open menu, and
+  under the live one while its "How many?" prompt is up; otherwise under the live one, and while
+  it goes down, it is the HUD's, divided by the HUD scale (menu-xml.md §4.2, #9909).
 
 **Hand-built value, tile target, what must stay** [design: values come from `Snapshot` and
 `StatsView`; a writer works no figure out again]:
@@ -1126,8 +1188,8 @@ tile in the file holds it), the button's alternating names, the line of an empty
 settings `sKarmicTitle…`, `sStatsGeneral`, `sPCMenuHintR` or the pad's own names; NVForever's own
 "Reputation", the "(n)" of a rank; figures, and the "--" of §5.1.1. From the model and no data file,
 as on the hand-built page: the 43 statistics' names (`misc_stats::NAMES`) [documented: GECK wiki
-GetPCMiscStat, a script function's argument], reputation titles (`reputation::TITLES`) [documented:
-GECK wiki GetReputationThreshold, and the Fallout wiki's table], the alignment's words spelled from
+GetPCMiscStat, a script function's argument], reputation titles (`reputation::TITLES`)
+[observed: the original's screen, #10912], the alignment's words spelled from
 the globals' Editor IDs (`model::karma_alignment`) [hypothesis], "(+)" and "(-)"
 (`model::modified_mark`, §5.1.1). They stay until the maintainer settles the words or a setting is
 found for them.
@@ -1170,11 +1232,25 @@ hold whole numbers, observer check 9273-meter-figure-rounding].
 | `stats_effects_container/height` | the rows' total, for the file to centre [observed: the runs, 168 at 3 rows], up to what its area holds; more are cut, not scrolled, as on the hand-built page. A file that places row 0 below the list's top (its `y` past `_y`) has that lead added and taken from the area, so a list that crops keeps row 0 [design, #8719; observer check 8719-eff-list-in-a-ui-mod] | the rows' heights |
 | `stats_no_effects/visible` | true on EFF with no rows [observed: the runs] | words the file's |
 
+**The key shows for the device in use** (#11231). The button's `PCShortcutLabel` hides itself in
+the file while the globals' `_Has360Controller` says a controller is connected, and the picture
+`xbox_button` stands for it then [observed on ITEMS,
+#4945; hypothesis on the other pages, from the vanishing letters of #11231]. NVForever writes the
+key or the controller's button to `_PCButtonText` by the device in use, whatever is connected, and
+does not draw that picture, so `tiles/key_hints.rs` reads 0 in place of that global on both tiles;
+the rest of the file's condition (a key is given at all) stays [design]. The same is done to every
+button whose `_PCButtonText` the code writes (outside the Pip-Boy the Wait, quantity and tutorial
+menus' too, #11277; the message menu's rows have no key label [documented: list_box_template.xml]): General's switch, the limb hint, the ITEMS buttons
+(§5.2), the DATA hints (§5.3), the repair, repair services, weapon mod, container, barter and
+recipe menus, and VATS. `NVF_PLAY_TEST_TILE_KEYS=<seconds>,…` says which keys show at those times.
+
 The arrow's place is the file's from the root's two values [observed: the runs: the zero-to-full span
-over `user2`]. `stats_healing_mode` is the file's, a controller's only [documented: the file]; hidden, it
+over `user2`]. `stats_healing_mode` is a controller's only: the file shows it by its console flag, which is off on a
+PC, so the page's code writes `visible`, 1 on CND with a controller (#11160) [design]; hidden, it
 keeps a box's height over the bag's hint [observed: the runs, the bag's y 114], so with no words of its own
 its text holds a space to be measured, or `sSwitchLimbs` when present so it displays and cycles limbs
-(`StatsTile::SwitchLimbs`) when shown with a controller [design: #3431].
+(`StatsTile::SwitchLimbs`) when shown with a controller [design: #3431]; on a controller it says
+"Limbs", in the limb mode "Body" [observed: #10068], its key written to `_PCButtonText`.
 
 **Pictures' sizes**, on every tab: `filewidth` and `fileheight` of each picture under the menu, its file's
 texels times its zoom, written for the file it shows (`write_file_sizes`), as the file works from them
@@ -1185,20 +1261,26 @@ none [design].
 
 **The six buttons** are the tabs' prefab, so they get `write_tabs`' marks (`mark_inner_rects`): unmarked each
 inner rect stands twice as far down, its words hidden and over the next button.
+Theirs are written again whenever the tree changes shape, for the tiles that have none yet [design]: a
+mod's script may add words under a button's inner rect after the page was first written, and unmarked they
+took the rect's `alpha`, 0, and were not drawn [documented: Pip-Boy UI Tweaks 5.2.2, Nexus Mods 85343,
+`NVSE/plugins/Scripts/ln_PipBoyUITweaks.txt`, an `InjectUIXML` into each of the four Hardcore buttons'
+`stb_text_box`; #10004. No DLL consulted; not checked in the original].
 Input: `StatsTile::Sub`, `Hint`, `SwitchLimbs`, `Limb`, and hover gives `StatsView::hover` for `aimed()`
 (an unmoved pointer on a limb does not reclaim a limb chosen by keyboard/controller, matching the hand-built
 page's `keep_limb`).
 
 **Selection box and dim hints** [design: #3431]: when a limb is hovered or chosen on CND (`StatsView::aimed`),
-the tile page frames that limb's bar (`_pct`) or `"Crippled"` word (`_crippled`) with a four-edge `Look::Box`
-appended to `pieces` after `usable` (no extra tile, zero pieces added when no limb is aimed). **Lost behind
+the tile page frames that limb's bar (`_pct`) or `"CRIPPLED"` word (`_crippled`) with a four-edge `Look::Box`
+appended to `pieces` after `usable` (no extra tile, zero pieces added when no limb is aimed); in the
+controller's limb mode no box, the part's painted pieces fade and the tabs' and buttons' dim (#10068). **Lost behind
 the switch**, for the maintainer to accept: a dim hint gives no click, so no refusal's sound or log line from it.
 
 **Left out**: the rad effects' row (`stats_rad_effects_template`, `stats_rad_effects_bracket`), a label
 and a column per effect at high rads and on the needs' pages [observed: the runs]: the hand-built page has
 none and the model no such list. The left bracket on the needs' pages has no label or figure
 [observed: the runs]; nothing is written there. Words the hand-built page's not carried over:
-"Crippled", "RAD RESIST", "No Effects", "RADS" (the file's by setting).
+"CRIPPLED", "RAD RESIST", "NO STATUS EFFECTS", "RADS" (the file's by setting).
 
 **Words written** on Status, by source: record data (the items' FULL, the effects' names); the
 settings `sPCMenuHint*`, `sStatsLVLAbbrev`; `model::changes_text` of AVIF short names; figures and
@@ -1289,7 +1371,8 @@ page's:
 | Cancel | `Back` inside a folder; ignored outside one (the button is hidden and does not close the Pip-Boy, #3915) [design] |
 | Equip, Drop (a script's click: not shown) | `One`, `Drop` |
 | Repair, Mod | `RepairInput::Open`, `ModInput::Open` |
-| The bar's arrows, page areas, marker | The list's view, no command of the model's |
+| The bar's arrows, page areas, marker | The list's view, no command of the model's. A press beside the marker at its height, within the bar's width, holds the marker too, in every list drawn from its tiles: its picture is a narrow strip in the middle of the bar. While it is held the pointer chooses no row (`list::press_beside_marker`) [design, #10129] |
+| An item gone or changed (used, sold, bought, repaired) | The selection stays on the same item if it is there under another condition or owner, else goes to the next row that was after it, else to the nearest before it (`menu::model::selection_after`) [design, #10129] |
 
 The keys and the wheel stay `items::keys`', `repair::keys`', `item_mod::keys`' and `pipboy::keys`'
 (`HAND_BUILT_KEYS`): a file's binding acts for a script's tap, not for a physical press, and never
@@ -1325,6 +1408,18 @@ verified when parity is declared.
 rules, tested), `data/read.rs` (records). Sources: `menus\main\map_menu.xml` (places, sizes,
 fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
 `NVF_PLAY_TEST_SHOTS` runs; px below are those screenshots' pixels, about 0.62 to a unit.
+
+**Social (co-op only, NVForever's own) [design, #6648].** When a co-op session has negotiated
+chat, DATA shows Local Map, World Map, Quests, Social, Misc and Radio (`Page::order`). Social
+uses number 5 (`data::SOCIAL`) so the original tabs keep their numbers. Both tab bars use
+this order, with `_CurrentTab` giving the position in the file's bar. Social itself is drawn
+by hand. The device's knob stays at Quests. Losing chat or leaving the session returns a
+selected Social tab to Quests.
+
+The left list shows the other players. Click Chat or press Y (unless rebound) to open a public line.
+The right pane shows the newest lines that fit, oldest first, with the open line below them. Enter
+sends and Escape closes the line while leaving the Pip-Boy open. Use `NVF_PLAY_TEST_PIPBOY`
+with `page=data` and `tab=5` in a negotiated session.
 
 - **Heading** [documented: map_menu.xml]: the title 70 in after a line of 50; a line from
   180, 470 long; the place right-aligned at 630 and the date and time at 845, both 20 down
@@ -1379,7 +1474,7 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
   So with the **keyboard and mouse** [documented, the rules above, and observed for the
   maps]: Local Map and World Map "Place Marker" alone (bright: it asks about the custom
   marker, #1954, below); Radio no hint; Quests "Show Location X)" (with a quest); Misc the notes' filter
-  ("Active Notes X)", "All Notes X)", with a note; "Next Challenge X)" while the
+  ("Show Active Quest Notes X)", "Show All Notes X)", with a note; "Next Challenge X)" while the
   challenges show) and "Challenges R)". With a **controller**: Local Map "Place Marker
   X)"; World Map "Travel A)", "Place Marker X)"; Quests "Set Active A)", "Show Location
   X)" (none without a quest); Misc "Play A)" / "Stop A)" on an audio note, the notes'
@@ -1421,8 +1516,9 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
     labels for them in the game strings table (`fnv_ui::strings`,
     `labels::built_in_label`): `sTravel` "Travel", `sMakeActiveQuest` "Set Active",
     `sPlayAudio` "Play", `sStopAudio` "Stop", `sTune` "Tune In", `sPlaceMarker` "Place
-    Marker", `sShowLocation` "Show Location", `sShowActiveNotes` "Active Notes",
-    `sShowAllNotes` "All Notes", `sNextChallenge` "Next Challenge". `sChallengeToggle` has
+    Marker", `sShowLocation` "Show Location", `sShowActiveNotes` "Show Active Quest Notes",
+    `sShowAllNotes` "Show All Notes" (both [observed: `o50j_menu_labels_8362`,
+    screen-strings-observed.md]), `sNextChallenge` "Next Challenge". `sChallengeToggle` has
     no label in that table and keeps NVForever's own "Challenges"
     (`labels::label`) [design]. The words on the original's screenshots that no data file
     holds are not copied (LEGAL.md).
@@ -1468,11 +1564,31 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
   first seen together by FormID from the highest [hypothesis: fits the screenshot's
   order, the add-ons' quests (01…–04…) on top, "Back in the Saddle" (0010A214) before
   "They Went That-a-Way" (000842DD), the completed "Ain't That a Kick in the Head" last].
-  "Newest" is when NVForever first saw the quest listed (looked at four times a second;
-  not saved). Done quests are drawn at half strength [hypothesis: greyed on the
+  In the original four quests started one after another by console stood last
+  started first, above every older one, and stood the same after a save and a load
+  [observed: captures `o50i_notes_quests_9600`, shot `.155.quests`, and
+  `o50d_notes_loaded_9600`, shot `.037.quests_loaded`, 2026-12-23, #9600]; a quest
+  completed meanwhile left its place among the running ones [observed: `o50i`,
+  `.181.quests_done`]. "Newest" is when NVForever first saw the quest listed (looked at four
+  times a second); the order is saved as `quests_listed` in the engine's part, and a save
+  without it lists all its quests as first seen together [design]. Done quests are drawn at
+  half strength [hypothesis: greyed on the
   screenshot]. The active quest's square is filled; a click or Enter on a running quest
-  makes it active [hypothesis: the PC's form of "Make Active Quest"]; until the player
-  picks one, the newest running quest is active [design]. When the page comes up the
+  makes it active [observed for the click: capture `p58d_active_quest_9935`, 2026-12-26;
+  hypothesis for Enter], and the active one used again stays active, its square filled
+  [observed: the same capture, three quests]. In the original only a script leaves no quest
+  active (`ClearActiveQuest`): then no row has a square, also after a save and a load, until
+  a quest starts or shows an objective, which makes it active [observed: the same and
+  `p58e_no_active_quest_loaded_9935`]. In ours, until the player
+  picks one, the newest running quest is active [design]. **Ours differs on purpose**
+  [design, #10773]: the active quest used again (click, Enter, controller A) leaves no quest
+  active, the state `ClearActiveQuest` gives (`UiRequests::no_active_quest`), kept in the
+  save as `no_active_quest`. Nothing picks a quest then but the player, a script, a stage's
+  Next Quest or an objective that comes on show, which makes its quest active; the tweaks No
+  Active Quest From New Objectives / After Completing One stop that last one. A code mod's
+  quest does not end the state. On the active quest the controller's A hint is our own
+  "Unset Active". A co-op guest's list stays read only, and guests show no quest while the
+  host has none. When the page comes up the
   active quest is selected [hypothesis: the screenshot shows its objectives with the
   pointer elsewhere].
   - Objectives at the right: 400 wide at the menus' right edge, under the buttons' place
@@ -1496,7 +1612,23 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
     the track above or below the marker a page, and the marker held follows the pointer
     [design]; a note's arrows step 20 a click [design].
   - "Show Location" shows the World Map [design: the quest's place is not centred].
-- **Misc**: the player's notes (AddNote; `NOTE` records) by name [hypothesis]; "(6 of 6)"
+- **Misc**: the player's notes (AddNote; `NOTE` records). **The original lists them by when
+  they were got, the newest first, and draws a read note grey in its place** [observed:
+  capture `o50i_notes_quests_9600`, save nvftest, 2026-12-23, #9600]: six notes added one
+  after another (NOTE 0x00164E1E, 0x00162B5B, 0x00163E50, 0x00162B5A, 0x0016665F and
+  0x00163E4F) stood in the reverse of that order above the older
+  courier's note (`.042.notes_unread`), and a seventh added later stood on top
+  (`.116.notes_late`). The pointer over a row shows the note's text and leaves the row
+  bright (`.045.hover2`); a click greys the row at once, under the pointer too, and puts
+  the filled square before it (`.051.click2`). A read note keeps its place, and its grey
+  after the Pip-Boy is closed and opened (`.091.notes_reopened`). After a save and a load
+  the order and the greyed rows are the same [observed: capture
+  `o50d_notes_loaded_9600`, `.028.notes_loaded`]. NVForever does the same: the order is
+  `PlayerState::note_order`, saved. Moving onto a note with the keys or the controller reads
+  it too, as neither has another way to pick a text note [hypothesis]; the square goes when
+  the page is left [design]. Notes got at an unknown time (a save from before #9600; an
+  imported one, as the order of the original save's list is not known; a code mod's) follow
+  the others by name [design]. "(6 of 6)"
   is part of the note's name [observed: `VMQ01CourierNote` FULL "Mojave Express Delivery
   Order (6 of 6)"]. A text note's text is `TNAM`, a NUL-ended string [observed; the schema
   does not read `TNAM` of `NOTE`]: font 1, broken at 400, in a window 17 left of the item
@@ -1634,7 +1766,8 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
     measured]. Drawn over the markers and under the highlighted one [documented:
     depths 1, 7, 11].
   - Quest markers: the targets (`QSTA`) of the active quest's objectives shown and not done,
-    where they are now; a target indoors at the door outdoors into its interior
+    where they are now; a target indoors at the door outdoors into its interior, where
+    the compass marks that door (hud.md, #9314) [design]
     [hypothesis: the screenshots' quest marker for Sunny Smiles stands by the saloon's
     door]; the picture is the HUD compass's objective marker
     `glow_hud_compass_objective_marker.dds` [hypothesis: the shape on the screenshots],
@@ -1692,6 +1825,14 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
     empty spot, whether it asks first) is [hypothesis] (docs/handoff/observer-checks.md
     #262). Log: `pipboy map: a click on the <world|local>
     map away from any marker: Place Marker`, then Place Marker's own lines.
+  - **A right click** (#10133) [design; hypothesis: a player reports the original's gesture
+    so]: the right button pressed and let go on a map's window under the same rules (6
+    units, no hint, no question box up) does what X does of the place under the highlight
+    box whatever stands there. On the World Map it so marks a place that has a map marker,
+    explored or not, where the left click asks to travel; it summons no companions, asks no
+    travel, and wins over Enter and a left click of the same frame. A right press moved
+    further does nothing (it pans no map). Log: `pipboy map: a right click on the
+    <world|local> map: Place Marker` (`data.rs::clicked_map`, `take_click`).
   - The words are game settings by name: `sSetMarkerQuestion` (no marker yet),
     `sMoveMarkerQuestion` (one placed), `sYes`, `sNo`, `sMoveMarker`, `sRemoveMarker`,
     `sLeaveMarker` [documented: the GECK wiki's Complete List of GameSettings names
@@ -1741,6 +1882,47 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
     at each end, the file repeated along the line at its 64 × 16 shape at the line's
     height [hypothesis: the tiling; one line per target where there are several]; a
     target nearer than 4 has none (the capture's −2.1 wide line).
+  - **A target in another worldspace is on the map too, at its own coordinates** [observed:
+    capture `p50c_worldmap_other_world_9772`, save nvfgsout, 2026-12-24, #9772; places read
+    from the shots and compared with the records' positions]. The World Map takes every
+    point of the way as if it lay in the worldspace shown, and projects it with that
+    worldspace's numbers:
+    - In Zion (NVDLC02ZionCanyon) with VMQ01 active, the quest marker stands near the
+      picture's left edge, 0.92 to 0.94 of its height down. The door outdoors into the
+      target's interior (0x000E2888 in Primm), by its record's position, comes out at
+      height 0.937 by Zion's numbers. Across it comes out just off the picture, about 0.03
+      to 0.05 further left than the marker was drawn [not explained: the drawing's nudge
+      and the Pip-Boy's curved screen are not taken out]. No quest marker stands at the
+      door out of Zion (0x0100A66E), beside which the player stood; the compass does point
+      at that door.
+    - The dotted lines draw the whole way, a leg between each two doors. A walk is bright: in
+      Zion a line leaves the marker for where the Northern Passage's Mojave door
+      (0x00157AD4) would be by its record's position, far above the picture. The jump through the
+      doors is a faint line of smaller dots, from the door on one side to the door on the
+      other. In the Mojave with NVDLC02MQ01 active a bright line runs from the arrow
+      towards the Northern Passage, and the faint one from there to the coordinates of
+      Zion's door on the Mojave's picture. The slopes fit the doors' positions: 0.363
+      across for 1 down read against 0.356; the faint line, nearly upright and so read less
+      closely, 0.058 against 0.046.
+    - In the Divide the way back has several legs, with a round node at each door on the
+      picture; its quest marker was not in view.
+    - So the original's marker there shows no place the player can walk to; only the first
+      leg of the dotted line and the compass lead to the way out.
+    - **NVForever** (#9772) draws the dotted way as above, with every point outside the
+      map's family at its raw coordinates by the shown worldspace's numbers, but puts the
+      quest marker at the door out, the first door of the way that stands on the map shown
+      and the one the compass points at [design; owner-review.md; one switch,
+      `MARK_THE_DOOR_OUT` in `engine/nvf-play/src/pipboy/data.rs`]. The way is the
+      compass's (`fnv_game::quest_targets::DoorGraph`: the fewest doors, none locked unless
+      the target ignores locks). Doors inside an interior on the way count as points too, by
+      their coordinates there [hypothesis]. A target indoors ends its way at the door
+      outdoors into its building, where the original's marker was read. A door is placed as the
+      compass marks it (hud.md, #9314) [design]. While the player is
+      indoors the arrow stands outdoors, so the way starts at the first door outdoors
+      [design]. The faint line has 0.4 of a walk's strength and dots half as large [design:
+      the amounts]. No way there: no marker and no line [design]. Show Location centres on
+      the same marker when the quest has no target on this map [design]. Targets inside the
+      family, and the Local Map, are as before.
   - Not captured: whether the original keeps the marker in its saves (the capture's save
     was made before any marker existed) [hypothesis: it does]. NVForever saves it
     (`custom_map_marker` in the engine's part of a save, the worldspace or cell moved to
@@ -1950,7 +2132,7 @@ Quests where nothing is said:
 | An image note's picture | `_ItemType` 2; `MM_DataImage/filename` the note's `XNAM` | |
 | A Sound or Voice note | `_ItemType` 3; the rect's `_ItemStringInfo` the time left as the hand-built page writes it ("00:30:9 remaining"), `_AudioFileCompletion` the share played (0 to 1) | `user0` is not written: the A hint's words are the model's. |
 | No note or challenge | `MM_DataRect` `visible` 0, `_ItemType` 0 | The text and picture emptied while they do not show. |
-| The hints | X the notes' filter (Active Notes / All Notes) or Next Challenge (dim), Y Challenges, A Play or Stop with a controller | By what each does (`Slot::of`); Y's key is the hand-built page's (R, with a controller Y). |
+| The hints | X the notes' filter (Show Active Quest Notes / Show All Notes) or Next Challenge (dim), Y Challenges, A Play or Stop with a controller | By what each does (`Slot::of`); Y's key is the hand-built page's (R, with a controller Y). |
 
 **What the code writes on Radio** [design]: as on Quests where nothing is said:
 
@@ -2036,8 +2218,8 @@ The page stays drawn from its tiles under it (no frame of the hand-built page). 
 after it is answered until the left button is let go, it owns the frame's tile input
 (`MapTiles::popup_owns`, set by the tile input before it acts): the page's tiles take neither the
 pointer nor the file's key bindings, so no click goes through it and no key acts twice. The
-shell's keys are not held (`pipboy::takes_keys`): Tab and Esc close the Pip-Boy, the box going
-with it, as on the hand-built page. Its own
+shell's keys are not held (`pipboy::takes_keys`): Tab closes the Pip-Boy, the box going
+with it, as on the hand-built page, and Esc opens the pause menu over both (#8986, §6). Its own
 keys and clicks are the model's (`popup_input`, which returns before anything else on the page
 moves). A menu over the page is not used for it (`MapTiles::over_data` stops the model's input
 altogether).
@@ -2162,7 +2344,18 @@ original's code writes there]; ours move by DATA's continuous pane.
 
 ## 6. Keys and pointer [hypothesis unless marked]
 
-- Tab opens and closes; Esc closes. F1, F2, F3 show STATS, ITEMS, DATA; A/D and
+- Tab opens and closes. Esc (a controller's Start) opens the pause menu over the Pip-Boy,
+  full or live, which stays open under it, its page, tab and selected row as they were;
+  Continue (or Esc on the pause menu's main page) goes back to it, live again if it was
+  live [design: owner request, #8986; what the original does is not checked, observer
+  check `docs/handoff/observer-checks/8986-pipboy-esc-pause.md`]. In the repair list and
+  the mod menu Esc still goes back a step, and "How many?" and a box over the Pip-Boy keep
+  it. A controller's B, which presses Esc in every menu, still puts the Pip-Boy away: B is
+  the controller's back button, Start its pause [design]. While the pause menu is open the
+  game is paused whatever the menu-pause setting says, and the Pip-Boy's keys and pointer
+  take nothing (`crate::pad::PageKeys` reads none). Save, Load and Settings work from it;
+  a load or the main menu closes the Pip-Boy, as a load closes any menu
+  (`nvf_play::pause::OverMenu`). F1, F2, F3 show STATS, ITEMS, DATA; A/D and
   Left/Right the tabs [design]. On the controller LT/RT step the pages (round again)
   and the D-pad's left/right the tabs [design: owner 2026-11-02; controller.md §3]. ITEMS: Up/Down (W/S), Page Up/Down, the wheel, Enter or
   Space to equip, unequip or use [design]. A right click on a row drops one (a stack asks
@@ -2294,15 +2487,21 @@ proves them.
 [design: `engine/nvforever/src/pipboy_arm.rs`, `pipboy_ready.rs`, `player_body.rs`]
 The start borrows the real rig and image camera for four render reports, with a 250 ms
 wall-clock budget plus teardown. It does not wait for the global queue to go quiet.
-The existing loading gate waits for the pipelines already requested. If the rig could
-not be submitted in that budget it remains cold. The first real device raise verifies
+The existing loading gate waits for the pipelines already requested. While that gate still
+waits for something else (cells, actors, pipelines, textures) the draw goes on past its
+budget without holding the screen itself (`start_warm_over`, #10436). If the rig could
+not be submitted by then it remains cold. The first real device raise verifies
 submission again, behind the camera with CPU culling disabled, even following a start
 warm-up. It releases only after its own main/prepass pipelines and material bindings
 are ready, or releases at a three-second wall-clock cap with a warning that readiness
 is incomplete. The cap allows cold preparation while bounding failure from a shader,
-upload or lost rig; scheduling and pose restoration can add a frame. A released raise
-does not hold again during that opening. Tab/Escape dispatch Close through the normal
-key handler during the hold; cancellation skips the lowering clip. Later opens reuse
+upload or lost rig; scheduling and pose restoration can add a frame. While it is held its
+own pipelines are compiled before all others waiting (`PipelineCache::nvf_compile_first`,
+vendor/README.md): behind a backlog a few small ones ran the hold to its cap [observed:
+player logs of 0.10.2, #10436]. One that failed for good is not waited for, and the cap's
+warning names those still compiling. A released raise
+does not hold again during that opening. Tab (and a controller's B, #8986) dispatch Close
+through the normal key handler during the hold; cancellation skips the lowering clip. Later opens reuse
 the prepared rig; a new rig/material resets readiness.
 A missing rig keeps the existing flat-image fallback.
 A screen-menu warm-up draws only its page/image camera; it neither borrows the arm nor
@@ -2341,7 +2540,7 @@ cap warning. If the cap ever releases, a partial rig can show; that's the chosen
 trade-off over a locked player.
 Its shots should show a textured arm/device without blue, a world-filled hole or blur
 on the arm; during a hold the world stays unobstructed. The disabled twin remains a
-negative control. Unit checks cover Tab/Escape dispatch during a hold, bounded failure
+negative control. Unit checks cover Tab/B dispatch during a hold, bounded failure
 release, remembered page reporting, pose cleanup, and access-sound deferral/cancellation.
 Cold New Game, save load, screen menu, no device, interruption combinations and 16:9/4:3
 still need runtime checks after this review revision.
@@ -2512,3 +2711,63 @@ still need runtime checks after this review revision.
     while cold (no previous outline image on screen yet) with `res_scale > 1` scales the
     per-frame budget by `res_scale^2` clamped to `6x` (`1..=6`).
 
+### First-person Pip-Boy blended/additive glow depth-write
+
+- [design] In `nvforever::player_body` (`pipboy_arms_material`),
+  `nvf_assets::nif_material` (`FIRST_PERSON_DEPTH_CUT`), and
+  `nvf_assets::nif_material.wesl`, non-refracting `AlphaMode::Blend` and `AlphaMode::Add`
+  shapes qualify only if a first-person rig has an unbacked `PipBoyPart::Screen`
+  (see below), even if the screen and floating panels are separate parts.
+  A material-backed CRT alone keeps the original depth and alpha cut on soft
+  button glows and other blends. On a transmitting rig, shapes in the Pip-Boy
+  biped slot (`1 << 6`), `PipBoyPart::Glow(_)` and bound glow siblings — excluding `PipBoyPart::Screen` and `PipBoyPart::Glare`, which
+  are handled separately — enable squeezed first-person `depth_write = true`
+  with `alpha_cut = alpha_cut.max(BLEND_DEPTH_CUT)` (`0.05`). On forward first-person
+  depth-writing pipelines (`FIRST_PERSON_DEPTH_CUT`), `AlphaMode::Add` defers the
+  `alpha_cut` test to post-lighting/emissive evaluation (`pow(max(out.color.rgb), 1/2.2) *
+  saturate(add_a) < alpha_cut`, using the final `add_whole`/`falloff` alpha convention),
+  discarding transparent corners while preserving dark lit highlights, reflections, and
+  emissive glows and leaving ordinary world additive materials unchanged.
+- [hypothesis] Original-game depth-write behavior for additive Pip-Boy subshapes is
+  inferred from NIF `BSShaderFlags2::ZBuffer_Write` and visual comparison; no game
+  executable was inspected.
+
+
+### Unbacked device screens (#5474)
+
+- [documented: nif.xml, NiAVObject Properties, NiMaterialProperty Alpha,
+  NiAlphaProperty Flags and BSShaderNoLightingProperty] The shader, material
+  and blend properties are separate references on a shape. Alpha one on
+  an existing material and an absent material can be distinguished.
+- [design] On a claimed first-person menu display only, NVForever treats
+  an unlit surface without either material or alpha property as transmitting
+  the scene. A backed display keeps its opaque undercoat. This is a renderer
+  choice, not a general transparency rule for unlit NIF geometry.
+- [design] Clear the transmitting canvas to transparent black. Retain the
+  actual background, scanline and UI coverage drawn into it. Combine its
+  light with the uncovered share of the opaque scene copy, filtered at the
+  current image-space blur radius. Replace the scene once at the far
+  end of first-person depth before blending the model's other layers.
+  Keep the sharp foreground depth and
+  screen grade marker separate from canvas alpha. The screen has no built-in
+  frame or controls. The model supplies those layers.
+- [design] Evaluate coverage of depth-writing additive cards in the same
+  display units as their blend. Applying a linear-light threshold to their
+  display contribution erased low-coverage edges before blending.
+- [design] For an unbacked display, a separate initially hidden lit
+  shape under the same source parent with the same base texture and
+  no explicit blend is treated as a shade when revealed. Use the
+  background layer's opacity as the shade strength. No sibling is
+  invented and visibility still comes from the model and script.
+- [design] A visible additive sibling of a page glow under the same
+  source parent in an unbacked display part follows the page's visibility
+  and culling policy. It adds no pointer hit target. Hidden inputs and
+  live hide flags stay under script control.
+- [design] The transmitted scene uses a normalized nine-by-nine tent
+  over the blur reach, with a half-texel paired sample footprint to
+  avoid repeating sharp edges on a coarse regular grid.
+- [design] The beam and particle near-eye fade belongs to effects in
+  the world. A first-person page's additive companion retains the
+  texture's coverage at the arm's distance, as does the glare layer.
+  Its material alpha, visibility, depth test and contribution cutoff
+  still apply.

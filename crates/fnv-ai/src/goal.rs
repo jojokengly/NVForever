@@ -196,13 +196,21 @@ pub struct Find {
 /// What a Use Item At package has its actor do [documented: Category:Packages "Use
 /// Item: Idles play at idle location"; Combat Package Flags, "travel behavior on the way
 /// to the fire location"]: go to the object the package names (or the nearest of its
-/// kind in the area) and use it: sit on furniture, stand at a marker facing its way, or
-/// use an item it carries [hypothesis for the kinds; packages.md §3.1].
+/// kind in the area) and use it: sit on furniture, activate an activator, stand at a
+/// marker facing its way, or eat, drink or otherwise use up an item at the location, one it
+/// carries or one it finds [hypothesis for the kinds; packages.md §3.1].
 #[derive(Debug, Clone, PartialEq)]
 pub struct UseAt {
+    /// Where it uses an item, and goes with nothing to use (the package's location 1).
     pub at: Box<Goal>,
+    /// Where it looks: round location 2 when the package has one, else round location 1
+    /// [hypothesis for location 2; #7376].
     pub area: Area,
     pub wanted: Wanted,
+    /// Allow Killing, Allow Stealing and Allow Buying, as a [`Find`]'s (#7376).
+    pub kill: bool,
+    pub steal: bool,
+    pub buy: bool,
     /// "Sit Down": only furniture to sit on is chosen [hypothesis].
     pub sit_down: bool,
 }
@@ -623,6 +631,9 @@ pub fn resolve(game: &Game, nav: &NavGraph, actor: FormId, def: &PackageDef) -> 
             }
         }
     }
+    if def.posted_at_linked_ref() && game.linked_ref(actor).is_some() {
+        return stay_at(game, nav, actor, &Location { kind: LocationKind::NearLinked, radius: 0 });
+    }
     let Some(loc) = def.location else { return Goal::Here };
     let linked = game.linked_ref(actor);
     if def.ty == PackageType::Patrol {
@@ -906,8 +917,24 @@ fn use_at(game: &Game, nav: &NavGraph, actor: FormId, def: &PackageDef) -> Goal 
         Ok(x) => x,
         Err(g) => return g,
     };
+    // The area of location 2 instead, unless that is "at package location" or a place that
+    // is not there [design].
+    let area = def
+        .location2
+        .filter(|l| l.kind != LocationKind::AtPackageLocation)
+        .and_then(|l| place_and_area(game, nav, actor, Some(&l)).ok())
+        .map_or(area, |(_, area)| area);
+    use fnv_game::package::type_flags as t;
     match wanted(game, actor, def) {
-        Ok(wanted) => Goal::UseAt(UseAt { at: Box::new(at), area, wanted, sit_down: def.sit_down() }),
+        Ok(wanted) => Goal::UseAt(UseAt {
+            at: Box::new(at),
+            area,
+            wanted,
+            kill: def.search_flag(t::ALLOW_KILLING),
+            steal: def.search_flag(t::ALLOW_STEALING),
+            buy: def.search_flag(t::ALLOW_BUYING),
+            sit_down: def.sit_down(),
+        }),
         Err(g) => g,
     }
 }
@@ -971,16 +998,28 @@ pub fn on_reachable_floor(reach: f32, dz: f32) -> bool {
     reach.is_infinite() || dz.abs() < SAME_FLOOR
 }
 
+/// A package's place as one reference: a specific one, or the actor's linked
+/// reference [observed: the crucified Powder Gangers of Nipton (vNiptonSurvivorCrucifix
+/// and its kin) have a Travel package to "Near linked reference", linked to their
+/// crosses (NVCrucifixFurniture), and their script restrains them once GetSitting is
+/// 3 (NiptonCrucifiedVictimScript); owner's playtest list 7 item 34: they got off the
+/// crosses].
+pub(crate) fn named_reference(game: &Game, actor: FormId, kind: LocationKind) -> Option<FormId> {
+    match kind {
+        LocationKind::NearReference(Some(r)) => Some(r),
+        LocationKind::NearLinked => game.linked_ref(actor),
+        _ => None,
+    }
+}
+
 /// The furniture a package gives an actor that has arrived at `at`, if any:
 /// - the package's location, when that reference (or the linked reference it names) is
 ///   furniture [observed: under Travel
 ///   packages to a chair EasyPeteRef and a settler were sitting, GetSitting 3, in 7,395
 ///   samples; packages.md §4];
-/// - for a Sleep package, the nearest bed of the actor's cell within the location's
-///   radius, or anywhere in the cell for an "in cell" location [documented: GECK wiki,
-///   Sleep Package];
-/// - for an Eat package, the nearest seat within 256 units [documented: "sitting down
-///   if furniture is available", Eat Package; the distance is our choice].
+/// - for Sleep or Eat, the nearest suitable bed or chair to the package location's
+///   centre [design], within its radius. An "in cell" location searches the named cell
+///   [documented: GECK wiki, Sleep Package, Eat Package and Standard Location].
 ///
 /// Furniture others hold (`held`, [`crate::Ai::held`]: kept for another actor, or the
 /// player or another actor is on it) is left alone, but for a bench's free seat (#5544),
@@ -990,45 +1029,60 @@ pub fn on_reachable_floor(reach: f32, dz: f32) -> bool {
 /// has no clips for is not given; what is searched for is not a cross either, what is
 /// named or linked may be ([`crate::furniture`]).
 pub fn package_furniture(game: &Game, held: &crate::furniture::Held, actor: FormId, def: &PackageDef, at: Place, eligibility: &mut crate::furniture::Eligibility) -> Option<FormId> {
+    package_furniture_at_goal(game, held, actor, def, at, None, eligibility)
+}
+
+/// Use the location centre already resolved for this package when carrying it out.
+pub(crate) fn package_furniture_at_goal(game: &Game, held: &crate::furniture::Held, actor: FormId, def: &PackageDef, at: Place, goal: Option<&Goal>, eligibility: &mut crate::furniture::Eligibility) -> Option<FormId> {
     let refs = game.world.placed;
     let flags = |r: FormId| refs.get(r).and_then(|p| game.data.furniture.get(&p.base)).copied();
     let free = |r: &FormId| held.open(game, eligibility, *r);
     let loc = def.location?;
-    // The package's place as one reference: a specific one, or the actor's linked
-    // reference [observed: the crucified Powder Gangers of Nipton (vNiptonSurvivorCrucifix
-    // and its kin) have a Travel package to "Near linked reference", linked to their
-    // crosses (NVCrucifixFurniture), and their script restrains them once GetSitting is
-    // 3 (NiptonCrucifiedVictimScript); owner's playtest list 7 item 34: they got off the
-    // crosses].
-    let place_ref = match loc.kind {
-        LocationKind::NearReference(Some(r)) => Some(r),
-        LocationKind::NearLinked => game.linked_ref(actor),
-        _ => None,
-    };
-    if let Some(r) = place_ref {
+    if let Some(r) = named_reference(game, actor, loc.kind) {
         if flags(r).is_some() {
             return (free(&r) && eligibility.fits_assigned(game, actor, r)).then_some(r);
         }
     }
-    let (want, reach) = match (def.ty, loc.kind) {
-        (PackageType::Sleep, LocationKind::InCell(_)) => (furniture::SLEEP, f32::INFINITY),
-        (PackageType::Sleep, _) => (furniture::SLEEP, (loc.radius as f32).max(256.0)),
-        (PackageType::Eat, _) => (furniture::SIT, 256.0),
+    let want = match def.ty {
+        PackageType::Sleep => furniture::SLEEP,
+        PackageType::Eat => furniture::SIT,
         _ => return None,
     };
-    let cell = cell_of_place(refs, &at)?;
-    // Within the reach across the floor, on the actor's floor unless the package is the
-    // whole cell; the nearest in three dimensions, so a bed on the actor's floor wins over
-    // one about as far across but a floor up or down [design, #7367].
-    let near: Vec<(f32, FormId)> = refs
-        .by_cell
-        .get(&cell)?
-        .iter()
+    // [design] Without a positive radius, keep the original 256-unit fallback.
+    let reach = match loc.kind {
+        LocationKind::InCell(_) => f32::INFINITY,
+        _ if loc.radius > 0 => loc.radius as f32,
+        _ => 256.0,
+    };
+    let centre = match (loc.kind, goal) {
+        (LocationKind::InCell(_) | LocationKind::NearCurrent, _) => at,
+        (_, Some(Goal::Near { place, .. })) => *place,
+        (LocationKind::NearEditor, _) => editor_place_of(game, actor)?,
+        _ => place_of_ref(game, location_reference(game, actor, loc.kind)?)?,
+    };
+    let cells: Vec<FormId> = match (loc.kind, centre.space) {
+        (LocationKind::InCell(cell), _) => vec![cell?],
+        (_, Space::Interior(cell)) => vec![FormId(cell)],
+        (_, Space::World(world)) => {
+            let [x, y, _] = centre.pos;
+            let (min_x, min_y) = fnv_world::cell_of(x - reach, y - reach);
+            let (max_x, max_y) = fnv_world::cell_of(x + reach, y + reach);
+            refs.world_grid.get(&FormId(world))?
+                .range((min_x, i32::MIN)..=(max_x, i32::MAX))
+                .filter(|(grid, _)| (min_y..=max_y).contains(&grid.1))
+                .map(|(_, &cell)| cell)
+                .collect()
+        }
+    };
+    let near: Vec<(f32, FormId)> = cells.iter()
+        .flat_map(|cell| refs.by_cell.get(cell).into_iter().flatten())
         .filter(|r| free(r) && flags(**r).is_some_and(|f| f & want != 0))
         .filter_map(|r| {
             let p = refs.get(*r)?;
-            let [dx, dy, dz] = [p.pos[0] - at.pos[0], p.pos[1] - at.pos[1], p.pos[2] - at.pos[2]];
-            (dx.hypot(dy) <= reach && on_reachable_floor(reach, dz)).then(|| (dx.hypot(dy).hypot(dz), *r))
+            let [dx, dy, dz] = [p.pos[0] - centre.pos[0], p.pos[1] - centre.pos[1], p.pos[2] - centre.pos[2]];
+            let across = dx.hypot(dy);
+            // Use the radius across the floor, but rank in three dimensions [design, #7367].
+            (across <= reach && on_reachable_floor(reach, dz)).then(|| (across.hypot(dz), *r))
         })
         .collect();
     let excluded = eligibility.excluded_casual(game, actor, near.iter().map(|x| x.1));
@@ -1037,3 +1091,7 @@ pub fn package_furniture(game: &Game, held: &crate::furniture::Held, actor: Form
     let open = |r: FormId| want != furniture::SLEEP || crate::furniture::may_sleep_in(game, actor, r);
     near.into_iter().filter(|x| !excluded.contains(&x.1) && open(x.1)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1)
 }
+
+#[cfg(test)]
+#[path = "goal/package_furniture_tests.rs"]
+mod package_furniture_tests;

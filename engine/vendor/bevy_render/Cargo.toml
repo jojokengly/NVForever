@@ -80,6 +80,10 @@ default-features = false
 [dependencies.async-channel]
 version = "2.3.0"
 
+# NVForever compile order (pipeline_cache.rs): the crate behind `bevy_tasks::Task`.
+[dependencies.async-task]
+version = "4.4.0"
+
 [dependencies.bevy_app]
 version = "0.20.1"
 

@@ -1,0 +1,16 @@
+[[scenario]]
+name = "get-up-protectron"
+source = "#10474: a knocked-down protectron stood up with no get-up animation, because its clips' names were not looked for (docs/spec-notes/unconscious.md §1)"
+note = "a protectron (VCrTier0CrProtectron) placed at the player at 9 s, moved 400 units north and pushed from the player at 14 s; the log names the clip it gets up with"
+areas = ["combat", "knockouts", "creatures"]
+paths = ["engine/nvforever/src/get_ups.rs", "engine/nvforever/src/knockouts.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "9:call:player:PlaceAtMe:VCrTier0CrProtectron:1", NVF_PLAY_TEST_CONSOLE = "10.5:ff000000.moveto player 0 400 0;10.7:close;14:player.pushactoraway ff000000 10;14.6:close" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--heading", "0", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 36
+expect = [
+  { re = 'knockout: .*FF000000 knocked down \(pushed\)', label = "the push knocks it down" },
+  { re = 'knockout: FF000000 falls', label = "it falls" },
+  { re = 'knockout: FF000000 gets up face (up|down) \([\d.]+ s clip\): .*, plays \S*protectron\\idleanims\\mtspecialidle_knockdownface(up|down)\.kf', label = "it gets up with its own clip" },
+  { re = 'knockout: FF000000 is up: it may move again', label = "it is up once the clip ends" },
+  { re = 'knockout: FF000000 stands up', count = 0, label = "it does not stand up without a clip" },
+]

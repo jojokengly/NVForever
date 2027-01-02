@@ -729,7 +729,7 @@ is at its start [observed].
 
 ### 6.6 Offline `.fos` converter (`fnvtool save inspect-fos` / `convert`) [design; converted fields tagged below]
 
-`crates/fnv-game/src/fos_convert.rs` and `crates/fnvtool/src/save_cmd.rs` build an offline
+`crates/fnv-save-convert/src/fos_convert.rs` and `crates/fnvtool/src/save_cmd.rs` build an offline
 converter on top of `fnv_save::fos`. It populates a `World` and `Game` from the active load
 order plus the decoded sections of §§3–6.5, then emits a standard `NVFSAVE\0` v1 file through
 `Game::checked_snapshot` and `fnv_save::write`.
@@ -850,12 +850,18 @@ records (script variables), the player and every actor.
   types beyond those listed in §6.2 (such as `0x70`), plus the player record of nvfLanius
   and nvfSlides (flag 10, a different shape after the actor values), and any actor or item
   extra-data types beyond those listed in §§6.2 and 6.4.
+- **Where the original keeps the dialogue topics the player knows** (the ones a line's Add
+  Topics list or `AddTopic` gave; #10550). Not decoded. No DIAL change record is among the
+  types seen in A–D (§6.1), and the player record (§6.4) is read only in part, so the list may
+  be in either, or in a global table [hypothesis: none of these checked]. The converter
+  carries over no known topic until a save pair shows the layout: one save, then
+  `AddTopic` of one topic in the console and a second save, diffed as §6.2's pairs are.
 - The trailing fields past offset 32 on created `0xFF` `REFR`s (when change flags beyond
   bit 1 are set), created `0xFF` projectile (`PGRE`/`PMIS`) and `MISC` forms, and global
   type 9, which grows with play.
 
 None of these is needed for NVForever's own format. The offline `fnvtool save convert`
-importer (§6.6, `crates/fnv-game/src/fos_convert.rs`) converts only the decoded sections
+importer (§6.6, `crates/fnv-save-convert/src/fos_convert.rs`) converts only the decoded sections
 documented above, explicitly tags and counts every `[hypothesis]` field written into
 `.nvfsave` in `ConversionReport::hypothesis_fields`, and truthfully counts every unmapped
 global table (or unmapped trailing bytes of type 2), unsupported created `0xFF` kind

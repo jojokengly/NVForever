@@ -18,7 +18,10 @@ fn path_str(p: &std::path::Path) -> Value {
 }
 
 fn report(home: &EngineHome, game: Option<&GameInstall>) -> Value {
-    let exe = std::env::current_exe().ok();
+    // The program, and the AppImage file when started from one (fnv_install::running_exes),
+    // as the game checks.
+    let exes = fnv_install::running_exes();
+    let exe = exes.first();
     let mut v = json!({
         "schema": "nvforever.paths/1",
         "home": path_str(&home.root),
@@ -28,12 +31,12 @@ fn report(home: &EngineHome, game: Option<&GameInstall>) -> Value {
         "logs": path_str(&home.logs()),
         "cache": path_str(&home.cache()),
         "mods": path_str(&home.mods()),
-        "executable": exe.as_deref().map(path_str),
+        "executable": exe.map(|p| path_str(p)),
         "original_game_user_dir_never_touched": original_user_dir().as_deref().map(path_str),
     });
     match game {
         Some(g) => {
-            let viol: Vec<String> = check_separation(home, g, exe.as_deref()).into_iter().map(|x| x.0).collect();
+            let viol: Vec<String> = check_separation(home, g, &exes).into_iter().map(|x| x.0).collect();
             v["game_install"] = path_str(&g.root);
             v["game_data_read_only"] = path_str(&g.data);
             v["missing_game_files"] = json!(g.missing_files());
@@ -63,7 +66,7 @@ pub fn setup(game_dir: &Path, args: &HomeArg) -> anyhow::Result<Value> {
     let home = home_from(args)?;
     let game = GameInstall::open(game_dir)?;
     game.check_files()?;
-    let viol = check_separation(&home, &game, std::env::current_exe().ok().as_deref());
+    let viol = check_separation(&home, &game, &fnv_install::running_exes());
     if !viol.is_empty() {
         bail!(fnv_install::InstallError::Overlap(viol));
     }

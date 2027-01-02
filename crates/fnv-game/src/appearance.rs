@@ -112,7 +112,8 @@ impl Game<'_> {
     }
 
     /// Whether the actor is female now: a script's change or the creator's choice, else
-    /// the record's.
+    /// the spawn donor's or the record's. BaseCopyFaceGenFrom does not change sex [observed:
+    /// fix_bcfg_01_basecopyfacegenfrom].
     pub fn actor_female(&self, r: FormId) -> bool {
         if r == FormId::PLAYER_REF {
             if let Some(f) = self.player.look.as_ref().map(|l| l.female).or(self.player.female) {
@@ -121,21 +122,32 @@ impl Game<'_> {
         } else if let Some(f) = self.extra.get(&r).and_then(|e| e.female) {
             return f;
         }
-        self.look_source(r).is_some_and(|(id, a)| &a.sig == b"NPC_" && self.acbs_flag(id, a, crate::actor_values::acbs::FEMALE, |d| d.female))
+        self.appearance_traits_source(r).is_some_and(|(id, a)| &a.sig == b"NPC_" && self.acbs_flag(id, a, crate::actor_values::acbs::FEMALE, |d| d.female))
     }
 
-    /// The resolved `(base_id, ActorDef)` the actor's race and sex come from: its base's
-    /// look source when BaseCopyFaceGenFrom gave one, else the Traits template's.
-    fn look_source(&self, r: FormId) -> Option<(FormId, &crate::data::ActorDef)> {
-        let base = crate::functions::base_of(self, r).unwrap_or(r);
-        match self.face_from_base.get(&base) {
-            Some(&src) => self.data.actors.get(&src).map(|d| (src, d)),
+    /// A code mod's spawn donor supplies both race and sex, using this reference's
+    /// leveled picks. Other Traits such as class still come from the actor.
+    fn appearance_traits_source(&self, r: FormId) -> Option<(FormId, &crate::data::ActorDef)> {
+        match self.extra.get(&r).and_then(|e| e.codemod_face) {
+            Some(donor) => self.template_source(donor, r, |d| d.template_traits),
             None => self.traits_source(r),
         }
     }
 
-    /// The record the actor's race and sex come from: its base's look source when
-    /// BaseCopyFaceGenFrom gave one, else the Traits template's.
+    /// BaseCopyFaceGenFrom overrides the race source, including for a spawn with a donor.
+    fn look_source(&self, r: FormId) -> Option<(FormId, &crate::data::ActorDef)> {
+        let base = crate::functions::base_of(self, r).unwrap_or(r);
+        match self.face_from_base.get(&base) {
+            Some(&src) => {
+                let orig = self.unclone(src);
+                let eff = self.data.base_template_source(orig, |d| d.template_traits);
+                self.data.actors.get(&eff).map(|d| (eff, d))
+            }
+            None => self.appearance_traits_source(r),
+        }
+    }
+
+    /// The record supplying the actor's race before per-reference changes.
     fn look_def(&self, r: FormId) -> Option<&crate::data::ActorDef> {
         self.look_source(r).map(|(_, d)| d)
     }
@@ -167,7 +179,7 @@ impl Game<'_> {
 
     /// `actor.MatchRace source` (`functions::fo3`): the actor takes `race`, drawn again
     /// as AgeRace's change is.
-    pub(crate) fn change_race(&mut self, r: FormId, race: FormId) {
+    pub fn change_race(&mut self, r: FormId, race: FormId) {
         if self.actor_race(r) != Some(race) {
             self.set_race(r, race);
             self.appearance_changes.push(AppearanceChange { actor: r, reset: false });

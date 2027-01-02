@@ -40,8 +40,8 @@ settings (2026-11-08, #1891).
   the experience multiplier in `experience::award`, power armour training in the
   frame's `set_power_armor_training`. Not saved with a game: settings.
 - `nvf_play::tweaks::TweakSettings`: every value, with the game's part inside; the engine's
-  modules read the rest (the karma messages in `crime`, the fast-travel refusals in
-  `pipboy::data::travel`, the quest lines in `quest_messages::Hidden`, the XP meter).
+  modules read the rest (the karma messages in `crime`, the crippled-leg and bottle
+  travel refusals in `pipboy::data::travel`, the quest lines in `quest_messages::Hidden`, the XP meter).
   `sync` hands the game's part to the running game each frame, as the difficulty is
   handed over, and pushes the quest-line choices into `QuestMessages`.
 - Each tweak is a row of the Tweaks tab, kept in `NVForever.ini` `[Settings]` under a
@@ -68,10 +68,10 @@ settings (2026-11-08, #1891).
 | No Quest Failed Banner | `bNoQuestFailedPopup` | `QuestMessages::push` |
 | No Location Banner | `bNoLocationPopup` | `QuestMessages::push` (the place is still discovered and its XP given) |
 | No Objective List | `bRemoveQuestObjectiveAddedText` | `QuestMessages::push` |
-| No Fast Travel | `bDisableFastTravel` | `travel::tweak_checks`: refused with the script block's text |
-| Fast Travel in the Air | `bMidairFastTravel` | `travel::tweak_checks` |
-| Fast Travel Near Enemies | `bFastTravelWithEnemiesNearby` | `travel::tweak_checks` (combat itself still refuses) |
-| Fast Travel Encumbered | `bFastTravelOverencumbered` | `travel::tweak_checks` |
+| No Fast Travel | `bDisableFastTravel` | `fnv_game::fast_travel::Tweakable::apply`, for the map (`travel::tweak_checks`: refused with the script block's text) and GetPCCanFastTravel alike (#9232) |
+| Fast Travel in the Air | `bMidairFastTravel` | `Tweakable::apply` (map and GetPCCanFastTravel) |
+| Fast Travel Near Enemies | `bFastTravelWithEnemiesNearby` | `Tweakable::apply` (map and GetPCCanFastTravel; combat itself still refuses) |
+| Fast Travel Encumbered | `bFastTravelOverencumbered` | `Tweakable::apply` (map and GetPCCanFastTravel) |
 | Power Armor Without Training | `bPowerArmorNeedsNoTraining` | `Game` frame tick and `SetPCCanUsePowerArmor` |
 | No Red Crosshair | `bNoRedCrosshairOnEnemies` | `hud_target::aim` (`AimHostile`, read by both HUDs) |
 | No Enemies on the Compass | `bHideEnemyMarkers` | `compass::gather` |
@@ -224,7 +224,7 @@ saves load, and the frame's sync sets them from the settings again.
 | Grabbing Is Stealing (+ Min Value, 0–500 caps) | `bGrabbingItemsIsCrime` (`fMinValue`) | `grab::grab` (`Game::grab_triggers_theft`, `Game::player_stole`) |
 | Merchants Keep to Their Lists | `bBarterCheckActorBuySellFlags` | `MenuModel::refresh_trade` (`vendor_lists_both`) |
 | Name the Key | `bLockNeedsKeyShowName` | `lockpick::open` refusal line |
-| No Skill Tags | `bNoSkillTags` | `dialogue` topic tags |
+| Skill Check Tags (Skill and number, Skill only, Hidden; a switch, No Skill Tags, until 2026-12-31) | `bNoSkillTags` (1: Hidden; Skill only is NVForever's own) | `dialogue::choice_check`: "[Speech 35/50]", "[Speech]" or no tag. With Skill only and Hidden a check the player falls short of keeps the plain frame, as the red one would give the result away [design]. The words of a choice stay the data's in every state. The INI key stays `tweak-no-skill-tags`; its older 1 and 0 load as Hidden and Skill and number. A co-op listener sees the tag and frame the speaker's game shows |
 | No NPC Addiction | `bPreventNPCAddiction` | `Game` aid addiction chance |
 | Pickpocket the Fleeing | `bPickpocketFleeingActors` | `Game::pickpocket_refusal` |
 | Full Reload Swaps Ammo | `bReloadingWithFullClipSwitchesAmmoType` | `combat::fire` |
@@ -257,7 +257,7 @@ saves load, and the frame's sync sets them from the settings again.
 
 | Row | INI key | Where |
 |---|---|---|
-| No Minigame Help | `bDisableTutorialMessages` | each minigame's `first_help` |
+| No Minigame Help | `bDisableTutorialMessages` | lockpicking's `first_help` (the casino games show none, #11272) |
 | No Knockdowns in God Mode | `bNoKnockdownInGodmode` | `Game::can_knock_down` |
 | Say My Skill | `bLockpickHackingMessageShowsCurrentSkill` | `lockpick::open`, `terminal` refusal lines |
 | Blood Only on Big Hits (0–50) | `bMinBloodSplatterHealthDamage` | `screen_splatter::take_hurts` |
@@ -286,6 +286,7 @@ saves load, and the frame's sync sets them from the settings again.
 | Row | INI key | Where |
 |---|---|---|
 | Keep Acting Notes | `bDialogueKeepVoiceActingNotes` | `dialogue` spoken line text |
+| Show Who Is Speaking (NVForever's own) | none | `Game::shown_speaker` (`fnv-game/src/line_speaker.rs`): a conversation's line said for somebody else in the room shows that one's name, view, voice and mouth; off by default (docs/spec-notes/dialogue.md §4.1) |
 | Hide Finished Quests | `bHideCompletedQuests` | `pipboy::data::lists` |
 | No Reputation on Map Markers | `bHideMapMarkerFactionReputation` | `pipboy::data::world_map` |
 | No Show Location | `bDisableShowQuestLocation` | `pipboy::data::build` |
@@ -305,7 +306,10 @@ saves load, and the frame's sync sets them from the settings again.
 
 The plugin's hotkeys are controls on the Controls page, not rows of the Tweaks tab:
 eight new `Control`s after Lower Weapon (`bindings::TWEAK_CONTROLS` on), none bound
-unless the player binds them, so nothing changes until then.
+unless the player binds them, so nothing changes until then. A key that switches what a row
+of the settings page also sets (Show/Hide Sneak Label: No Sneak Label; True Iron Sights) does
+so for the run: `NVForever.ini` keeps the row as the page left it
+(`settings::keep_saved`) [design].
 
 | Control | INI key | Where |
 |---|---|---|
@@ -461,14 +465,15 @@ unless the player binds them, so nothing changes until then.
 | Pause On Load | `bPauseOnSaveLoad` | `loading::finish`: a start from a save (`Runtime::restored_from_save`) asks the pause menu as ShowPauseMenu does |
 | Swap Ammo While Holstered | `bSwapAmmoWithWeaponHolstered` | `combat::fire` takes the Ammo Swap before the weapon-not-ready return; the reload follows once drawn |
 | Slots: Hold to Spin | `bSlotsAutoSpinHotkey` | `slots::keys` sends Spin while W is held and the machine is waiting for a bet |
+| Casino Speed (1x, 1.5x, 2x, 3x; NVForever's own, #9105) | none | `CasinoSpeed` scales the presentation timing of blackjack, solo roulette and solo slots on this player's screen only (cards, wheel, reels, pauses, the win popup) and plays their sounds at the speed's playback rate (pitch with it) from the scaled event times; outcomes, RNG and the wire are untouched |
 | Click to Continue Dialogue | `bNoAutoContinueDialog` | `Game::update_dialogue` holds a response that ran out until `skip_response` (the click) |
 | Shift to Talk While Sneaking | `bTalkWhileSneakingIfShiftIsHeld` | `activate::shift_talks` sets a switch read by `actor_action_in`, which then offers Talk |
-| No Active Quest From New Objectives / After Completing One | `bDontSetQuestWhenObjectivesAdded`, `bDontSetQuestWhenCompletingObjectives` | `pipboy::data` stops picking the first quest under way by itself; either switch does it, as NVForever has no separate objective-added moment there |
+| No Active Quest From New Objectives / After Completing One | `bDontSetQuestWhenObjectivesAdded`, `bDontSetQuestWhenCompletingObjectives` | `pipboy::data` stops picking the first quest under way by itself; either switch does it, as NVForever has no separate objective-added moment there; either also keeps a new objective from ending "no active quest" by choice (#10773) |
 | Hide Read Notes | `bHideReadNotes` | `pipboy::data` leaves out notes `Game::note_read` says are read, but for the one on screen |
 | Console Key | `iConsoleKey` | a key binding, `bindings::Control::Console` (`` ` `` by default, rebound on Controls > Additional Features like any control) read by `console::toggle` [design: owner 2026-11-16] |
 | Tab Closes Terminals | `bTabClosesTerminals` | `terminal::keys` sends Exit on Tab |
 | Tab Goes Back in the Pause Menu | `bTabBackInStartMenu` | `pause::choose`: Tab is Back on the main page's question and the load list; Settings and Controls keep Tab for their tabs |
-| Fast Travel From Anywhere | `bAllowUnsafeFastTravel` | `pipboy::data::travel::tweak_checks` drops the place refusal (an interior, Can't Fast Travel), as does `Game::can_fast_travel` |
+| Fast Travel From Anywhere | `bAllowUnsafeFastTravel` | `fnv_game::fast_travel::Tweakable::apply` drops the place refusal (an interior, Can't Fast Travel) for the map and `Game::can_fast_travel` alike |
 | V.A.T.S. Burst Stops on a Kill | `bVATSStopBurstIfTargetDead` | `vats_mode`: a burst's later rounds are held once the mark's target is dead |
 | Repair Needs the Weapon's Skill | `bRepairRequiresWeaponSkill` | `pipboy::repair::keys` refuses to open the list for a weapon whose `skill_req` is above the player's Repair |
 | Date Format | `iDateFormat` | `wait::model::DATE_STYLES` (as the game, day first, month first, year first; ours), set from `tweaks::sync` and read by the wait menu and the Pip-Boy heading |
@@ -480,7 +485,7 @@ unless the player binds them, so nothing changes until then.
 | Ammo Label Under the Count | `bMoveAmmoTypeLabel` | `hud::texts` puts the label right-aligned `AMMO_LABEL_DROP` below the count, inside the panel |
 | Companion Compass Colour | `bCompanionPipColorChange` | `compass::Mark::Companion` for teammates, drawn in `tweaks::COMPANION_COLOURS` (a choice of ours in place of the tweak's RGB value) |
 | Facial Hair for Women | `bRaceMenuAllowFemaleFacialHair` | `creator::model::Model::female_beards` (set by `creator::sync`) keeps the facial hair row and its shading for a woman; a change of sex to female still clears the beard |
-| Show Use Password | `bShowUsePasswordOnTerminalsWithNote` | `fnv_game::terminal::opens_by_password` gives `Action::UsePassword` ("Locked (Use Password)", our words) until the terminal has been opened (`Terminals::opened`, this session only) |
+| Show Use Password | `bShowUsePasswordOnTerminalsWithNote` | `fnv_game::terminal::opens_by_password` gives `Action::UsePassword` (the prompt says "Activate" and under the name "[Locked - Use Password]", our words) until the terminal has been opened (`Terminals::opened`, this session only) |
 | Lockpicking With the Movement Keys | `bLockPickMenuKeyboardMovement` | `lockpick::keys` moves the pin with the strafe keys (Shift twice as fast, Ctrl half: ours); `torque_held` takes Forward, Back and Jump |
 | Store All | `bContainerMenuStoreAllHotkey` | `menu::model::Command::StoreAll`, sent for Shift with Take All while `MenuModel::store_all`; the player's listed rows go in, worn and quest items stay |
 | Map Recentre Key | `bMapRecenterHotkey` | `pipboy::data::take_input`: C (our key) clears the dragged map's centre, which falls back on the player; at once, no easing |
@@ -514,7 +519,7 @@ unless the player binds them, so nothing changes until then.
 | No Companion Item Damage | `bNoCompanionItemDamage` | `combat::wear_weapon` returns before any wear for a teammate (armour wears only on the player in NVForever) |
 | Weapon Mods Need the Skill | `bWeaponModdingSkillRequirement` | `pipboy::item_mod::keys` refuses to open the mod list when the player's skill (`WeaponStats::skill`) is under `skill_req` |
 | Planting Grenades Needs the Skill | `bPlantingLiveGrenadesRequiresWeaponSkill` | `pickpocket` (engine): under the explosive's skill requirement it is placed but does not go live |
-| Fast Travel Costs a Nuka-Cola | `bFastTravelCostsSpecialNukaBottles` | `pipboy::data::travel`: `Refusal::NoBottle` (our words) without one of `TRAVEL_BOTTLES` (`MS05NukaColaQtm`, `NVNukaColaQuartz`, `NVNukaColaVictory`: Quantum `ALCH 000284F9`, Quartz `000E2F6D`, Victory `000E2F6C` [observed: FalloutNV.esm, the ALCH records' EDID as #9264's scan of the official masters read them]); `go` takes one |
+| Fast Travel Costs a Bottle | `bFastTravelCostsSpecialNukaBottles` | `pipboy::data::travel`: `Refusal::NoBottle` (our words around the records' own names, `bottle_refusal`) without one of `TRAVEL_BOTTLES` (`MS05NukaColaQtm`, `NVNukaColaQuartz`, `NVNukaColaVictory`: `ALCH 000284F9`, `000E2F6D`, `000E2F6C` [observed: FalloutNV.esm, the ALCH records' EDID as #9264's scan of the official masters read them]); `go` takes one |
 | Jump Swims Upwards | `bJumpSwimsUpwards` | `player`: Jump held (`JUMP_HELD`) raises the swim velocity's upward part to the walking stroke's speed; `fSpeedScale` and `bSwimUpWhileAutowalking` not offered |
 | Armour Causes Sinking | `bArmorCausesSinking` | `combat::stat_speed` puts a sinking speed by `worn_armor_class` in `StatSpeed`'s third number (heavy 60, medium 25 units/s, ours); the swim step takes it off the upward part |
 | Remember Bobby Pin Wear | `bRememberBobbyPinHealth` | `fnv_game::game::RefExtra::pin_health` on the player (saved), written each lockpicking step and read by the next `Picking` |
@@ -625,7 +630,7 @@ unless the player binds them, so nothing changes until then.
 | Companions on the World Map | `bNoMinCompanionMapDistance`, `bMapShowUnconsciousCompanions`, `bCompanionsUseLocationFontOnMap` | base: `pipboy::data::map_companions` lists the teammates in exterior cells of the map's family (materialized or placed), less those within `COMPANION_MIN_DISTANCE` of the player and the knocked out; `world_map` and the tile-drawn `MapMenu` (`tiles::map_menu::map_companion_pieces`) write their names in font 2 under the arrow. The switches drop the distance, keep the knocked out (red) and use font 1 |
 | Summon Companions from the Map | `bMapSelectableCompanions` | `pipboy::data::world_map` keeps the companions within `SUMMON_REACH` of the highlight box (`DataState::companions_under`); a map click on them sends `SummonCompanions` in place of a travel ask, and `summon_companions` calls `Game::summon_teammates`, which places them as `bring_teammates` does (`place_beside_player`) |
 | Weapon poisons, No Poison Confirmation, Show Weapon Poison Effects | `bNoPoisonConfirm`, `bShowWeaponPoisonEffects` | base: `fnv_game::weapon_poison` (`is_poison`, `use_poison`, `take_poison_hit`; `PlayerState::weapon_poisons`, saved); `aid::use_poison` from the script layer's item use gives a refused or asking poison back; `combat::hit_items` adds the poison to a landed player hit's items. The switches: `Tweaks::no_poison_confirm`, `pipboy::items` (the card's line) |
-| Grenade indicator, Hide Grenade Indicator, No Indicator for Harmless Blasts, Mark Objects About to Explode | `bDisableGrenadeIndicator`, `bHideGrenadeIndicatorForNoDamageExplosions`, `bExplodingDestructibleIndicator` | base: `grenade_indicator` draws the menu files' `template_explosive_indicator` for each live grenade (`Combat::live_grenades`) whose blast reaches the player, on the grenade or on the view's edge pointing at it (observer check 190). The switches: `TweakSettings::no_grenade_indicator`, `grenade_indicator_skip_harmless` (explosion damage 0), `grenade_indicator_destructibles` (`Game::burning_explosives`) |
+| Grenade indicator, Hide Grenade Indicator, No Indicator for Harmless Blasts, Mark Objects About to Explode | `bDisableGrenadeIndicator`, `bHideGrenadeIndicatorForNoDamageExplosions`, `bExplodingDestructibleIndicator` | base: `grenade_indicator` draws the menu files' `template_explosive_indicator` for each live grenade (`Combat::live_grenades`) whose blast reaches the player, fixed round the crosshair and turned to point at it (hud.md §15; its reach: observer check 190). The switches: `TweakSettings::no_grenade_indicator`, `grenade_indicator_skip_harmless` (explosion damage 0), `grenade_indicator_destructibles` (`Game::burning_explosives`) |
 | Repair Kits in the Repair List | `bUseWeaponRepairKitsInRepairMenu` | `fnv_game::repair` (`is_weapon_repair_kit`, `kit_condition`, the kit script's rule); `pipboy::repair::with_kits` adds the carried kits to a weapon's offer, `Session::after` gives a kit's result, Use takes one kit. The switch: `Tweaks::repair_kits_in_list` |
 | Idle vanity camera, Vanity Camera Returns to First Person | `bVanityCamReturnsToFirstPerson` | base: `vanity` starts the circling camera (`control::Orbit`) after `fVanityModeAutoDelay` (120) s without input and ends it at any input (observer check 191). The switch: `TweakSettings::vanity_returns_first`, read by `vanity::end_view` from `vanity` and from `control::read_controls`'s Toggle POV release. The vanity camera on a key (Gameplay › Camera, #6536; player-body.md §1.4) starts only in third person, so the switch has nothing to put back after it |
 | Target Projectiles in V.A.T.S., Mines Too, Your Own Projectiles, Ignores Non-Explosive | `bTargetProjectilesInVATS`, `bVATSTargetPlayerProjectiles`, `bVATSIgnoreNonExplosiveProjectiles` | `vats_mode::projectile_under` picks from `Combat::vats_projectiles` by `ProjectileRules`; `mark_projectile` marks it (target FormId 0, `Spot::projectile`), `follow` tracks it and drops it when it ends; a landed shot asks `Combat::shoot_down`. Mines lying armed are marked as objects (`Mines::is_live`) and set off by the shot as destructibles. The switches: `Tweaks::vats_target_projectiles`, `vats_target_mines`, `vats_target_own_projectiles`, `vats_ignore_non_explosive` |
@@ -646,7 +651,7 @@ unless the player binds them, so nothing changes until then.
 | Tag Skills in Bold | `bEmboldenTagSkills` | `pipboy::stats::read` marks `Row::bold` on the player's tag skills; `stats::list` draws a bold row's name again `BOLD_SHIFT` to the right. The switch: `Tweaks::embolden_tags` |
 | Pickpocket Overhaul | `bPickpocketOverhaul` | `fnv_game::pickpocket::Overhaul` (`chance`, `xp`), `Game::pickpocket_overhaul` reads the figures as the menu opens; `menu::model::Steal::chance` uses it; `pickpocket` awards the experience (`experience::Source::Pickpocket`). The switches: `Tweaks::pickpocket_overhaul`, `pp_*` |
 | Hold to Activate | `bHoldToActivate` | `activate::activate` counts E held on a target `HoldKinds::needs` names and acts at `HOLD_ACTIVATE`. The switches: `Tweaks::hold_activate`, `hold_containers`, `hold_furniture`, `hold_water` |
-| Quick Use | `bQuickUse` | `activate::activate` runs `hotkeys::use_slot` on a picked-up item with Shift held (an aid item's `ItemUsed` sent). The switch: `Tweaks::quick_use` |
+| Quick Use | `bQuickUse` | Shift + Activate previews Equip or Use for eligible world items and Quick Loot rows. Quick Loot takes one matching the row's mods and condition. See [Quick Loot §1](quick-loot.md#1-what-it-does). |
 | V.A.T.S. Throwables Use Visibility | `bVATSThrowablesUseVisibility` | `vats_mode::throw_sees` (a thrown weapon whose projectile lands as a weapon), `part_seen` (seven lines), `Spot::seen` multiplies `chance_of` in the preview and the mark. The switch: `Tweaks::vats_throw_visibility` |
 | Quiet Companions | `bRemoveFollowerTopics` | `Game::combat_line` refuses `combat_lines::FOLLOWER_COMMENTS` to teammates. The switch: `Tweaks::quiet_followers` |
 | Low-health heartbeat, Heartbeat Fades | `bHeatbeatSoundsFade` | base: `heartbeat` loops `UIHealthHeartbeatALP` under `LOW`; `sfx::LoopScale` sets a loop's share of its volume. The switch: `TweakSettings::heartbeat_fade`, `heartbeat_fade_seconds` (`heartbeat::faded`) |
@@ -667,7 +672,7 @@ unless the player binds them, so nothing changes until then.
 | Character Radiation | `bCharacterRadiation` | `Game::tick_actor_radiation` (after the player's `tick_radiation`) shifts each actor's Rads; `actor_radiation_stage` keeps its stage spell. The switches: `Tweaks::character_radiation`, `character_radiation_stages` |
 | Kill Camera Outside V.A.T.S., Focuses on the Hit Location | `bUseHitLocationInCinematicKillcams` | `combat::PLAYER_KILLS` (non-VATS player kills, `hit_actor`); `kill_cam::update` builds an outside-VATS shot with `VATS_ACTION_KILL_CAM` (18) so `pick_camera_path` routes to `*KC` paths via `GetVATSValue(6, 18)`, applying `fKillCameraCooldown` only when a camera actually plays [design: #6910]; `part_rise` sets `Show::focus`. The switches: `TweakSettings::kill_cam_outside_vats`, `kill_cam_hit_location` |
 | (already so) | `bReloadSoundsAffectedByTimescale` | `audio_out::SoundSpeed` (from `script::time_multiplier`) sets the speed of every slowed category's sound, the `Sound:` keys of reload clips among them (`anim_sounds::sound_heard`) |
-| Region Name on the HUD | `bHUDShowRegionNames` | `fnv_game::nvse_jg5::player_region_name` (the player's cell's XCLR regions, the first with an RDMP map name, outdoors); `hud::place_name` draws it over the compass, kept per cell. The switch: `TweakSettings::hud_region_names` |
+| Region Name on the HUD | `bHUDShowRegionNames` | `fnv_extender::nvse_jg5::player_region_name` (the player's cell's XCLR regions, the first with an RDMP map name, outdoors); `hud::place_name` draws it over the compass, kept per cell. The switch: `TweakSettings::hud_region_names` |
 | Move While the Pip-Boy Comes Up | `bMoveDuringOpenPipboyAnim` | `menu::open_menus` does not enter `PlayState::Menu` for the inventory; `menu::keep_menu_state` enters it once the Pip-Boy's phase is past Raising (at most 3 frames waiting for it to start). The switch: `TweakSettings::move_during_pipboy_raise` |
 | Reallocate Skill Points on Level-Up | `bReallocateSkillPointsOnLevelup` | `SkillSheet::earlier` from `PlayerState::skill_points`; `SkillSheet::can_lower` lets `spent` go below 0 within it; `apply` takes the negative gains off `skill_points`. The switch: `Tweaks::reallocate_skill_points` |
 | World Borders: Warning Only | `bDisableRegionBordersKeepMessage` | `RegionDef::border` (header flag 0x40); `Game::past_border`, `border_message` (`fnv_game::borders`); `nvf_play::borders::keep_inside` puts the player back or, with the switch, only warns. The switch: `TweakSettings::region_borders_message_only` |
@@ -675,7 +680,7 @@ unless the player binds them, so nothing changes until then.
 | Hold and Release Throws | `bHoldAndReleaseThrowables` | `combat::fire`: the cycle's `WindUp` is not let reach 0 while the trigger is held (`WeaponAnim::throw_held`); nvforever `player_body` keeps the wound-up clip at its `Hit` key (`wound_hit`). The switch: `Tweaks::hold_release_throws` |
 | Enemies Can Disarm You | `bNPCsCanDisarmPlayer` | `hit_actor` pushes the player's crippled arm to `HitFeedback::disarms` (not their own hits); `combat::disarm` drops `Combat::weapon` with `drop_equipped` and says so on the HUD. The switch: `Tweaks::npcs_disarm_player` |
 | NPCs Drop Live Grenades | `bNPCsDropLiveGrenades` | `combat::death_drops`: a held grenade (`is_grenade`) is fired as an `ActorFire` straight down from 60 units up, its holder noted in `Combat::dropped_live`, so `actor_attacks` slows the projectile to `LIVE_DROP_SPEED`. The switch: `Tweaks::npcs_drop_live_grenades` |
-| Keep Chosen Ammo | `bRememberWeaponAmmos` (`tweak-keep-chosen-ammo`) | `combat::Combat::chosen_ammo` remembers the player's last chosen ammo type per weapon base form across Ammo Swap, weapon-wheel ammo swaps, holstered swaps, Full Reload Swaps Ammo, and Reload Swaps Spent Ammo, used on `equip_sync` (and weapon-wheel preview) when still in the weapon's ammo list and carried, falling back to `ammo_for` while retaining the remembered choice when temporarily out of stock; persisted in `EngineSnapshot::chosen_ammo` beside `magazine_ammo` (#1574) and remapped on load-order changes. Wired to `[Tweaks] bRememberWeaponAmmos` in `tweaks::apply_modular_overrides_to_settings` for modular `Data\NVSE\Plugins\Tweaks\INIs\*.ini` overrides beneath `NVForever.ini` (and queryable via `StewieGetValue`/`StewVal` across both `nvse_stewie_tweaks.ini` and `Tweaks\INIs\*.ini`; base `nvse_stewie_tweaks.ini` remains fallback-only per #3535) [documented: lStewieAl's Tweaks 10.05 (`https://www.nexusmods.com/newvegas/mods/66347`) `nvse_stewie_tweaks.ini` `[Tweaks]`: `; remember ammo type and count for all player weapons` / `bRememberWeaponAmmos = 0` (no DLL or source consulted); Remember Selected Ammo mod description ("Not let the game forget your selected ammo type after switching, unequipping or dropping the gun"), #3305, #3877; design: remembers the chosen ammo type per weapon base form while magazine ammo counts are already tracked per weapon via `magazine_ammo`; player only, off by default, saved with the game] |
+| Keep Chosen Ammo | `bRememberWeaponAmmos` (`tweak-keep-chosen-ammo`) | `combat::Combat::chosen_ammo` remembers the player's last chosen ammo type per weapon base form across Ammo Swap, weapon-wheel ammo swaps, holstered swaps, Full Reload Swaps Ammo, and Reload Swaps Spent Ammo, and on first equip `sync_equipment` also records the initial loaded ammo when no choice is stored yet (without overwriting an existing choice), used on `equip_sync` (and weapon-wheel preview) when still in the weapon's ammo list and carried, falling back to `ammo_for` while retaining the remembered choice when temporarily out of stock; persisted in `EngineSnapshot::chosen_ammo` beside `magazine_ammo` (#1574) and remapped on load-order changes. Wired to `[Tweaks] bRememberWeaponAmmos` in `tweaks::apply_modular_overrides_to_settings` for modular `Data\NVSE\Plugins\Tweaks\INIs\*.ini` overrides beneath `NVForever.ini` (and queryable via `StewieGetValue`/`StewVal` across both `nvse_stewie_tweaks.ini` and `Tweaks\INIs\*.ini`; base `nvse_stewie_tweaks.ini` remains fallback-only per #3535) [documented: lStewieAl's Tweaks 10.05 (`https://www.nexusmods.com/newvegas/mods/66347`) `nvse_stewie_tweaks.ini` `[Tweaks]`: `; remember ammo type and count for all player weapons` / `bRememberWeaponAmmos = 0` (no DLL or source consulted); Remember Selected Ammo mod description ("Not let the game forget your selected ammo type after switching, unequipping or dropping the gun"), #3305, #3877; design: remembers the chosen ammo type per weapon base form while magazine ammo counts are already tracked per weapon via `magazine_ammo`; player only, off by default, saved with the game] |
 | (already so) | `bNoKillcamKillSound`, `bDisableHitShader`, `bNoScreenshotPopup`, `bNoInteriorBlackLoadingScreen` | NVForever plays no kill-camera kill sound, draws no hit shader, shows no screenshot message and shows an interior's picture rather than black; nothing to switch |
 
 Every tweak has now been looked at against the code: each "to do" row says what it
@@ -748,7 +753,7 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `bExplosionsDontPushTakeableItems` | done |  |  | Explosions Leave Items Be |
 | `bExtendLockpickSpotRange` | done |  |  | already so: the sweet spot can sit anywhere on the half circle |
 | `bFallDeathsCauseDismemberment` | done |  |  | Deadly Falls Take the Legs (both legs, the part's own fate) |
-| `bFastTravelCostsSpecialNukaBottles` | done |  | 3 | Fast Travel Costs a Nuka-Cola (Quantum, Quartz or Victory by editor ID; our refusal words; the item messages not shown) |
+| `bFastTravelCostsSpecialNukaBottles` | done |  | 3 | Fast Travel Costs a Bottle (three ALCH records by editor ID; our refusal words around their names; the item messages not shown) |
 | `bFastTravelOverencumbered` | done |  |  | Fast Travel Encumbered |
 | `bForceLockpickNoBreakLock` | done |  | 3 | Forcing Breaks the Pin, Not the Lock (the sub-options not offered; our status words) |
 | `bFreeWildWasteland` | done |  |  | Free Wild Wasteland (editor ID WildWasteland, a trait on offer) |
@@ -789,7 +794,7 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `bNoLockEncounterZoneLevels` | done |  |  | No Encounter Zone Level Lock: encounter zones recompute their level from the player's current level instead of freezing on first visit (`fnv_sim::zones`, `fnv_game::zones`, `GetZoneLevel`; [documented: lStewieAl's Tweaks 10.05 (`https://www.nexusmods.com/newvegas/mods/66347`) `nvse_stewie_tweaks.ini` `[Tweaks]`: `; don't freeze the level of encounter zones when they are first visited` / `bNoLockEncounterZoneLevels = 0`; no DLL or source consulted]; [design: respects zone `min_level` and `Match PC Below Minimum Level` including session overrides, while already-fixed references keep their fixed levels until cell reset]) |
 | `bNoLockFailedTerminals` | done |  |  | No Terminal Lockout |
 | `bNoPlayerStaggerAnims` | done |  |  | No Player Stagger |
-| `bNoSkillTags` | done |  | 6 | No Skill Tags (the outline, percent and XP options not built) |
+| `bNoSkillTags` | done |  | 6 | Skill Check Tags: Hidden (the percent and XP options not built; the frame is never red with it, no option of its own) |
 | `bNPCsDetectMineExplosions` | done |  |  | Mine Blasts Are Heard |
 | `bNPCsDropLiveGrenades` | done |  |  | NPCs Drop Live Grenades: an NPC that dies holding a grenade (the only ones that throw, `npc_grenades`) lets one fall live from its hand, a throw at 5 % of its speed downwards, in place of the dead weapon dropped |
 | `bNPCsEarnAmmoCasings` | done |  |  | NPCs Keep Spent Cases (the ammo's own chance, no perks) |
@@ -812,7 +817,7 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `bPreventReloadWeaponUnholstering` | done |  |  | Ready Does Not Draw |
 | `bPreventRepairIfNotAtWorkbench` | done |  |  | Repair Only at a Workbench: the Pip-Boy's repair (R) is refused unless the crosshair was on a workbench (a reference running the masters' CraftingWorkbenchRecipesScript) when the Pip-Boy came up |
 | `bPreventStealingCapsAfterRepair` | done |  | 1 | Repair Caps Go to the Till |
-| `bQuickUse` | done |  | 9 | Quick Use: Shift held while taking an item uses it or puts it on at once as its hotkey would (a weapon in hand, aid taken; armour only taken). Its other options (the container's right click and F key, books, notes, stats while Shift is held, re-read, the controller) are not built |
+| `bQuickUse` | done |  | 9 | Shift-taking equips weapons or zero-DT apparel and uses aid or skill books. Quick Loot leaves already-worn apparel equipped. Other books, notes and armour with DT keep the take action. Container right-click, F key, stat previews, re-reading and controller options remain unbuilt. |
 | `bReduceXP` | done |  | 2 | Experience Earned (slider, x0 to x2) |
 | `bReloadingPreventsWeaponHotkeys` | done |  |  | No Hotkeys While Reloading (the weapon wheel and its taps) |
 | `bReloadingWithFullClipSwitchesAmmoType` | done |  |  | Full Reload Swaps Ammo |
@@ -958,7 +963,7 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `bDisableHitShader` | done |  | 1 | already so: NVForever draws no hit shader on the player |
 | `bDisableHolsteredWeaponFOVZoom` | done |  |  | already so: a holstered weapon gives no zoom |
 | `bDisableInteriorFog` | done |  | 1 | No Interior Fog (from the next interior; the threshold option not built) |
-| `bDisableTutorialMessages` | done |  |  | No Minigame Help (lockpick, blackjack, roulette, slots; Caravan not yet) |
+| `bDisableTutorialMessages` | done |  |  | No Minigame Help (lockpick; Caravan not yet) |
 | `bDisableWeaponFOV` | done |  | 1 | No Iron Sight Zoom (the non-sighted option not built) |
 | `bDontSetQuestWhenCompletingObjectives` | done |  |  | No Active Quest After Completing One |
 | `bDontSetQuestWhenObjectivesAdded` | done |  |  | No Active Quest From New Objectives (both quest tweaks keep the Pip-Boy from picking one) |

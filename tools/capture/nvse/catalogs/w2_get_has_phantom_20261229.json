@@ -1,0 +1,68 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "w2_get_has_phantom_20261229",
+  "description": "Check box type and phantom status, two loaded characters, then presence and status of a static reference.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30",
+    "JohnnyGuitarNVSE": "5.28",
+    "ShowOffNVSE Plugin": "1.84"
+  },
+  "batches": [
+    {
+      "id": "w2_get_has_phantom_20261229",
+      "title": "GetHasPhantom",
+      "extender": "JIP LN NVSE 57.30, JohnnyGuitarNVSE 5.28, ShowOffNVSE Plugin 1.84",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "johnnyguitar.dll",
+        "ShowOffNVSE.dll"
+      ],
+      "default_wait_ticks": 1,
+      "probes": [
+        {
+          "id": "shapes",
+          "bucket": "A",
+          "extender": "JIP LN NVSE 57.30, JohnnyGuitarNVSE 5.28, ShowOffNVSE Plugin 1.84",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "johnnyguitar.dll",
+            "ShowOffNVSE.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/w2-get-has-phantom.md",
+          "spec_line": 10,
+          "functions_tested": [
+            "GetHasPhantom",
+            "GetPrimitiveType"
+          ],
+          "claim": "Check box type and phantom status, two loaded characters, then presence and status of a static reference.",
+          "expected": "PROBE|shapes|1,0,1,1,1,0|",
+          "script_lines": [
+            "ref rTr = GetFormFromMod \"FalloutNV.esm\" \"1055B9\"",
+            "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+            "ref obj = GetFirstRef 32 0",
+            "PrintToConsole \"PROBE|shapes|%g,%g,%g,%g,%g,%g|\" (rTr.GetPrimitiveType) (rTr.GetHasPhantom) (Player.GetHasPhantom) (rDoc.GetHasPhantom) (IsFormValid obj) (obj.GetHasPhantom)"
+          ]
+        }
+      ]
+    }
+  ]
+}

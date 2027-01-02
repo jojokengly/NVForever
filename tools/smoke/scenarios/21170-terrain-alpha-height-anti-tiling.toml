@@ -4,7 +4,7 @@ source = "[design, #7343; #5135 before it] engine/nvforever/src/terrain.rs \"Hei
 note = "parallax is flipped off at 11 s (taken: not greyed under anti-tiling since #7343) and anti-tiling at 12 s, on the settings page. Until #7343 this scenario checked the opposite: the flip refused and no alpha height read while anti-tiling was on."
 areas = ["renderer", "graphics", "terrain", "textures", "settings"]
 paths = [
-  "engine/nvforever/src/terrain.rs", "engine/nvforever/src/terrain.wesl", "engine/nvforever/src/settings.rs", "engine/nvf-assets/src/texture.rs",
+  "engine/nvforever/src/terrain.rs", "engine/nvforever/src/terrain.wesl", "engine/nvf-platform/src/settings.rs", "engine/nvforever/src/platform_rows.rs", "engine/nvf-assets/src/texture.rs",
   "engine/nvf-assets/src/pbr_field/ground.rs", "engine/nvf-assets/src/pbr_field/ground/", "crates/nvf-settings-layout/src/lib.rs",
 ]
 env = { NVF_PLAY_TEST_PBR_GROUND_PACK = "alpha-height", NVFOREVER_HOME = "terrain-alpha-height-anti-tiling-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:16", NVF_PLAY_TEST_SETTINGS = "11:terrain-parallax,12:terrain-anti-tiling" }

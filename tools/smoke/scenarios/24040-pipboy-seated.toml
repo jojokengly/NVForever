@@ -1,0 +1,33 @@
+[[scenario]]
+name = "pipboy-seated"
+source = "issue #10435 (0.10.2 log audit: 18 of 19 raises on furniture had nowhere on the arm to show the menus)"
+note = "[design] on furniture the first-person arms are not posed, so the menus open as the full-screen menu at once; standing again they are back on the arm. The player sits on the couch (00103E55), opens the Pip-Boy at 14 s, turns to STATS and DATA, closes it at 18 s, gets up with W at 20 s and opens it again at 25 s, on DATA where it was left; 1920x1080 so the image is made larger (at 1280x720 its scale stays 1 and is not logged)"
+areas = ["pipboy", "furniture"]
+paths = ["engine/nvf-play/src/pipboy.rs", "engine/nvf-play/src/furniture.rs", "engine/nvforever/src/furniture.rs", "engine/nvforever/src/pipboy_arm.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_FACE = "9:00103E55", NVF_PLAY_TEST_LOOK = "9.5:283:-35", NVF_PLAY_TEST_ACTIVATE = "10", NVF_PLAY_TEST_KEYS = "20:w:0.5", NVF_PLAY_TEST_PIPBOY = "14:open,15.5:page=stats,16.5:page=data,18:close,25:open,29:close", NVF_PLAY_TEST_SHOTS = "15:seated_items.png,16.3:seated_stats.png,17.7:seated_data.png,19:seated_closed.png,28:standing_data.png" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages", "--hour", "12", "--size", "1920x1080"]
+run_seconds = 31
+order = [[
+  "furniture: the player is on 00103E55",
+  { text = "pipboy: frame Screen (furniture holds the player)", label = "seated: the full-screen menu" },
+  "pipboy: up, page ITEMS tab Weapons",
+  { re = 'pipboy: image scale \d', label = "the image made at the window's size" },
+  "pipboy: STATS Status",
+  "pipboy: DATA Local Map",
+  "pipboy: down",
+  "furniture: the player got off 00103E55",
+  { text = "pipboy: frame Device", label = "standing: on the arm again" },
+  "pipboy: up, page DATA",
+  "pipboy: the menus are on the model's screen",
+  "pipboy: raised",
+  "pipboy: down",
+], [
+  "pipboy: frame Device",
+  { text = "pipboy: the arm's screen takes another image", label = "the arm shows the image made again after the couch, not the picture from before it" },
+]]
+forbid = [
+  { text = "up, but the menus are not on the arm", label = "the arm up with nowhere to show the menus" },
+  "pipboy: first raise cap reached",
+  "menu request ignored",
+]
+manual = "seated_items.png, seated_stats.png and seated_data.png: the page large in the middle over the darkened room, readable; seated_closed.png: the seated view as before; standing_data.png: the DATA page on the arm's screen, not the STATS page the start's warm-up drew"

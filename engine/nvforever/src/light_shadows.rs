@@ -177,9 +177,9 @@
 //!   (`Loading::lamp_shadows_busy`, "ALC shadows" in its phases line) while lamps drew in the
 //!   last frame or any chosen lamp still has marked faces, at most [`PREDRAW_CAP_SECS`]
 //!   ([`predraw_busy`]). When the screen comes down: `light shadows: <n> lights pre-drawn
-//!   under the loading screen (<f> faces, <s> into the static cache); <c> casting, <u> of
-//!   them not drawn yet; <o> of those pre-drawn out of view`. Aid
-//!   `NVF_LIGHT_SHADOW_PREDRAW=0` (none pre-drawn, in view or not).
+//!   under the loading screen (<f> faces, <s> into the static cache, <m> moving casters kept
+//!   out of it); <c> casting, <u> of them not drawn yet; <o> of those pre-drawn out of view`.
+//!   Aid `NVF_LIGHT_SHADOW_PREDRAW=0` (none pre-drawn, in view or not).
 //! - **Kept shadow phases** (2026-11-19, the patched bevy_pbr: engine/vendor/README.md "kept
 //!   shadow phases"). A held light's shadow phases, pipeline keys and specialized pipelines
 //!   outlive its views while it keeps its slot, so switching it on again queues and
@@ -890,6 +890,8 @@ struct Predraw {
     lights: EntityHashSet,
     faces: u64,
     static_faces: u64,
+    /// Moving casters left out of the faces drawn into the static cache ([`Pass::moving`]).
+    moving: u64,
     /// Lights drawn while the camera did not see them (shown to Bevy's culling,
     /// [`shown_unseen`]).
     unseen: EntityHashSet,
@@ -921,8 +923,9 @@ pub struct Pass {
     pub put_back: u64,
     /// Shapes that moved after they were in the static caches and became dynamic.
     pub promoted: u64,
-    /// Moving casters with no bounds yet left out of faces drawn into the static cache
-    /// ([`moving_caster`]), each once for each such face.
+    /// Moving casters left out of faces drawn into the static cache ([`moving_caster`]), each
+    /// once for each such face, and of those the ones with no bounds yet.
+    pub moving: u64,
     pub unbounded: u64,
     /// Faces drawn into the cache quietly (not copied out; composited next).
     pub quiet: u64,
@@ -1019,7 +1022,10 @@ impl Plugin for LightShadowsPlugin {
             .init_resource::<NvfShadowLightsShown>()
             .add_plugins(ExtractResourcePlugin::<HoldLightShadowMaps>::default())
             .add_systems(PostUpdate, watch_map_textures.before(shadow_lights).run_if(live))
-            .add_systems(PostUpdate, classify_casters.before(shadow_lights).run_if(live))
+            // After the models a script attaches are spawned (nif_attachments.rs, in
+            // `MirrorSystems`): looked at only in the next frame, one on an actor went into a
+            // static cache drawn in its first (#10469).
+            .add_systems(PostUpdate, classify_casters.after(crate::nif_mirror::MirrorSystems).before(shadow_lights).run_if(live))
             .add_systems(PostUpdate, watch_body_casting.before(shadow_lights).run_if(live))
             .add_systems(
                 PostUpdate,
@@ -1408,7 +1414,7 @@ pub fn pass_summary(p: &Pass, frames: u64) -> String {
     let on = |b: bool| if b { "on" } else { "OFF" };
     let [served, candidates, filed, everywhere] = p.grid;
     format!(
-        "light shadows: performance pass over {frames} frames: lights at steps near/mid/far {:.1}/{:.1}/{:.1} a frame; small-caster cut-off ({}) casters cut {:.1} a frame, marks skipped {:.2} a frame, redraws for a finer step {}; caster grid ({}) {:.2} lamps served a frame, {:.0} candidates each, {filed} meshes filed ({everywhere} for every light); distance fade ({}) {:.1} lights fading a frame; face culling ({}) {:.2} marked faces held out of view a frame; static cache ({}) {:.2} static redraws (faces) a frame, {:.2} dynamic recomposites a frame, {:.2} layer copies a frame, {} faces put back after a static redraw, {} of them drawn quietly, {} shapes became dynamic, {} moving casters without bounds kept out of the cache, {} draws lost out of view; {:.2} marked lights waited a frame for a draw, the longest {} frames; {} redraws for casters not ready ({} views drawn with casters missing, {} while a pipeline was built); {} lights changed cube texture; loading-screen pre-draw ({}) {} lights; {} lamps fading out gave up their slot to the pools' caps",
+        "light shadows: performance pass over {frames} frames: lights at steps near/mid/far {:.1}/{:.1}/{:.1} a frame; small-caster cut-off ({}) casters cut {:.1} a frame, marks skipped {:.2} a frame, redraws for a finer step {}; caster grid ({}) {:.2} lamps served a frame, {:.0} candidates each, {filed} meshes filed ({everywhere} for every light); distance fade ({}) {:.1} lights fading a frame; face culling ({}) {:.2} marked faces held out of view a frame; static cache ({}) {:.2} static redraws (faces) a frame, {:.2} dynamic recomposites a frame, {:.2} layer copies a frame, {} faces put back after a static redraw, {} of them drawn quietly, {} shapes became dynamic, {} moving casters ({} without bounds) kept out of the cache, {} draws lost out of view; {:.2} marked lights waited a frame for a draw, the longest {} frames; {} redraws for casters not ready ({} views drawn with casters missing, {} while a pipeline was built); {} lights changed cube texture; loading-screen pre-draw ({}) {} lights; {} lamps fading out gave up their slot to the pools' caps",
         per(p.steps[0]),
         per(p.steps[1]),
         per(p.steps[2]),
@@ -1431,6 +1437,7 @@ pub fn pass_summary(p: &Pass, frames: u64) -> String {
         p.put_back,
         p.quiet,
         p.promoted,
+        p.moving,
         p.unbounded,
         p.lost,
         per(p.waited),
@@ -2894,10 +2901,11 @@ fn shadow_lights(
         if p.began.is_some() {
             let casting: Vec<&LampState> = state.lamps.values().filter(|s| !s.transient && !s.leaving).collect();
             info!(
-                "light shadows: {} lights pre-drawn under the loading screen ({} faces, {} into the static cache); {} casting, {} of them not drawn yet; {} of those pre-drawn out of view",
+                "light shadows: {} lights pre-drawn under the loading screen ({} faces, {} into the static cache, {} moving casters kept out of it); {} casting, {} of them not drawn yet; {} of those pre-drawn out of view",
                 p.lights.len(),
                 p.faces,
                 p.static_faces,
+                p.moving,
                 casting.len(),
                 casting.iter().filter(|s| s.fresh).count(),
                 p.unseen.len()
@@ -3061,7 +3069,9 @@ type Shapes<'a> = (&'a GlobalTransform, Option<&'a Aabb>, Has<LightFixture>, Opt
 /// `calculate_bounds` gives it no `Aabb` until the mark comes off) is told the same way.
 /// Until #6597 such a shape was kept in every list, the static cache's too [observed
 /// 2026-12-09: smoke `light-shadows-travel-body` counts about 23,000 such entries under the
-/// start's screen and 145 under the travel into the Atomic Wrangler]. That is taken to be
+/// start's screen and 145 under the travel into the Atomic Wrangler]. Since 7319570e83 the
+/// mark comes later in the frame, so such a shape can have its bounds first (#10469): the
+/// count covers both ([`Pass::moving`]). That is taken to be
 /// how a player's unposed shadow, arms out, stayed on a wall after a travel with an armour
 /// change until the light's next full redraw (player report on #6597) [hypothesis: the
 /// smoke run's frames did not show the copy on main].
@@ -3121,7 +3131,7 @@ fn skip_fixtures(
         let (to_static, composite) = state.lamps.get(&light).map_or((0, 0), |s| (s.to_static, s.composite));
         let mut dynamic_in = 0u8;
         let mut cuts = 0u64;
-        let mut unbounded = 0u64;
+        let (mut moving, mut unbounded) = (0u64, 0u64);
         let at = t.translation();
         let mut lists: Vec<&mut Vec<Entity>> = Vec::with_capacity(6);
         if let Some(cube) = cube {
@@ -3159,6 +3169,7 @@ fn skip_fixtures(
                 let Some(aabb) = aabb else {
                     if dynamic {
                         dynamic_in |= bit;
+                        moving += u64::from(into_cache);
                         unbounded += u64::from(into_cache);
                     }
                     return keeps_caster(into_cache, over_cache, dynamic);
@@ -3185,11 +3196,16 @@ fn skip_fixtures(
                 }
                 if dynamic {
                     dynamic_in |= bit;
+                    moving += u64::from(into_cache);
                 }
                 keeps_caster(into_cache, over_cache, dynamic)
             });
         }
+        state.pass.moving += moving;
         state.pass.unbounded += unbounded;
+        if state.predraw.screen && state.predraw.began.is_some() {
+            state.predraw.moving += moving;
+        }
         if cuts > 0 {
             state.pass.cut_casters += cuts;
             if let Some(s) = state.lamps.get_mut(&light) {
@@ -4035,6 +4051,7 @@ mod tests {
             composited: 40,
             put_back: 5,
             promoted: 2,
+            moving: 9,
             unbounded: 8,
             quiet: 4,
             lost: 1,
@@ -4053,7 +4070,7 @@ mod tests {
         assert!(s.contains("distance fade (on) 2.5 lights fading a frame"), "{s}");
         assert!(s.contains("face culling (on) 0.30 marked faces held out of view a frame;"), "{s}");
         assert!(
-            s.contains("static cache (on) 0.12 static redraws (faces) a frame, 0.40 dynamic recomposites a frame, 0.52 layer copies a frame, 5 faces put back after a static redraw, 4 of them drawn quietly, 2 shapes became dynamic, 8 moving casters without bounds kept out of the cache, 1 draws lost out of view; 0.25 marked lights waited a frame for a draw, the longest 3 frames; 6 redraws for casters not ready (9 views drawn with casters missing, 2 while a pipeline was built); 5 lights changed cube texture;"),
+            s.contains("static cache (on) 0.12 static redraws (faces) a frame, 0.40 dynamic recomposites a frame, 0.52 layer copies a frame, 5 faces put back after a static redraw, 4 of them drawn quietly, 2 shapes became dynamic, 9 moving casters (8 without bounds) kept out of the cache, 1 draws lost out of view; 0.25 marked lights waited a frame for a draw, the longest 3 frames; 6 redraws for casters not ready (9 views drawn with casters missing, 2 while a pipeline was built); 5 lights changed cube texture;"),
             "{s}"
         );
         assert!(s.contains("loading-screen pre-draw (on) 7 lights;"), "{s}");
@@ -4149,13 +4166,119 @@ mod tests {
             let state = app.world().resource::<LampShadowState>();
             if into {
                 assert_eq!(kept, &vec![wall], "only the static shape goes into the cache");
-                assert_eq!(state.pass.unbounded, 2);
+                assert_eq!((state.pass.moving, state.pass.unbounded), (2, 2));
                 assert_eq!(state.lamps[&light].dynamic_faces, 1, "the face is composited next, the body put back");
             } else {
                 assert_eq!(kept, &vec![body, hat], "the moving ones are drawn over the cache");
-                assert_eq!(state.pass.unbounded, 0);
+                assert_eq!((state.pass.moving, state.pass.unbounded), (0, 0));
             }
         }
+    }
+
+    /// #10469: through the plugin itself, with the marks of a loading screen (pipeline_prewarm.rs)
+    /// and Bevy's culling: no moving shape is ever in a face drawn into a lamp's static cache,
+    /// whether it has bounds or not (which of the two it is under the screen depends on
+    /// whether its bounds were worked out before it was marked), and each is drawn over it.
+    /// The shapes: a skinned one, a rigid one under an actor's rig, one on the player's body's
+    /// layer, and a model a script attaches to an actor (nif_attachments.rs, spawned in
+    /// `PostUpdate`), new in a frame that draws the caches.
+    #[test]
+    fn no_moving_shape_goes_into_a_static_cache_under_a_loading_screen() {
+        #[derive(Resource, Default)]
+        struct Seen {
+            cache: EntityHashSet,
+            over: EntityHashSet,
+        }
+        #[derive(Resource)]
+        struct Attach {
+            rig: Entity,
+            bounds: Option<Aabb>,
+            shapes: Vec<Entity>,
+        }
+        fn see(lights: Query<(Entity, &CubemapVisibleEntities, &PointLight)>, state: Res<LampShadowState>, mut seen: ResMut<Seen>) {
+            for (e, faces, light) in &lights {
+                let Some(s) = state.lamps.get(&e).filter(|_| light.shadow_maps_enabled) else { continue };
+                for (face, list) in faces.iter().enumerate() {
+                    if s.to_static & (1 << face) != 0 {
+                        seen.cache.extend(list.entities.iter().copied());
+                    } else if s.composite & (1 << face) != 0 {
+                        seen.over.extend(list.entities.iter().copied());
+                    }
+                }
+            }
+        }
+        // A shape 200 units in front of the lamp, wide enough to be no fixture and not cut off.
+        fn shape(commands: &mut Commands, bounds: Option<Aabb>) -> Entity {
+            let e = commands.spawn((Mesh3d::default(), Transform::from_xyz(0.0, 0.0, -200.0), Visibility::Visible)).id();
+            if let Some(b) = bounds {
+                commands.entity(e).insert(b);
+            }
+            e
+        }
+        fn attach(mut commands: Commands, mut a: ResMut<Attach>) {
+            let e = shape(&mut commands, a.bounds);
+            commands.entity(e).insert(ChildOf(a.rig));
+            a.shapes.push(e);
+        }
+        let mut wrong: Vec<String> = Vec::new();
+        for bounds in [None, Some(Aabb::from_min_max(Vec3::splat(-150.0), Vec3::splat(150.0)))] {
+            let mut sky = crate::sky::SkyState::default();
+            (sky.shadow_distance, sky.shadow_reach) = (4000.0, 1.0);
+            let mut app = App::new();
+            // Without a renderer some of Bevy's systems lack their resources: they are skipped.
+            // The ones meant here must run, or no shape is seen in the lists below.
+            app.set_error_handler(bevy::ecs::error::warn)
+                .add_plugins((MinimalPlugins, AssetPlugin::default(), TransformPlugin))
+                .init_asset::<Image>()
+                .add_plugins((bevy::mesh::MeshPlugin, bevy::camera::CameraPlugin, bevy::light::LightPlugin))
+                .insert_resource(sky)
+                .insert_resource(nvf_play::loading::Loading::starting_for_test(false))
+                .init_resource::<Seen>()
+                .add_plugins((crate::pipeline_prewarm::PipelinePrewarmPlugin, LightShadowsPlugin(LightShadowMode::Quality)))
+                .add_systems(PostUpdate, attach.in_set(crate::nif_mirror::MirrorSystems).before(TransformSystems::Propagate))
+                .add_systems(PostUpdate, see.after(skip_fixtures));
+            let world = app.world_mut();
+            world.spawn((Camera3d::default(), crate::fly::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }));
+            let light = PointLight { range: 600.0, intensity: 1000.0, ..default() };
+            world.spawn((light, ShadowSource(SourceKind::Attached), Transform::from_xyz(0.0, 0.0, -300.0)));
+            let mut queue = bevy::ecs::world::CommandQueue::default();
+            let mut commands = Commands::new(&mut queue, world);
+            let rig = crate::limbs::ActorRig { reference: 7, base: 8, body: 8, skeleton: String::new(), skel: default(), nodes: vec![], base_scale: 1.0 };
+            let rig = commands.spawn((rig, Transform::default(), Visibility::Visible)).id();
+            let [wall, skinned, hat, body] = [(); 4].map(|()| shape(&mut commands, bounds));
+            commands.entity(skinned).insert(SkinnedMesh { inverse_bindposes: Handle::default(), joints: Vec::new() });
+            commands.entity(hat).insert(ChildOf(rig));
+            commands.entity(body).insert(RenderLayers::layer(crate::sky::BODY_LAYER));
+            queue.apply(world);
+            world.insert_resource(Attach { rig, bounds, shapes: Vec::new() });
+            for _ in 0..12 {
+                // The lamps' caches are due every frame, as while the cells arrive.
+                for s in app.world_mut().resource_mut::<LampShadowState>().lamps.values_mut() {
+                    (s.dirty, s.static_dirty) = (ALL_FACES, ALL_FACES);
+                }
+                app.update();
+            }
+            let has = |e: Entity| app.world().get::<Aabb>(e).is_some();
+            assert!([wall, skinned, hat, body].iter().all(|&e| has(e) == bounds.is_some()), "the case is the one meant");
+            assert!(app.world().get::<bevy::camera::visibility::NoFrustumCulling>(hat).is_some(), "marked by the screen");
+            let (seen, attached) = (app.world().resource::<Seen>(), &app.world().resource::<Attach>().shapes);
+            let state = app.world().resource::<LampShadowState>();
+            let (moving, unbounded, screen) = (state.pass.moving, state.pass.unbounded, state.predraw.moving);
+            if moving == 0 || screen == 0 || unbounded != if bounds.is_some() { 0 } else { moving } {
+                wrong.push(format!("counted {moving} moving, {unbounded} without bounds, {screen} under the screen (bounds: {})", bounds.is_some()));
+            }
+            let case = if bounds.is_some() { "with bounds" } else { "without bounds" };
+            if !seen.cache.contains(&wall) {
+                wrong.push(format!("{case}: the static shape is not in the cache"));
+            }
+            for (name, shapes) in [("skinned", &[skinned][..]), ("under a rig", &[hat]), ("the body's", &[body]), ("attached by a script", attached)] {
+                let (cached, over) = (shapes.iter().filter(|e| seen.cache.contains(*e)).count(), shapes.iter().filter(|e| seen.over.contains(*e)).count());
+                if cached > 0 || over == 0 {
+                    wrong.push(format!("{case}, {name}: {cached} of {} in the cache, {over} drawn over it", shapes.len()));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
@@ -4287,6 +4410,123 @@ mod tests {
         assert_eq!(phase.nvf_retain_binned(|_, _| true), 0);
         assert_eq!(phase.nvf_retain_binned(|e, i| e != c || i != InputUniformIndex(7)), 1);
         assert!([b, d].iter().all(|e| phase.nvf_is_binned(*e)) && !phase.nvf_is_binned(c));
+    }
+
+    /// #10442 (vendored bevy_render, "batch sets of this frame"): the draw count buffer covers
+    /// every batch set any phase is drawn with, also one added in the frame, and a lamp's kept
+    /// phase that nothing prepared this frame holds none of an earlier, longer frame's.
+    #[test]
+    fn every_shadow_batch_set_lies_inside_this_frames_draw_count_buffer() {
+        use bevy::ecs::system::{RunSystemOnce, SystemParamItem};
+        use bevy::pbr::{nvf_draw_count_fits, MeshInputUniform, Shadow, ShadowBatchSetKey, ShadowBinKey};
+        use bevy::render::batching::gpu_preprocessing::{
+            batch_and_prepare_binned_render_phase, GpuPreprocessingMode, IndirectBatchSet, IndirectParametersBuffersSettings, PhaseBatchedInstanceBuffers, PhaseIndirectParametersBuffers,
+            UntypedPhaseIndirectParametersBuffers,
+        };
+        use bevy::render::batching::{GetBatchData, GetFullBatchData};
+        use bevy::render::mesh::allocator::MeshSlabs;
+        use bevy::render::render_phase::{BinnedRenderPhaseType, DrawFunctionId, InputUniformIndex, ViewBinnedRenderPhases};
+        use bevy::render::render_resource::CachedRenderPipelineId;
+        use bevy::render::sync_world::MainEntity;
+        use bevy::render::view::{ExtractedView, RetainedViewEntity};
+        use nonmax::NonMaxU32;
+
+        /// Batch data with nothing in it: the test is about the batch sets alone.
+        struct Plain;
+        impl GetBatchData for Plain {
+            type Param = ();
+            type BatchCompareData = ();
+            type BatchSetCompareData = ();
+            type BufferData = Vec4;
+            fn get_batch_data(_: &SystemParamItem<()>, _: (Entity, MainEntity)) -> Option<(Vec4, Option<((), ())>)> {
+                None
+            }
+        }
+        impl GetFullBatchData for Plain {
+            type BufferInputData = MeshInputUniform;
+            fn get_binned_batch_data(_: &SystemParamItem<()>, _: MainEntity) -> Option<Vec4> {
+                None
+            }
+            fn get_index_and_compare_data(_: &SystemParamItem<()>, _: MainEntity) -> Option<(NonMaxU32, Option<((), ())>)> {
+                None
+            }
+            fn get_binned_index(_: &SystemParamItem<()>, _: MainEntity) -> Option<NonMaxU32> {
+                None
+            }
+            fn write_batch_indirect_parameters_metadata(_: bool, _: u32, _: Option<NonMaxU32>, _: &mut UntypedPhaseIndirectParametersBuffers, _: u32) {}
+        }
+
+        let mut world = World::new();
+        world.insert_resource(IndirectParametersBuffersSettings { allow_copies_from_indirect_parameter_buffers: false });
+        world.init_resource::<PhaseIndirectParametersBuffers<Shadow>>();
+        world.init_resource::<PhaseBatchedInstanceBuffers<Shadow, Vec4>>();
+        world.init_resource::<ViewBinnedRenderPhases<Shadow>>();
+        let view_of = |world: &mut World| {
+            let light = MainEntity::from(world.spawn_empty().id());
+            RetainedViewEntity::new(light, None, 0)
+        };
+        let (lamp, sun) = (view_of(&mut world), view_of(&mut world));
+        let extracted = |retained_view_entity| ExtractedView {
+            retained_view_entity,
+            clip_from_view: Mat4::IDENTITY,
+            world_from_view: GlobalTransform::IDENTITY,
+            clip_from_world: None,
+            target_format: bevy::render::render_resource::TextureFormat::Depth32Float,
+            viewport: UVec4::new(0, 0, 64, 64),
+            color_grading: Default::default(),
+            invert_culling: false,
+        };
+        // One mesh in a batch set of its own (another draw function each).
+        let add = |world: &mut World, view: RetainedViewEntity, set: u32| {
+            let mesh = MainEntity::from(world.spawn_empty().id());
+            let key = ShadowBatchSetKey { pipeline: CachedRenderPipelineId::INVALID, draw_function: DrawFunctionId(set), material_bind_group_index: None, slabs: MeshSlabs::default() };
+            let bin = ShadowBinKey { asset_id: AssetId::<Mesh>::default().untyped() };
+            let mut phases = world.resource_mut::<ViewBinnedRenderPhases<Shadow>>();
+            phases.get_mut(&view).unwrap().add(key, bin, (Entity::PLACEHOLDER, mesh), InputUniformIndex(set), BinnedRenderPhaseType::MultidrawableMesh);
+        };
+        // A frame's batching, into draw count buffers begun anew as each frame's are.
+        let batch = |world: &mut World| {
+            world.resource_mut::<PhaseIndirectParametersBuffers<Shadow>>().buffers.clear();
+            world.run_system_once(batch_and_prepare_binned_render_phase::<Shadow, Plain>).unwrap();
+        };
+        let indices = |world: &World, view: RetainedViewEntity| world.resource::<ViewBinnedRenderPhases<Shadow>>()[&view].nvf_batch_set_indices();
+        let covered = |world: &World| {
+            let sets = world.resource::<PhaseIndirectParametersBuffers<Shadow>>().buffers.batch_set_count(false);
+            let each = size_of::<IndirectBatchSet>() as u64;
+            [lamp, sun].iter().flat_map(|v| indices(world, *v)).all(|i| nvf_draw_count_fits(u64::from(i) * each, sets as u64 * each))
+        };
+
+        for view in [lamp, sun] {
+            world.resource_mut::<ViewBinnedRenderPhases<Shadow>>().prepare_for_new_frame(view, GpuPreprocessingMode::Culling);
+        }
+        let lamp_view = world.spawn(extracted(lamp)).id();
+        for set in 0..3 {
+            add(&mut world, lamp, set);
+        }
+        batch(&mut world);
+        assert_eq!(indices(&world, lamp), [0, 1, 2]);
+        assert!(covered(&world));
+
+        // The lamp is left out, its phase kept as it is; the sun draws one batch set.
+        world.despawn(lamp_view);
+        world.spawn(extracted(sun));
+        world.resource_mut::<ViewBinnedRenderPhases<Shadow>>().prepare_for_new_frame(sun, GpuPreprocessingMode::Culling);
+        add(&mut world, sun, 0);
+        batch(&mut world);
+        assert_eq!(indices(&world, sun), [0]);
+        assert!(indices(&world, lamp).is_empty(), "none of the longer frame's: {:?}", indices(&world, lamp));
+        assert!(covered(&world));
+
+        // Back, without having been prepared, and with a batch set added in this frame.
+        world.spawn(extracted(lamp));
+        add(&mut world, lamp, 3);
+        add(&mut world, sun, 1);
+        batch(&mut world);
+        assert_eq!((indices(&world, lamp).len(), indices(&world, sun).len()), (4, 2), "each set once");
+        assert!(covered(&world));
+
+        // The player's log: a count at the very end of the buffer.
+        assert!(!nvf_draw_count_fits(9360, 9360) && nvf_draw_count_fits(9352, 9360) && !nvf_draw_count_fits(u64::MAX, 9360));
     }
 
     #[test]

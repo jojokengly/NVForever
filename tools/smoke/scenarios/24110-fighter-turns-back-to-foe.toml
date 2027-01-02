@@ -1,0 +1,21 @@
+[[scenario]]
+name = "fighter-turns-back-to-foe"
+source = "issue #9215 (player report R-QQ6LZA5M; docs/design/alert.md §2, `awareness::TARGET_HOLD`) [design]: a fighter that turns its back on a sneaking player forgot them within a quarter of a second; it now knows of its foe for 10 s after it last detected it, and turns back to it"
+note = "detection-combat-target-sneak's cleared runway. The player sneaks from 2 s and stands still, 690 units west of GoodspringsSettler01Ref, which is kept from walking (SpeedMult 0) and from fleeing (Confidence 4), faces the player (SetAngle z 270) and is set on them at 6 s. A person stands on its heading for the first 1.1 s of a fight; within it, at 6.5 s, a script turns it away (z 90): later the fight's lock on its target would undo the turn in one frame. Its back turned, it does not detect the player; it then turns round by itself and does. At 11 s the player is cloaked (Invisibility 100, Sneak 60) and hidden from it, facing them or not, so nothing renews what it knows: 10 s later it knows of them no longer, 5 s before it is Lost. Written without a game run"
+areas = ["detection", "alert", "combat"]
+paths = ["crates/fnv-game/src/awareness.rs", "crates/fnv-game/src/holding.rs", "engine/nvforever/src/detection.rs", "engine/nvforever/src/residents.rs", "crates/fnv-ai/src/alert.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "1:killall;1.3:close", NVF_PLAY_TEST_CONTROL = "2:sneak", NVF_PLAY_TEST_SCRIPT = "3:set_av:GoodspringsSettler01Ref:Perception:5,3:set_av:GoodspringsSettler01Ref:Confidence:4,3:set_av:GoodspringsSettler01Ref:SpeedMult:0,5:moveto:GoodspringsSettler01Ref:player:690:0:0,5.8:call:GoodspringsSettler01Ref:SetAngle:z:270,6:combat:GoodspringsSettler01Ref:player,6.5:call:GoodspringsSettler01Ref:SetAngle:z:90,11:set_av:player:Sneak:60,11:set_av:player:Invisibility:100" }
+args = ["--cell", "Goodsprings", "--pos=39511,-116487,6180", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 25
+order = [[
+  { re = 'alert: \S+ 00104F03 \S+ → Combat', label = "the settler fights the player" },
+  { text = "test aid calls SetAngle on GoodspringsSettler01Ref", label = "a script turns it away" },
+  { re = 'detection: \S+ 00104F03 → the player: detected → (noticed|hidden) .*out of view', label = "its back turned, it does not detect the player" },
+  { re = 'alert: \S+ 00104F03 does not detect the player now, but knows of it', label = "it still knows of the player" },
+  { re = 'alert: \S+ 00104F03 detects the player again, [0-3]\.\d s after', label = "it turns back and detects the player" },
+  { re = 'alert: \S+ 00104F03 does not detect the player now, but knows of it', label = "the player hides from it" },
+  { re = 'alert: \S+ 00104F03 knows of the player no longer, 10\.[0-5] s after it last detected it', label = "it knows of the player for 10 s" },
+]]
+forbid = [
+  { re = 'alert: \S+ 00104F03 Combat → ', until = 'alert: \S+ 00104F03 knows of the player no longer', label = "the fight ends first" },
+]

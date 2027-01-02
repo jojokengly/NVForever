@@ -69,6 +69,8 @@ pub const PUSH_SHARE: f32 = 0.5;
 /// long at any physics rate].
 pub const HELD_SHARE: f32 = 0.5;
 pub const HELD_SECS: f32 = 0.5;
+/// Room under which a lunge counts as touching ([`clip_lunge`]), game units [design].
+const TOUCHING: f32 = 0.01;
 /// The player as the actor of a [`Block`] or a [`Push`] (its reference's FormID).
 pub const PLAYER: u32 = fnv_sim::FormId::PLAYER_REF.0;
 
@@ -126,6 +128,9 @@ pub struct ActorBlocks {
     /// they were when the attack began, so a lunge moves nobody [design; owner
     /// 2026-10-11: a dog gets into range and bites, it does not push the player around].
     pub attacking: std::collections::HashSet<u32>,
+    /// Code mods' walls only the player is stopped by (`crate::codemod_barrier`, #8670):
+    /// clipped against after the walking actors, before the player.
+    pub player_walls: Vec<Block>,
     /// Actors their attack clip carries (nvforever `attack_anims`, `residents`): their
     /// characters are stopped by the blocks as any walk is, but push nobody aside
     /// ([`clip_pushing_nobody`]) [design: a lunge stops at the player, as a bite does
@@ -206,6 +211,32 @@ impl Block {
         let c = self.nearest(p);
         (p[0] - c[0]).hypot(p[1] - c[1]) - (self.radius + radius)
     }
+
+    /// How much of the straight step `by` from `p` (0 to 1) a character of `radius` makes
+    /// before it touches the block: 0 when it touches already and would go further in;
+    /// `None` when nothing of the block is in the way.
+    fn step_to_touch(&self, p: [f32; 2], by: [f32; 2], radius: f32) -> Option<f32> {
+        let len = by[0].hypot(by[1]);
+        if len < 1e-6 {
+            return None;
+        }
+        // On by the room there is each time: that never goes too far, and straight at a
+        // person once is enough.
+        let mut t = 0.0;
+        for _ in 0..32 {
+            let at = [p[0] + by[0] * t, p[1] + by[1] * t];
+            let room = self.room(at, radius);
+            if room < TOUCHING {
+                let c = self.nearest(at);
+                return ((at[0] - c[0]) * by[0] + (at[1] - c[1]) * by[1] < 0.0).then_some(t);
+            }
+            t += room / len;
+            if t >= 1.0 {
+                return None;
+            }
+        }
+        None
+    }
 }
 
 /// The horizontal velocity a character with its feet at `feet`, of `radius` and `height`,
@@ -225,6 +256,27 @@ pub fn clip(me: u32, velocity: [f32; 2], feet: [f32; 3], radius: f32, height: f3
 #[allow(clippy::too_many_arguments)]
 pub fn clip_pushing_nobody(me: u32, velocity: [f32; 2], feet: [f32; 3], radius: f32, height: f32, dt: f32, blocks: &mut [Block]) -> [f32; 2] {
     clip_inner(me, velocity, feet, radius, height, dt, blocks, None)
+}
+
+/// The velocity of a character its attack clip carries (`crate::player::Lunge`), and
+/// whether a block stopped it in this step: straight on to where it touches the first block
+/// in its way and no further, without pushing it and without sliding round it [observed:
+/// the original's player, #11367, actors.md §8.13]. One caught inside a block still gets
+/// out of it, as in [`clip`].
+pub fn clip_lunge(me: u32, velocity: [f32; 2], feet: [f32; 3], radius: f32, height: f32, dt: f32, blocks: &mut [Block]) -> ([f32; 2], bool) {
+    let (at, by) = ([feet[0], feet[1]], [velocity[0] * dt, velocity[1] * dt]);
+    let mut share = None;
+    let mut inside = false;
+    for b in blocks.iter().filter(|b| b.actor != me && feet[2] < b.top && feet[2] + height > b.bottom) {
+        inside |= b.room(at, radius) < -TOUCHING;
+        if let Some(t) = b.step_to_touch(at, by, radius) {
+            share = Some(share.map_or(t, |s: f32| s.min(t)));
+        }
+    }
+    let k = share.unwrap_or(1.0);
+    let go = [velocity[0] * k, velocity[1] * k];
+    let go = if inside { clip_pushing_nobody(me, go, feet, radius, height, dt, blocks) } else { go };
+    (go, share.is_some())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -346,7 +398,7 @@ mod tests {
 
     #[test]
     fn the_torso_is_the_first_torso_part() {
-        let seg = |part, limb, a: [f32; 3], b: [f32; 3]| PartSegment { part, limb, a, b, radius: None };
+        let seg = |part, limb, a: [f32; 3], b: [f32; 3]| PartSegment { part, limb, a, b, radius: None, fitted: false };
         let segs = [
             seg(0, Limb::Head, [0.0, 0.0, 112.0], [0.0, 0.0, 128.0]),
             seg(1, Limb::Torso, [1.0, 0.0, 70.0], [2.0, 0.0, 90.0]),
@@ -450,6 +502,56 @@ mod tests {
             feet[1] += v[1] * DT;
         }
         (feet, all)
+    }
+
+    /// A lunge of 300 units in 0.3 s at people who may be pushed: how far it goes, and
+    /// whether it was stopped. Nobody is pushed.
+    fn lunge(mut feet: [f32; 3], blocks: &[Block]) -> ([f32; 3], bool) {
+        let mut stopped = false;
+        for _ in 0..18 {
+            let mut now = blocks.to_vec();
+            let (v, hit) = clip_lunge(PLAYER, [0.0, 1000.0], feet, 22.0, 128.0, DT, &mut now);
+            assert_eq!(now, blocks, "nobody is moved");
+            stopped |= hit;
+            feet[0] += v[0] * DT;
+            feet[1] += v[1] * DT;
+        }
+        (feet, stopped)
+    }
+
+    /// #11367: a lunge ends where the bodies touch, straight at a person and a little off
+    /// the line, and does not slide round; a step back is free.
+    #[test]
+    fn a_lunge_stops_where_the_bodies_touch() {
+        for aside in [0.0, 3.0, -12.0, 30.0] {
+            let b = person([aside, 150.0]).standing_at([aside, 150.0]);
+            let (end, stopped) = lunge([0.0; 3], &[b]);
+            assert!(stopped && end[0] == 0.0, "{aside}: {end:?}");
+            assert!(b.room([end[0], end[1]], 22.0).abs() < 0.1 && end[1] < 150.0, "{aside}: {end:?}");
+            let (back, hit) = clip_lunge(PLAYER, [0.0, -60.0], end, 22.0, 128.0, DT, &mut [b]);
+            assert_eq!((back, hit), ([0.0, -60.0], false), "{aside}");
+        }
+    }
+
+    #[test]
+    fn a_lunge_with_room_goes_all_the_way() {
+        // Nobody; beside the way; behind; overhead.
+        let over = Block::character(7, [0.0, 150.0, 200.0], 22.0, 128.0, true);
+        for blocks in [vec![], vec![person([50.0, 150.0])], vec![person([0.0, -60.0])], vec![over]] {
+            let (end, stopped) = lunge([0.0; 3], &blocks);
+            assert!(!stopped && end[0] == 0.0 && (end[1] - 300.0).abs() < 0.01, "{end:?}");
+        }
+    }
+
+    #[test]
+    fn a_lunge_stops_at_a_long_body_and_gets_out_of_one() {
+        // A creature across the way, its torso 60 units long.
+        let b = Block { actor: 3, a: [-20.0, 150.0], b: [40.0, 150.0], radius: 30.0, bottom: 0.0, top: 90.0, pushable: true };
+        let (end, stopped) = lunge([0.0; 3], &[b]);
+        assert!(stopped && (end[1] - 98.0).abs() < 0.1 && end[0] == 0.0, "{end:?}");
+        // Caught 10 units inside: no further in, and out at the usual pace.
+        let (v, hit) = clip_lunge(PLAYER, [0.0, 1000.0], [0.0, 108.0, 0.0], 22.0, 128.0, DT, &mut [b]);
+        assert!(hit && (v[1] + PUSH_OUT).abs() < 0.01 && v[0].abs() < 1e-3, "{v:?}");
     }
 
     #[test]

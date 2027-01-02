@@ -2,7 +2,7 @@
 name = "photo-mode-path"
 source = "#6182 stage 2: Photo Mode's Path tab adds keys at the camera; a path played once, twice, gives the same camera pose at the same seconds and leaves the camera at its last key; the lock, a mouse bump and a flight half a second into the first replay leave it on the path; a loop goes round and stops on request (docs/design/photo-mode.md \"Camera paths\"). The replay clock is the aid's fixed 0.1 s a frame, so the run holds at any frame rate (about 5 fps on the smoke machine)"
 areas = ["ui"]
-paths = ["engine/nvf-play/src/photo_mode.rs", "engine/nvf-play/src/photo_path_tab.rs", "engine/nvf-play/src/photo_path.rs", "engine/nvf-play/src/camera_path.rs"]
+paths = ["engine/nvf-play-photo/src/photo_mode.rs", "engine/nvf-play-photo/src/photo_path_tab.rs", "engine/nvf-play-photo/src/photo_path.rs", "engine/nvf-play-photo/src/camera_path.rs"]
 env = { NVF_PLAY_TEST_GOTO = "1:-68375:4800:8600", NVF_PLAY_TEST_PHOTO = "10:open,10.2:tab=4,10.3:path=step=1,10.4:path=clock=0.1,10.5:path=samples=0.45:1.05:1.65,11:path=add,11.5:fly=300,12:path=add,12.4:orbit=40,12.6:set=zoom=50,13:path=add,13.4:path=poke=0.5,13.5:path=play,14:path=play,15:path=loop,31:path=stop,31.5:close" }
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--fov", "75"]
 run_seconds = 36

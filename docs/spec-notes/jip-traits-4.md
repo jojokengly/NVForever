@@ -1,6 +1,6 @@
 # Spec note: JIP LN batch 4 (record traits and game-state getters)
 
-The fourth JIP batch (issue #955, `crates/fnv-game/src/nvse_jip4.rs`, 2026-10-30). The
+The fourth JIP batch (issue #955, `crates/fnv-extender/src/nvse_jip4.rs`, 2026-10-30). The
 census (`extender_census`) counted 390 of JIP LN's 768 functions unbuilt before it, and 344
 after. The owner's mod lists (docs/handoff/modlist-function-counts.json) call only 40 of the
 390 names, each a few times, and most of those need the engine: the cursor, NIF material
@@ -243,6 +243,12 @@ not decode yet.
   authored and cloned `SOUN` entries, and restores mutated authored `SOUN`s while
   pruning all stale clones across sessions (including when a new session reuses a
   deterministic clone FormID such as `0x00FE_0000` for a non-`SOUN` form).
+- The path `SetSoundSourceFile` gives may be a folder, as a record's `FNAM` may: each
+  playing takes one of the folder's `.wav` and `.ogg` files [hypothesis: from mods' use,
+  Titans of the New West gives folders (#2541); not tried in the original]. The folder need
+  not be one a `SOUN` record names: when a script's paths change, `script_sound_files` has
+  the folders not known yet listed on a worker (`Sfx::list_folders`), and a sound of theirs
+  waits for the list [design].
 - [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 2026-11-24,
   `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters,
   `w4c_b1_21_sound_and_diff_bounds` (`tools/capture/nvse/catalogs/wave4c_extenders.json`,
@@ -265,12 +271,18 @@ not decode yet.
   up (the engine's frame time changes every frame, so the frame count times the current
   one is no clock, #1297) [hypothesis: a loaded save does not start a new session].
 - `GetPCDetectionState` [documented: -1 n/a, 0 hidden, 1 caution, 2 detected, 3 danger]:
-  the highest band any actor has the player in (`detection::Detections::highest`): hidden 0,
-  noticed 1, detected 2, and 3 when any actor that has the player in the detected band
-  fights the player, not only the highest one (#7052)
+  the state the HUD's sneak word shows, by the same rule (`Game::player_sneak_state`,
+  hud.md §9, #9519) [hypothesis: the four names are the word's]: 3 when an actor fights the
+  player, else 1 when a hostile searches for the player (Alert, Lost), else 2 when an actor
+  not with the player detects the player, else 0. Caution follows the actor's state and not
+  its detection band [observed: alert_quick_drop_10, npc-behaviour-compare.md §17.2: 1 while
+  a lone Fiend was in Alert, and still 1 for 10.36 s after the player was hidden from it].
   [observed: jip4, 2 in the `nvftest` save, where Ringo, not hostile, stands near the
-  player; hypothesis: 3 in combat, not probed]. With no measure it reads 0. NVForever never reads
-  -1, because the function runs only in a game.
+  player; jip_alert, 3 with five Fiends fighting the player.] A neutral actor that only
+  notices the player leaves it 0 (until #9519 it read 1 while the word said `[HIDDEN]`)
+  [hypothesis: no capture has such an actor alone; observer check
+  9519-neutral-notices-the-player]. NVForever never reads -1, because the function runs
+  only in a game.
 - `GetRefType` [documented: the type code of the reference, not its base; observed: Fallout:
   New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 2026-11-25, `GSDocMitchellHouse`
   (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy (read-only probe;
@@ -364,3 +376,12 @@ from five quests only.
 ## Wave 6D-9 Live Observation (2026-11-25)
 
 - **Quest flag bounds & post-`CompleteQuest` objective edge cases (`GetQuestFlag`)** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_12_quest_flags_and_objective_edge_indices`: `PROBE|w6d9_12_quest_flags_and_objective_edge_indices|flg(neg=0,oob=0,b3=0->1)|o999(d=0,c=0)|afterComp(d=0,c=0)`]: confirms `GetQuestFlag` returns `0` for `-1`/`8`, nonexistent objective `999` stays `0`, and `SetObjectiveDisplayed`/`SetObjectiveCompleted` after `CompleteQuest` leave `d=0,c=0`.
+
+## Top-15 Real-Mod Review Live Observations (2026-12-28)
+
+- **`GetQuestFlag` flag 5 objective latching & flag 7 toggle** [observed 2026-12-28, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 5.28 (528)` + `ShowOffNVSE 1.84 (184)` + `SUP NVSE 8.55 (855)` + `ClimateControl 1.0`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (`harness.py emit`), catalog `tools/capture/nvse/catalogs/review_grad_top15_real_mods_20261228.json`; no DLL, PDB, or third-party source consulted, probe `t15_01_getquestflag`: `PROBE|t15_01_getquestflag|init(v0=0,v5=0,v7=0,c0=1,c5=0,c7=0)|f5(st=0,d1=1,d0=1,co=1,cp=1)|f7(cp=0,on=1,off=0,p1=1)`]: `StartQuest` alone leaves flag 5 at `0`, `SetObjectiveDisplayed ... 10 1` latches flag 5 to `1`, and hiding the objective (`SetObjectiveDisplayed ... 10 0`) keeps flag 5 at `1` (`d0=1`); flag 7 remains `0` after `CompleteQuest` and toggles `0 -> 1 -> 0` via `SetQuestFlag`.
+- **`GetQuestFlag` flag 5 objective latching & flag 7 toggle** [observed 2026-12-28, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (`harness.py emit`), catalog `tools/capture/nvse/catalogs/fix_get_quest_flag_20261228.json`; no DLL, PDB, or third-party source consulted, probe `fix_qf_01_getquestflag`: `PROBE|fix_qf_01_getquestflag|init(v0=0,v5=0,v7=0,c0=1,c5=0,c7=0)|f5(st=0,d1=1,d0=1,co=1,cp=1)|f7(cp=0,on=1,off=0,p1=1)`]: `StartQuest` alone leaves flag 5 at `0`, `SetObjectiveDisplayed ... 10 1` latches flag 5 to `1`, and hiding the objective (`SetObjectiveDisplayed ... 10 0`) keeps flag 5 at `1` (`d0=1`); flag 7 remains `0` after `CompleteQuest` and toggles `0 -> 1 -> 0` via `SetQuestFlag`. NVForever (`crates/fnv-extender/src/nvse_jip4.rs`) reads `QuestState::journal_added` for the persisted objective latch while preserving explicit `SetQuestFlag 5 0/1` overrides (persistence of explicit `quest_flag5` overrides across `ResetQuest` remains `[hypothesis]`) and `ResetQuest` clearing.
+
+## Wave 2 Top-20 Real-Mod Review Live Observation (`GetSessionTime`, 2026-12-29)
+
+- **`GetSessionTime` monotonicity and seconds unit** [observed 2026-12-29, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN 57.30` + `JohnnyGuitar 528` + `ShowOffNVSE 184`, 10 official base masters, isolated staging in `GSDocMitchellHouse` (`0x00103DF9`), catalog `tools/capture/nvse/catalogs/review_grad_top20_wave2_20261229.json`; no DLL or source consulted]: returned positive elapsed seconds advancing monotonically across 3-tick intervals (`t0=10.515`, `d1=0.407`, `d2=0.390`) (`PROBE|w2_14_getsessiontime|pos=1,inc=1/1|t0=10.515,d1=0.407,d2=0.390`).

@@ -309,3 +309,40 @@ fn coverage_counts_files_and_lines() {
     assert_eq!(c["lengths"]["seconds_total"], 7.5);
     assert_eq!(c["lengths"]["sample_rates"], serde_json::json!({"22050": 1, "24000": 3, "8000": 1}));
 }
+
+/// A later plugin that deletes a voice type, a line and a speaker leaves nothing of them
+/// (#10470).
+#[test]
+fn deleted_records_leave_the_index() {
+    const DELETED: u32 = 0x20;
+    let gone = |sig: &[u8; 4], fid: u32| record(sig, DELETED, fid, &[]);
+    let patch = [
+        tes4(&["Voice.esm"]),
+        group(*b"VTYP", 0, &gone(b"VTYP", VOICE_F)),
+        group(*b"NPC_", 0, &gone(b"NPC_", NPC)),
+        group(*b"QUST", 0, &gone(b"QUST", LONG_QUEST)),
+        group(*b"DIAL", 0, &[record(b"DIAL", 0, TOPIC, &[sub(b"EDID", z("TestTopicWithALongName"))]), group(TOPIC.to_le_bytes(), 7, &gone(b"INFO", LINE_C))].concat()),
+    ]
+    .concat();
+    let p = vec![Plugin::parse(&master(), "Voice.esm".into()).unwrap(), Plugin::parse(&patch, "Patch.esp".into()).unwrap()];
+    let ix = VoiceIndex::build(&LoadOrder::new(&p).unwrap());
+    assert!(ix.voice_types.contains_key(&VOICE_M) && !ix.voice_types.contains_key(&VOICE_F));
+    assert!(!ix.speakers.contains_key(&NPC) && !ix.speaker_forms.contains(&NPC));
+    assert!(ix.lines.contains_key(&LINE_A) && !ix.lines.contains_key(&LINE_C));
+    assert!(ix.edids.contains_key(&QUEST) && !ix.edids.contains_key(&LONG_QUEST));
+}
+
+/// A deleted topic takes its lines with it, unless a still later plugin brings it back
+/// (#10470).
+#[test]
+fn a_deleted_topics_lines_leave_the_index() {
+    let topic = |masters: &[&str], flags: u32| [tes4(masters), group(*b"DIAL", 0, &record(b"DIAL", flags, TOPIC, &[]))].concat();
+    let plugins = vec![
+        Plugin::parse(&master(), "Voice.esm".into()).unwrap(),
+        Plugin::parse(&topic(&["Voice.esm"], 0x20), "Patch.esp".into()).unwrap(),
+        Plugin::parse(&topic(&["Voice.esm"], 0), "Back.esp".into()).unwrap(),
+    ];
+    assert!(VoiceIndex::build(&LoadOrder::new(&plugins).unwrap()).lines.contains_key(&LINE_A));
+    let ix = VoiceIndex::build(&LoadOrder::new(&plugins[..2]).unwrap());
+    assert!(ix.lines.is_empty() && !ix.edids.contains_key(&TOPIC), "{:?}", ix.lines.keys());
+}

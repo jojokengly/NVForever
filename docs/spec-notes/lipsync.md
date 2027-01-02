@@ -375,6 +375,8 @@ the speaker is a drawn NPC with head parts:
   beards, eyebrows; eyes and upper teeth have nothing to apply) is drawn from a mesh of
   its own; each frame its vertices are: the model's, FaceGen-shaped as the actor's face
   is, plus Σ weight × displacement over the channels applied;
+- on Linux the mouth's time runs 70 ms behind the sound's, start, emotion and end alike,
+  since the larger output buffer there has the voice heard that much later (`AudioOut::added_delay`, #8618) [design];
 - **channels applied to the morphs**: the 16 phonemes, BlinkLeft/Right, the six brow
   channels, the squints and (since 2026-10-18) LookDown/Left/Right/Up — 30 channels; the
   Look channels move the eyes and the lids round them (§3.3); the brow-down, brow-in and
@@ -385,15 +387,28 @@ the speaker is a drawn NPC with head parts:
   sound's start are not shown [hypothesis]; after the last frame the face is at rest;
 - when the response ends or is cut (another line, the speaker gone) the weights fade to
   rest over 0.15 s [engine choice] and the actor gets its ordinary mesh back;
-- normals are not recomputed [engine choice].
+- while a menu holds the line, the mouth, the lids, the eyes' own channels and the head
+  stand still with the sound, at the moment it was held [design]. A line whose begin
+  script opens the menu is held at its sound's very start; the clock's rounding is not
+  allowed to put it before that, where nothing is shown: the face jumped between the
+  first frame and rest while the menu was up (#9143, `voice::sound_position`). What the
+  original does with such a line is not known (observer check
+  9143-line-whose-begin-script-opens-barter);
+- normals are not recomputed [engine choice];
+- the face rig is made when the actor is drawn and follows its outfit (`outfits.rs`,
+  `lips::redressed`): a head that comes out of a closed helmet gets one, and head parts
+  taken off leave it (#9539) [engineering]. An actor brought along by a trip is drawn anew at
+  the arrival, with a rig of its own; one that arrives in a closed helmet gets it when the
+  helmet comes off. Before that (0.10.1) its face stood still until it was drawn again
+  indoors [observed: a player's log, #9800].
 
 One log line per response: `lip: animating <path> (<tracks> tracks, <applied> applied;
 <frames> frames, <seconds> s from <start> s) speaker <who>: <shapes> shapes, <morphs>
 morphs; head turn up to <degrees>° (pitch <p>, roll <r>, yaw <y>); emotion <type>
 <value>` (the emotion part only for a response that has one, `emotion <type> <value>
 (no morph)` when its face has no morph for it), or `lip: skipped <path>: <reason>` (no
-`.lip`, or the speaker has no face rig: a creature, a robot, a talking activator, or an
-actor not drawn), and `lip: cut <path> …` when a response is skipped or interrupted
+`.lip`, or the speaker has no face rig: a creature, a robot, a talking activator, an
+actor whose head a closed helmet covers, or one not drawn), and `lip: cut <path> …` when a response is skipped or interrupted
 before its sound is over. At the end of a run: `lip summary: <n> responses animated,
 <n> skipped, <n> cut; head turned on <n> (largest <degrees>°); emotions shown on <n>
 (<type> <count>, …)`. `--no-lip` turns all of it off, and the idle face (§5.3) with it.
@@ -589,6 +604,43 @@ moment. What it reads (the sound's amplitude, or the `.lip`) is not known
   shows (`material_anim::actor_material_values`), so `Talking` (85) wins over the
   idle's 0 on the chest light, as bones blend by priority (actors.md §9.4).
 
+### 6.2 Talking activators with a `Talking` sequence in their model (issue #8963)
+
+**The data** [observed: issue #8963, `fnvtool sim activator-models` over Fallout3.esm and
+FalloutNV.esm]: two talking activators' models have a sequence named `Talking`. Harold
+(TACT `Harold`, "Talking Tree", `Creatures\Harold\HaroldAnimated.NIF`): `Talking` is
+0.83 s, clamped, and drives `Bip01 Head`'s transform and flame texture tracks; his
+breathing `Forward` (a 13.3 s loop) is started by `HaroldScript` on load. President
+Eden (`MQ09PresidentEden`, `ecvcontrolroomzaxmonitor01.nif`): `Talking` is 0.5 s and
+drives an emittance multiplier and a texture scale. Both are Fallout 3 records (Tale of
+Two Wastelands); Harold's lines have `.lip` files.
+
+[documented: GECK wiki TalkingActivator, Notes] "Talking Activators will use the Talk
+AnimGroup if it is present in their NIF and their voice lines have accompanying LIP
+files."
+
+**Built** (`engine/nvforever/src/talk_clips.rs`, `ObjectTalk`) [design where not marked]:
+
+- A drawn object with a group rig (`object_anims.rs`) whose model has a sequence named
+  `Talking` plays it while a line is said by that reference or through it (an intercom:
+  `nvf_play::voice::Spoken::through`).
+- Its time is the line's level by the creatures' rule (§6.1): the largest mouth-shape
+  weight of the `.lip` now, 0 to 1 of the sequence [engine choice, as §6.1]. A line
+  whose sound has no `.lip` holds 0.5 as a creature's does [hypothesis: the wiki's note
+  says the sequence is used when the lines have `.lip` files; whether one without plays
+  it at all is observer check 8963-talking-activator-sequence].
+- The object's group (Harold's `Forward`) plays on beneath: `Talking`'s bone tracks are
+  posed over what the group left on the same nodes, its root left out (the root carries
+  the placement); its material tracks are applied after the group's
+  (`nvf_assets::material_anim::MaterialOverlay`), replacing the members both drive. An
+  object's group is one clip, not a blend of layers, so there are no priorities here.
+- Between lines nothing of it plays: the nodes it moved return to the model's rest
+  pose (or the group's pose, where the group drives them), the material members it drove
+  to their stored values; a texture offset, scale or alpha stays where it left them, as
+  when an object's clip is replaced.
+- Whether the original loops `Talking` while the line plays or scrubs it by loudness,
+  as for the creatures, is open (observer-checks.md 59, observer check 8963-talking-activator-sequence).
+
 ## 7. Tools
 
 - `fnvtool voice lip <data> <plugins…> --path <archive path>` or `--info <FormID>
@@ -598,7 +650,9 @@ moment. What it reads (the sound's amplitude, or the `.lip`) is not known
 - `fnvtool voice lip-file <files…>`: the same for loose `.lip` files.
 - `fnvtool voice lip-coverage <data> <plugins…> [--lengths]`
   (`fnv.voice.lip_coverage/1`): the counts of §2 and §3; `--lengths` adds the comparison
-  with the sounds (§2.4, check 2).
+  with the sounds (§2.4, check 2). Sounds whose length is refused (zero, or longer than
+  any line; `VoiceBank::seconds`) are counted apart with their paths: two of the 60,702
+  [observed: the same command's `against_sound`, both of length 0; #10601].
 - `fnvtool actor tri <data> --nif-schema <dir> [--path <file>]` (`fnv.actor.tri/1`): the
   `.tri` files against their models (§4); with `--path`, each morph's scale and reach.
 
@@ -612,7 +666,7 @@ Screenshots are kept privately, outside the repository.
   completed at stage 200; 52 `voice: playing` lines (Doc Mitchell's 23 SayTo lines and
   the 29 responses of the two conversations) and 52 `lip: animating` lines, none
   skipped, none cut.
-- **Doc Mitchell's first line in close-up** ("You're awake. How about that.", 34 shots
+- **Doc Mitchell's first line in close-up** (34 shots
   0.1 s apart, each timed against the `lip: animating` log line): mouth a little open
   0.10 s in, open at 0.32 s ("You're"), rounded at 0.48 s (the w of "awake"), teeth
   showing at 0.78 s, closed from 1.0 to 1.3 s (the pause between the sentences), open

@@ -3,7 +3,7 @@
 The original's slot machine minigame: a slot machine of the Strip's casinos opens a menu
 where the player bets the casino's chips on three reels. Rules: `fnv_game::slots`; what
 the casino games share (the casino record, earnings, levels, the ban):
-`fnv_game::casino`; the menu: nvf-play `slots.rs` (drawn flat, §6).
+`fnv_game::casino`; the menu: nvf-minigames `slots.rs` (drawn flat, §6).
 
 Sources: FalloutNV.esm (the CSNO records, the machines' scripts, the SOUN and MESG
 records), `menus\slot_machine_menu.xml`, the models in `meshes\terminals\nv_slotmachine\`
@@ -60,40 +60,58 @@ observed: the five casinos]:
   the stops lie round the drum is not in the data; NVForever deals them out in turn
   (1, 2, 3, 4, 5, 6, W, 1, 2 … while each has stops left) [hypothesis]. The three reels
   are alike [hypothesis].
-- **A spin**: each reel stops at one of its 14 stops, each as likely [hypothesis: the
-  stops being the weights, as the record's name says]. With 2 of each, each symbol shows
-  on a reel 1 time in 7. Away from Luck 5 a line that pays nothing (high Luck) or one that
-  pays (low Luck) may be spun once more ([casino-luck.md](casino-luck.md) §5; the Luck
-  loading screen gives Luck a small effect on gambling [observed: `fnvtool esm decode
-  --edid LuckLoadScreen09`, LSCR 0x0002B39D]).
-- **The payline**: the middle row of the three reels [hypothesis: the payout screen
-  shows single rows].
-- **The payouts** [observed: the machine model's payout screen, `Payout_Screen` with the
-  shapes `Payout_Symbol1` … `Payout_Symbol6` and `Payout_SymbolS` and the numbers mapped
-  from `NV_SlotMachine-Minigame05.dds`, "= BET x" then the number, row by row]:
+- **A spin**: each reel stops at one of its 14 stops, two of each symbol. How often a kind of
+  line comes goes by the player's Luck, by the rule of
+  [casino-luck.md](casino-luck.md) §5 [hypothesis: tested on the original's spins]; among the stops that show that
+  kind of line each is as likely [design].
+- **The payline**: the middle row of the three reels [observed: the pictures of the reels
+  below; arrows on the machine point at it].
+- **The payouts**: a win comes on top of the bet. The bet stays the player's and the bet times
+  the number of the line is added; a lost spin costs the bet (`fnv_game::slots::multiple`, `net`).
 
-  | Row | Symbols shown | = BET x |
-  |---|---|---|
-  | 1 | three bells | 10 |
-  | 2 | three BARs | 20 |
-  | 3 | three sevens | 30 |
-  | 4 | three lemons | 40 |
-  | 5 | three grapes | 80 |
-  | 6 | three oranges | 160 |
-  | 7 | one cherry, in the left place | 2 |
-  | 8 | two cherries, in the two left places | 5 |
-  | 9 | three cherries | 10 |
+  | Row | On the line | The original pays, times the bet | Its payout list says "= BET x" |
+  |---|---|---|---|
+  | 1 | three bells | 10 | 10 |
+  | 2 | three BARs | 20 | 20 |
+  | 3 | three sevens | 30 | 30 |
+  | 4 | three lemons | 40 | 40 |
+  | 5 | three grapes | **60** | 80 |
+  | 6 | three oranges | **100** | 160 |
+  | 7 | one cherry, on any reel | 2 | 2 |
+  | 8 | two cherries, on any two reels | 5 | 5 |
+  | 9 | three cherries | 10 | 10 |
 
-  The rows' pictures are the shapes' textures (`Payout_Symbol5` uses Symbol6.dds, the
-  grapes; `Payout_Symbol6` Symbol7.dds, the orange; `Payout_SymbolS` Symbol5.dds, the
-  cherries) [observed]. Read as: three of a symbol on the line pay the bet times its
-  number; cherries pay by how many lie on the line from the left reel on (one in the
-  left place 2, the two left 5, all three 10) [hypothesis: from the rows' pictures]. "Pay"
-  is the chips handed back for the bet, which is taken as the reels spin: a win of
-  `= BET x 2` on a bet of 5 gives 10 chips, 5 more than staked [hypothesis].
-- With the shipped stops (each symbol 1 in 7 per reel) these pay back about 1.35 chips a
-  chip bet [design: arithmetic of the two hypotheses above]; the casinos' max winnings
-  end it (§4).
+  - **How far the chips move** [observed: The Tops, bets of 1, 2, 5 and 25, 134,123 spins, the
+    setup of [casino-luck.md](casino-luck.md) §2, 2026-12-29]: by one of these numbers times the bet,
+    or down by the bet, at each of the four bets, and always by what the status line said. No spin
+    paid 80 or 160. At other bets, up to 75, and at the other casinos: the same [hypothesis].
+  - **Which line pays which** [observed: the same day and setup, bet 1, Luck 1, 5 and 10:
+    pictures of the reels, 2,998 spins of one batch and the 1,489 wins of two others]: 33 pictures with a prize of 60 show
+    three grapes and 13 with 100 three oranges, and the other threes fit the table likewise. One cherry
+    paid 2 on the left reel 606 times, in the middle 628 and on the right 657; two paid 5 left and
+    middle 53 times, left and right 56, middle and right 54. On 32 of the 4,487 pictures (0.7%) the
+    reels show another line than was paid; why is not known (casino-luck.md §5).
+  - Counts, and how the pictures were taken and read: `slots_payouts.py`, `reel_pictures.py` and
+    `counts/slots-payouts.txt` in [tools/capture/casino_luck](../../tools/capture/casino_luck/README.md).
+  - **The payout list** is the machine model's payout screen [observed: `Payout_Screen` with the
+    shapes `Payout_Symbol1` … `Payout_Symbol6` and `Payout_SymbolS`, whose textures are the symbols'
+    (`Payout_Symbol5` uses Symbol6.dds, the grapes; `Payout_Symbol6` Symbol7.dds, the orange;
+    `Payout_SymbolS` Symbol5.dds, the cherries), and the numbers mapped from
+    `NV_SlotMachine-Minigame05.dds`]. It shows its cherries in the left places. NVForever's list keeps the
+    original's numbers, 80 and 160 too (`THREE_LISTED`), though neither game pays them [design].
+- By the rule of casino-luck.md §5 with these prizes, each symbol's three as likely, a chip bet brings
+  back:
+
+  | Luck | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | The original [observed: the 134,123 spins] | 0.49 | 0.58 | 0.69 | 0.73 | 0.87 | 0.99 | 1.29 | 1.45 | 2.14 | 2.56 |
+  | The rule | 0.49 | 0.57 | 0.65 | 0.73 | 0.86 | 1.00 | 1.24 | 1.57 | 2.00 | 2.52 |
+
+  So from Luck 7 the player gains; the casinos' max winnings end it (§4).
+- **Not taken up**: among the threes that Luck deals, the original's oranges, bells and cherries look
+  about half as frequent as the other four [observed: 1,534 wins opened by "You feel lucky.": 276 of
+  10, 236 of 20, 307 of 30, 271 of 40, 282 of 60, 162 of 100]. NVForever deals all seven alike. The mean
+  prize is nearly the same, 39.5 against 38.6.
 
 ## 4. A spin
 
@@ -101,7 +119,8 @@ observed: the five casinos]:
   25 from there (blackjack.md §5), between the minimum and the smaller of the maximum
   and the chips carried [design, as roulette's]. Bet Max sets the bet to that largest
   bet [hypothesis: it does not spin as well].
-- **Spin** takes the bet from the inventory and turns the reels as the reel models'
+- **Spin** takes the bet from the inventory (a win gives it back with the prize, §3 [design: the
+  original's chips were read only once the result showed]) and turns the reels as the reel models'
   `Forward` clip does (`nv_slotmachine-reel01..03.nif`, 30 frames a second, 4.37 s, all
   three alike but for the stop): still for 0.5 s, then all three at one even speed
   (about 386 degrees a second), the left reel stopping after 2 whole turns at 2.367 s
@@ -144,14 +163,20 @@ observed: the five casinos]:
 - Dimmed: all six while the reels turn; Increase and Decrease at the limits; Spin with
   no chips [design].
 - The status text (`SMM_StatusText`, font 7, right-aligned at the buttons' x, 10 down)
-  [documented]: the result of a spin ("Three oranges: you win 800 chips." / "You lose 5
+  [documented]: the result of a spin ("Three oranges: you win 500 chips.", the prize without the bet, as the
+  original's "You win 10 chip(s)" [observed: casino-luck.md §2's logs] / "You lose 5
   chips.") or a refusal [hypothesis: the words are NVForever's].
 - Payout List (F) shows the payout table of §3 in place of the reels, as the model's payout
   screen sets it out (the symbols, "= BET x" and the number); F again or Spin hides it
   [hypothesis: the model's `Payout_In`/`Payout_Out` sequences bring the screen in and
   out].
-- The help message `HelpSlots` (0x00172096, Message Box, Auto Display) comes up the first
-  time the menu opens, as roulette's [observed: the flags; hypothesis: once per game].
+- No help comes up over the menu, the first time it opens either, though the data has `HelpSlots`
+  (0x00172096, Message Box, Auto Display) [observed: 1.4.0.525 with its add-ons, 2027-01-01, the
+  Atomic Wrangler: opened twice in each of three starts, one of them a new game, and left
+  alone for 12 to 30 s; the help box's menu, code 1059, never became active and its tiles did
+  not exist, while the first lockpicking a minute earlier in the new game did bring up its
+  own] (#11272). The flags alone do not show a message. Not covered: other casinos, a
+  controller, the machine opened by the player's own key instead of a script.
 - Keys besides the file's: Esc and Tab leave, Enter spins [design].
 - Sounds [observed: SOUN records named for them; design: which event each is for]:
   `GAMESlotsActivate` 0x0014D3EB as the menu opens, `GAMESlotsPullLever` 0x001489D3 at a
@@ -230,34 +255,42 @@ observed: the five casinos]:
   conditions (functions 72, 163, 77) are not decoded; NVForever plays InsertCoin as a spin
   starts and Loose on a losing spin [design], on the upper body only, over the stool's
   own loop or the standing idle.
-- **A win** plays a cheer (`LooseCheeringBothArmsUp`) on the upper body for 0.8 s (2 x) to 3 s (160 x), on a
+- **A win** plays a cheer (`LooseCheeringBothArmsUp`) on the upper body for 0.8 s (2 x) to 3 s (100 x), on a
   log scale [design: up to 3 s, small wins short].
 - **Leaving**: after Exit the player's view comes back at once, with no fade through
   black [observed: the four FalloutNV.esm machine scripts call only
   `ShowSlotMachineMenuParams`, no fade or image-space modifier; hypothesis: closing the
   original's menu draws no black], and a seated player gets up by the stool's getting-off
   clip 0.5 s later [design].
-- The engine side: nvf-play `slots/seat.rs` (where; the spin goes out as `SlotsSpin`:
+- The engine side: nvf-minigames `slots/seat.rs` (where; the spin goes out as `SlotsSpin`:
   started, result with the celebration's length, closed) and nvforever `slots_seat.rs`.
 
 ## 7. Tests
 
 - `fnv_game::slots` unit tests: the record's stops dealt onto a reel, every payout row,
-  cherries from the left, steps and limits.
+  cherries on any reel, the chips a chip bet brings back at Luck 1, 5 and 10, the plain odds of a
+  shared machine, the payout list's numbers, steps and limits.
 - Smoke `slots` (tools/smoke/scenarios/): a slot machine at The Tops (0x0016546A in
   `TOPSCasino`) activated with 200 chips: its script opens the menu (bets 1 to 75) with
-  the help the first time, a spin of 5 made to stop on three oranges pays 800, a spin
-  made to stop on a cherry in the left place pays 10, a losing spin; screenshots of the
-  help, the reels turning, a result and the payout list.
+  no help, a spin of 5 made to stop on three oranges wins 500 on top of the
+  bet, a spin made to stop on one cherry wins 10, a losing spin; screenshots of the
+  menu just opened, the reels turning, a result and the payout list.
 - Smoke `slots-seated`, `slots-standing`, and the holster variants: The Tops' machine on its stool, Gomorrah's standing.
 - Smoke `slots-3d` and `slots-3d-static`: the reels turning on The Tops' machine
   (its own reel nodes) and on the Atomic Wrangler's static machine, the camera's shots.
-- Test aid `NVF_PLAY_TEST_SLOTS` (nvf-play `slots.rs`).
+- Test aid `NVF_PLAY_TEST_SLOTS` (nvf-minigames `slots.rs`).
 
 ## 8. Open questions for the owner
 
-- The original's payout rules: whether the cherries count from the left reel or
-  anywhere, whether `= BET x N` includes the stake, the order of the stops round a reel.
+- The order of the stops round a reel.
+- Whether the payout list should show what the original's list says (80 and 160 for grapes and oranges,
+  as now) or what the machine pays (60 and 100), §3.
 - The words of the buttons, the info rows and the status line (a screenshot of the
   slot menu, one of a win and one of the payout list would settle them).
 - Whether Bet Max also spins.
+
+## Co-op
+
+[design: NVForever's own co-op addition.] In a co-op session one player sits at a machine, the host
+rolls every spin's stops and tells them, and the others see the reels turn on the machine in the world.
+See [coop-shared-tables](coop-shared-tables.md) §10.

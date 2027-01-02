@@ -23,7 +23,9 @@
 //!   every frame the menu is tiled, after the input's step (`super::input::feed`) [design].
 //! - None of `crate::wait`'s layout numbers is read here: the places come from the file.
 
+use super::key_hints::KeyHint;
 use super::menus::Tiled;
+use bevy::prelude::KeyCode;
 use crate::wait::model::{Command, View, MAX_HOURS};
 use fnv_ui::{TileId, Ui, Value};
 
@@ -37,6 +39,7 @@ const TITLE: &str = "SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_HowManyText";
 const HOURS: &str = "SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_HoursChosen";
 const TIME: &str = "SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_CurrentTime";
 const WAIT_BUTTON: &str = "SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_WaitButton";
+const CANCEL_BUTTON: &str = "SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_CancelButton";
 const SLIDER: &str = "SleepWaitMenu/NOGLOW_BRANCH/SWM_MainRect/SWM_Scrollbar";
 
 /// [design] Every fixed path the model writes or input reads is part of a successful build;
@@ -69,6 +72,26 @@ pub fn tiled(on: bool, game: &fnv_game::Game<'_>) -> bool {
 pub struct Shown {
     pub menu: TileId,
     pub view: View,
+    /// Wait's and Cancel's keys ([`hints`]).
+    pub(super) hints: [KeyHint; 2],
+}
+
+/// The keys beside Wait and Cancel: E and X, as the original shows them [observed:
+/// wait-menu.md §2, "Wait E)" and "Cancel X)"] and as they work here (`crate::wait`), not the
+/// file's strings for W and E: E waits. With a controller A (Enter) and B (Esc).
+pub(super) fn hints(game: &fnv_game::Game<'_>) -> [KeyHint; 2] {
+    let at = crate::pad::at_menu(crate::script::MENU_SLEEP_WAIT);
+    [
+        KeyHint::of_keys(game, "sPCMenuHintW", &[KeyCode::KeyE, KeyCode::Enter], at),
+        KeyHint::of_keys(game, "sPCMenuHintE", &[KeyCode::KeyX, KeyCode::Escape], at),
+    ]
+}
+
+/// Write [`hints`]' keys (#11277).
+pub(super) fn write_hints(ui: &mut Ui, hints: &[KeyHint; 2]) {
+    for (path, hint) in [WAIT_BUTTON, CANCEL_BUTTON].into_iter().zip(hints) {
+        hint.write(ui, path);
+    }
 }
 
 /// The slider's value for hour `hours` (1 to 24): 0 to 23.
@@ -80,15 +103,13 @@ pub fn slider_value(hours: u32) -> f64 {
 /// marker by the value and not by a drag [documented: scrollbar_horiz.xml].
 pub fn write_slider(ui: &mut Ui, hours: u32) {
     let Some(bar) = ui.find_tile(SLIDER) else { return };
-    ui.set_trait(bar, "_current_value", Value::Num(slider_value(hours)));
-    ui.set_trait(bar, "_SetInCode", Value::Num(1.0));
+    super::list::write_bar_value(ui, bar, slider_value(hours));
 }
 
 /// Write what `SleepWaitMenu` shows of `view` [documented: the file's "set in code"
 /// comments]: `SWM_HowManyText` the title ("How long would you like to wait?"),
 /// `SWM_HoursChosen` the hours and the time they end at, `SWM_CurrentTime` the date and
-/// time now, `SWM_WaitButton` the bare verb (the file shows the key hint beside it from
-/// `_PCButtonText`), the slider ([`write_slider`]) and the background's `alpha`
+/// time now, `SWM_WaitButton` the bare verb (the key beside it is [`write_hints`]'), the slider ([`write_slider`]) and the background's `alpha`
 /// (`super::menus::background_alpha`, as the other T15 menus). The Cancel button's word is
 /// the file's own (`&-sCancel;`).
 pub fn write(ui: &mut Ui, view: &View) {
@@ -216,7 +237,7 @@ pub fn describe(ui: &Ui) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use fnv_ui::MemSource;
 
@@ -237,7 +258,7 @@ mod tests {
     /// The slider's left edge on the screen: the main rect's 30 and the slider's 70.
     const LEFT: f64 = 100.0;
 
-    fn menu_changed(change: impl FnOnce(&str) -> String) -> Ui {
+    pub(crate) fn menu_changed(change: impl FnOnce(&str) -> String) -> Ui {
         let src = MemSource::default().with(
             "swm.xml",
             &change(

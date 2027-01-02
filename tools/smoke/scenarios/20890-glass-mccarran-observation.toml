@@ -1,13 +1,19 @@
 [[scenario]]
 name = "glass-mccarran-observation"
-source = "docs/spec-notes/nif.md §6 \"Window glass and environment maps\" (issue #2462, owner's playtest 2026-11-14: the interrogation room's window at Camp McCarran has no visible glass): CampMCTermInt02, the window 000FB2F4 (vwindow01.nif, Window_Environment_Mapping, ShinyBright_e.dds) seen from the observation side, south of it, looking north into the interrogation room; one frame in target/smoke (glass_mccarran_south.png)"
+source = "docs/spec-notes/nif.md §6 \"Window glass and environment maps\" (issue #2462, owner's playtest 2026-11-14: the interrogation room's window at Camp McCarran has no visible glass): CampMCTermInt02, the window 000FB2F4 (vwindow01.nif, Window_Environment_Mapping, ShinyBright_e.dds) seen from the observation side, south of it, looking north into the interrogation room; two frames in target/smoke, with the pane (glass_mccarran_south.png) and with it disabled (glass_mccarran_south_no_pane.png)"
+note = "2027-01-01 (#10942): the start was (112, 1200), inside the locker 0x00172434: the player stood on the locker and was pushed about, so a locker could fill the frame. Now the player stands in front of the window, with the menus hidden and no actors, so the pane is all that differs between the two frames. Since #8583 the pane's reflection is scaled by the cell's dim light, and the pane is hard to see in one frame alone: it raised the mean colours of the frame's upper and lower band by 0.6 to 1.2 of 255 levels, the same in every run [observed in NVForever, 2027-01-01]"
 areas = ["rendering"]
-paths = ["engine/nvf-assets/src/nif_material.wesl", "engine/nvf-assets/src/nif_material.rs", "engine/nvf-assets/src/nif_surface_bindings.wesl", "engine/nvf-assets/src/nif_spawn.rs", "engine/nvf-assets/src/texture.rs"]
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SHOTS = "8:glass_mccarran_south.png" }
-args = ["--play", "--cell", "CampMCTermInt02", "--pos=112,1200,18672", "--heading", "35", "--no-voice", "--no-messages"]
-run_seconds = 10
-manual = "glass_mccarran_south.png: the window in the wall ahead shows a pane: grey streaks of reflection over the room beyond, which stays readable through it"
+paths = ["engine/nvf-assets/src/env_map.rs", "engine/nvf-assets/src/nif_material.wesl", "engine/nvf-assets/src/nif_material.rs", "engine/nvf-assets/src/nif_surface_bindings.wesl", "engine/nvf-assets/src/nif_spawn.rs", "engine/nvf-assets/src/texture.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "3:tm;3.3:close;9:000FB2F4.disable;9.3:close", NVF_PLAY_TEST_SHOT_LEVELS = "1", NVF_PLAY_TEST_SHOTS = "8:glass_mccarran_south.png,12:glass_mccarran_south_no_pane.png" }
+args = ["--play", "--cell", "CampMCTermInt02", "--pos=200,1340,18690", "--heading", "15", "--no-voice", "--no-messages", "--no-actors"]
+run_seconds = 14
+manual = "Flip between the two frames: glass_mccarran_south.png has a faint grey film with streaks of reflection over the room beyond, which stays readable through it; glass_mccarran_south_no_pane.png has none"
 expect = [
-  { re = 'vwindow01\.nif: 1 shape\(s\) with a window environment map \(textures.effects.ShinyBright_e\.dds, scale 1\.00, over the blend\): VWindow01:0', label = "the pane is drawn with its environment map, added over its blend" },
+  { re = 'vwindow01\.nif: 1 shape\(s\) with a window environment map \(textures.effects.ShinyBright_e\.dds, scale 1\.00, over the blend, by scene light\): VWindow01:0', label = "the pane is drawn with its environment map, added over its blend and scaled by the scene light (#8583)" },
+  { re = 'player placed: feet \(200, 1340, 1867\d', label = "the player starts at floor height in front of the window" },
   { re = 'test aid: screenshot .*glass_mccarran_south\.png', label = "the observation-side frame is saved" },
+  { text = "script: 0x000FB2F4 disabled", label = "the pane is taken out for the second frame" },
+  { re = 'test aid: screenshot .*glass_mccarran_south_no_pane\.png', label = "the frame without the pane is saved" },
+  { re = 'glass_mccarran_south\.png: levels top \(([\d.]+)', above = 'glass_mccarran_south_no_pane\.png: levels top \(([\d.]+)', label = "the pane is in view: it makes the upper part of the frame brighter (red)" },
+  { re = 'glass_mccarran_south\.png: levels top \([^)]*\), ground \(([\d.]+)', above = 'glass_mccarran_south_no_pane\.png: levels top \([^)]*\), ground \(([\d.]+)', label = "and the lower part (red)" },
 ]

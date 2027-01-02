@@ -3,7 +3,7 @@ name = "benchmark-quality-missing"
 source = "[design, #5085] docs/design/benchmark-mode.md (Quality presets): a preset whose file the game folder lacks is refused before any scene process starts, naming the file and the folder"
 note = "tools/smoke/fixtures/quality-presets-part holds only the made-up low.ini and high.ini"
 areas = ["benchmark"]
-paths = ["engine/nvforever/src/benchmark/mod.rs", "engine/nvforever/src/quality.rs", "tools/smoke/fixtures/quality-presets-part/"]
+paths = ["engine/nvforever/src/benchmark/mod.rs", "engine/nvf-platform/src/quality.rs", "tools/smoke/fixtures/quality-presets-part/"]
 env = { NVF_PLAY_TEST_QUALITY_PRESETS = "{repo}/tools/smoke/fixtures/quality-presets-part" }
 args = ["--benchmark", "saloon-interior", "--benchmark-quality", "medium"]
 run_seconds = 10

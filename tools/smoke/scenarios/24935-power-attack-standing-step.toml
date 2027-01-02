@@ -1,0 +1,21 @@
+[[scenario]]
+name = "power-attack-standing-step"
+source = "#11367 (docs/spec-notes/actors.md §8.13): a standing power attack's small step brings somebody just out of the weapon's reach into it, as in the original: the knife at 100 units (24 forward) and the super sledge at 150 (9 forward)"
+note = "The setup of power-attack-standing-person. The knife (00004334) at the settler 100 units ahead at 8 s, the super sledge (00004352) at 150 ahead at 18 s. An ordinary blow of ours misses at both (#11367); the original's power attack hit 3 of 3 at both [observed, 2027-01-01]. Written without a game run"
+areas = ["combat", "melee", "physics"]
+paths = ["engine/nvf-play/src/player.rs", "engine/nvf-play/src/blocking.rs", "engine/nvf-play/src/combat.rs", "engine/nvforever/src/player_body.rs", "crates/fnv-combat/src/melee.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "1:killall;1.3:close", NVF_PLAY_TEST_EQUIP = "00004334", NVF_PLAY_TEST_SCRIPT = "2.5:call:player:AddItem:WeapSuperSledge:1,3:call:player:PlaceAtMe:GSSettlerCM:1,3.1:moveto:0xFF000000:player:0:400:0,3.2:set_av:0xFF000000:Health:5000,3.3:call:0xFF000000:SetRestrained:1,7:moveto:0xFF000000:player:0:100:0,7.1:call:0xFF000000:SetAngle:z:180,12:call:player:EquipItem:WeapSuperSledge,17:moveto:0xFF000000:player:0:150:0,17.1:call:0xFF000000:SetAngle:z:180", NVF_PLAY_TEST_CONTROL = "5:weapon,7.5:aimflat,8:fire,9.5:fire,17.5:aimflat,18:fire,19.5:fire" }
+args = ["--cell", "Goodsprings", "--pos=39511,-116487,6180", "--heading", "0", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 23
+order = [[
+  { re = 'combat: WeapKnife swing attackpower', label = "the knife, 100 units away" },
+  { re = 'combat: WeapKnife power attack hits 0xFF000000 ', label = "the knife hits" },
+  { re = 'combat: WeapSuperSledge swing attackpower', label = "the super sledge, 150 units away" },
+  { re = 'combat: WeapSuperSledge power attack hits 0xFF000000 ', label = "the super sledge hits" },
+]]
+expect = [
+  { re = "player: the standing power attack's small step", count = 2, label = "each attack steps" },
+]
+forbid = [
+  { re = 'combat: swing misses', label = "a blow misses" },
+]

@@ -1,0 +1,26 @@
+[[scenario]]
+name = "itr-weapon-emissive"
+source = "docs/spec-notes/ext-itr.md (ITR SetWeaponEmissiveColor / ClearWeaponEmissiveColor): checks a first-person energy weapon with no script (untouched), then sets a colour, aims, fires, clears it, and verifies a weapon swap drops an active colour"
+note = "WeapLaserPistol (00004335) with small energy cells (00020772): drawn at 3 s with no script (vanilla screenshot at 5 s), SetWeaponEmissiveColor at 6 s (tinted screenshot at 7 s), aim/fire/unaim 8-10 s (screenshot at 11 s), ClearWeaponEmissiveColor at 12 s (cleared screenshot at 13 s), re-tint at 14 s and swap to WeapNV9mmPistol (000E3778) at 15.5 s (swap screenshot at 17 s)"
+areas = ["weapons", "scripts", "materials"]
+paths = ["engine/nvforever/src/player_body.rs", "engine/nvforever/src/actor_materials.rs", "crates/fnv-extender/src/nvse_itr1.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_EQUIP = "00004335", NVF_PLAY_TEST_GIVE = "00020772:50,000E3778:1", NVF_PLAY_TEST_CONTROL = "3:weapon,8:aim,9:fire,10:aim,15.5:equip=000E3778", NVF_PLAY_TEST_CONSOLE = "6:SetWeaponEmissiveColor 0.0 1.0 0.2 2.5;6.3:close;12:ClearWeaponEmissiveColor;12.3:close;14:SetWeaponEmissiveColor 1.0 0.1 0.1 2.0;14.3:close", NVF_PLAY_TEST_SHOTS = "5.0:itr_emissive_vanilla_laser.png,7.0:itr_emissive_tinted.png,11.0:itr_emissive_after_aim_fire.png,13.0:itr_emissive_cleared.png,17.0:itr_emissive_after_swap.png" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 19
+manual = "Compare itr_emissive_vanilla_laser.png (unscripted energy weapon) against baseline and itr_emissive_cleared.png (must match); itr_emissive_tinted.png and itr_emissive_after_aim_fire.png keep the green tint after aiming/firing; itr_emissive_after_swap.png shows the 9mm Pistol untinted after swapping."
+order = [
+  [
+    { re = 'itr weapon emissive: set \(0\.00, 1\.00, 0\.20\) x 2\.50', label = "tint applied to Laser Pistol" },
+    { re = 'combat: kick: shot', label = "Laser Pistol fired while tinted" },
+    { re = 'itr weapon emissive: cleared \(\d+ parts restored\)', label = "ClearWeaponEmissiveColor restored saved emissives" },
+    { re = 'itr weapon emissive: set \(1\.00, 0\.10, 0\.10\) x 2\.00', label = "second tint applied before swap" },
+    { re = 'itr weapon emissive: cleared on weapon swap', label = "weapon swap dropped the active colour" },
+  ],
+]
+expect = [
+  { re = 'test aid: screenshot .*itr_emissive_vanilla_laser\.png', label = "unscripted energy weapon screenshot saved" },
+  { re = 'test aid: screenshot .*itr_emissive_tinted\.png', label = "tinted screenshot saved" },
+  { re = 'test aid: screenshot .*itr_emissive_after_aim_fire\.png', label = "post-aim/fire screenshot saved" },
+  { re = 'test aid: screenshot .*itr_emissive_cleared\.png', label = "cleared screenshot saved" },
+  { re = 'test aid: screenshot .*itr_emissive_after_swap\.png', label = "post-swap screenshot saved" },
+]

@@ -1,0 +1,15 @@
+[[scenario]]
+name = "goodsprings-mid-low-36s"
+source = "issue #9141: the original's Mid-Low level (interiors behind the loaded cells' doors, never visited) chose its package every 36 s at TimeScale 30, 8 of 8 (job p71d, docs/spec-notes/packages.md §9.1); here such an actor is at a Mid-Low level of its own, updated every 36 s, where it went by the Low level's 120 s"
+note = "Goodsprings at noon, the player in the street. Trudy (in the Prospector Saloon, an interior the player has not been in) is expected to be the one logged; the other named residents may be indoors too. A resident's change of level is logged only for those named"
+areas = ["ai", "residents"]
+paths = ["crates/fnv-ai/src/process.rs", "engine/nvforever/src/residents.rs", "engine/nvforever/src/cell_buffer.rs"]
+args = ["--cell", "Goodsprings", "--play", "--npc-packages", "all,TrudyRef,SunnyRef,GSJoeCobbRef,EasyPeteRef,GoodspringsSettler04Ref", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 60
+expect = [
+  { re = 'ai \[[\d:]+\] TrudyRef: (out of the loaded area, )?behind a door of the loaded cells \(low process every 36 s\) at ', label = "Trudy, in the saloon the player has not been in, is at the Mid-Low level" },
+  { re = 'process summary: .* (?P<n>\d+) low-process updates every 18 s or 36 s', range = [1, 1000000], label = "process summary: low-process updates at Mid-High or Mid-Low" },
+]
+forbid = [
+  { re = 'ai \[[\d:]+\] TrudyRef: back in the cell buffer \(low process every 18 s\)', label = "Trudy is not lifted to the cell buffer's Mid-High (#10625's first run)" },
+]

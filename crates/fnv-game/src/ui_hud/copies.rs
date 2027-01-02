@@ -149,6 +149,21 @@ fn mark_meter_wrapper_rects(ui: &mut Ui, root: TileId) {
     }
 }
 
+/// A copy whose template is a box (a `<rect>`) round the text or picture drawn, the picture
+/// taking the box's `brightness`, gets the full 255 when the template gives the box none:
+/// a box has no brightness of its own [observed: menu-xml.md §4.2], the picture would take
+/// 0 and be black (#11230). The HUD Editor's templates are built so, and its own pictures
+/// of these texts in its editor are at full brightness, those of the bars at the 175 the
+/// original's read [documented: its `Supported/Vanilla.xml`; hypothesis: the original gives
+/// the copy a brightness; hud.md §14.6]. A template's own value stays, and a later write.
+pub fn give_box_brightness(ui: &mut Ui, tile: TileId) {
+    let t = ui.tile(tile);
+    let plain_box = t.kind.eq_ignore_ascii_case("rect") && t.trait_index("brightness").is_none();
+    if plain_box && t.children.iter().any(|&child| trait_copies_parent(ui, child, "brightness")) {
+        num(ui, tile, "brightness", 255.0);
+    }
+}
+
 /// All HUD code-copy creation goes here [design]. The copies are `Origin::Code`, so
 /// the tile renderer does not draw them as mod tiles.
 /// Includes are already expanded in loaded templates [documented:
@@ -162,6 +177,7 @@ fn code_copy(ui: &mut Ui, at: &str, template: &str, name: &str) -> Option<TileId
     if template == "template_meter" {
         mark_meter_wrapper_rects(ui, tile);
     }
+    give_box_brightness(ui, tile);
     Some(tile)
 }
 
@@ -195,12 +211,12 @@ pub fn build(ui: &mut Ui) {
 /// NVForever's own word): the load order's setting when it defines one, else ours in the
 /// language shown, as `crate::ui_loading::load` does it (#5956) [design].
 pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
-    // Seed engine-owned `x`/`y` layout traits on `Info`, `InfoWrap`, and `ReticleCenter`
+    // Seed engine-owned `x`/`y` layout traits on `Info`, `InfoWrap`, `ReticleCenter`, `Messages`
     // when omitted from `hud_main_menu.xml`, so startup scripts
     // (`SetUIFloatMultiple "HUDMainMenu/Info" "x" -5000`) running before the first HUD
     // write find and override them cleanly [design].
     if let Some(root) = ui.find_tile("HUDMainMenu") {
-        for name in ["Info", "InfoWrap", "ReticleCenter"] {
+        for name in ["Info", "InfoWrap", "ReticleCenter", "Messages"] {
             if let Some(tile) = ui.find_child_path(root, name) {
                 ui.seed_code_trait(tile, "x", Value::Num(0.0));
                 ui.seed_code_trait(tile, "y", Value::Num(0.0));
@@ -213,7 +229,9 @@ pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
     for (parent, template, name) in [
         ("HitPoints", "template_left_bracket", "left_bracket"),
         ("HitPoints", "template_meter", "meter"),
-        ("HitPoints", "template_justify_left_text", "justify_left_text"),
+        // "HP" is a right-justified text, as "AP" is [documented: The HUD Editor 2.7.3's
+        // `Supported/Vanilla.xml` and templates name it `HitPoints/justify_right_text:0`].
+        ("HitPoints", "template_justify_right_text", "justify_right_text"),
         ("HitPoints", "template_compass_window", "compass_window"),
         ("ActionPoints", "template_right_bracket", "right_bracket"),
         ("ActionPoints", "template_meter", "meter"),
@@ -287,8 +305,11 @@ pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
     // The settings a localized install's language plugin defines for these words
     // [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956;
     // hypothesis: which setting is which word, by their names, as the menu file names none].
+    // The words themselves, the dashes and "VAL" and "WG", which no such setting is known
+    // for, are the original's [observed: its HUD's texts read in the running game,
+    // docs/spec-notes/hud.md §14.2, 2026-10-29].
     for (path, setting, text) in [
-        ("HitPoints/justify_left_text", "sHitPointsShort", "HP"),
+        ("HitPoints/justify_right_text", "sHitPointsShort", "HP"),
         ("ActionPoints/justify_right_text:0", "sStatsCNDAbbrev", "CND"),
         ("ActionPoints/justify_right_text:2", "sActionPointsShort", "AP"),
         ("Info/justify_left_text:0", "", "VAL"),
@@ -313,11 +334,22 @@ pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
             num(ui, tile, "alpha", 255.0);
         }
     }
-    if let Some(tile) = find(ui, "HitPoints/justify_left_text") {
-        // The left-text template starts hidden [documented: hudtemplates.xml];
-        // showing this label through alpha/visible is a hypothesis [hypothesis: hud.md §14.6].
+    if let Some(tile) = find(ui, "HitPoints/justify_right_text") {
+        // The right-text template writes neither [documented: hudtemplates.xml]; that the
+        // original does is a hypothesis [hypothesis: hud.md §14.6].
         num(ui, tile, "visible", 1.0);
         num(ui, tile, "alpha", 255.0);
+    }
+    // The key and the action of the prompt are centred on the same line as the name below
+    // them: the box's own file works `x` out as `_x` less half its width and leaves `_x` at 0
+    // [documented: text_box.xml], and the original's box is at x 72 when 176 wide and at 123
+    // when 74 wide [observed: hud.md §14.1], so `_x` is 160 there (#11194).
+    // A HUD mod may keep the box under `InfoWrap`, as the names' writes allow for.
+    if let Some(tile) = ui
+        .find_tile("HUDMainMenu/Info/justify_center_hotrect")
+        .or_else(|| ui.find_tile("HUDMainMenu/InfoWrap/Info/justify_center_hotrect"))
+    {
+        num(ui, tile, "_x", 160.0);
     }
     // [observed: private jobs hud_prompt2 p0-p8, hud_enemy2 e5; hud.md §14.8].
     for (path, x, y) in [
@@ -383,7 +415,15 @@ pub(super) fn write_under(ui: &mut Ui, root: TileId, shown: Shown, texts: &Texts
     if let Some(tile) = find_under(ui, root, "ReticleCenter/reticle_center") {
         // Keep user0/user1 as the template's strings: their numeric reads are 0
         // [observed: hud.md §14.4]. Select the loaded alternate [design].
-        num(ui, tile, "systemcolor", if input.aim_hostile && !shown.aiming { 2.0 } else { 1.0 });
+        // Red over a hostile and over something another owns, the same two targets the
+        // hand-built crosshair reddens for (`reticle::draw`, `foe || target.crime`)
+        // [documented: GECK wiki IsCrimeOrEnemy, "the red color of the crosshair";
+        // reticle.md §6; #9093]. The `!aiming` guard is this path's own and older than
+        // #9093: the tile `ReticleCenter` is hidden while aiming (`visible` 0 in
+        // `ui_hud::write`), so the trait is only tidied there, where the hand-built rule
+        // has no guard because its crosshair returns early instead.
+        let red = input.aim_hostile || texts.target_crime;
+        num(ui, tile, "systemcolor", if red && !shown.aiming { 2.0 } else { 1.0 });
         let picture = ui.tile(tile).get(if shown.info && !input.aim_hostile { "user1" } else { "user0" }).cloned();
         if let Some(picture) = picture {
             ui.set_trait(tile, "filename", picture);
@@ -512,6 +552,9 @@ fn limb_word(crippled: usize) -> (f64, f64) {
 
 fn write_needs(ui: &mut Ui, root: TileId, input: &Frame) {
     let Some(hc) = ui.find_child_path(root, "HardcoreMode") else { return };
+    // [observed: menu_text_probe.py, menu-xml.md "Text and zoom"] With UIO, where a text's
+    // zoom counts, the words have none and keep their size.
+    let zoom = if ui.uio.installed { -1.0 } else { 75.0 };
     // [observed: private job hud_hardcore2 hc0-hc11] Fixed places in every mode.
     for (i, (name, x)) in [("Dehydration", 0.0), ("Hunger", 55.0), ("Sleep", 109.0), ("Rads", 162.0), ("LMBs", 218.0)].into_iter().enumerate() {
         let Some(tile) = ui.find_child_path(hc, name) else { continue };
@@ -532,7 +575,7 @@ fn write_needs(ui: &mut Ui, root: TileId, input: &Frame) {
         };
         num(ui, tile, "x", x);
         num(ui, tile, "y", 0.0);
-        num(ui, tile, "zoom", 75.0);
+        num(ui, tile, "zoom", zoom);
         num(ui, tile, "visible", 1.0);
         num(ui, tile, "alpha", alpha);
         num(ui, tile, "systemcolor", colour);
@@ -587,6 +630,34 @@ fn write_animations(ui: &mut Ui, root: TileId, shown: Shown, input: &Frame) {
             num(ui, tile, "systemcolor", if broken { 2.0 } else { 1.0 });
             ui.set_trait_str(tile, "filename", if broken { tex_broken } else { tex });
         }
+    }
+}
+
+/// The picture of a map marker the player has been to: the filled triangle [observed: the
+/// owner's screenshots, hud.md §11; its name in `interfaceshared.tai`]. The template's own
+/// picture is the hollow one [documented: `menus/prefabs/hudtemplates.xml`,
+/// `template_compass_icon_marker`].
+const FOUND_PICTURE: &str = "Interface\\HUD\\glow_hud_compass_landmark_discovered.dds";
+/// The template's picture of a slot that shows [`FOUND_PICTURE`] now, for when the slot's
+/// next mark is a place not found yet [design].
+const PLACE_PICTURE: &str = "_NVFHudPlacePicture";
+
+/// Give map marker slot `tile` the filled picture while its mark is a `found` place, and
+/// its template's (a HUD mod's too) otherwise (#9765).
+fn write_marker_picture(ui: &mut Ui, tile: TileId, found: bool) {
+    let now = ui.tile(tile).get("filename").map(|v| v.text().to_string()).unwrap_or_default();
+    match (found, now == FOUND_PICTURE) {
+        (true, false) => {
+            ui.set_trait_str(tile, PLACE_PICTURE, &now);
+            ui.set_trait_str(tile, "filename", FOUND_PICTURE);
+        }
+        (false, true) => {
+            let place = ui.tile(tile).get(PLACE_PICTURE).map(|v| v.text().to_string());
+            if let Some(place) = place {
+                ui.set_trait_str(tile, "filename", &place);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -651,6 +722,9 @@ fn write_marks(ui: &mut Ui, root: TileId, marks: &[CompassMark]) {
             if matches!(mark.kind, MarkKind::Actor | MarkKind::Hostile) {
                 // [observed: private jobs hud_enemy2 g0-g2, hud_enemy3 h1]
                 num(ui, tile, "systemcolor", if mark.kind == MarkKind::Hostile { 2.0 } else { 1.0 });
+            }
+            if matches!(mark.kind, MarkKind::Place | MarkKind::Found) {
+                write_marker_picture(ui, tile, mark.kind == MarkKind::Found);
             }
             num(ui, tile, "_Heading", mark.heading);
             num(ui, tile, "x", mark.heading);

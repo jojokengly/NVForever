@@ -9,7 +9,7 @@
 //! so it can take the change where one is set and the record otherwise [design].
 
 use crate::game::Game;
-use crate::nvse_jip7::AmmoEffectTraits;
+use crate::ext_state::nvse_jip7::AmmoEffectTraits;
 use fnv_sim::FormId;
 use fnv_script::vm::XVal;
 
@@ -71,7 +71,7 @@ fn num(v: &XVal) -> Option<f64> {
 
 impl Game<'_> {
     /// The override of `key` on `form`, else on the form it is a clone of.
-    fn combat_override(&self, form: FormId, key: &str) -> Option<&XVal> {
+    pub(crate) fn combat_override(&self, form: FormId, key: &str) -> Option<&XVal> {
         let key = key.to_string();
         self.field_overrides.get(&(form, key.clone())).or_else(|| self.field_overrides.get(&(self.unclone(form), key)))
     }

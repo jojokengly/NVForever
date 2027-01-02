@@ -15,7 +15,7 @@ plugins register 205 more commands with no wiki page and no catalogue row, by nv
 
 20 more log entries named `NONE` are placeholders, not commands. No script in the owner's
 mod lists calls any of these, so they go family by family. This note grows with each
-batch. Code: `crates/fnv-game/src/nvse_unlisted2.rs`; ShowOff's string maps live in the
+batch. Code: `crates/fnv-extender/src/nvse_unlisted2.rs`; ShowOff's string maps live in the
 VM, `crates/fnv-script/src/vm/jip.rs`. Catalogue rows come from `PAGELESS` in
 `tools/capture/script_functions.py`.
 
@@ -160,7 +160,7 @@ NVForever delegates `IsJumping_BROKEN` to `IsInAir`.
 
 These work on a JSON file under the game folder (a path starting `Data\` reaches Data, including NVForever's layer and VFS, decoded as UTF-8 with any UTF-8 BOM stripped [design]), by top-level key, sharing `Game::other.json.cache` with `JSONGetValue` (`nvse_sup5.rs`) [design]. Probed with a file of our own in the sandbox [observed: sets json1, json2; each command
 that crashed ran alone]. In NVForever, files a mod writes go to NVForever's own layer,
-never the game folder (`crate::mod_files`). Code: `crates/fnv-game/src/nvse_json.rs`.
+never the game folder (`crate::mod_files`). Code: `crates/fnv-extender/src/nvse_json.rs`.
 
 - **JSONCacheFile** `path flag`: reads the file into a cache; 0, or -4 for no such file.
 - **JSONIsFileCached** `path`: 1 or 0.
@@ -204,7 +204,7 @@ never the game folder (`crate::mod_files`). Code: `crates/fnv-game/src/nvse_json
 ## 7. kNVSE's animation commands (batch 3)
 
 Probed on a placed Doc Mitchell and the player [observed: sets knv1-knv3; the rows that
-crashed ran alone]. Code: `crates/fnv-game/src/nvse_unlisted2.rs`.
+crashed ran alone]. Code: `crates/fnv-extender/src/nvse_unlisted2.rs`.
 
 - **GetAnimPathBySequenceType** `type [n]` (alias GetAnimPathByType), on an actor: the
   actor's current file for type 0 (`Characters\_Male\Locomotion\mtidle.kf` for Doc, the
@@ -219,6 +219,14 @@ crashed ran alone]. Code: `crates/fnv-game/src/nvse_unlisted2.rs`.
 - **SetAnimInterpPriority, CopyAnimPriorities, RemoveAnimTextKey, QueueNextAnim,
   SetAnimAdditiveInterpsWeightMult**: 0, and no getter showed a change (`knv2.setprio` then
   `prio.after` -1; `queue` then `queued.after` 0). NVForever answers 0.
+  [design] Without kNVSE override playback, keep the observed -1 priority after
+  setting 70 on the idle clip node Bip01 Head (kNVSE 37, knv2).
+  SetAnimAdditiveInterpsWeightMult takes four numbers and an optional fifth [observed: the
+  compile-shape run, §1]. That run used only zeros, so it does not tell an int from a float,
+  and no page documents the command. The Additive Hit Reactions mod passes `0.1` to it
+  [observed: a player's log, #9504], so at least one parameter takes a fraction; which one
+  is not known. NVForever types all five as floats, which refuses none of them
+  [hypothesis: the original compiles the mod's call].
 - **SetAnimCycleType, SetAnimDestFrame** `path n [n]`: 1 for an existing `.kf` file of the
   game and 0 for a missing `.kf` file [observed: knv2.cycletype, destframe; Fallout: New
   Vegas 1.4.0.525 + xNVSE 6.4.9 + kNVSE 37, 2026-11-23, `GSDocMitchellHouse`
@@ -258,14 +266,14 @@ original's answer and changes nothing.
   has no offset].
 - **TopicGetTopicInfoQuest** `info` (SUP): the dialogue line's quest (0008D243); no form for
   a topic.
-- **BaseCopyFaceGenFrom** `to from` (ShowOff): answers 1 [observed: the row below]. NPC
-  base `to` takes `from`'s look for the session, on every reference of it: race, sex,
-  face geometry, skin tone, hair, eyes and head parts [documented: CopyFaceGenFrom, the
-  reference form of the same copy; hypothesis: the base form copies the same things, in
-  `to from` order, and height and outfit stay the actor's own]. GetIsRace and GetIsSex
-  read the copy (`Game::face_from_base`), and the engine draws it (`nvforever`
-  actors.rs). Not saved [documented: CopyFaceGenFrom, other NPCs' changes "will not be
-  saved"]. ScriptedNVR2's Script Runner file calls it 1,436 times at the game restart.
+- **BaseCopyFaceGenFrom** `to from` (ShowOff): answers `1` when both arguments are
+  `NPC_` base forms (including `TempCloneForm` and same-NPC calls) and `0` for non-NPC
+  or null `0` [observed: `fix_bcfg_01_basecopyfacegenfrom` below]. NPC base `to` takes
+  `from`'s facegen look for the session, on every reference of it: race, hair, eyes, and
+  rendered facegen (`nvforever` actors.rs), while `GetIsSex`, pronouns, and inventory
+  remain unchanged (`Game::face_from_base`, read by `GetRace`/`GetIsRace`/`GetHair`/`GetEyes`;
+  FaceGen slider/headpart rendering parity and height/weight remain `[hypothesis]`). Not
+  saved [documented: CopyFaceGenFrom, other NPCs' changes "will not be saved"].
 - **GetCasinoDeckTexture** `casino index` (JohnnyGuitar): the deck's back texture, the
   casino's ICO2 entries in order (`terminals\NV_PlayingCards\DeckB\cardB_Back.dds` for the
   Atomic Wrangler) [observed: rest4.casinodeck.0; observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JohnnyGuitarNVSE 528 with the 10 official base masters, clean-room script probe jg_37_casino_deck_and_switch_node (GetCasinoDeckTexture/GetSwitchNodeIndex): terminals\NV_PlayingCards\DeckB\cardB_Back.dds,0; no DLL or source consulted]. **SetCasinoDeckTexture** `casino index path` (JohnnyGuitar): returns `1` and updates
@@ -315,7 +323,7 @@ records the later probe and the current implementation.
   probe identified the string return and calling-reference requirement. See
   [the ITR spec note](ext-itr.md#getcurrentdialogue-5696).
 - **SetExtraAccuracyPenaltyMult / RemoveExtraAccuracyPenaltyMult** (JG) and
-  GetExtraAccuracyPenaltyMult with a key did not compile in the probe. NVForever answers 1.
+  GetExtraAccuracyPenaltyMult with a key did not compile in the probe. See the session behavior below.
 
 **No argument pattern compiled**, so the shape is unknown. These get optional arguments
 and answer 0: AddPerkEntry (One111); GetPackedPlayerFOV, SetBlockTransform,
@@ -406,12 +414,87 @@ commands that touch the menus, the sky or the minimap ran one per launch].
 
 - **EnableImprovedRecipeMenu**: enables JIP LN's improved Recipe Menu behavior for the session (extending the crafting menu with usability improvements such as preserving menu selection state and streamlining crafting) and returns `0` [documented: https://geckwiki.com/index.php?title=EnableImprovedRecipeMenu (JIP LN NVSE); `0` return observed in the `rest5` probe in this section; no third-party DLL or source consulted]. NVForever's session-flag wiring (`Unlisted2State::improved_recipe_menu`) and concrete menu behavior — per-category filter and selection memory across re-opens, skipping the "How many?" prompt when `most == 1`, resetting on new session/load, and leaving vanilla RecipeMenu behavior unchanged until a script calls `EnableImprovedRecipeMenu` — are [design].
 
+**JIP session and menu commands**
+
+[observed] 2026-12-27, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9,
+JIP LN NVSE 57.30, JohnnyGuitarNVSE 528, ShowOffNVSE 184, lStewieAl's Tweaks 1005,
+10 official base masters (load order in the catalog), starting in the
+`Goodsprings` exterior cell. No DLL, PDB or third-party source consulted.
+
+- ShowLevelUpMenuEx opened menu 1027 and returned 0. See `tail_levelup` in
+  [levelup.md](levelup.md#showlevelupmenuex) for the full capture.
+- ToggleNoMovementCombat (`tail_session`, `tail_scope_air`) queried one flag
+  across references. Setting 1 on the player returned 0, NPC and item queries
+  returned 1, setting 0 on the NPC returned 1 and the player query returned 0.
+  With 1 set, a combat NPC still moved (+10.2 x, +154.0 y over 25 callback
+  ticks in `tail_combat`). [design] Store a session
+  boolean, treating nonzero as enabled. [hypothesis] Any further effect is unknown.
+- ReloadCharController (`tail_session`, `tail_scope_air`) returned 0. Grounded player and NPC remaining
+  fall times went from 3.678 and 4.907 to zero with unchanged height, scale and
+  grounded state. Airborne player elapsed/remaining fell from 0.2320/3.7230
+  to zero, IsInAir from 1 to 0, with 822.31 landing damage.
+  The 951.97 reading came from a separate `tail_combat` drop using
+  ResetFallDamageTimer. These runs do not isolate a causal effect on damage.
+  The item call returned 0. No item state was measured. [design] Clear actor readings immediately and
+  request a new fall origin through ResetFallTime's queue. Physics supplies
+  subsequent readings. This does not rebuild a native controller.
+- ResetClouds (`tail_session`) returned 0 and preserved the edited weather
+  traits 0 and 1 (0.0204/0.0000 changed to 0.1000/0.1000 before reset).
+  [design] Coalesce requests to invalidate the sky layers' cached weather
+  identities. Refresh from the active weather on the next layer update,
+  retaining overrides and the shared cloud and shadow clock. The original
+  renderer's internal action was not measured.
+
+Use `tools/capture/nvse/catalogs/issue10364_extender_tail.json`.
+Stage one probe at a time in a fresh isolated copy. Replace the generated
+`gr_nvseprobe.txt` with that probe's `script_lines` and stage its helper
+scripts. The callback (interval 4) enters the cell and quits after the test.
+Only the output is read-only (`PrintToConsole`). The scripts change session
+state. The original runner used `WriteStringToFile` to write the following
+lines to `nvseprobe_out.log`. The replays omit unrelated tests and
+placements. Dynamic references, positions and timing can vary.
+
+`tail_session` (flag queries, weather traits and grounded calls)
+
+```text
+PROBE|05_player|q0=0 set1=0 q1=1 set0=1 q2=0
+PROBE|05_npc|ref=FF001322 q0=0 set1=0 q1=1 set0=1 q2=0
+PROBE|05_item|ref=FF001325 q0=0 set1=0 q1=1 set0=1
+PROBE|06_pre|wx=001237D7 t0=0.0204 t1=0.0000 t2=0.0000
+PROBE|06_mut|wx=001237D7 t0=0.1000 t1=0.1000 t2=0.0000
+PROBE|06_post|ret=0 wx=001237D7 t0=0.1000 t1=0.1000 t2=0.0000
+PROBE|07_player|ret=0 ft=3.678->0.000 air=0->0 scale=1.00->1.00 z=8282.89->8282.89
+PROBE|07_npc|ref=FF001322 ret=0 ft=4.907->0.000 air=0->0 scale=1.00->1.00 z=8297.22->8297.22
+PROBE|07_item|ref=FF001325 ret=0
+```
+
+`tail_combat` (first drop and combat windows, with a second drop between them)
+
+```text
+PROBE|03v3_t1_start|z=8281.67 fe=0.0000 ft=4.2760 air=0
+PROBE|03v3_ResetFallDamageTimer|ret=0 fe=0.2590->0.2590 ft=4.0020->4.0020 air=1
+PROBE|03v3_t1_land|hp=9048.03 dmg=951.97 fe=0.0000 ft=2.3020
+PROBE|05v3_m0_start|px=-72151.8 py=643.0 nx=-72139.7 ny=835.7 inCombat=1
+PROBE|05v3_m0_end|cnt=25 nx=-72139.5 ny=835.6 dx=0.2 dy=-0.1 inCombat=1
+PROBE|05v3_m1_start|nx=-72139.5 ny=835.6 inCombat=1
+PROBE|05v3_m1_end|cnt=25 nx=-72129.3 ny=989.5 dx=10.2 dy=154.0 inCombat=1
+```
+
+`tail_scope_air` (cross-reference queries and airborne reload)
+
+```text
+PROBE|v4_toggle_scope|P_set1=0 N_q=1 I_q=1 N_set0=1 P_q=0
+PROBE|v4_cc_start|z=8282.34 fe=0.0000 ft=3.9860 air=0
+PROBE|v4_cc_air|ret=0 fe=0.2320->0.0000 ft=3.7230->0.0000 air=1->0
+PROBE|v4_cc_land|hp=9177.69 dmg=822.31 fe=0.0000 ft=3.0270
+```
+
 **Constant answers** (each [observed] for the inputs probed; what each changes is not seen):
 
 | Answer | Commands |
 |---|---|
 | 1 | GetQuestTargetsChanged |
-| 0 | GetScriptBlockDisabled, SetScriptBlockDisabled, IsAttackQueued, GetRecipeMenuNumSubcategories, SetWaterTrait, ToggleDepthClear, ToggleNoMovementCombat, ToggleNoZPosReset, ToggleNodeCollision, SuppressQuestMessages, UnlockRecipeMenuQuantity, SetItemFilter, InitItemFilter, SetTextureTransformKey, ClearModelAltTextures, InitRockItLauncher, SetWindSpeedMult, SwapObjectLOD, ScrollMouseWheel, InitMiniMap, UpdateMiniMap, ReloadCharController, ReloadCloudTextures, ResetClouds, ShowLevelUpMenuEx |
+| 0 | GetScriptBlockDisabled, SetScriptBlockDisabled, IsAttackQueued, GetRecipeMenuNumSubcategories, SetWaterTrait, ToggleDepthClear, ToggleNoZPosReset, ToggleNodeCollision, SuppressQuestMessages, UnlockRecipeMenuQuantity, SetItemFilter, InitItemFilter, SetTextureTransformKey, ClearModelAltTextures, InitRockItLauncher, SetWindSpeedMult, SwapObjectLOD, ScrollMouseWheel, InitMiniMap, UpdateMiniMap, ReloadCloudTextures |
 | no array | GetObjectiveTeleportLinks (quest VMS01, objective 10) |
 
 Note on **SetWaterTrait**: the historical `rest5` probe observation above (`0` return)
@@ -428,7 +511,7 @@ trait overrides read back by `GetWaterTrait`.
   also refuses that wrong argument shape with a script error, rather than returning
   0. The old capture probe and its steps remain historical inputs, unchanged; a
   future lab result may differ. This is not renderer or native-call qualification.
-- **GetBodyPartVATSTarget** did not compile into a number; NVForever gives "".
+- **GetBodyPartVATSTarget** did not compile into a number. See the [actor string probe](get-body-part-vats-target.md).
 
 - **GetCameraMovement** `GetCameraMovement fZ fY`: returns integer `0` (not `string_var`)
   and writes two float out-variables `(0.0, 0.0)` at rest [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy (read-only `PrintToConsole` probes; zero writes to game install or Saves); zero DLL, PDB, or third-party source consulted, JIP LN 57.30,
@@ -467,9 +550,18 @@ trait overrides read back by `GetWaterTrait`.
   `PROBE|w6d4_13_get_world_map_pos_mults_outvars|p(r=0,-9.0000,-9.0000)|d(r=0,-9.0000,-9.0000)|m(r=0,0.3323,0.5636)`
   and
   `PROBE|w6d4p3_13c_world_map_pos_mults_4markers|gs(-70992,2560->0.3323,0.5636)|nel(34322,125976->0.6682,0.1701)|srch(26319,-96652->0.6427,0.8800)|nov(22205,-32624->0.6296,0.6758)`].
-  Child worldspace `ONAM` map-scale/offset inheritance and worldspaces lacking `MNAM`
-  bounds leaving caller out-vars unchanged remain [hypothesis]; clamping degenerate
-  cell spans to `>= 1` is [design].
+  Child worldspace `PNAM` bit 2 ("Use Map Data") -> `WNAM` root inheritance and own `ONAM`
+  scale/offset projection also match live FNV on `FreesideWorld` (`0x10BEEA`) and
+  `TheStripWorldNew` (`0x13B308`) [observed 2026-12-28, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 5.28 (528)` + `ShowOffNVSE 1.84 (184)` + `SUP NVSE 8.55 (855)` + `ClimateControl 1.0`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (`harness.py emit`), catalog `tools/capture/nvse/catalogs/review_grad_top15_real_mods_20261228.json`; no DLL, PDB, or third-party source consulted, probe `t15_07_getworldmapposmults`:
+  `PROBE|t15_07_getworldmapposmults|free(ref=0016A239,pos=1265.6,-2308.2,r=0,uv=0.5047,0.2406)|strip(ref=00177D67,pos=-532.0,5466.0,r=0,uv=0.4917,0.2737)`]:
+  comparing the live `(u, v)` outputs against NVForever's `world_map_pos_mults` numbers
+  produced via `fnvtool` (`crates/fnv-extender/src/nvse_unlisted2.rs`, tested in `crates/fnv-game/tests/unlisted.rs` —
+  transforming `(pos_x, pos_y)` through child `ONAM` `world_map_scale` / `cell_x_offset` /
+  `cell_y_offset` about `NAM0`/`NAM9` centre and projecting into the `PNAM` bit-2 -> `WNAM`
+  root's `MNAM` cell bounds with `CELL = 4096.0` and `MAP_SPAN = 51/64`) matches both child
+  worldspaces within `0.0001`.
+  Worldspaces lacking `MNAM` bounds leaving caller out-vars unchanged remains [hypothesis];
+  clamping degenerate cell spans to `>= 1` and cycle-guarding malformed parent chains are [design].
 
 **No argument pattern compiled**, so the shape is unknown. These get optional arguments
 and answer 0 or "": CCCTaskPackageFlags, GetTranslatedPos,
@@ -506,3 +598,37 @@ are from other work. What stays open, by section: the CCC mod's effects
 (`ext-unlisted-commands.md` §5.5); the answers NVForever does not match (§8, §9); the
 shapes no pattern compiled (§8, §9); and the effects of the many commands whose answers
 are constants.
+
+### Actor accuracy and NPC spread
+
+- [design] For Get/Set/RemoveExtraAccuracyPenaltyMult, NVForever follows the
+  optional string key in schemas/script/functions.json. Each actor and key has
+  an independent session value, default 1. Set returns the previous value,
+  Remove resets it and returns 1. Only the unnamed value scales the actor term
+  of NPC gun spread (including package shots), floored at zero. Named keys are
+  storage only. Non-finite scaled results leave spread unchanged. Loading resets the overrides.
+  Native keyed behavior and returns still need a successful probe.
+
+### Inventory tokens
+
+- [documented: GECK wiki, NVSE 3.1, Category:Token Functions rev. 31751
+  (https://geckwiki.com/index.php?title=Tokens), SetTokenValueAndRef rev. 31749]
+  One token per inventory holds a number and a form. It must support health and
+  ownership. Slotless armor is an example. The combined setter takes token, number,
+  then form. GetTokenValue / GetTokenRef and SetTokenValue / SetTokenRef address
+  the two fields separately (schemas/script/functions.json).
+- [design] NVForever uses an actor's single held item with effective health
+  (inventory groups already support ownership). This preserves the carried
+  stimpak negative from nvse-sixth. Duplicate stacks hide the pair and ignore
+  writes until unique again. The pair lives on the saved stack independently of
+  condition and owner. Losing the stack discards it. Missing values read zero
+  or null, and invalid or non-finite writes leave both fields alone.
+
+## Wave 2 Top-20 Real-Mod Review Live Observations (2026-12-29)
+
+- **`GetCameraMovement` at rest and after script `SetAngle`** [observed 2026-12-29, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN 57.30` + `JohnnyGuitar 528` + `ShowOffNVSE 184`, 10 official base masters, isolated staging in `GSDocMitchellHouse` (`0x00103DF9`), catalog `tools/capture/nvse/catalogs/review_grad_top20_wave2_20261229.json`; no DLL or source consulted]: returned `0` with `(0.0000, 0.0000)` both at rest and in the same script run after `Player.SetAngle Z/X` before turning back (`PROBE|w2_07_getcameramovement|rest(r=0,z=0.0000,x=0.0000)|setAng(r=0,z=0.0000,x=0.0000)`). Because `GetCameraMovement` reports the last frame's movement, a same-frame read would return `0` either way; excluding script angle writes remains `[hypothesis]` until a read one frame after `SetAngle` (before turning back) is probed.
+- **`BaseCopyFaceGenFrom` copied traits and invalid-arg return values** [observed 2026-12-29, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN 57.30` + `JohnnyGuitar 528` + `ShowOffNVSE 184`, 10 official base masters, isolated staging in `GSDocMitchellHouse` (`0x00103DF9`), catalog `tools/capture/nvse/catalogs/review_grad_top20_wave2_20261229.json`; no DLL or source consulted]: valid `(NPC_, NPC_)` and same-NPC calls returned `1`, whereas non-NPC `to`, non-NPC `from`, and null `0` all returned `0` (`b=0/0/0`, discrepancy previously observed in NVForever's `nvse_unlisted2.rs` which unconditionally returned `1.0`, resolved below); race, hair, and eyes copied (`rc=0->1`, `hr=0->1`, `ey=0->1`), while `GetIsSex` and inventory item count remained unchanged (discrepancy previously observed in NVForever's `GetIsSex` routing through `face_from_base`, resolved below) (`PROBE|w2_11_basecopyfacegenfrom|r=1,s=1,b=0/0/0|sex=0->0|rc=0->1|hr=0->1|ey=0->1|it=unchanged`).
+
+## Live Observation: `BaseCopyFaceGenFrom` (2026-12-29)
+
+- **`BaseCopyFaceGenFrom` validation, return value, and copied traits** [observed 2026-12-29, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN 57.30` + `ShowOffNVSE 184`, 10 official base masters, isolated interior staging cell, catalog `tools/capture/nvse/catalogs/fix_base_copy_facegen_from_20261229.json`; no DLL or source consulted]: valid `(NPC_, NPC_)` (including `TempCloneForm` NPCs) and same-NPC calls return `1`, while non-NPC `to`, non-NPC `from`, and null `0` all return `0`; race, hair, and eyes copy (`rc=0->1`, `hr=0->1`, `ey=0->1`), while `GetIsSex` and carried inventory remain unchanged: `PROBE|fix_bcfg_01_basecopyfacegenfrom|r=1,s=1,b=0/0/0|sex=0->0|rc=0->1|hr=0->1|ey=0->1|it=6->6`. NVForever returns `1` only for two `NPC_` base forms (uncloning `TempCloneForm` forms) and `0` otherwise, reads `face_from_base` in `GetRace`/`GetHair`/`GetEyes` and race queries, and keeps `GetIsSex` and pronouns independent of `face_from_base`.

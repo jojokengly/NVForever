@@ -1,0 +1,13 @@
+[[scenario]]
+name = "voice-nightkin-no-voice-type"
+source = "issue #10438 (docs/spec-notes/voice.md §7): the Nightkin 0x000E79D0 on Black Mountain has no voice type in his record, so his recorded alert line has no folder to be looked for in: said silent and counted apart, not as a missing file"
+note = "On the tower's hill, some 300 units from him; at 3 s he says NormalToAlert to the player. The observer check 10438-nightkin-without-a-voice asks whether the original is silent too"
+areas = ["audio"]
+paths = ["crates/fnv-voice/src/bank.rs", "crates/fnv-voice/src/index.rs", "engine/nvf-play/src/voice.rs", "engine/nvforever/src/reports/anomaly.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT = "3:say_to:0x000E79D0:player:NormalToAlert" }
+args = ["--world", "WastelandNV", "--pos=1928,7213,9500", "--heading", "0", "--play", "--hour", "12", "--no-messages"]
+run_seconds = 10
+expect = [
+  { re = 'voice: \S+ has no voice type: line \S+ response 1 is said silent', label = "his line has no voice to look for" },
+  { re = 'voice summary: \d+ responses started with a file, 0 without one, .* (?P<n>\d+) by a speaker without a voice type', range = [1, 100], label = "counted apart at exit" },
+]

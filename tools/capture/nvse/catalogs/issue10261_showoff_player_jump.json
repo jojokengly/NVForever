@@ -1,0 +1,189 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "issue10261_showoff_player_jump",
+  "description": "Isolated manual replay only. Use the loop settings in ext-showoff.md section 13 before launch.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "ShowOffNVSE Plugin": "184",
+    "JohnnyGuitarNVSE": "528"
+  },
+  "batches": [
+    {
+      "id": "issue10261_showoff_player_jump",
+      "title": "ShowOff:OnPlayerJump dispatch and negative controls",
+      "extender": "ShowOffNVSE 184",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "ShowOffNVSE.dll",
+        "johnnyguitar.dll"
+      ],
+      "probes": [
+        {
+          "id": "jump_final",
+          "bucket": "A",
+          "extender": "ShowOffNVSE 184",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "ShowOffNVSE.dll",
+            "johnnyguitar.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-showoff.md",
+          "spec_line": 581,
+          "functions_tested": [
+            "SetEventHandler",
+            "SetEventHandlerAlt",
+            "GetSelfAlt",
+            "Jump",
+            "IsInAir"
+          ],
+          "claim": "ShowOff:OnPlayerJump fires once per grounded player jump with player self and no arguments.",
+          "expected": "c0=2 c1r=2 c1n=2 c2=2 cold=2",
+          "script_lines": [
+            "ref f0 = CompileScript \"nvseprobe_jump_h0.gek\"",
+            "ref f1r = CompileScript \"nvseprobe_jump_h1ref.gek\"",
+            "ref f1n = CompileScript \"nvseprobe_jump_h1num.gek\"",
+            "ref f2 = CompileScript \"nvseprobe_jump_h2.gek\"",
+            "ref fold = CompileScript \"nvseprobe_jump_old.gek\"",
+            "int r0 = SetEventHandlerAlt \"ShowOff:OnPlayerJump\" f0",
+            "int r1r = SetEventHandlerAlt \"ShowOff:OnPlayerJump\" f1r",
+            "int r1n = SetEventHandlerAlt \"ShowOff:OnPlayerJump\" f1n",
+            "int r2 = SetEventHandlerAlt \"ShowOff:OnPlayerJump\" f2",
+            "int rold = SetEventHandler \"ShowOff:OnPlayerJump\" fold",
+            "PrintToConsole \"PROBE|jump_ready|r0=%g r1r=%g r1n=%g r2=%g rold=%g air=%g z=%g\" r0 r1r r1n r2 rold (Player.IsInAir) (Player.GetPos Z)",
+            "Player.AuxVarSetFlt \"*jp_maxz\" (Player.GetPos Z)",
+            "Player.AuxVarSetFlt \"*jp_sawair\" 0",
+            "Player.AuxVarSetFlt \"*jp_sawkey\" 0",
+            "Player.Jump",
+            "PrintToConsole \"PROBE|after_jump1|air=%g z=%g c0=%g c1r=%g c1n=%g c2=%g cold=%g\" (Player.IsInAir) (Player.GetPos Z) (Player.AuxVarGetFlt \"*jp_c0\") (Player.AuxVarGetFlt \"*jp_c1r\") (Player.AuxVarGetFlt \"*jp_c1n\") (Player.AuxVarGetFlt \"*jp_c2\") (Player.AuxVarGetFlt \"*jp_cold\")"
+          ],
+          "wait_ticks_after": 5,
+          "extra_steps": [
+            {
+              "suffix": "midair",
+              "wait_ticks": 60,
+              "script_lines": [
+                "PrintToConsole \"PROBE|jump_midair|air=%g z=%g maxZ=%g c0=%g c1r=%g c1n=%g c2=%g cold=%g\" (Player.IsInAir) (Player.GetPos Z) (Player.AuxVarGetFlt \"*jp_maxz\") (Player.AuxVarGetFlt \"*jp_c0\") (Player.AuxVarGetFlt \"*jp_c1r\") (Player.AuxVarGetFlt \"*jp_c1n\") (Player.AuxVarGetFlt \"*jp_c2\") (Player.AuxVarGetFlt \"*jp_cold\")",
+                "Player.Jump",
+                "PrintToConsole \"PROBE|after_midair_jump|air=%g c0=%g\" (Player.IsInAir) (Player.AuxVarGetFlt \"*jp_c0\")"
+              ]
+            },
+            {
+              "suffix": "land",
+              "wait_ticks": 45,
+              "script_lines": [
+                "PrintToConsole \"PROBE|after_land|air=%g z=%g c0=%g\" (Player.IsInAir) (Player.GetPos Z) (Player.AuxVarGetFlt \"*jp_c0\")",
+                "ref rBase = GetFormFromMod \"FalloutNV.esm\" \"104C7F\"",
+                "ref rNpc = Player.PlaceAtMe rBase 1",
+                "rNpc.Jump",
+                "PrintToConsole \"PROBE|after_npc_jump|c0=%g\" (Player.AuxVarGetFlt \"*jp_c0\")",
+                "rNpc.Disable",
+                "rNpc.MarkForDelete",
+                "float fz = Player.GetPos Z + 120",
+                "Player.SetPos Z fz"
+              ]
+            },
+            {
+              "suffix": "fall",
+              "wait_ticks": 10,
+              "script_lines": [
+                "PrintToConsole \"PROBE|after_fall|air=%g z=%g c0=%g\" (Player.IsInAir) (Player.GetPos Z) (Player.AuxVarGetFlt \"*jp_c0\")",
+                "Player.Jump"
+              ]
+            },
+            {
+              "suffix": "final",
+              "wait_ticks": 0,
+              "script_lines": [
+                "PrintToConsole \"PROBE|jump_final|air=%g maxZ=%g z=%g c0=%g c1r=%g c1n=%g c2=%g cold=%g\" (Player.IsInAir) (Player.AuxVarGetFlt \"*jp_maxz\") (Player.GetPos Z) (Player.AuxVarGetFlt \"*jp_c0\") (Player.AuxVarGetFlt \"*jp_c1r\") (Player.AuxVarGetFlt \"*jp_c1n\") (Player.AuxVarGetFlt \"*jp_c2\") (Player.AuxVarGetFlt \"*jp_cold\")"
+              ]
+            }
+          ],
+          "helper_scripts": {
+            "nvseprobe_jump_h0.gek": [
+              "begin Function {}",
+              "ref rSelf = GetSelfAlt",
+              "int isP = 0",
+              "if rSelf == Player",
+              "  isP = 1",
+              "endif",
+              "int c = Player.AuxVarGetFlt \"*jp_c0\" + 1",
+              "Player.AuxVarSetFlt \"*jp_c0\" c",
+              "PrintToConsole \"PROBE|jump_h0|c=%g self=%i isP=%g inAir=%g z=%g\" c rSelf isP (Player.IsInAir) (Player.GetPos Z)"
+            ],
+            "nvseprobe_jump_h1ref.gek": [
+              "begin Function { ref a1 }",
+              "ref rSelf = GetSelfAlt",
+              "int isP = 0",
+              "if rSelf == Player",
+              "  isP = 1",
+              "endif",
+              "int a1IsP = 0",
+              "if a1 == Player",
+              "  a1IsP = 1",
+              "endif",
+              "int c = Player.AuxVarGetFlt \"*jp_c1r\" + 1",
+              "Player.AuxVarSetFlt \"*jp_c1r\" c",
+              "PrintToConsole \"PROBE|jump_h1ref|c=%g self=%i isP=%g a1=%i a1IsP=%g\" c rSelf isP a1 a1IsP"
+            ],
+            "nvseprobe_jump_h1num.gek": [
+              "begin Function { float a1 }",
+              "ref rSelf = GetSelfAlt",
+              "int c = Player.AuxVarGetFlt \"*jp_c1n\" + 1",
+              "Player.AuxVarSetFlt \"*jp_c1n\" c",
+              "PrintToConsole \"PROBE|jump_h1num|c=%g self=%i a1=%g\" c rSelf a1"
+            ],
+            "nvseprobe_jump_h2.gek": [
+              "begin Function { ref a1, ref a2 }",
+              "ref rSelf = GetSelfAlt",
+              "int c = Player.AuxVarGetFlt \"*jp_c2\" + 1",
+              "Player.AuxVarSetFlt \"*jp_c2\" c",
+              "PrintToConsole \"PROBE|jump_h2|c=%g self=%i a1=%i a2=%i\" c rSelf a1 a2"
+            ],
+            "nvseprobe_jump_old.gek": [
+              "begin Function {}",
+              "ref rSelf = GetSelfAlt",
+              "int isP = 0",
+              "if rSelf == Player",
+              "  isP = 1",
+              "endif",
+              "int c = Player.AuxVarGetFlt \"*jp_cold\" + 1",
+              "Player.AuxVarSetFlt \"*jp_cold\" c",
+              "PrintToConsole \"PROBE|jump_old|c=%g self=%i isP=%g\" c rSelf isP"
+            ],
+            "nvseprobe_jump_sample.gek": [
+              "if IsKeyPressed 57",
+              "  Player.AuxVarSetFlt \"*jp_sawkey\" 1",
+              "endif",
+              "if Player.IsInAir",
+              "  Player.AuxVarSetFlt \"*jp_sawair\" 1",
+              "endif",
+              "float curZ = Player.GetPos Z",
+              "if curZ > (Player.AuxVarGetFlt \"*jp_maxz\")",
+              "  Player.AuxVarSetFlt \"*jp_maxz\" curZ",
+              "endif"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

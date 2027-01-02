@@ -2,13 +2,16 @@
 //! docs/design/launcher-custom-themes.md, "Background") [design]: which picture each slot wants,
 //! loading it through [`crate::picture_loader`], and drawing it behind the see-through panels.
 
+use super::themes::Editor;
 use super::*;
-use crate::custom_theme::Custom;
+use crate::custom_theme::{self as custom, Custom, Fit, Panels, Picture, PARTS};
 use crate::picture_loader::{self as loader, Event, Loader, Request, Slot, Source};
 use crate::readable::{self, Floor};
 use crate::theme::Palette;
-use crate::custom_theme::Fit;
 use crate::theme_picture::{self as pic, Range, Reason, Stamp};
+
+/// Why Save waits for a picked picture.
+pub(super) const LOADING: &str = "Loading the picture…";
 
 /// Where a slot's picture comes from.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,7 +23,7 @@ pub(super) enum Want {
 }
 
 impl Want {
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         match self {
             Want::InFolder(p) | Want::Picked(p) => p,
         }
@@ -50,17 +53,19 @@ pub(super) struct SlotPic {
     want: Option<Result<Want, Reason>>,
     max_side: u32,
     generation: u64,
-    pub(super) load: Load,
+    load: Load,
     /// The picture drawn (kept while a new picture of the same theme loads), and the colours it
     /// holds.
     texture: Option<egui::TextureHandle>,
     range: Range,
     /// A picked file's bytes, as read (Save writes them into the theme).
-    pub(super) bytes: Option<Arc<Vec<u8>>>,
+    bytes: Option<Arc<Vec<u8>>>,
     /// The file's stamp when it was read.
     stamp: Option<Stamp>,
     /// The next load is the player's (Use, Refresh): a file a crash marker names is tried.
     pub(super) retry: bool,
+    /// The window icon's pixels (only the icon's slots keep them), straight alpha.
+    icon: Option<Arc<egui::IconData>>,
 }
 
 impl SlotPic {
@@ -71,6 +76,11 @@ impl SlotPic {
             (_, Load::Failed(r)) => Some(r),
             _ => None,
         }
+    }
+
+    /// What the editor shows of it.
+    fn view(&self) -> PicView {
+        PicView { load: self.load, reason: self.reason(), thumb: self.texture.clone() }
     }
 
     /// Ready to draw: the texture, its size in pixels and its colours.
@@ -87,8 +97,10 @@ impl SlotPic {
 pub(super) struct Pictures {
     loader: Option<Loader>,
     generation: u64,
-    pub(super) in_use: SlotPic,
-    pub(super) draft: SlotPic,
+    in_use: SlotPic,
+    draft: SlotPic,
+    /// A theme's button pictures and icon (phase 3): the theme in use's, then the draft's.
+    parts: [[SlotPic; PARTS]; 2],
     /// The longest side a picture is drawn from (the card's largest texture, at most
     /// [`pic::TARGET`]); 0 until the first frame reads it (egui says 2048 before then).
     max_side: u32,
@@ -96,8 +108,14 @@ pub(super) struct Pictures {
     skip: Option<Option<(PathBuf, Stamp)>>,
     /// The floor, worked out once per palette and picture colours.
     floor: Option<(Palette, Color32, Color32, Floor)>,
-    /// The texture of the frame drawn, and why the picture of the theme on screen is hidden.
-    pub(super) hidden: Option<Reason>,
+    /// The generation of the custom icon the window has (`None`: NVForever's own, which it
+    /// opens with).
+    icon_sent: Option<u64>,
+}
+
+/// The slot of picture `index` (`custom_theme::part_keys`) of the theme in use, or of the draft.
+pub(super) fn part(draft: bool, index: usize) -> Slot {
+    Slot::Part { draft, index: index as u8 }
 }
 
 impl Pictures {
@@ -120,10 +138,38 @@ impl Pictures {
         }
     }
 
-    fn slot(&mut self, slot: Slot) -> &mut SlotPic {
+    pub(super) fn slot(&mut self, slot: Slot) -> &mut SlotPic {
         match slot {
             Slot::InUse => &mut self.in_use,
             Slot::Draft => &mut self.draft,
+            Slot::Part { draft, index } => &mut self.parts[draft as usize][(index as usize).min(PARTS - 1)],
+        }
+    }
+
+    fn at(&self, slot: Slot) -> &SlotPic {
+        match slot {
+            Slot::InUse => &self.in_use,
+            Slot::Draft => &self.draft,
+            Slot::Part { draft, index } => &self.parts[draft as usize][(index as usize).min(PARTS - 1)],
+        }
+    }
+
+    /// The next load's number.
+    fn next(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+
+    /// Every slot: the background's two, then the parts'.
+    fn slots() -> impl Iterator<Item = Slot> {
+        [Slot::InUse, Slot::Draft].into_iter().chain((0..PARTS).flat_map(|i| [part(false, i), part(true, i)]))
+    }
+
+    /// The longest side a slot's picture is drawn from.
+    fn cap(&self, slot: Slot) -> u32 {
+        match slot {
+            Slot::Part { index, .. } => self.max_side.min(custom::part_side(index as usize)),
+            _ => self.max_side,
         }
     }
 
@@ -151,9 +197,13 @@ impl Pictures {
                         Ok(d) => {
                             let image = egui::ColorImage::from_rgba_premultiplied([d.width as usize, d.height as usize], &d.rgba);
                             let name = match slot {
-                                Slot::InUse => "theme-picture-in-use",
-                                Slot::Draft => "theme-picture-draft",
+                                Slot::InUse => "theme-picture-in-use".to_string(),
+                                Slot::Draft => "theme-picture-draft".to_string(),
+                                Slot::Part { draft, index } => format!("theme-part-{}-{index}", if draft { "draft" } else { "in-use" }),
                             };
+                            if matches!(slot, Slot::Part { index, .. } if index as usize == custom::ICON_PART) {
+                                s.icon = Some(Arc::new(egui::IconData { rgba: straight(&d.rgba), width: d.width, height: d.height }));
+                            }
                             s.texture = Some(ctx.load_texture(name, image, texture_options()));
                             s.range = d.range;
                             s.load = Load::Ready;
@@ -165,7 +215,7 @@ impl Pictures {
                     }
                 }
                 Event::Stat { path, stamp } => {
-                    for slot in [Slot::InUse, Slot::Draft] {
+                    for slot in Self::slots() {
                         let s = self.slot(slot);
                         let same = matches!(&s.want, Some(Ok(w)) if w.path() == path);
                         if same && s.load != Load::Loading && stamp != s.stamp {
@@ -181,8 +231,8 @@ impl Pictures {
     }
 
     /// Sets what a slot wants; a change starts a load.
-    fn want(&mut self, slot: Slot, want: Option<Result<Want, Reason>>, home: Option<&Path>, ctx: &egui::Context) {
-        let max_side = self.max_side;
+    pub(super) fn want(&mut self, slot: Slot, want: Option<Result<Want, Reason>>, home: Option<&Path>, ctx: &egui::Context) {
+        let max_side = self.cap(slot);
         let s = self.slot(slot);
         if s.want == want && (s.max_side == max_side || s.load != Load::Ready) {
             return;
@@ -202,22 +252,18 @@ impl Pictures {
         }
         if !same_theme {
             s.texture = None;
+            s.icon = None;
         }
-        match &s.want {
-            None | Some(Err(_)) => {
-                s.texture = None;
-                s.load = Load::None;
-                self.generation += 1;
-                let g = self.generation;
-                self.slot(slot).generation = g;
-                if let Some(l) = &self.loader {
-                    l.cancel(slot, g);
-                }
-            }
-            Some(Ok(_)) => {
-                self.start(home, ctx);
-                let retry = std::mem::take(&mut self.slot(slot).retry);
-                self.reload(slot, retry);
+        if matches!(s.want, Some(Ok(_))) {
+            self.start(home, ctx);
+            let retry = std::mem::take(&mut self.slot(slot).retry);
+            self.reload(slot, retry);
+        } else {
+            s.load = Load::None;
+            let g = self.next();
+            self.slot(slot).generation = g;
+            if let Some(l) = &self.loader {
+                l.cancel(slot, g);
             }
         }
     }
@@ -230,13 +276,12 @@ impl Pictures {
             return false;
         }
         if self.draft.want != *draft || self.draft.load != Load::Ready {
-            self.generation += 1;
-            let g = self.generation;
+            let g = self.next();
             if let Some(l) = &self.loader {
                 l.cancel(Slot::Draft, g);
             }
             let s = &self.in_use;
-            self.draft = SlotPic { want: s.want.clone(), max_side: s.max_side, generation: g, load: Load::Ready, texture: s.texture.clone(), range: s.range, bytes: None, stamp: s.stamp, retry: false };
+            self.draft = SlotPic { want: s.want.clone(), max_side: s.max_side, generation: g, load: Load::Ready, texture: s.texture.clone(), range: s.range, stamp: s.stamp, ..SlotPic::default() };
         }
         true
     }
@@ -252,8 +297,7 @@ impl Pictures {
 
     /// Loads the slot's picture again (`retry`: the player asked, a skipped file is tried).
     pub(super) fn reload(&mut self, slot: Slot, retry: bool) {
-        self.generation += 1;
-        let (g, max_side) = (self.generation, self.max_side);
+        let (g, max_side) = (self.next(), self.cap(slot));
         let s = self.slot(slot);
         let Some(Ok(want)) = s.want.clone() else { return };
         s.generation = g;
@@ -275,7 +319,7 @@ impl Pictures {
         if self.loader.is_none() {
             return;
         }
-        for slot in [Slot::InUse, Slot::Draft] {
+        for slot in Self::slots() {
             let s = self.slot(slot);
             match (s.want.clone(), s.load) {
                 (Some(Ok(_)), Load::Failed(Reason::NoAnswer)) => self.reload(slot, false),
@@ -291,7 +335,7 @@ impl Pictures {
 
     /// Whether a picture is still loading (the screenshot aid waits for it).
     pub(super) fn loading(&self) -> bool {
-        self.in_use.load == Load::Loading || self.draft.load == Load::Loading
+        Self::slots().any(|s| self.at(s).load == Load::Loading)
     }
 
     /// Whether a loader thread has a file under `folder` open (Windows cannot rename or bin it).
@@ -301,7 +345,21 @@ impl Pictures {
     }
 }
 
-fn texture_options() -> egui::TextureOptions {
+/// RGBA bytes with straight alpha, from the premultiplied ones the textures hold.
+pub(super) fn straight(rgba: &[u8]) -> Vec<u8> {
+    let mut out = rgba.to_vec();
+    for p in out.as_chunks_mut::<4>().0 {
+        let a = p[3] as u32;
+        if a != 0 && a != 255 {
+            for c in &mut p[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn texture_options() -> egui::TextureOptions {
     // Linear with mipmaps: a 3840 px picture drawn at 1080 px would shimmer without them.
     egui::TextureOptions {
         magnification: egui::TextureFilter::Linear,
@@ -311,22 +369,31 @@ fn texture_options() -> egui::TextureOptions {
     }
 }
 
-/// The file theme.json's `picture` names in a saved theme's folder, or why it is refused.
-pub(super) fn in_folder(themes: &Path, theme: &Custom) -> Option<Result<Want, Reason>> {
+/// The file theme.json's `picture` names in a saved theme's `folder`, or why it is refused.
+pub(super) fn in_folder(folder: &Path, theme: &Custom) -> Option<Result<Want, Reason>> {
     let file = match &theme.picture {
         Some(p) => p.file(),
         // A `picture` this launcher could not read is kept, but shows nothing.
         None => return theme.extra.contains_key("picture").then_some(Err(Reason::Name)),
     };
     let Some(file) = file else { return Some(Err(Reason::Name)) };
-    Some(pic::check_file(file).map(|()| Want::InFolder(themes.join(&theme.folder).join(file))))
+    Some(pic::check_file(file).map(|()| Want::InFolder(folder.join(file))))
 }
 
-/// The opacity the panels are drawn at over a picture: the player's request raised to the
-/// floor, as a whole percent and as the alpha drawn.
-pub(super) fn opacity(request: i64, floor: &Floor) -> (u8, u8) {
-    let percent = readable::effective_percent(request, floor.alpha);
-    (percent, readable::alpha_of(percent))
+/// The alpha the panels are drawn at over a picture for the opacity the player asked for.
+pub(super) fn panel_alpha(request: i64, panels: Panels) -> u8 {
+    let alpha = readable::alpha_of(readable::asked_percent(request));
+    match panels {
+        Panels::Even => alpha,
+        // 255 stands for no picture, and this one shows between the items however solid they are.
+        Panels::Items => alpha.min(254),
+    }
+}
+
+/// The alpha the boxes in the pages, or the buttons, are drawn at over a picture: 255 (as without one)
+/// for a theme that does not say, never for one that does.
+fn item_alpha(request: Option<i64>) -> u8 {
+    request.map_or(255, |r| readable::alpha_of(readable::asked_percent(r)).min(254))
 }
 
 impl App {
@@ -340,63 +407,60 @@ impl App {
         }
         self.pictures.poll(ctx);
         let home = self.home.as_ref().map(|h| h.root.clone());
-        let themes = self.themes_dir();
-        let in_use = match (&themes, self.custom_in_use()) {
-            (Some(dir), Some(c)) => in_folder(dir, c),
-            _ => None,
-        };
+        let in_use = self.in_use_folder().and_then(|(dir, c)| in_folder(&dir, c));
         self.pictures.want(Slot::InUse, in_use, home.as_deref(), ctx);
         let draft = self.draft_picture();
         // Editing the theme in use: its picture is decoded once and drawn for both.
         if !self.pictures.share(&draft) {
             self.pictures.want(Slot::Draft, draft, home.as_deref(), ctx);
         }
+        self.styles(ctx);
         self.paint_background(ctx);
+        self.part_pictures(ctx);
     }
 
     /// The frame's picture: the editor's while Show is on, else the theme in use's.
     fn paint_background(&mut self, ctx: &egui::Context) {
+        // A style has bars and frames of its own, so the theme's picture rests under it.
+        if self.styled() {
+            theme::set_panels(255, false);
+            theme::set_items(255, 255);
+            return;
+        }
         let palette = theme::shown();
         let showing_draft = self.themes.editor.as_ref().is_some_and(|e| e.show);
         let draft = self.themes.editor.as_ref().and_then(|e| e.draft.picture.as_ref());
         let in_use = self.custom_in_use().and_then(|c| c.picture.as_ref());
         let (settings, slot) = frame_source(showing_draft, draft, in_use);
-        let slot = match slot {
-            Slot::Draft => &self.pictures.draft,
-            Slot::InUse => &self.pictures.in_use,
-        };
-        let drawn = slot.drawn().map(|(t, size, range)| (t.clone(), size, range));
+        let drawn = self.pictures.at(slot).drawn().map(|(t, size, _)| (t.clone(), size));
+        let even = settings.as_ref().is_some_and(|s| s.panels().0 == Panels::Even);
         let mut alpha = 255;
-        let mut hidden = None;
-        if let (Some(settings), Some((texture, size, range))) = (settings, drawn) {
-            let floor = self.pictures.floor(&palette, range, settings.fit().0);
-            let (_, a) = opacity(settings.request(), &floor);
-            if floor.unreadable {
-                hidden = Some(Reason::Hidden);
-            } else if a == 255 {
-                hidden = Some(Reason::Solid);
-            } else {
+        let mut items = (255, 255);
+        if let (Some(settings), Some((texture, size))) = (settings, drawn) {
+            let a = panel_alpha(settings.request(), settings.panels().0);
+            if a < 255 {
                 let screen = ctx.content_rect();
                 let painter = ctx.layer_painter(egui::LayerId::background());
-                // An opaque backdrop: the floor holds over a picture with see-through parts, and
-                // Contain's bars are the background colour.
+                // An opaque backdrop, for a picture with see-through parts; Contain's bars are the
+                // background colour.
                 painter.rect_filled(screen, 0.0, palette.bg);
-                let (rect, uv) = pic::place(screen, size, settings.fit().0);
+                let (rect, uv) = pic::place(screen, size, settings.fit().0, settings.at());
                 painter.image(texture.id(), rect, uv, Color32::WHITE);
                 alpha = a;
+                items = (item_alpha(settings.box_request()), item_alpha(settings.button_request()));
             }
         }
-        self.pictures.hidden = hidden;
-        theme::set_panel_alpha(alpha);
+        theme::set_panels(alpha, even);
+        theme::set_items(items.0, items.1);
     }
 
-    /// The dropdown's note on the theme in use's picture: why it is not shown, or hidden.
+    /// The dropdown's note on the theme in use's picture: why it is not shown.
     pub(super) fn picture_note(&self) -> Option<String> {
-        if let Some(r) = self.pictures.in_use.reason() {
-            return Some(format!("Background picture not shown. {}", r.text()));
+        if self.styled() {
+            let has = self.custom_in_use().is_some_and(|c| c.picture.is_some());
+            return has.then(|| "The background picture rests while a style is on.".to_string());
         }
-        let showing_draft = self.themes.editor.as_ref().is_some_and(|e| e.show);
-        self.pictures.hidden.filter(|_| !showing_draft).map(|r| r.text().to_string())
+        self.pictures.in_use.reason().map(|r| format!("Background picture not shown. {}", r.text()))
     }
 
     /// The picture the editor's draft wants.
@@ -405,10 +469,7 @@ impl App {
         if let Some(p) = &ed.pick {
             return Some(Ok(p.clone()));
         }
-        let (dir, folder) = (self.themes_dir()?, ed.saved.as_ref()?);
-        let mut t = ed.draft.clone();
-        t.folder = folder.clone();
-        in_folder(&dir, &t)
+        in_folder(&self.saved_folder()?, &ed.draft)
     }
 }
 
@@ -416,8 +477,7 @@ impl App {
 pub(super) enum PicAct {
     /// Use the path typed in the box.
     Typed,
-    /// Windows' file picker.
-    #[cfg(windows)]
+    /// The system's file dialog.
     Choose,
     /// A picture already in the theme's folder, by name.
     List(String),
@@ -426,17 +486,28 @@ pub(super) enum PicAct {
     Refresh,
 }
 
-/// What the editor's picture section shows.
+/// What the editor shows of one of the draft's pictures.
 pub(super) struct PicView {
     pub(super) load: Load,
     pub(super) reason: Option<Reason>,
     pub(super) thumb: Option<egui::TextureHandle>,
-    pub(super) floor: Floor,
+}
+
+/// Windows' file picker, for a picture.
+#[cfg(windows)]
+fn choose(title: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title(title).add_filter("Pictures", &pic::EXTENSIONS).pick_file()
+}
+
+/// Off Windows the button opens a file dialog program or the path box instead ([`App::choose_picture`]).
+#[cfg(not(windows))]
+fn choose(_: &str) -> Option<PathBuf> {
+    None
 }
 
 /// A typed picture path: quotes from Windows' "Copy as path" taken off, `~` for the home
 /// folder, `file://` addresses (with `%XX` escapes), and only full paths.
-pub(super) fn typed_path(text: &str, home: Option<&Path>) -> Result<PathBuf, Reason> {
+fn typed_path(text: &str, home: Option<&Path>) -> Result<PathBuf, Reason> {
     let t = text.trim();
     let t = ['"', '\''].iter().find_map(|q| t.strip_prefix(*q).and_then(|t| t.strip_suffix(*q))).unwrap_or(t).trim();
     let decoded;
@@ -493,7 +564,7 @@ pub(super) fn folder_pictures(folder: &Path) -> Vec<String> {
 }
 
 /// The extension a copied picture is saved under, from its first bytes.
-pub(super) fn ext_of(bytes: &[u8]) -> Option<&'static str> {
+fn ext_of(bytes: &[u8]) -> Option<&'static str> {
     match pic::sniff(bytes).ok()? {
         image::ImageFormat::Png => Some("png"),
         image::ImageFormat::Jpeg => Some("jpg"),
@@ -506,8 +577,7 @@ impl Pictures {
     /// After Save & Apply: the draft's picture becomes the theme in use's, now at `path`, without
     /// loading it again (a renamed folder keeps it too).
     pub(super) fn promote(&mut self, path: Option<PathBuf>) {
-        self.generation += 1;
-        let g = self.generation;
+        let g = self.next();
         let Some(path) = path else {
             self.in_use = SlotPic::default();
             self.draft = SlotPic::default();
@@ -518,7 +588,7 @@ impl Pictures {
         let (texture, max_side, range) = (self.draft.texture.clone(), self.draft.max_side, self.draft.range);
         let load = if texture.is_some() { Load::Ready } else { self.draft.load };
         for s in [&mut self.in_use, &mut self.draft] {
-            *s = SlotPic { want: want.clone(), max_side, generation: g, load, texture: texture.clone(), range, bytes: None, stamp, retry: false };
+            *s = SlotPic { want: want.clone(), max_side, generation: g, load, texture: texture.clone(), range, stamp, ..SlotPic::default() };
         }
         if let Some(l) = &self.loader {
             l.cancel(Slot::InUse, g);
@@ -529,76 +599,117 @@ impl Pictures {
         }
     }
 
-    /// The editor's section: the draft's picture and the floor of the edited colours over it
-    /// (over any picture until it has loaded).
-    pub(super) fn view(&mut self, palette: &Palette, fit: Fit) -> PicView {
+    /// What the editor shows: the draft's background picture, its button pictures and icon (by
+    /// their index), and the floor of the edited colours over the background picture (over any
+    /// picture until it has loaded).
+    pub(super) fn view(&mut self, palette: &Palette, fit: Fit) -> (PicView, [PicView; PARTS], Floor) {
         let range = if self.draft.texture.is_some() { self.draft.range } else { Range::ALL };
         let floor = self.floor(palette, range, fit);
-        PicView { load: self.draft.load, reason: self.draft.reason(), thumb: self.draft.texture.clone(), floor }
+        (self.draft.view(), std::array::from_fn(|i| self.parts[1][i].view()), floor)
+    }
+
+    /// The picture `pick`ed in this edit for the draft's `slot`, once it has loaded: what Save
+    /// copies into the theme (nothing for one in its folder), or the line why Save waits. A
+    /// damaged file is never saved. `label` is what the line calls it.
+    pub(super) fn picked(&self, slot: Slot, label: &str, pick: &Want) -> Result<Option<custom::NewPicture<'_>>, String> {
+        let s = self.at(slot);
+        let refused = match (s.load, &s.bytes, pick) {
+            (Load::Failed(r), ..) => r,
+            (Load::Ready, Some(bytes), Want::Picked(_)) => match ext_of(bytes) {
+                Some(ext) => return Ok(Some(custom::NewPicture { bytes, ext })),
+                None => Reason::NotPicture,
+            },
+            (Load::Ready, _, Want::InFolder(_)) => return Ok(None),
+            _ => return Err(LOADING.to_string()),
+        };
+        Err(format!("{label} not usable. {} Remove it or pick another.", refused.text()))
     }
 }
 
 impl App {
+    /// The edited theme's folder, once it was saved.
+    pub(super) fn saved_folder(&self) -> Option<PathBuf> {
+        Some(self.themes_dir()?.join(self.themes.editor.as_ref()?.saved.as_ref()?))
+    }
+
+    /// The file's name when it is a picture in the edited theme's own folder.
+    pub(super) fn own_file(&self, path: &Path) -> Option<String> {
+        let parent = std::fs::canonicalize(path.parent()?).ok()?;
+        let name = path.file_name()?.to_str()?;
+        (parent == std::fs::canonicalize(self.saved_folder()?).ok()? && pic::check_file(name).is_ok()).then(|| name.to_string())
+    }
+
     /// Uses a picture file the player gave (typed, chosen, dropped) in the editor's draft: in
     /// place when it is in the theme's own folder, else read from where it is and copied on Save.
     pub(super) fn use_picture(&mut self, path: PathBuf) {
-        let folder = match (self.themes_dir(), self.themes.editor.as_ref().and_then(|e| e.saved.clone())) {
-            (Some(d), Some(f)) => Some(d.join(f)),
-            _ => None,
-        };
-        let parent = |p: &Path| p.parent().and_then(|d| std::fs::canonicalize(d).ok());
-        if let (Some(folder), Some(name)) = (&folder, path.file_name().and_then(|n| n.to_str())) {
-            if parent(&path).is_some() && parent(&path) == std::fs::canonicalize(folder).ok() && pic::check_file(name).is_ok() {
-                self.pick_listed(name.to_string());
-                return;
-            }
+        if let Some(name) = self.own_file(&path) {
+            self.pick_listed(name);
+            return;
         }
         let Some(ed) = self.themes.editor.as_mut() else { return };
-        let mut settings = ed.draft.picture.take().unwrap_or_default();
-        settings.0.insert("file".into(), "".into());
-        settings.0.insert("copied".into(), false.into());
-        for (k, v) in crate::custom_theme::Picture::new("", false).0 {
-            settings.0.entry(k).or_insert(v);
-        }
+        ed.draft.picture.get_or_insert_with(|| Picture::new("", false)).set_file("", false);
         ed.draft.extra.remove("picture");
-        ed.draft.picture = Some(settings);
         ed.pick = Some(Want::Picked(path));
         self.pictures.draft.retry = true;
     }
 
     /// Uses a picture in the theme's own folder, by name: `copied` stays only for the file
     /// already in use.
-    pub(super) fn pick_listed(&mut self, name: String) {
-        let Some(dir) = self.themes_dir() else { return };
+    fn pick_listed(&mut self, name: String) {
+        let Some(folder) = self.saved_folder() else { return };
         let Some(ed) = self.themes.editor.as_mut() else { return };
-        let Some(folder) = ed.saved.clone() else { return };
-        let same = ed.draft.picture.as_ref().and_then(|p| p.file()) == Some(name.as_str());
-        let copied = same && ed.draft.picture.as_ref().is_some_and(|p| p.copied());
-        let mut settings = ed.draft.picture.take().unwrap_or_else(|| crate::custom_theme::Picture::new(&name, false));
-        settings.0.insert("file".into(), name.clone().into());
-        settings.0.insert("copied".into(), copied.into());
+        let settings = ed.draft.picture.get_or_insert_with(|| Picture::new(&name, false));
+        settings.set_file(&name, settings.file() == Some(name.as_str()) && settings.copied());
         ed.draft.extra.remove("picture");
-        ed.draft.picture = Some(settings);
-        ed.pick = Some(Want::InFolder(dir.join(folder).join(name)));
+        ed.pick = Some(Want::InFolder(folder.join(name)));
         self.pictures.draft.retry = true;
+    }
+
+    /// The picture whose path the player typed in one of the editor's boxes; the editor says so
+    /// when it is none.
+    pub(super) fn typed(&mut self, text: impl Fn(&Editor) -> &String) -> Option<PathBuf> {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+        let path = typed_path(self.themes.editor.as_ref().map_or("", |e| text(e)), home.as_deref());
+        path.map_err(|r| self.editor_said(r.text(), true)).ok()
+    }
+
+    /// Asks for the edited theme's background picture, or its picture `part`, with the system's file
+    /// dialog. Off Windows the answer comes later ([`App::picture_chosen`]).
+    pub(super) fn choose_picture(&mut self, part: Option<usize>) {
+        let title = part.map_or("Background picture", custom::part_label);
+        if cfg!(windows) {
+            if let Some(path) = choose(title) {
+                self.use_chosen(part, path);
+            }
+        } else if let Some(ed) = &self.themes.editor {
+            let ask = PathBox::new(title, PathKind::File, PathFor::ThemePicture { editor: ed.id, part });
+            let typed = part.map_or(&ed.path_text, |i| &ed.part_text[i]).clone();
+            self.ask_path(ask.with_text(&typed));
+        }
+    }
+
+    /// The file dialog's answer to [`App::choose_picture`]: dropped when that `editor` is closed.
+    pub(super) fn picture_chosen(&mut self, editor: u64, part: Option<usize>, path: PathBuf) {
+        if self.themes.editor.as_ref().is_some_and(|e| e.is(editor)) {
+            self.use_chosen(part, path);
+        }
+    }
+
+    fn use_chosen(&mut self, part: Option<usize>, path: PathBuf) {
+        match part {
+            Some(i) => self.use_part(i, path),
+            None => self.use_picture(path),
+        }
     }
 
     pub(super) fn picture_act(&mut self, act: PicAct) {
         match act {
             PicAct::Typed => {
-                let text = self.themes.editor.as_ref().map(|e| e.path_text.clone()).unwrap_or_default();
-                let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
-                match typed_path(&text, home.as_deref()) {
-                    Ok(p) => self.use_picture(p),
-                    Err(r) => self.editor_said(r.text(), true),
-                }
-            }
-            #[cfg(windows)]
-            PicAct::Choose => {
-                if let Some(p) = rfd::FileDialog::new().set_title("Background picture").add_filter("Pictures", &pic::EXTENSIONS).pick_file() {
+                if let Some(p) = self.typed(|e| &e.path_text) {
                     self.use_picture(p);
                 }
             }
+            PicAct::Choose => self.choose_picture(None),
             PicAct::List(name) => self.pick_listed(name),
             PicAct::Remove => {
                 if let Some(ed) = self.themes.editor.as_mut() {
@@ -615,19 +726,17 @@ impl App {
 
     /// Reads the edited theme's folder for its pictures again.
     pub(super) fn refresh_picture_list(&mut self) {
-        let dir = self.themes_dir();
-        let Some(ed) = self.themes.editor.as_mut() else { return };
-        ed.files = match (dir, &ed.saved) {
-            (Some(d), Some(f)) => folder_pictures(&d.join(f)),
-            _ => Vec::new(),
-        };
+        let files = self.saved_folder().map(|d| folder_pictures(&d)).unwrap_or_default();
+        if let Some(ed) = self.themes.editor.as_mut() {
+            ed.files = files;
+        }
     }
 }
 
 /// The frame's picture settings and the slot that draws them: the editor's draft while Show is
 /// on (none when the draft has none, even if the theme in use has one: Show shows the draft as
 /// it is), else the theme in use's. With none, the frame's panels stay opaque.
-fn frame_source(show: bool, draft: Option<&crate::custom_theme::Picture>, in_use: Option<&crate::custom_theme::Picture>) -> (Option<crate::custom_theme::Picture>, Slot) {
+fn frame_source(show: bool, draft: Option<&Picture>, in_use: Option<&Picture>) -> (Option<Picture>, Slot) {
     if show {
         (draft.cloned(), Slot::Draft)
     } else {
@@ -635,10 +744,37 @@ fn frame_source(show: bool, draft: Option<&crate::custom_theme::Picture>, in_use
     }
 }
 
+/// The file theme.json names for picture `part` in a saved theme's `folder`, or why it is
+/// refused; `None` when it names none.
+pub(super) fn part_in_folder(folder: &Path, theme: &Custom, part: usize) -> Option<Result<Want, Reason>> {
+    let Some(file) = theme.part_file(part) else { return theme.part_named(part).then_some(Err(Reason::Name)) };
+    Some(pic::check_file(file).map(|()| Want::InFolder(folder.join(file))))
+}
+
+impl Pictures {
+    /// The picture of `index` as the buttons draw it, once it is ready.
+    pub(super) fn part_pic(&self, draft: bool, index: usize) -> Option<crate::button_look::Pic> {
+        let s = &self.parts[draft as usize][index];
+        s.drawn().map(|(t, _, range)| crate::button_look::Pic { id: t.id(), range, slice: None, ink: None })
+    }
+
+    /// The icon the window needs now, when it has another one: the theme in use's once it has
+    /// loaded, `Some(None)` for NVForever's own. Counted as given.
+    pub(super) fn icon_change(&mut self) -> Option<Option<Arc<egui::IconData>>> {
+        let s = &self.parts[0][custom::ICON_PART];
+        let icon = s.icon.clone().filter(|_| s.load == Load::Ready);
+        let generation = icon.as_ref().map(|_| s.generation);
+        if generation == self.icon_sent {
+            return None;
+        }
+        self.icon_sent = generation;
+        Some(icon)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::custom_theme::Picture;
     use crate::theme::builtin;
 
     #[test]
@@ -657,28 +793,37 @@ mod tests {
         let dir = Path::new("/home/x/themes");
         let mut t = Custom::new("Pink", "classic", builtin("classic").palette);
         t.folder = "Pink".into();
-        assert_eq!(in_folder(dir, &t), None);
+        assert_eq!(in_folder(&dir.join("Pink"), &t), None);
         t.picture = Some(Picture::new("background.png", true));
-        assert_eq!(in_folder(dir, &t), Some(Ok(Want::InFolder(dir.join("Pink").join("background.png")))));
+        assert_eq!(in_folder(&dir.join("Pink"), &t), Some(Ok(Want::InFolder(dir.join("Pink").join("background.png")))));
         t.picture = Some(Picture::new("../escape.png", true));
-        assert_eq!(in_folder(dir, &t), Some(Err(Reason::Name)));
+        assert_eq!(in_folder(&dir.join("Pink"), &t), Some(Err(Reason::Name)));
         t.picture = Some(Picture::new("a.gif", true));
-        assert_eq!(in_folder(dir, &t), Some(Err(Reason::Extension)));
+        assert_eq!(in_folder(&dir.join("Pink"), &t), Some(Err(Reason::Extension)));
         // A `picture` that is not an object is kept raw and shows nothing.
         t.picture = None;
         t.extra.insert("picture".into(), "background.png".into());
-        assert_eq!(in_folder(dir, &t), Some(Err(Reason::Name)));
+        assert_eq!(in_folder(&dir.join("Pink"), &t), Some(Err(Reason::Name)));
     }
 
     #[test]
-    fn the_request_is_raised_to_the_floor() {
-        let floor = Floor { alpha: 200, unreadable: false };
-        // 200 / 255 is 78.4 %: the slider starts at 79.
-        assert_eq!(opacity(50, &floor).0, 79);
-        assert!(opacity(50, &floor).1 >= 200);
-        assert_eq!(opacity(90, &floor), (90, 230));
-        assert_eq!(opacity(150, &floor), (100, 255));
-        assert_eq!(opacity(-5, &Floor { alpha: 0, unreadable: false }), (0, 0));
+    fn the_panels_are_as_solid_as_asked() {
+        for panels in Panels::ALL {
+            assert_eq!(panel_alpha(50, panels), 128);
+            assert_eq!(panel_alpha(90, panels), 230);
+            assert_eq!(panel_alpha(-5, panels), 0);
+        }
+        // All the way up an even panel hides the picture; backings leave it between the items.
+        assert_eq!(panel_alpha(150, Panels::Even), 255);
+        assert_eq!(panel_alpha(100, Panels::Items), 254);
+    }
+
+    #[test]
+    fn boxes_and_buttons_are_solid_until_the_theme_says() {
+        assert_eq!(item_alpha(None), 255);
+        assert_eq!((item_alpha(Some(60)), item_alpha(Some(-5))), (153, 0));
+        // Said to be solid is not unsaid: a switched-off button then has the others' ground.
+        assert_eq!(item_alpha(Some(100)), 254);
     }
 
     #[test]
@@ -717,5 +862,56 @@ mod tests {
         let c = Want::InFolder("/t/B/background.png".into());
         assert_eq!(a.folder(), b.folder());
         assert_ne!(a.folder(), c.folder());
+    }
+
+    /// The window opens with NVForever's icon (main.rs) and only the loader reads a theme's: one
+    /// that loads replaces it, one that does not leaves it, and a theme without one puts it back.
+    #[test]
+    fn the_window_icon_waits_for_the_loader() {
+        let root = std::env::temp_dir().join(format!("nvf-window-icon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for folder in ["Good", "Broken"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 200, 30, 255])).save(root.join("Good/icon.png")).unwrap();
+        std::fs::write(root.join("Broken/icon.png"), b"not a picture").unwrap();
+        let ctx = egui::Context::default();
+        let mut p = Pictures { max_side: 2048, ..Pictures::default() };
+        let wants = |p: &mut Pictures, folder: Option<&str>| {
+            let file = folder.map(|f| Ok(Want::InFolder(root.join(f).join("icon.png"))));
+            p.want(part(false, custom::ICON_PART), file, Some(&root), &ctx);
+        };
+        // Runs frames until the loader has answered; every change of icon they asked for.
+        let settle = |p: &mut Pictures| {
+            let start = std::time::Instant::now();
+            let mut changes = Vec::new();
+            loop {
+                let loading = p.loading();
+                changes.extend(p.icon_change());
+                if !loading {
+                    return changes;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "the loader did not answer");
+                std::thread::sleep(Duration::from_millis(5));
+                p.poll(&ctx);
+            }
+        };
+        assert_eq!(settle(&mut p).len(), 0, "a theme without an icon keeps the one the window opened with");
+        wants(&mut p, Some("Good"));
+        assert!(p.icon_change().is_none(), "nothing changes before the loader has the picture");
+        let given = settle(&mut p);
+        let [Some(icon)] = &given[..] else { panic!("one change, to the theme's icon: {}", given.len()) };
+        assert_eq!((icon.width, icon.height), (8, 8));
+        assert!(icon.rgba.as_chunks::<4>().0.iter().all(|c| *c == [10, 200, 30, 255]));
+        assert!(p.icon_change().is_none(), "given once");
+        // A theme whose icon does not load: NVForever's is back, once.
+        wants(&mut p, Some("Broken"));
+        assert!(matches!(settle(&mut p)[..], [None]));
+        wants(&mut p, Some("Good"));
+        assert!(matches!(settle(&mut p)[..], [Some(_)]));
+        wants(&mut p, None);
+        assert!(matches!(settle(&mut p)[..], [None]));
+        drop(p);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

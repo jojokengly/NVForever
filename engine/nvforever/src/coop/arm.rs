@@ -1,4 +1,4 @@
-//! The host's checks on a guest's arm wrestling messages (`nvf_play::armwrestle_coop`,
+//! The host's checks on a guest's arm wrestling messages (`nvf_minigames::armwrestle_coop`,
 //! game byte `nvf_play::coop_tables::game::ARMWRESTLE`), judged before the host's game sees
 //! them (`social::host_rules` registers [`ArmWrestle`]).
 //!
@@ -13,13 +13,13 @@
 //!   left or gone quiet ([`SEAT_STALE`]): who is seated is what the host saw it say;
 //! - a running count of taps within what a hand can tap in a whole match
 //!   ([`ARM_TAPS_MAX`]); the host's game counts a guest's taps only as fast as a hand taps
-//!   besides (`nvf_play::armwrestle_coop::TapCount::add_at`);
+//!   besides (`nvf_minigames::armwrestle_coop::TapCount::add_at`);
 //! - never the match itself (`ArmAction::View`): only the host sends that.
 
 use super::social::Open;
 use nvf_coop::action::GameRule;
 use nvf_coop::guard::{Ctx, Reason, Verdict};
-use nvf_play::armwrestle_coop::{ArmAction, MAX_TAP_RATE};
+use nvf_minigames::armwrestle_coop::{ArmAction, MAX_TAP_RATE};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -96,7 +96,7 @@ mod tests {
     use super::*;
     use nvf_coop::action::{Action, Actions, ANYONE};
     use nvf_coop::guard::{Rate, Rule, Subject};
-    use nvf_play::armwrestle_coop::{ArmPhase, ArmSide, ArmView, Wrestler};
+    use nvf_minigames::armwrestle_coop::{ArmPhase, ArmSide, ArmView, Wrestler};
     use nvf_play::coop_tables::game;
 
     /// A table key for the tests (the game's is the saloon's cell, told by the game).

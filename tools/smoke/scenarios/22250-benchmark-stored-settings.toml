@@ -3,7 +3,7 @@ name = "benchmark-stored-settings"
 source = "[design, #5085 #5229] docs/design/benchmark-mode.md (Stored settings)"
 note = "The fixture home's made-up NVForever.ini sets anti-aliasing=Off; the run must read it, draw without multisampling (the default is --msaa 4) and record the rows"
 areas = ["benchmark", "rendering"]
-paths = ["engine/nvforever/src/benchmark/**", "engine/nvforever/src/settings.rs", "engine/nvf-play/src/settings.rs", "tools/smoke/fixtures/benchmark-stored-settings-home/**"]
+paths = ["engine/nvforever/src/benchmark/**", "engine/nvf-platform/src/settings.rs", "engine/nvforever/src/platform_rows.rs", "engine/nvf-play/src/settings.rs", "tools/smoke/fixtures/benchmark-stored-settings-home/**"]
 env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/benchmark-stored-settings-home" }
 args = ["--benchmark", "saloon-interior", "--benchmark-settings", "stored", "--size", "960x540"]
 run_seconds = 24
