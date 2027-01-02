@@ -106,11 +106,22 @@ and a `pivot`; `min_angle`, `max_angle`, `max_friction`. `perp2` is axis × `per
   skeleton's (knees 1.22 in −0.87..1.52, elbows −0.07 in −2.27..0) only with this one].
 - A plain hinge has no limits.
 
+### Prismatic (bhkPrismaticConstraint)
+
+Fields [documented: nif.xml bhkPrismaticConstraintCInfo]: per body a `sliding`, `rotation`
+and `plane` axis and a `pivot`; `min_distance`, `max_distance` (stored Havok units, scaled
+to game units like pivots and spring lengths), and `friction` (read into `max_friction`
+when `max_friction` is absent). The three axes form a right-handed basis `(sliding,
+rotation, plane)` [documented: Havok prismatic constraint convention]; when `rotation` is
+missing or collinear with `sliding`, `plane × sliding` supplies it [design].
+
+- Body `a` slides along body `b`'s `sliding` axis without rotating relative to body `b`,
+  with `(pivot_a − pivot_b) · sliding_b` kept within `[min_distance, max_distance]`
+  [documented: nif.xml field names; design for sign convention].
+
 ### Others
 
-- Ball and socket: two pivots. Stiff spring: two pivots and a length. Prismatic: read,
-  not converted (held as a ball joint); none is on a body an actor's ragdoll uses except
-  the Protectron's two [observed].
+- Ball and socket: two pivots. Stiff spring: two pivots and a length.
 - `max_friction` on skeleton constraints is 100 (590), 20 (164), 40, 2, 5, … [observed].
   Its unit is not known [hypothesis: a torque in kg·(Havok unit)²/s², so 100 on the human
   skeleton is 1 N·m; §4 holds it as joint friction, #2083].
@@ -128,6 +139,26 @@ until the ground is there, then its ragdoll starts from that pose. Skeletons wit
 ragdoll keep the earlier presentation. [hypothesis: the original also drops placed
 corpses when their cell loads.]
 
+**Killed out where physics does not reach** (#9144). Outdoors physics is loaded in the
+player's square and one ring around it (`nvf_play::phys::cells::RADIUS`, an engineering
+choice), while actors are drawn and shot in the wider loaded grid. A corpse the death
+handling left to its ragdoll (its ground read as loaded) that `ragdoll::start` then finds
+with no physics under its first body is laid down while it waits
+(`ragdoll::waits_unloaded`) [design, #9144]: its death pose from its first frame, or on its
+back about its feet, as a corpse without a ragdoll is shown (below). Once physics loads
+there its ragdoll is built from that pose, as for any corpse the death handling laid out.
+One its ragdoll already posed (set aside where it lay) or that has a resting pose to be put
+back in is left as it is. Logged once as `ragdoll: actor <id>: no physics under it at (x, y,
+z) yet; shown dead without its ragdoll until it loads: <how>`, counted at exit (`ragdolls:
+<n> fresh corpse(s) laid down while they waited for physics under them`). Before, such a
+corpse kept the pose it died in, standing, until the player came within a square of it
+[observed: player report R-GUZKVBD6, 0.10.0: a sentry bot killed 6,942 units off had no
+`ragdoll:` line and stood]. Why the death handling read that corpse's ground as loaded is
+not confirmed [hypothesis: `deaths.rs` asks about the cell under the actor's root, `start`
+about the cell under the ragdoll's first body, a few units apart, and a square kept loaded
+by the hysteresis can drop in between]. What the original does with a corpse killed this
+far off: observer check 9144-far-kill-falls.
+
 **Bodies** (`PhysWorld::add_ragdoll`). One dynamic body per ragdoll body with the stored
 shape (scaled by the actor's scale), mass, inertia tensor (§2; actors' ragdolls, since
 2026-11-13, below; a Ragdoll Template's mass scales it; without a usable one rapier's from
@@ -139,7 +170,8 @@ world. Blasts reach the corpse by its ragdoll's bounds and bodies instead
 (`PhysWorld::ragdoll_bounds`, `ragdoll_body_centers`; combat-rules.md §11, #2346) [design].
 
 **Joints.** Body 1 is the constraint's b, body 2 its a; the joint frames are
-(twist, plane, twist × plane) or (axis, perp1, axis × perp1) at the pivots.
+(twist, plane, twist × plane), (axis, perp1, axis × perp1) or (sliding, rotation,
+sliding × rotation) at the pivots.
 
 - Ragdoll → a ball joint limited about x to the twist range, and two more joints between
   the same bodies, no axis locked, each limiting one angle between two axes with rapier's
@@ -148,6 +180,16 @@ world. Blasts reach the corpse by its ragdoll's bounds and bodies instead
   twist axis from b's plane axis, π/2 − `plane_max` to π/2 − `plane_min`), §3's readings
   in every direction (`fnv_phys::ragdoll::cone_joints`, since 2026-11-13).
 - Limited hinge → a revolute joint with the angle range; hinge → without.
+- Prismatic → a prismatic joint along x (`LOCKED_PRISMATIC_AXES`: all three rotations and
+  both transverse translations locked) limited on `LinX` to `[min_distance, max_distance]`
+  with velocity damping (`JOINT_DAMPING`) on the free sliding axis; the stored `friction`
+  is decoded but not applied: its unit is not known, and read as a force the way the
+  angular friction below is read as a torque it holds a light slider still [design]; the
+  limits are scaled by body `b`'s unit, the frame they are
+  measured in [hypothesis: the unit of a pair of unequal scales is not documented]; when
+  `max_distance − min_distance < 1e-4` (zero-width or inverted limits), all six axes are
+  locked (`LOCKED_FIXED_AXES`) at the midpoint offset along body `b`'s sliding axis;
+  degenerate axes fall back to a ball joint [design].
 - A range of zero width locks the axis (the human neck's twist). Twist and hinge limits
   are kept within ±3 radians (none of the human skeleton's comes near).
 - **Why the stored inertia and the cone joints** [observed 2026-11-13; the owner's hand
@@ -227,6 +269,35 @@ the ragdoll body nearest the hit point gets an impulse there along the shot (140
 per second for a shot, 220 for a blow, × 1.6 for a power attack). The killing hit's shove
 is the ragdoll's first.
 
+**Steering** [design] (`crates/fnv-phys/src/ragdoll/steer.rs`; a co-op guest's knocked-down
+NPCs, [coop-anim-sync](../design/coop-anim-sync.md) "Where it lies"). Two games of one co-op session each run the ragdoll of an actor knocked down in
+both, and the same throw gives similar falls, not the same one. A falling ragdoll can be
+steered to where the other game's was at the same moment (`PhysWorld::steer_ragdoll`).
+Before each physics step every body gets the same level change of velocity, from the gap of
+the first body (the pelvis). The chest and pelvis turn towards their targets, chest first.
+Speed, force, spin and torque are capped (`SteerParams`). The bodies stay dynamic, so walls
+stop them. Gravity sets the height of the mass centre.
+
+[design] When both chest and pelvis start more than `lying_turn` (0.6 rad) off, help the
+limbs follow the chest in free flight. For a change of spin Δω give every body that same
+change and add Δω × (body centre − mass centre) to its velocity. This adds no net linear
+momentum and gives both sides of each joint the same velocity change at their shared pivot.
+The farthest centre limits tangential acceleration to the force cap divided by total mass,
+and the largest principal moment limits angular acceleration to the torque cap divided by
+that moment. At acceleration limit α, aim for at most √(2α × remaining angle) rad/s so
+there is room to brake. The first external contact anywhere ends this help. A cut or
+incomplete ragdoll, a small starting turn or a skeleton without a chest uses the usual
+trunk steering throughout. No pose is assigned by steering.
+
+[design] Once the pelvis or the chest touches something only
+small corrections are made, one lying on the wrong side is left so, and after half a second
+of lying the steering ends, since setting a velocity keeps a body awake. Taking hold of a
+ragdoll ends its steering too, so releasing it cannot restore an old target [design].
+
+[design] A living NPC's cached pose belongs to one knockout, even if its visual or the ground
+unloads. Discard it and its falling flag when the NPC rises. If it dies while down, keep the
+pose as a corpse's.
+
 **Bones.** Every frame the bodies' poses are written to their bones: while the ragdoll
 moves, each body drawn between its poses before and after the last physics step, by the
 share of a step the clock has gone since (physics.md §5.2; the pose before the step is
@@ -258,6 +329,25 @@ velocities [design, 2026-10-21]:
   breaking each calm spell at up to 9.7 rad/s while the trunk lay still; with the window
   rule it rested 4.4 to 7.7 s of game time after the death in 6 of 6 runs (3 of each
   scenario) [observed 2026-10-21].
+- **A short bone may turn faster** [design, #9261]. A bone that turns faster than 0.6
+  radians per second is still calm while no point of its shape moves 12 units per second:
+  its speed plus its spin times its reach, the distance from the bone to its shapes'
+  farthest point (`PhysWorld::ragdoll_reach`). 0.6 radians per second is 12 units per
+  second at the end of a bone reaching 20 units and 3 at one reaching 5, so the flat limit
+  held a small creature to a quarter of the motion a person is allowed. [observed: smoke
+  `mantis-egg-spawn`, #9261] mantis nymphs' calm spells were ended by antennae and arms
+  turning at 0.7-1.5 radians per second while they moved a unit per second. `CALM_QUIET`
+  below scales with the reach in the same way.
+- **Going nowhere** [design, #9261, #8921]. A corpse is calm at once when for 1.5 s no
+  point of it has been 8 units (`NOWHERE`) or more from where it is now, at the ends of the
+  windows, however fast it shivered there and back. The calm rule lets a bone drift 18
+  units in that time.
+- Measured on a made-up insect of 18 small bodies (`crates/fnv-phys/tests/ragdoll.rs`,
+  `a_small_insects_corpse_comes_to_rest_whatever_its_antennae_do`): of 96 drops 8 were
+  never calm within 8 s by the flat limits; with both rules all were, 95 within 4 s and one
+  after 6.25 s.
+- The rule is code of its own (`crates/fnv-phys/src/ragdoll/calm.rs`), so the tests on
+  made-up corpses are judged by what the game runs. A car wreck keeps the flat limits.
 - A ragdoll still moving at exit logs its fastest bone's speed and spin over the last
   window, the longest it stayed calm, and the bones that ended its calm spells (how
   often, and how fast).
@@ -284,7 +374,7 @@ whole slow motion and settles once the clock is back [design: the owner, 2026-11
 | The same, beyond those 4 (`MAX_AWAKE_CROWDED`) | 3 s | 0.75 s |
 | A hit's shove on a corpse at rest (`MAX_AWAKE_SHOVED`) | 1 s | 0.5 s |
 | In water (`MAX_AWAKE_IN_WATER`) | 30 s | 2 s |
-| Calm for 1.5 s (above) | then | 0.5 s; none when its fastest bone moved under 3 units/s and 0.15 rad/s over the last window (`CALM_QUIET`) |
+| Calm for 1.5 s (above) | then | 0.5 s; none when its bones all stayed under a quarter of the calm limits, 3 units/s and 0.15 rad/s, over the last window (`CALM_QUIET`) |
 
 While it **settles** (`PhysWorld::settle_ragdoll`) its bodies' damping rises from their
 own to 15 a second more (`SETTLE_DAMPING`), on linear and angular velocity, along the
@@ -312,6 +402,38 @@ Why 4 and 3 s: a heap of corpses that never calms costs the solver for as long a
 moves (mantis nymphs at the player's feet, frame-rate-audit.md §2), and at the battle's
 peak 6-7 ragdolls moved at once; the youngest 4 are most likely the ones just killed in
 view [engineering choice].
+
+**Limbs held off their joints (#8921).** A person killed against a shelf can have an arm
+or the head on the other side of a thin board from the body it is jointed to: the pose it
+died in is partly in the furniture, or the fall drives it there. The joint draws the two
+together, the board pushes them apart, and the corpse shakes for as long as it moves.
+Reproduced on a made-up person and shelf, both on a floor that is a reference as the shelf
+is (`a_corpse_against_a_shelf_comes_to_rest`, 200 deaths against or partly in it): with the
+game's calm rule 176 were calm within 8 s. In some of the others joints stood parted by up
+to 25 units and the head turned by up to a few tenths of a radian from frame to frame
+[synthetic measurement; that this is what the player's report shows is a hypothesis: no
+raider at a shelf has been run].
+
+So, each calm window, a joint parted by more than 4 units (`PARTED`) at two windows' ends in
+a row frees bodies of the fixed references that touch either of its two
+(`PhysWorld::free_parted_limbs`) [design]: the one farther from the trunk, and the one
+touched, pass through that reference from then on. A reference that only holds a body up
+(it pushes within 60 degrees of straight up, `SQUARELY`) stays solid, so a limb does not
+sink into the floor it lies on, unless it pushes the body away from the other one or lies
+between the joint's two pivots (a shelf's board). The trunk (the ragdoll's first body) never
+passes through anything, so a corpse cannot fall through a floor; terrain and loose objects
+stop a freed limb as before. With it 193 of the 200 were calm, none was freed of the floor,
+and 2 ended under its 2 units thick box, as 2 did with no limb freed (the fall drives them
+through). An arm behind a wall, on the floor like the rest of the body, comes back through
+the wall and stays on the floor
+(`an_arm_behind_a_wall_is_freed_of_the_wall_and_not_the_floor`). The log line is
+`ragdoll: actor <id>: N bodies held off their joints by fixed references pass through them
+now`; N counts each body once per reference.
+
+Not covered: a trunk that itself starts inside a thin board (a living actor's capsule keeps
+it out of furniture), or a corpse that starts half through a floor, which shake to their
+time limit as before; and one reference that is wall and floor in one: a limb freed of its
+wall is freed of its floor too.
 
 **Corpses in a crowd (#2083).** A lone figure dropped in a test comes to rest by
 about 1.2 s, but in the 50-a-side battle (upstream main 1790ab94a, 180 s) 65 of 101 rests
@@ -389,12 +511,60 @@ limit at all. The battle scenario now holds it: at least 12 fresh corpses awake 
 
 **Memory.** The bone poses of a ragdoll at rest are remembered by reference. A ragdoll
 whose ground unloads, or whose actor is no longer drawn, leaves the world and is
-remembered the same way; put back later it is held in that pose. The memory lasts for the
-run (saves are not built yet). A corpse whose reference a script disables or deletes
+remembered the same way; put back later it is held in that pose. Saves keep it for
+the dead (the engine's part `corpses`, [save-load.md](../design/save-load.md)): the pose, and
+whether the body was still falling, which then goes on after the load. A corpse whose reference a script disables or deletes
 (ravens do) leaves the world and is forgotten.
 
+**Lying still on the return** (#10151, 2026-12-27) [design; which of the causes the reported
+jump had is a hypothesis]. A corpse with a resting pose is drawn in it from its first frame
+(`ragdoll::lie_still`), whether or not the physics there has loaded; before, it lay in its
+death pose or on its back till its ragdoll was put back, and jumped. A loaded save, which had
+no poses, ran every ragdoll again. A creature that settles from its record's pose (`XRGD`)
+does so once and then keeps the pose it came to rest in. Behind a seamless door drawn ahead
+the ragdoll waits until the player is through. These still move: a body taken away while it
+fell, one a script moves, one struck, blasted or grabbed, and one with nothing within 100
+units under any body of its trunk (no terrain, collision or water; asked as it is put back, once
+the cells within that distance are loaded; not of a pose from the records, which may hang).
+
 **Guard.** A corpse more than 150 units under the terrain is put back 20 above it, at
-most three times.
+most three times. Each body is measured against the terrain at its own x, y, and the lift is
+the most any one body needs to be 20 over what stands there (`fallen_parts`, `rise_over` in
+`engine/nvf-play/src/phys/sinking.rs`) [design, #9270]:
+- Only the trunk's bodies make the corpse fallen: those the joints dismemberment did not cut
+  still hold to the heaviest body (`fnv_phys::ragdoll::cut_parts`). A severed head is still a
+  body of the ragdoll, and it can roll far down a slope.
+- A severed part that itself went more than 150 under its terrain is put back alone, 20 over
+  its ground and stopped (`PhysWorld::raise_ragdoll_bodies`; `ragdoll: actor … a severed part
+  of it under the ground at …`), at most three times a corpse. The corpse is not built again,
+  no lift of it is counted and its time limit runs on: a part that still falls after that is
+  left alone, and the limit holds it with the rest. Not while the player holds the corpse.
+- A severed part under the ground of a corpse at rest stays there, also when the corpse is
+  put back at rest (its ground loaded again, a save loaded): lifted, it would start the whole
+  corpse awake. It comes up only when the corpse starts awake for its trunk's sake (lifted, or
+  nothing left under it; a severed part carries nothing).
+- A corpse at rest is measured once, in the pose it came to rest in or was put back in, when the
+  cells all its bodies lie in are loaded; and again when something moves it.
+- What stands on the terrain is the ground for every body, also one over the terrain but
+  under that surface: the pose a corpse is put back in may be one stuck in a road deck
+  (#6651), and it comes out on top.
+- A fixed floor under a body deep under the terrain (a tunnel) does not stop the guard, though
+  it stops the lift at the start (physics.md §4.3). The check there
+  (`PhysState::supported_below`) finds any fixed collision within 100 units below, and the
+  buried part of a rock or a foundation is one: a corpse that did fall and came down on it
+  would stay under the ground, and this guard is the last to catch it.
+- The set-down of a falling pose (below) and the lift of a pose that would start under the
+  terrain (physics.md §4.3) work the same way, part by part. An uncut corpse is one part.
+- Without terrain (indoors) there is no guard.
+
+Before, the lowest body of all was compared with the terrain under the first one. Barton
+Thorn (0x00157C8F), beheaded on a ridge south of Goodsprings, was read as fallen four
+times in 2.1 s at the same place, `fell through at (-68547, -20138, 8072), terrain z 8223`,
+and left in his death pose in the air [observed: player log, issue #9270]. The land falls
+there by about 0.4 units a unit south-east: it is 8,225 high at that x, y and first as low as
+the logged 8,072 about 460 units further down [observed: `fnvtool phys cell --ray`]. No corpse
+is that long, so the lowest body was most likely his head lying down the slope [hypothesis:
+the log does not name the body].
 
 **Flung, torn, left in the sky** (#6140, 2026-12-07). A player's report: a Giant
 Radscorpion killed by a grenade on a steep slope, started 75 units inside it with four
@@ -407,18 +577,27 @@ log]. What changed, from reading the code [hypothesis for the cause of the jumps
   and its limbs lying apart were pulled back onto it until dismemberment cut them again a
   frame later. A plain removal (a cell reset, a revival, getting up) forgets them.
 - A pose a ragdoll was taken out of while still moving (`Ragdolls::falling`) starts
-  awake, not held at rest. With its lowest bone more than 100 units over what stands
-  under it, it is first set down to 20 over it.
+  awake, not held at rest. With every bone more than 100 units over what stands at its
+  own x, y, it is first set down until the nearest is 20 over it.
 - A falling pose, a lifted one or a death pose with a joint not cut whose two pivots are
   more than 100 units (times its scale) apart is torn: shown dead without its ragdoll as
   a fresh death is (its death pose, or on its back, where its actor stands), never in the
-  torn pose. A pose stored at rest is not checked (cut limbs from before this run may lie
-  apart).
-- For 1 s after it starts again lifted or set down, its bodies move at most 1,200
+  torn pose. A pose stored at rest is not checked.
+- For 1 s after it starts again lifted, set down or, dismembered, moved by a script, its bodies move at most 1,200
   units/s and turn at most 20 rad/s.
-Tests: fnv-phys `a_ragdoll_set_aside_is_built_again_with_its_cuts`,
+Tests: fnv-phys `a_severed_part_is_told_from_the_trunk`,
+`a_severed_part_is_raised_without_the_corpse`,
+`a_ragdoll_set_aside_is_built_again_with_its_cuts`,
 `a_torn_pose_shows_in_its_widest_joint_gap`, `a_ragdolls_speed_is_capped`; nvforever
-`a_falling_pose_high_over_the_ground_is_set_down_onto_it`.
+`a_falling_pose_high_over_the_ground_is_set_down_onto_it`,
+`a_head_or_limb_down_the_slope_does_not_lift_the_corpse`,
+`a_trunk_under_its_own_ground_is_lifted_and_its_severed_head_left`,
+`a_corpse_at_rest_is_looked_at_once_and_again_when_it_moves`,
+`a_corpse_at_rest_over_a_cell_not_loaded_is_measured_when_it_is`,
+`a_corpse_put_back_where_it_lay_stuck_in_a_deck_comes_out_on_top`,
+`a_severed_head_that_keeps_falling_is_given_up_and_the_corpse_comes_to_rest`,
+`a_severed_head_is_not_raised_while_the_corpse_is_held_or_at_rest`,
+`a_corpse_put_back_at_rest_is_not_woken_by_its_severed_head_under_the_ground`.
 
 **Without its ragdoll** (#2347). A corpse whose ragdoll will not be built (bad data that
 breaks the build or makes no body) or that falls through the terrain a fourth time is never
@@ -456,10 +635,43 @@ screenshots kept privately]:
   held bodies are built anew, and a shove sets velocities with a bounded spin
   (`MAX_PUSH_SPIN`).
 
+**A body a script moves** (MoveTo, SetPos on a dead actor, #6119) goes to the place given
+in the pose it lies in, its trunk's first body over the point and its lowest 20 units above it,
+and falls to rest there. The original does the same after MoveTo: a gecko's and a person's corpse
+stood at the new place in the first reading, 20 units up, settled within half a second and
+lay still [observed 2026-12-26: `p62a_moveto_corpse_6119`]. After SetPos Z + 200 its GetPos
+read 200 higher at once and stayed so for the 6 s watched, for both [observed: the same], so
+there ours, which falls, differs. Seen in the air only on bodies killed with their AI off, which
+had never fallen over: they hung for 8.5 s and after a PushActorAway [observed:
+`p62c_setpos_corpse_6119`]; an ordinary corpse's picture after SetPos is still to be taken. Until 2026-12-25 only
+the reference moved: the ragdoll went on lying where the actor had died, and
+`player.GetLineOfSight` looked for the body there [observed: smoke `getlos-dead-body`, runs
+in which the gecko beside it killed the roach before the move].
+
+A dismembered body's severed parts go along [design, #10272; what the original does with them
+is not known]: each keeps its shape, its lowest body 20 units above the point too, as far off
+the trunk as it lay, at most 100 units (`PART_REACH`). Before, the lowest body of all was put
+there, and a part lying far below put the trunk as far up in the air. The ragdoll starts there
+once the place is loaded, also after a save and a load on the way (`Falling::To`, the part
+`corpses`' `to`).
+
+Which joints are cut is taken from the game's record of the limbs gone when a kept pose is built
+again, besides what the physics world remembers (#10272). That forgot them when a corpse was
+moved with its ragdoll out of the world, and does not know them after a load or in a world made
+anew: the ragdoll was built whole, or its pose read as torn apart, and the corpse had none any
+more. Whether the ground is there, and whether anything carries the corpse, is asked of the
+trunk, not of a part cut from it. Tests: fnv-phys
+`a_ragdoll_set_aside_is_built_again_with_its_cuts`; nvforever
+`a_moved_corpses_severed_parts_do_not_decide_its_height`,
+`a_dismembered_corpse_a_script_moves_while_it_is_set_aside_falls_there`,
+`what_the_game_has_severed_is_cut_when_the_physics_does_not_know`,
+`a_corpse_is_in_the_world_where_its_trunk_is_not_its_first_body`,
+`a_severed_head_on_the_ground_does_not_hold_the_corpse_up`,
+`a_save_keeps_where_a_script_moved_a_body`; smoke `severed-corpse-moved-away`.
+
 Ragdoll Templates of worn armour are laid over the skeleton's data when the ragdoll is
 built (§6). Not built: joint motors and `strength`, weapons dropping from dead
-hands, knockdown of living actors (`PushActorAway`, explosions' Knock Down flags),
-dismembered limbs, pushing corpses by walking into them, dragging them (grab).
+hands, pushing corpses by walking into them.
 
 ## 5. `fnvtool collide ragdoll <sources>... --schema <schemas/nif> [--filter text] [--summary]` → `fnv.collide.ragdoll/1`
 
@@ -565,7 +777,9 @@ Observational (not a lab scenario), like `collide survey`.
 5. Templates (§6): how the original pairs a template's constraints with the skeleton's,
    and what their entities point at. A mod's `.rdt` made in NifSkope, opened next to the
    skeleton, would show it.
-6. Bodies in water (§8): how high the original's items ride (their reference origin
+6. Whether an ordinary corpse is drawn hanging in the air after SetPos, as its position reads
+   (§4, "A body a script moves"): observer check 6119-moveto-on-a-corpse.
+7. Bodies in water (§8): how high the original's items ride (their reference origin
    read 0-2 units under the surface; their tops were not read), the materials not yet
    captured (organic, grass, heavy wood, barrel, rubber ball and the others), why the hot
    plate sank much slower than the toaster, and whether the original's corpse lies on

@@ -1,0 +1,69 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "stubs_b_refresh_current_climate",
+  "description": "Isolated-staging probe for JIP LN RefreshCurrentClimate return value and numeric climate trait persistence across refresh.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)"
+  },
+  "batches": [
+    {
+      "id": "stubs_b_refresh_climate",
+      "title": "RefreshCurrentClimate return value and numeric climate trait persistence",
+      "extender": "JIP LN NVSE 57.30",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "stubs_b_02_refresh_current_climate",
+          "bucket": "A",
+          "extender": "JIP LN NVSE 57.30",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/scripts.md",
+          "spec_line": 1819,
+          "functions_tested": [
+            "RefreshCurrentClimate",
+            "GetCurrentClimate",
+            "SetClimateTraitNumeric",
+            "GetClimateTraitNumeric"
+          ],
+          "claim": "RefreshCurrentClimate returns 0, preserves GetCurrentClimate, and keeps SetClimateTraitNumeric edits active.",
+          "expected": "r0=0,same=1,t0=300",
+          "script_lines": [
+            "ref rC0 = GetCurrentClimate",
+            "ref rCl = GetFormFromMod \"FalloutNV.esm\" \"08809B\"",
+            "float fOrig = GetClimateTraitNumeric rCl 0",
+            "SetClimateTraitNumeric rCl 0 300",
+            "int iRef = RefreshCurrentClimate",
+            "ref rC1 = GetCurrentClimate",
+            "float fAfter = GetClimateTraitNumeric rCl 0",
+            "SetClimateTraitNumeric rCl 0 fOrig",
+            "RefreshCurrentClimate",
+            "PrintToConsole \"PROBE|stubs_b_02_refresh_current_climate|r0=%g,same=%g,t0=%.0f\" iRef (rC0 == rC1) fAfter"
+          ]
+        }
+      ]
+    }
+  ]
+}

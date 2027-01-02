@@ -1,3 +1,4 @@
+// Modified by NVForever: a removed collider can leave a sleeping body asleep; see README.nvforever.md.
 //! Narrow-phase collision detection: contact and intersection pair management
 //! between colliders whose broad-phase AABBs overlap, plus the persistent
 //! solver-facing bookkeeping maintained across steps.
@@ -338,6 +339,10 @@ pub struct NarrowPhase {
     /// the per-step loops don’t have to iterate on the whole interaction graphs.
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
     update_candidates: Vec<u32>,
+    /// Pairs whose sleeping body the removal of the collider does not wake
+    /// ([`Self::removal_leaves_asleep`]), until the next removals are handled.
+    #[cfg_attr(feature = "serde-serialize", serde(skip))]
+    leaves_asleep: Vec<(ColliderHandle, crate::dynamics::RigidBodyHandle)>,
     /// Solver graph coloring masks: per rigid-body (arena index), the set of solver colors
     /// used by its active contact pairs. Maintained incrementally on contact start/stop,
     /// so the solver never recolors its constraint graph from scratch.
@@ -435,6 +440,7 @@ impl NarrowPhase {
             intersection_graph: InteractionGraph::new(),
             graph_indices: Coarena::new(),
             update_candidates: Vec::new(),
+            leaves_asleep: Vec::new(),
             retired_pairs: Vec::new(),
             body_solver_color_masks: Vec::new(),
             body_qualify_info: Vec::new(),

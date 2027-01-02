@@ -30,9 +30,10 @@
 
 use crate::settings::SettingsFile;
 use bevy::prelude::*;
-use fnv_game::game::Game;
+use fnv_game::game::{Game, parse_plugin_version_overrides};
 use fnv_install::ini_get;
 use fnv_sim::FormId;
+use std::collections::BTreeMap;
 
 /// The INI section, the original's.
 pub const SECTION: &str = "General";
@@ -54,11 +55,18 @@ pub struct GameStart {
     pub chargen_quest: String,
     /// The intro film's path in the data (`video\…`, lower case); `None`: no film.
     pub intro: Option<String>,
+    /// Optional `[PluginVersions]` overrides from `NVForever.ini`, propagated via
+    /// [`fnv_game::game::Game::set_plugin_version_overrides`] [design].
+    pub plugin_version_overrides: BTreeMap<String, f64>,
 }
 
 impl Default for GameStart {
     fn default() -> GameStart {
-        GameStart { chargen_quest: DEFAULT_CHARGEN_QUEST.into(), intro: Some(DEFAULT_INTRO.into()) }
+        GameStart {
+            chargen_quest: DEFAULT_CHARGEN_QUEST.into(),
+            intro: Some(DEFAULT_INTRO.into()),
+            plugin_version_overrides: BTreeMap::new(),
+        }
     }
 }
 
@@ -72,6 +80,7 @@ impl GameStart {
         if let Some(v) = ini_get(text, SECTION, INTRO_KEY) {
             s.intro = film_path(unquote(&v));
         }
+        s.plugin_version_overrides = parse_plugin_version_overrides(text);
         s
     }
 

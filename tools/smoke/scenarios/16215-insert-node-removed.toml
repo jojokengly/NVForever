@@ -1,0 +1,13 @@
+[[scenario]]
+name = "insert-node-removed"
+source = "InsertNode's mode 2 takes the node it put in out of the drawn models at once (docs/spec-notes/ext-jippp.md; fnv-game nif_blocks.rs, nvforever nif_mirror.rs RemoveInserted)"
+note = "A script puts a node above the player's head bone, asks for it a second later, takes it out with mode 2 and asks again a second after that: the node is gone and the head is still in the model. Before, the node stayed"
+areas = ["scripts"]
+paths = ["crates/fnv-game/src/nif_blocks.rs", "engine/nvforever/src/nif_mirror.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "9:InsertNode PlayerREF 3 \"Bip01 Head|^NVFAbove\";9.2:close;10:RunScriptSnippet 0 \"PrintC %qnvf node in %%g%q, (ModelHasBlock PlayerREF %qNVFAbove%q)\";10.2:close;10.5:InsertNode PlayerREF 2 \"Bip01 Head|^NVFAbove\";10.7:close;11.7:RunScriptSnippet 0 \"PrintC %qnvf node left %%g head %%g%q, (ModelHasBlock PlayerREF %qNVFAbove%q), (ModelHasBlock PlayerREF %qBip01 Head%q)\";11.9:close" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 15
+expect = [
+  { re = 'nvf node in 1\b', label = "the node is in the player's model" },
+  { re = 'nvf node left 0 head 1\b', label = "mode 2 took it out and left the head" },
+]

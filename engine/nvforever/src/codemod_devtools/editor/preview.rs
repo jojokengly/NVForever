@@ -3,7 +3,7 @@
 use super::*;
 use crate::codemod_gltf::{self, CodeModAssetBudget, ParsedGltfNode};
 use nvf_assets::model::ModelCtx;
-use nvf_play::codemod_p2a::{Phase2aBridge, MAX_MOD_ASSET_BYTES};
+use nvf_codemods::codemod_p2a::{Phase2aBridge, MAX_MOD_ASSET_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 

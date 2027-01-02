@@ -4,10 +4,11 @@
 
 mod common;
 
+use fnv_extender::traits::*;
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::game::{Game, GameConfig, RunCtx};
-use fnv_game::nvse_jg7::Request;
+use fnv_extender::nvse_jg7::Request;
 use fnv_game::GameData;
 use fnv_script::vm::XVal;
 use fnv_script::FunctionTable;
@@ -56,7 +57,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
+    fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
 }
 
 fn q(g: &mut Game, body: &str) -> XVal {
@@ -175,7 +176,13 @@ fn interface_settings() {
     assert!(g.other.jg7.objectives[0].completed);
     q(&mut g, "SetCameraShake 2 3");
     q(&mut g, "StopVATSCam");
-    assert_eq!(g.take_jg7_requests(), vec![Request::CameraShake(2.0, 3.0), Request::StopVatsCamera]);
+    q(&mut g, "SetCameraShakeNoHUDShudder 1.5 2");
+    // #10355: the engine takes the shakes alone and leaves the other requests queued.
+    assert_eq!(g.take_camera_shakes(), vec![(2.0, 3.0, true), (1.5, 2.0, false)]);
+    assert!(g.take_camera_shakes().is_empty());
+    assert_eq!(g.take_jg7_requests(), vec![Request::StopVatsCamera]);
+    q(&mut g, "CamShakeNHUD 1 0.5");
+    assert_eq!(g.take_jg7_requests(), vec![Request::CameraShake { multiplier: 1.0, seconds: 0.5, hud: false }]);
     assert_eq!(n(&mut g, "RefAddr"), 0.0);
     // [documented: SetCustomMapMarkerIcon / GetCustomMapMarkerIcon; empty string resets].
     q(&mut g, "SetCustomMapMarkerIcon PlayerREF \"icons/camp.dds\"");
@@ -217,9 +224,9 @@ fn colours_into_variables() {
     assert_eq!(rgb, "64 128 64");
     let hsv = s(&mut g, "float h\nfloat sat\nfloat v\nRGBtoHSV 0 0 255 h sat v\nSetFunctionValue (sv_Construct \"%g %g %g\" h sat v)");
     assert_eq!(hsv, "240 1 1");
-    assert_eq!(fnv_game::nvse_jg7::rgb_to_hsv(255.0, 255.0, 255.0), [0.0, 0.0, 1.0]);
+    assert_eq!(fnv_extender::nvse_jg7::rgb_to_hsv(255.0, 255.0, 255.0), [0.0, 0.0, 1.0]);
     // Observed whole-channel rounding and unclamped RGBtoHSV [observed: w6_t1_07_jg_hsv_rgb].
-    assert_eq!(fnv_game::nvse_jg7::hsv_to_rgb(30.0, 0.5, 0.5), [128.0, 96.0, 64.0]);
-    let oob = fnv_game::nvse_jg7::rgb_to_hsv(300.0, -10.0, 128.0);
+    assert_eq!(fnv_extender::nvse_jg7::hsv_to_rgb(30.0, 0.5, 0.5), [128.0, 96.0, 64.0]);
+    let oob = fnv_extender::nvse_jg7::rgb_to_hsv(300.0, -10.0, 128.0);
     assert!((oob[0] - 333.290).abs() < 1e-3 && (oob[1] - 1.0333).abs() < 1e-3 && (oob[2] - 1.1765).abs() < 1e-3, "{oob:?}");
 }

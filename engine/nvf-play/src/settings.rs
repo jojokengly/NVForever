@@ -78,7 +78,7 @@
 //! draw distances are sliders) and the test aids.
 
 use bevy::prelude::*;
-use fnv_install::{guard_write, ini_get, ini_set, EngineHome, HOME_ENV};
+use fnv_install::{ini_get, ini_set, ini_set_all, EngineHome, HOME_ENV};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -1098,7 +1098,8 @@ pub fn slider_positions(s: &Slider) -> Vec<f32> {
 }
 
 /// Put row `i` back to `v` (the page's Defaults): flip a switch, set a slider, pick a
-/// list's choice of that index.
+/// list's choice of that index. A switch that a console toggle already put there is saved
+/// so ([`KeptRows`]).
 pub fn restore(world: &mut World, i: usize, v: f32) {
     let Some(settings) = world.get_resource::<Settings>() else { return };
     if settings.disabled_status(world, i).is_some() {
@@ -1106,6 +1107,17 @@ pub fn restore(world: &mut World, i: usize, v: f32) {
     }
     let Some(s) = settings.list().get(i).copied() else { return };
     if settings.value(world, i) == v && settings.choices(i).is_none() {
+        // There already, but by a console toggle or a key: the INI still has the value from
+        // before it, which the next start would read, so the row is the page's now. One that
+        // a test run keeps at the command line's state stays kept: what Defaults goes back to
+        // is that state too (StartStates), not the player's choice.
+        let aside = world.get_resource::<KeptRows>().is_some_and(|k| k.0.iter().any(|(r, _)| *r == i));
+        let given = world.get_resource::<GivenSwitches>().is_some_and(|g| g.keeping(s.switches).is_some());
+        if aside && !given {
+            info!("settings: {} {} saved", s.key, if v > 0.5 { "on" } else { "off" });
+            own(world, i);
+            store(world);
+        }
         return;
     }
     if let Some(c) = settings.choices(i) {
@@ -1273,9 +1285,38 @@ pub fn parse_switch(v: &str) -> Option<bool> {
     nvf_settings_layout::parse_switch(v)
 }
 
-/// `text` (an INI, or empty) with every row's state, as kept there, in `[Settings]`.
+/// `text` (an INI, or empty) with every row's state, as kept there, in `[Settings]` or its
+/// configured external section (`nvf_settings_layout::ini_location`).
 fn with_switches(text: &str, states: &[(&str, String)]) -> String {
-    states.iter().fold(text.to_string(), |t, (key, v)| ini_set(&t, SECTION, key, v))
+    let mut settings_states = Vec::new();
+    let mut external_states = Vec::new();
+    for (key, value) in states {
+        let (section, ini_key) = nvf_settings_layout::ini_location(key);
+        if section == SECTION {
+            settings_states.push((ini_key, value.clone()));
+        } else {
+            external_states.push((section, ini_key, value.as_str()));
+        }
+    }
+    let mut text = ini_set_all(text, SECTION, &settings_states);
+    for (section, ini_key, value) in external_states {
+        text = ini_set(&text, section, ini_key, value);
+    }
+    // Every row is written as it is now, so the two freed rows' own values count from here on.
+    if states.iter().any(|(key, _)| *key == crate::settings_layout::GLOBAL_TOGGLE_KEY) {
+        return ini_set(&text, SECTION, crate::settings_layout::FREED_MARK, "1");
+    }
+    text
+}
+
+/// An INI migration ([`add_ini_migration`]): an INI saved with the Global Toggle off while that
+/// switched Advanced Recoil and Weapon Inertia off too reads as both off
+/// (`settings_layout::freed_rows_off`; the launcher's `stored_rows` alike) [design, #9744].
+pub fn with_freed_rows(text: &str) -> String {
+    if !crate::settings_layout::freed_rows_off(|key| ini_get(text, SECTION, key)) {
+        return text.to_string();
+    }
+    crate::settings_layout::FREED_ROWS.iter().fold(text.to_string(), |t, key| ini_set(&t, SECTION, key, "0"))
 }
 
 /// The rows' states stored in `text`: (index in `list`, [`Setting::value`]); values that
@@ -1286,10 +1327,12 @@ fn stored(text: &str, list: &[Setting], lists: &[&str], bad: &mut Vec<String>) -
         if lists.contains(&s.key) {
             continue;
         }
-        let Some(v) = ini_get(text, SECTION, s.key) else { continue };
+        let (section, ini_key) = nvf_settings_layout::ini_location(s.key);
+        let Some(v) = ini_get(text, section, ini_key) else { continue };
         match s.parse(&v) {
             Some(x) => out.push((i, x)),
-            None => bad.push(format!("{}={v}", s.key)),
+            None if section == SECTION => bad.push(format!("{ini_key}={v}")),
+            None => bad.push(format!("[{section}] {ini_key}={v}")),
         }
     }
     out
@@ -1307,8 +1350,9 @@ pub struct StartStates(pub Vec<f32>);
 #[derive(Resource, Clone, Debug, Default)]
 pub struct StartChoices(pub Vec<(usize, String)>);
 
-/// The rows a test run kept at the command line's state over the INI's ([`apply_stored`]):
-/// (row, the INI's text for it). Until the player changes such a row on the page, the INI
+/// The rows whose state now is not the player's choice on the page, so not written: those a
+/// test run kept at the command line's state over the INI's ([`apply_stored`]) and those a
+/// console toggle or a key changed ([`keep_saved`]): (row, the INI's text for it). Until the player changes such a row on the page, the INI
 /// keeps its text, not the command line's state: a run in the player's own home with
 /// `--log-frame-times 10 --msaa 8` does not write 8x over his stored 4x when he flips
 /// another row.
@@ -1319,6 +1363,47 @@ pub struct KeptRows(pub Vec<(usize, String)>);
 fn own(world: &mut World, i: usize) {
     if let Some(mut k) = world.get_resource_mut::<KeptRows>() {
         k.0.retain(|(r, _)| *r != i);
+    }
+    let Some(key) = world.get_resource::<Settings>().and_then(|s| s.list().get(i)).map(|s| s.key) else { return };
+    if let Some(mut s) = world.get_resource_mut::<crate::console_carry::Switched>() {
+        s.page_took(key);
+    }
+    if let Some(mut c) = world.get_resource_mut::<crate::console_carry::Carried>() {
+        c.page_took(key);
+    }
+}
+
+/// Switch row `key` was changed by something other than the settings page (a console
+/// toggle, a key), and was `was` before it: until the player changes the row on the page, the INI
+/// keeps what it was, not the toggle's state ([`KeptRows`]) [design: a console toggle lasts
+/// until the game is closed, docs/design/console.md]. Without this the next change of any other row
+/// wrote the toggle's state too, and every later start and load took it from there. Rows
+/// that are not switches, and keys not registered in this run, are left alone.
+pub fn keep_saved(world: &mut World, key: &str, was: bool) {
+    let Some(settings) = world.get_resource::<Settings>() else { return };
+    let Some(i) = settings.index(key) else { return };
+    let s = settings.list()[i];
+    if s.slider.is_some() || settings.choices(i).is_some() {
+        return;
+    }
+    let text = s.stored_text(f32::from(u8::from(was)));
+    let mut kept = world.get_resource_or_insert_with(KeptRows::default);
+    if !kept.0.iter().any(|(r, _)| *r == i) {
+        kept.0.push((i, text));
+    }
+}
+
+/// Switch row `key` was turned off outside the settings page and is to stay off: the row
+/// holds its own state again, and an INI that has it on is written at once. An INI that
+/// does not is not touched.
+pub fn save_off(world: &mut World, key: &str) {
+    let Some(i) = world.get_resource::<Settings>().and_then(|s| s.index(key)) else { return };
+    own(world, i);
+    let Some(path) = world.get_resource::<SettingsFile>().and_then(|f| f.0.clone()) else { return };
+    let saved = std::fs::read_to_string(&path).ok().and_then(|t| ini_get(&t, SECTION, key));
+    if saved.as_deref().and_then(parse_switch) == Some(true) {
+        info!("settings: {key} off");
+        store(world);
     }
 }
 
@@ -1457,7 +1542,7 @@ fn store_now(world: &World) {
     // command line's state, as the INI had it (KeptRows).
     let pending = world.get_resource::<PendingKeep>();
     let kept = world.get_resource::<KeptRows>().map_or(&[][..], |k| &k.0[..]);
-    let states: Vec<(&str, String)> = settings
+    let states: Vec<(&'static str, String)> = settings
         .list()
         .iter()
         .enumerate()
@@ -1471,28 +1556,52 @@ fn store_now(world: &World) {
     if let Some(attempts) = world.get_resource::<StoreAttempts>() {
         attempts.0.fetch_add(1, Relaxed);
     }
-    match write(&path, &states) {
-        Ok(()) => debug!("settings: {} switch(es) written to {}", states.len(), path.display()),
+    let n = states.len();
+    match write(&path, states) {
+        Ok(()) => debug!("settings: {n} switch(es) written to {}", path.display()),
         Err(e) => warn!("settings: not saved: {e}"),
     }
 }
 
-fn write(path: &Path, states: &[(&str, String)]) -> Result<(), String> {
-    guard_write(path, None).map_err(|e| e.to_string())?;
-    let old = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    std::fs::write(path, with_switches(&old, states)).map_err(|e| format!("{}: {e}", path.display()))
+fn write(path: &Path, states: Vec<(&'static str, String)>) -> Result<(), String> {
+    crate::ini_file::edit(path, "settings", move |old| with_switches(old, &states))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every shipped language's words keep the notes' budget (#9471): a translation of English
+    /// within [`NOTE_BUDGET`] characters stays within it too. Translations are written to the
+    /// English text's meaning, not its length, and the English notes are already near the
+    /// budget; the pause menu checks the two lines at the page's width in its fonts, which are
+    /// game data (the smoke scenario `settings-note-budget-languages`).
+    #[test]
+    fn every_languages_translations_keep_the_notes_budget() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lang");
+        let mut over = Vec::new();
+        let mut files = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "toml") {
+                continue;
+            }
+            files += 1;
+            let text = std::fs::read_to_string(&path).unwrap();
+            let table: toml::Table = toml::from_str(&text).unwrap();
+            let Some(words) = table.get("words").and_then(|w| w.as_table()) else { continue };
+            for (english, shown) in words {
+                let Some(shown) = shown.as_str() else { continue };
+                if english.chars().count() <= NOTE_BUDGET {
+                    if let Some(reason) = note_over_budget(shown).filter(|r| r.contains("characters")) {
+                        over.push(format!("{}: \"{english}\": {reason}", path.file_name().unwrap().to_string_lossy()));
+                    }
+                }
+            }
+        }
+        assert!(files >= 8, "the shipped languages are in {}", dir.display());
+        assert!(over.is_empty(), "{} translations over the notes' budget:\n{}", over.len(), over.join("\n"));
+    }
 
     #[derive(Resource, Default)]
     struct ProbeEvents(Vec<(String, bool, bool)>);
@@ -1740,6 +1849,56 @@ mod tests {
     }
 
     #[test]
+    fn external_ini_key_round_trips_without_duplicating_in_settings() {
+        let ini = "[UI]\nOtherKey=keep\n\n[Settings]\ngrass=1\n";
+        let st = |a: &[(&'static str, &str)]| a.iter().map(|(k, v)| (*k, v.to_string())).collect::<Vec<_>>();
+        let text = with_switches(ini, &st(&[("grass", "1"), ("native-mcm", "1")]));
+        assert_eq!(ini_get(&text, "UI", "NativeMCM").as_deref(), Some("1"));
+        assert_eq!(ini_get(&text, "UI", "OtherKey").as_deref(), Some("keep"));
+        assert_eq!(ini_get(&text, SECTION, "native-mcm"), None, "must not duplicate under [Settings]");
+        assert_eq!(ini_get(&text, SECTION, "grass").as_deref(), Some("1"));
+
+        let list = [setting("grass", "Test"), setting("native-mcm", "Test")];
+        let mut bad = Vec::new();
+        assert_eq!(stored(&text, &list, &[], &mut bad), [(0, 1.0), (1, 1.0)]);
+        assert!(bad.is_empty());
+
+        // Alternate boolean spellings read cleanly from [UI] NativeMCM.
+        let mut bad = Vec::new();
+        assert_eq!(stored("[UI]\nNativeMCM=true\n", &list, &[], &mut bad), [(1, 1.0)]);
+        assert_eq!(stored("[UI]\nNativeMCM=Off\n", &list, &[], &mut bad), [(1, 0.0)]);
+        assert!(bad.is_empty());
+
+        // Flipping off writes [UI] NativeMCM=0.
+        let off = with_switches(&text, &st(&[("grass", "1"), ("native-mcm", "0")]));
+        assert_eq!(ini_get(&off, "UI", "NativeMCM").as_deref(), Some("0"));
+        assert_eq!(ini_get(&off, SECTION, "native-mcm"), None);
+    }
+
+    /// #9744: a Global Toggle saved off from before it left Advanced Recoil and Weapon Inertia
+    /// alone reads as both off; once the game has saved the rows, their own values count.
+    #[test]
+    fn a_global_toggle_saved_off_keeps_recoil_and_inertia_off_once() {
+        let rows = |t: &str| ["advanced-recoil", "weapon-inertia"].map(|k| ini_get(t, SECTION, k));
+        let off = [Some("0".to_string()), Some("0".to_string())];
+        let old = "[Settings]\nadvanced-movement=0\nadvanced-recoil=1\nweapon-inertia=1\n";
+        let read = with_freed_rows(old);
+        assert_eq!(rows(&read), off);
+        assert_eq!(with_freed_rows(&read), read, "the same when read again before a save");
+        // Weapon Inertia's older key, or no line at all.
+        assert_eq!(rows(&with_freed_rows("[Settings]\nadvanced-movement=off\nweapon-sway=1\n")), off);
+        // The toggle on or absent: as it is.
+        for ini in ["[Settings]\nadvanced-movement=1\nadvanced-recoil=1\n", "[Settings]\nadvanced-recoil=1\n", ""] {
+            assert_eq!(with_freed_rows(ini), ini);
+        }
+        // Saved by the game with recoil switched on again: it stays on.
+        let state = |k: &'static str, v: &str| (k, v.to_string());
+        let saved = with_switches(old, &[state("advanced-movement", "0"), state("advanced-recoil", "1"), state("weapon-inertia", "0")]);
+        assert_eq!(with_freed_rows(&saved), saved);
+        assert_eq!(rows(&saved), [Some("1".to_string()), Some("0".to_string())]);
+    }
+
+    #[test]
     fn a_flip_is_saved_and_the_next_start_reads_it() {
         let dir = std::env::temp_dir().join(format!("nvf-settings-{}", std::process::id()));
         let path = dir.join("NVForever.ini");
@@ -1936,6 +2095,109 @@ menu-scale=bad
         }
     }
 
+    /// A console toggle is not written when another row changes; the row's own change is.
+    #[test]
+    fn a_console_toggle_is_not_saved_with_another_row() {
+        let dir = std::env::temp_dir().join(format!("nvf-settings-console-{}", std::process::id()));
+        let path = dir.join("NVForever.ini");
+        let _ = std::fs::remove_dir_all(&dir);
+        let start = |path: &Path| {
+            let mut app = App::new();
+            app.insert_resource(Lamp(false)).insert_resource(Reach(1.0));
+            app.insert_resource(SettingsFile(Some(path.to_path_buf())));
+            add_setting(&mut app, setting("lamp", "Test"));
+            add_setting(&mut app, slider("reach"));
+            app.add_systems(PostStartup, apply_stored);
+            app.update();
+            app
+        };
+        let saved = || ini_get(&std::fs::read_to_string(&path).unwrap(), SECTION, "lamp");
+        let toggle = |world: &mut World| {
+            let was = world.resource::<Lamp>().0;
+            world.resource_mut::<Lamp>().0 = !was;
+            keep_saved(world, "lamp", was);
+        };
+        let mut app = start(&path);
+        toggle(app.world_mut());
+        step_slider(app.world_mut(), 1, -1);
+        assert_eq!(saved().as_deref(), Some("0"), "on by the console: not saved");
+        assert!(!start(&path).world().resource::<Lamp>().0, "the next start (a load too) has it off");
+        // Off, on and off again by the console: what was saved first stays.
+        for _ in 0..3 {
+            toggle(app.world_mut());
+        }
+        step_slider(app.world_mut(), 1, -1);
+        assert_eq!(saved().as_deref(), Some("0"));
+        // The page's own change is saved, as before.
+        assert_eq!(flip(app.world_mut(), 0), Some(true));
+        assert_eq!(saved().as_deref(), Some("1"));
+        // A key this run does not have, and a slider, are left alone.
+        keep_saved(app.world_mut(), "no-such-row", true);
+        keep_saved(app.world_mut(), "reach", true);
+        assert!(app.world().resource::<KeptRows>().0.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Defaults saves a switch that a console toggle had already put at its default: the INI
+    /// does not go back to the value from before the toggle, now or at a later write.
+    #[test]
+    fn defaults_after_a_console_toggle_are_saved() {
+        let dir = std::env::temp_dir().join(format!("nvf-settings-console-defaults-{}", std::process::id()));
+        let path = dir.join("NVForever.ini");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 1. Saved off; the default is on.
+        std::fs::write(&path, "[Settings]\nlamp=0\n").unwrap();
+        let start = || {
+            let mut app = App::new();
+            app.insert_resource(Lamp(true)).insert_resource(Reach(1.0));
+            app.insert_resource(SettingsFile(Some(path.clone())));
+            add_setting(&mut app, setting("lamp", "Test"));
+            add_setting(&mut app, slider("reach"));
+            app.add_systems(PostStartup, apply_stored);
+            app.update();
+            app
+        };
+        let saved = || ini_get(&std::fs::read_to_string(&path).unwrap(), SECTION, "lamp");
+        let mut app = start();
+        let world = app.world_mut();
+        assert!(!world.resource::<Lamp>().0);
+        // 2. On by the console.
+        world.resource_mut::<Lamp>().0 = true;
+        keep_saved(world, "lamp", false);
+        // 3. Defaults, every row as the page does it.
+        for (i, v) in world.resource::<StartStates>().0.clone().into_iter().enumerate() {
+            restore(world, i, v);
+        }
+        // 4. Saved on, at a later write and for the next start too.
+        assert!(world.resource::<Lamp>().0);
+        assert_eq!(saved().as_deref(), Some("1"), "saved at once");
+        step_slider(world, 1, -1);
+        assert_eq!(saved().as_deref(), Some("1"), "and at the next write");
+        assert!(start().world().resource::<Lamp>().0, "the next start has it on");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Turned off for good outside the page: an INI that has the switch on is mended at once,
+    /// one that has not is not written.
+    #[test]
+    fn a_switch_saved_on_is_saved_off() {
+        let dir = std::env::temp_dir().join(format!("nvf-settings-save-off-{}", std::process::id()));
+        let path = dir.join("NVForever.ini");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new();
+        app.insert_resource(Lamp(false));
+        app.insert_resource(SettingsFile(Some(path.clone())));
+        add_setting(&mut app, setting("lamp", "Test"));
+        save_off(app.world_mut(), "lamp");
+        assert!(!path.exists(), "nothing saved on: nothing written");
+        std::fs::write(&path, "[Settings]\nlamp=1\n").unwrap();
+        save_off(app.world_mut(), "lamp");
+        assert_eq!(ini_get(&std::fs::read_to_string(&path).unwrap(), SECTION, "lamp").as_deref(), Some("0"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_row_kept_in_a_test_run_is_not_written_over_until_the_player_changes_it() {
         let dir = std::env::temp_dir().join(format!("nvf-settings-kept-{}", std::process::id()));
@@ -1961,6 +2223,9 @@ reach=0.5
 "), "another row changed: the kept row stays as the INI had it: {}", ini());
         assert!(ini().contains("reach=0.55
 "), "{}", ini());
+        restore(app.world_mut(), 0, 1.0);
+        assert!(ini().contains("lamp=0
+"), "Defaults goes back to the command line's state: not the player's choice either: {}", ini());
         flip(app.world_mut(), 0);
         flip(app.world_mut(), 0);
         assert!(ini().contains("lamp=1

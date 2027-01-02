@@ -1,6 +1,7 @@
 //! The PBR field's fixture, material checks and comparator, without a GPU.
 
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use crate::texture::TextureUsage;
 
 /// A fresh folder under the temp folder with the field's generated files.

@@ -75,7 +75,11 @@ fn colonel_moore_is_marked_outdoors_at_the_dam_and_from_the_strip_at_its_gate() 
     let gate = refs.by_edid("FreesideGateToStripREF").and_then(|g| refs.get(g)).and_then(|g| g.teleport).map(|t| t.door);
     assert_eq!(graph.first_door(&world, &Default::default(), strip, there, false), gate, "from the Strip: its gate to Freeside");
     let path = graph.path(&world, &Default::default(), strip, there, false).expect("a way from the Strip");
-    assert!(path.contains(&door), "the way from the Strip goes in at the World Map's door: {path:?}");
+    // Which of its doors are locked, for the reader of a failure (#10601: the way through a
+    // locked gate still avoids the locked doors further on).
+    let locks: Vec<(FormId, bool)> = path.iter().map(|&d| (d, world.lock_of(d).is_some_and(|l| l.locked))).collect();
+    eprintln!("Colonel Moore from the Strip (door, locked): {locks:?}; the World Map's door: {door}, locked: {}", world.lock_of(door).is_some_and(|l| l.locked));
+    assert!(path.contains(&door), "the way from the Strip goes in at the World Map's door {door}: {locks:?}");
 }
 
 /// GetCurrentQuestObjectiveTeleportLinks's shared search (`DoorWays`) gives every quest

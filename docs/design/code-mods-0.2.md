@@ -307,7 +307,10 @@ across the Rust SDK (`nvforever_codemod::v02`) and Luau (`physics`, `input`, `ca
     preserving user rebind overrides across reload, and emitting synthetic `Released` edges on
     pause/menu/focus loss or owner retirement.
   - Per-frame vanilla control intercept (`consume-control`) cleared after `PlaySet::Activation`
-    before `PlaySet::Scripts` and on `OnExit(PlayState::Playing)`.
+    before `PlaySet::Scripts` and on `OnExit(PlayState::Playing)`. The special names
+    `prompt` and `pause` hide the current activation prompt and take the next gameplay
+    pause input respectively. Both expire unless renewed. API 0.3.1 separately supports
+    persistent blocks on INI controls through `game-controls.set-blocked` (`input.bind`).
   - Scoped layered camera modifiers (`set-camera-layer`, `clear-camera-layer`) covering orbit
     distance, pitch clamps, collision-aware local/world offsets, full pose takeover
     (`override-pos`, `look-at`, `lock-player-movement`), cosmetic roll (`±45°`), decaying
@@ -336,6 +339,9 @@ across the Rust SDK (`nvforever_codemod::v02`) and Luau (`physics`, `input`, `ca
     is not read again until the mod reloads (a new owner); retiring the owner drops its
     cached meshes.
 - **`spatial-query` (`game.read`):**
+  - `find-refs` (`world.find_refs` in Luau) returns up to 256 loaded placements
+    matching 1–64 base IDs around a point, sorted by distance and reference ID.
+    It skips disabled and runtime-created references.
   - Deterministic batch queries (`actors-in-radius`, `refs-in-radius` up to `256` results
     sorted by `(distance, FormId)`), `find-navmesh-path` (`NavGraph::find_path`),
     `sample-terrain-height` (`Surface::height_at`), `get-biome` (`region_at` + `RegionDef`),
@@ -372,6 +378,8 @@ and `nvf.hud_overlay`/`nvf.combat`):
     interactive wedges firing `events-v02::radial-select`) are bounded at `128` active handles
     per mod and retired automatically on TTL expiry, failed icon decode, `release-handle`,
     reload, or unload.
+  - A text's `x` is where its `align` puts it: its left edge (`left`), its middle (`center`,
+    lines centered there) or its right edge (`right`); `y` is its top (#8467).
 - **`combat-pipeline` (`combat.write`):**
   - `on-pre-damage(event) -> damage-decision` runs at the authoritative pre-HP-subtraction
     boundary (`engine/nvf-play/src/combat.rs` `hit_actor`) with a zero-overhead fast path when
@@ -417,9 +425,31 @@ across Rust SDK (`nvforever_codemod::v02`) and Luau (`content`, `ai_patrols`/`ai
     `.gltf`, or `procedural:*`), `spawn-world-ref`, additive `inject-leveled-item` /
     `inject-leveled-actor`, and non-destructive layered `patch-form-layer` / `clear-form-layer`,
     including Base-Object-Swapper-style `.glb`/`.gltf` model swaps (`engine/nvforever/src/codemod_content.rs`).
-  - `define-perk` currently registers metadata only; playable perk effects, requirements,
-    icons, localized text, applied-perk ID migration, and co-op integration remain open
-    under #6540. It must not be described as a working playable perk.
+  - `spawn-world-ref` returns an alias in `fnv_sim::world::WORLD_REF_ALIASES`. Gameplay
+    calls resolve it to the live reference after placement. Before placement the owner
+    can queue up to 64 `actors.equip` or `actors.unequip` changes per spawn (`game.write`).
+    `actors.equipped` (`game.read`) returns an empty list until the actor exists.
+    Rolling back the host transaction discards its queued changes. A logged Luau event
+    error can still commit earlier requests. [Releasing the spawn](../codemods/api-0.3.md#equipping-a-spawned-actor)
+    before placement drops its queue.
+  - `define-perk` registers a PERK the engine treats as a plugin's (#6540, step 1): the
+    game's data holds it (`GameData::perk`, `perk_ids`), so the level-up list offers it
+    when it is playable and its least level is 1 or more, the Pip-Boy lists it once
+    taken, the perk functions read it, and a script or the console finds it under its
+    key where no plugin has that Editor ID. With `clone-from` naming a perk it starts
+    from that perk's picture, requirements and effects; without, it has none of the
+    three. It leaves the game's data when its mod is retired, and a save loaded with the
+    mod off drops the ranks taken (`rebind_runtime_forms_json`). A picture and requirements of
+    the perk's own and "only in co-op" are 0.4's `content-v04.define-perk-v04`
+    (code-mods-0.4.md §11a). Still open under #6540: text in the chosen language,
+    effects (entry points) of its own, and ids that agree between co-op players.
+  - `define-npc` with `clone-from`: the NPC carries the cloned actor's items and, on top of
+    them, the mod's `inventory` (#11013); an empty `inventory` leaves the cloned actor's
+    alone. When the cloned actor takes its items from a template (template flag
+    "Inventory"), those are the template's. Not covered: a leveled actor list that picks
+    such an NPC gives the template's alone. Read and checked but not used yet: an item's `equip` (the NPC puts on and holds
+    what any actor would of what it carries; `actors.equip` after the spawn chooses for it),
+    and the NPC's `level` and `health` (#10951).
 - **`ai-patrols` (`ai.control`):**
   - Session-owned directive layer (`fnv_ai::Ai::codemod_directives`) arbitrated ahead of
     authored `PACK` resolution while preserving `Agent::package` / `Agent::goal` progress:
@@ -487,7 +517,9 @@ and Luau (`vehicles`) strictly when `api = "0.2"`:
     player branches — zero double-stepping) with dynamic CCD-enabled chassis bodies in the
     synthetic ID range `[0xFE7F_6000, 0xFE7F_7000)`.
   - Supports all four `drive-kind` modes: `wheeled` (`0..=8` wheel raycast suspension,
-    combined-traction tire solver, handbrake, anti-roll), `bike` (2-wheel suspension +
+    combined-traction tire solver, handbrake, anti-roll; a car that has come to rest, with the
+    handbrake on or no throttle, is held like static friction holds it, as far as its tyres
+    grip, #11352), `bike` (2-wheel suspension +
     speed-dependent lean-banking gyro), `hover-boat` (4-corner water buoyancy / hover cushion +
     thrust/rudder), and `vtol-aircraft` (collective lift, cyclic pitch/roll/yaw, aerodynamic drag).
   - Bounded `apply-force` / `apply-torque` (converted via `PhysParams::units_per_metre`) and
@@ -497,13 +529,32 @@ and Luau (`vehicles`) strictly when `api = "0.2"`:
     `PlayerSeat` (`hold` + `game = true`), lock actors to authoritative seat poses, and dismount
     via deterministic `character_spot` clearance candidates (auto-dismounting cleanly on
     handle release, `OwnerRetired`, or reload).
+  - **An NPC in a seat** (#11266; `fnv-game/src/vehicle_riders.rs`, `fnv-ai/src/rider.rs`):
+    `mount-actor` puts its reference and its drawn body at the seat, in the vehicle's cell,
+    and both follow the seat's place and the vehicle's heading every frame. It leaves the
+    furniture or the walk it was in; while it rides, its packages, a fight, a script's
+    `MoveTo` and a stagger neither move nor turn it. `dismount-actor` puts it at the seat's
+    exit place and its package goes on from there. It stands upright in the seat: there is
+    no sitting pose, and it does not tilt with the vehicle. A dead, knocked out or disabled
+    NPC is not held. It stays in the vehicle when the player goes through a door.
+  - **A vehicle waits while its ground is not loaded** (#11266): when the player is in
+    another place (interior or worldspace), or too far off for the collision under it, it
+    stays where it is with whoever sits in it, out of the simulation: no gravity, no drive
+    (a route of `ai-drive` and an aircraft in the air too), and its speed reads 0. It goes
+    on from there, at the speed it had, once the ground is back. Vehicles joined to one
+    that waits wait with it. The save keeps the place a vehicle stands in. A vehicle
+    belongs to the place the player is in when it is spawned. In any other place it is not
+    drawn, hit or entered, and pushes on it are dropped. A joint attached while its
+    vehicles wait is made when they are back; one between vehicles in two places ends as
+    `invalid-target`.
   - Named child nodes inside sandboxed `.glb`/`.gltf` vehicle models are tracked per vehicle
     so `set-part-transform` animates spinning wheels, steering wheels, rotors, and turrets in
     real time atop upright `view_rotation` chassis poses.
 - **Persistent Vehicle Trunk & Bounded `.nvfsave` Persistence:**
   - Vehicles declaring `trunk-capacity` allocate a persistent container in `[0xFE7F_7000, 0xFE7F_8000)`
-    opened via `open-vehicle-trunk` (closing cleanly on unload) and persisted with vehicle pose
-    and trunk item stacks in `.nvfsave` (`codemod_vehicles_v1`, streaming-bounded serde with
+    opened via `open-vehicle-trunk` (closing cleanly on unload) and persisted with vehicle pose,
+    the NPCs in its seats (at most 8; not the player, nor references a mod spawned) and trunk
+    item stacks in `.nvfsave` (`codemod_vehicles_v1`, streaming-bounded serde with
     inert tombstones when a mod is uninstalled).
 
 ---

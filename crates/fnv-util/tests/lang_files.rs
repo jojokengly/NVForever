@@ -6,7 +6,7 @@
 //! of NVForever's cannot be left English by forgetting the files.
 
 use fnv_util::words::Table;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 fn repo() -> PathBuf {
@@ -71,12 +71,13 @@ fn literal(s: &str) -> Option<(String, &str)> {
 
 /// The texts a source gives to `tr(` or `trf(` as a string literal, unescaped, and the
 /// texts it gives `word(` / `verb(` (`pipboy::labels`, #5956) as their second literal:
-/// a game setting's name, then NVForever's own word for it. A call with anything else
+/// a game setting's name, then NVForever's own word for it. `tr_for(` (#3399) has the English
+/// shown first and its line in the files second. A call with anything else
 /// (a name, a table's entry) is not listed: those texts are checked from the files' side
 /// only.
 fn tr_keys(src: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for (call, skip) in [("tr(", false), ("trf(", false), ("word(", true), ("verb(", true)] {
+    for (call, skip) in [("tr(", false), ("trf(", false), ("word(", true), ("verb(", true), ("tr_for(", true)] {
         let mut from = 0;
         while let Some(i) = src[from..].find(call) {
             let at = from + i;
@@ -115,6 +116,66 @@ fn places(s: &str) -> BTreeSet<&str> {
     out
 }
 
+fn escape_rust_string_literal(en: &str) -> String {
+    format!("\"{}\"", en.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Finds which `"`-prefixed literals occur anywhere in `src` in a single pass.
+/// Equivalent to checking `src.contains(lit)` for every literal, but avoids
+/// rescanning the full concatenated codebase once per key per language file.
+fn find_quoted_literals<'a>(src: &str, literals: &[&'a str]) -> HashSet<&'a str> {
+    let mut short: Vec<&'a str> = Vec::new();
+    let mut buckets: HashMap<[u8; 3], Vec<&'a str>> = HashMap::new();
+    for &lit in literals {
+        debug_assert!(lit.starts_with('"'));
+        let b = lit.as_bytes();
+        if b.len() >= 4 {
+            buckets.entry([b[1], b[2], b[3]]).or_default().push(lit);
+        } else {
+            short.push(lit);
+        }
+    }
+
+    let mut found: HashSet<&'a str> = HashSet::with_capacity(literals.len());
+    let bytes = src.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = src[pos..].find('"') {
+        let i = pos + rel;
+        pos = i + 1;
+        let rest = &bytes[i..];
+        if !short.is_empty() {
+            short.retain(|&lit| {
+                if rest.starts_with(lit.as_bytes()) {
+                    found.insert(lit);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if rest.len() >= 4 {
+            let key = [rest[1], rest[2], rest[3]];
+            if let Some(cands) = buckets.get_mut(&key) {
+                cands.retain(|&lit| {
+                    if rest.starts_with(lit.as_bytes()) {
+                        found.insert(lit);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if cands.is_empty() {
+                    buckets.remove(&key);
+                }
+            }
+        }
+        if short.is_empty() && buckets.is_empty() {
+            break;
+        }
+    }
+    found
+}
+
 #[test]
 fn shipped_language_files_match_the_words_nvforever_writes() {
     let dir = repo().join("lang");
@@ -126,19 +187,27 @@ fn shipped_language_files_match_the_words_nvforever_writes() {
     }
     assert!(src.len() > 100_000, "the sources were not found from {}", repo().display());
     let mut problems = Vec::new();
+    let mut parsed = Vec::with_capacity(files.len());
+    let mut unique_literals: BTreeSet<String> = BTreeSet::new();
     for path in &files {
         let id = path.file_stem().unwrap().to_string_lossy().to_string();
         let text = std::fs::read_to_string(path).unwrap();
-        let table = match Table::parse(&id, &text) {
-            Ok(t) => t,
-            Err(e) => {
-                problems.push(format!("{id}: does not read: {e}"));
-                continue;
+        match Table::parse(&id, &text) {
+            Ok(table) => {
+                for (en, _) in table.pairs() {
+                    unique_literals.insert(escape_rust_string_literal(en));
+                }
+                parsed.push((id, table));
             }
-        };
+            Err(e) => problems.push(format!("{id}: does not read: {e}")),
+        }
+    }
+    let literal_refs: Vec<&str> = unique_literals.iter().map(String::as_str).collect();
+    let found = find_quoted_literals(&src, &literal_refs);
+    for (id, table) in &parsed {
         for (en, tr) in table.pairs() {
-            let literal = format!("\"{}\"", en.replace('\\', "\\\\").replace('"', "\\\""));
-            if !src.contains(&literal) {
+            let literal = escape_rust_string_literal(en);
+            if !found.contains(literal.as_str()) {
                 problems.push(format!("{id}: no text {literal} in the sources"));
             }
             if places(en) != places(tr) {
@@ -196,6 +265,8 @@ fn translated_texts_are_read_from_a_source() {
     assert_eq!(tr_keys(src), ["Lock picked", "{n} of \"{len}\""]);
     let src = "word(\"sTakeAll\", \"Take All\"); verb(\"sSteal\",\n \"Steal\"); fn word(name: &str); keyword(\"a\", \"b\"); word(\"sX\", ours)";
     assert_eq!(tr_keys(src), ["Take All", "Steal"]);
+    // A word with two meanings: its line, not the word shown (#3399).
+    assert_eq!(tr_keys("tr_for(\"Light\", \"Light (armour class)\")"), ["Light (armour class)"]);
 }
 
 /// #5956: the shipped files cover the same texts, so a line added to one language is not
@@ -230,4 +301,36 @@ fn every_shipped_file_has_the_lines_the_others_have() {
 fn places_are_names_in_braces() {
     assert_eq!(places("{n} of {len} right"), BTreeSet::from(["n", "len"]));
     assert_eq!(places("no places {} { x }"), BTreeSet::new());
+}
+
+#[test]
+fn quoted_literal_finder_matches_contains_semantics() {
+    let src = concat!(
+        "let empty = \"\"; let one = \"X\"; let two = \"ab\";\n",
+        "let a = \"The quick fox\"; let b = \"The quiet wolf\";\n",
+        "let esc = \"say \\\"hi\\\" and \\\\ slash\";\n",
+        "let utf8 = \"Café — 100%\";\n",
+        "let raw = r#\"prefix \"inside raw\" suffix\"#;\n",
+    );
+    let cases = [
+        ("", true),
+        ("X", true),
+        ("Y", false),
+        ("ab", true),
+        ("ac", false),
+        ("The quick fox", true),
+        ("The quiet wolf", true),
+        ("The missing hare", false),
+        ("say \"hi\" and \\ slash", true),
+        ("say \"hi\" and slash", false),
+        ("Café — 100%", true),
+        ("inside raw", true),
+    ];
+    let literals: Vec<String> = cases.iter().map(|(en, _)| escape_rust_string_literal(en)).collect();
+    let refs: Vec<&str> = literals.iter().map(String::as_str).collect();
+    let found = find_quoted_literals(src, &refs);
+    for ((en, expected), lit) in cases.iter().zip(&literals) {
+        assert_eq!(src.contains(lit.as_str()), *expected, "contains mismatch for {en:?}");
+        assert_eq!(found.contains(lit.as_str()), *expected, "finder mismatch for {en:?}");
+    }
 }

@@ -246,57 +246,39 @@ pub fn takes_whole_body(data: &BodyPartData, index: usize, fate: Fate) -> bool {
 }
 
 /// The part KillActor's dismember argument names: the first severable or explodable part at
-/// that location, and its fate (explode if Explodable, else sever) [hypothesis, §5].
+/// that location, and its fate: explode if Explodable [observed: §5], else sever [hypothesis, §5].
 pub fn scripted(data: &BodyPartData, location: i32) -> Option<(usize, Fate)> {
     let (i, p) = data.parts.iter().enumerate().find(|(_, p)| p.location() == location && (p.severable() || p.explodable()))?;
     Some((i, if p.explodable() { Fate::Explode } else { Fate::Sever }))
 }
 
-/// What a turret's death throws (docs/spec-notes/turret-death.md, #8149): an explosion and
-/// `count` pieces of a debris, and where they come from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct DeathBlast {
-    pub explosion: Option<FormId>,
-    pub debris: Option<FormId>,
-    pub count: u32,
-    pub from: BlastSource,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum BlastSource {
-    /// Its body part data's explodable torso (the ceiling turrets' `TurretCeilingBodyPartData`
-    /// [observed: FalloutNV.esm, dismemberment.md §2.6]).
-    BodyPart,
-    /// The robots' explosion and debris, by Editor ID: its body part data has no explodable
-    /// torso (the floor turrets' has no part that can go [observed: §2.6]).
-    RobotKind,
-}
-
-/// The robots' limb explosion and debris (dismemberment.md §2.6: `LimbExplosionRobot`
-/// 0xBB636, `RobotGoreBits01` 0xB8FF4) [observed: FalloutNV.esm], read by Editor ID.
-pub const ROBOT_EXPLOSION: &str = "LimbExplosionRobot";
-pub const ROBOT_DEBRIS: &str = "RobotGoreBits01";
-/// Pieces of robot debris a turret whose body part data names none throws [design: as many
-/// as most of the people's exploding parts throw, §2.2; not measured].
-pub const ROBOT_DEBRIS_COUNT: u32 = 4;
-
-/// The explosion and debris of a turret's death: its body part data's explodable torso
-/// (location 0) when it has one, with that part's explosion, debris and debris count
-/// [observed: the data names them]; else the robots' by Editor ID ([`ROBOT_EXPLOSION`],
-/// [`ROBOT_DEBRIS`], [`ROBOT_DEBRIS_COUNT`]) [hypothesis: the data names no explosion for a
-/// floor turret; the owner saw one explode, #8149]. `None` when neither gives anything.
-pub fn death_blast(data: Option<&BodyPartData>, forms: &CombatForms) -> Option<DeathBlast> {
-    let torso = data.and_then(|d| d.parts.iter().find(|p| p.location() == 0 && p.explodable()));
-    let blast = match torso {
-        Some(p) => DeathBlast { explosion: p.explodable_explosion, debris: p.explodable_debris, count: p.explodable_debris_count, from: BlastSource::BodyPart },
-        None => DeathBlast { explosion: forms.by_edid(ROBOT_EXPLOSION), debris: forms.by_edid(ROBOT_DEBRIS), count: ROBOT_DEBRIS_COUNT, from: BlastSource::RobotKind },
-    };
-    (blast.explosion.is_some() || blast.debris.is_some()).then_some(blast)
+impl CombatForms {
+    /// Whether explosion `id` is a body part's own blast (`LimbExplosion` and its kin,
+    /// dismemberment.md §2.6): one a body part data names as a part's severable or
+    /// explodable explosion, and that no projectile sets off (a weapon's explosion a mod
+    /// gives a part too stays a real one) [design: #9442]. Told from the forms alone, so a
+    /// blast another co-op game sent needs no mark of its own.
+    pub fn body_part_blast(&self, id: FormId) -> bool {
+        let named = self.body_parts.values().flat_map(|d| &d.parts).any(|p| p.explodable_explosion == Some(id) || p.severable_explosion == Some(id));
+        named && !self.projectiles.values().any(|p| p.explosion == Some(id))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #9442: a body part's blast is told by its explosion, whoever sets it off.
+    #[test]
+    fn a_body_parts_blast_is_one_its_data_names_and_no_projectile_sets_off() {
+        let part = |sever, explode| crate::data::BodyPart { severable_explosion: sever, explodable_explosion: explode, ..Default::default() };
+        let mut forms = CombatForms::default();
+        forms.body_parts.insert(FormId(0x900), BodyPartData { parts: vec![part(Some(FormId(1)), Some(FormId(2))), part(None, Some(FormId(3)))], edid: None, model: None, ragdoll: None });
+        forms.projectiles.insert(FormId(0x50), crate::data::ProjectileStats { explosion: Some(FormId(3)), ..Default::default() });
+        assert!(forms.body_part_blast(FormId(1)) && forms.body_part_blast(FormId(2)));
+        assert!(!forms.body_part_blast(FormId(3)), "a projectile's too: a real explosion");
+        assert!(!forms.body_part_blast(FormId(5)), "nobody's part (a turret's destruction stage's)");
+    }
 
     fn part(kind: &str, flags: &[&str], health: u32, explode: u32, av: &str) -> BodyPart {
         BodyPart {
@@ -534,37 +516,6 @@ mod tests {
 
         // Ordinary sole torso without Absolute: still 0 % without Bloody Mess.
         assert_eq!(chances(&torso(), &sole_blow, &s), (0.0, 0.0));
-    }
-
-    /// #8149: a turret's death takes its body part data's explodable torso's explosion and
-    /// debris (ceiling turrets); with none (floor turrets), the robots' by Editor ID.
-    #[test]
-    fn a_turret_blows_up_with_its_torso_or_the_robot_kind() {
-        let mut forms = CombatForms::default();
-        forms.edids.insert(ROBOT_EXPLOSION.to_ascii_lowercase(), FormId(0xBB636));
-        forms.edids.insert(ROBOT_DEBRIS.to_ascii_lowercase(), FormId(0xB8FF4));
-        let hull = BodyPart {
-            explodable_explosion: Some(FormId(0x1111)),
-            explodable_debris: Some(FormId(0x2222)),
-            explodable_debris_count: 3,
-            ..part("Torso", &["Explodable", "To Hit Chance - Absolute"], 100, 100, "Endurance Condition")
-        };
-        let gun = part("Weapon", &[], 0, 0, "Endurance Condition");
-        let ceiling = BodyPartData { edid: None, model: None, parts: vec![hull, gun.clone()], ragdoll: None };
-        assert_eq!(
-            death_blast(Some(&ceiling), &forms),
-            Some(DeathBlast { explosion: Some(FormId(0x1111)), debris: Some(FormId(0x2222)), count: 3, from: BlastSource::BodyPart })
-        );
-        // Nothing that can go: the robot kind.
-        let floor = BodyPartData { edid: None, model: None, parts: vec![part("Torso", &[], 100, 0, "Endurance Condition"), gun], ragdoll: None };
-        let robot = Some(DeathBlast { explosion: Some(FormId(0xBB636)), debris: Some(FormId(0xB8FF4)), count: ROBOT_DEBRIS_COUNT, from: BlastSource::RobotKind });
-        assert_eq!(death_blast(Some(&floor), &forms), robot);
-        assert_eq!(death_blast(None, &forms), robot, "body part data not known");
-        // A severable head is no torso.
-        let headed = BodyPartData { edid: None, model: None, parts: vec![head()], ragdoll: None };
-        assert_eq!(death_blast(Some(&headed), &forms), robot);
-        // A load order without the robot forms gives nothing.
-        assert_eq!(death_blast(Some(&floor), &CombatForms::default()), None);
     }
 
     #[test]

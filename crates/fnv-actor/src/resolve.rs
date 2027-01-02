@@ -77,9 +77,9 @@ pub struct Appearance {
     pub skeleton: String,
     /// The race's height for the actor's sex (DATA).
     pub race_height: f64,
-    /// The NPC's own height (NAM6 of its Traits source [documented: GECK wiki Traits Tab -
-    /// NPC]; 1 when 0 or absent), times the race's in the drawn
-    /// scale (docs/spec-notes/actor-flags.md §5) [hypothesis]. Not part of the appearance
+    /// The height the NPC is drawn at: its own (NAM6 of its Traits source [documented: GECK
+    /// wiki Traits Tab - NPC]), which replaces the race's; the race's when it is 0 or absent
+    /// [observed: docs/spec-notes/actor-flags.md §5, #8727]. Not part of the appearance
     /// report.
     #[serde(skip)]
     pub height: f64,
@@ -223,9 +223,33 @@ impl std::fmt::Display for ResolveError {
     }
 }
 
-/// Effective male and female worn-model paths for records changed by the session.
-/// Each entry already includes the authored and sex fallback for that record.
-pub type BipedModels = BTreeMap<FormId, [Option<String>; 2]>;
+/// Pinned leveled-list picks for one actor seed: each leveled actor list FormID met along
+/// the actor's base / `TPLT` chain mapped to its resolved entry (`None` when the list was
+/// empty or rolled Chance none).
+pub type ActorPicks = BTreeMap<FormId, Option<FormId>>;
+
+/// Session changes to worn models and armour addon lists (actors.md §2.3).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BipedModels {
+    /// Effective male and female paths, including authored and sex fallback.
+    pub models: HashMap<FormId, [Option<String>; 2]>,
+    /// An empty entry suppresses the loaded BIPL.
+    pub addons: HashMap<FormId, Vec<FormId>>,
+}
+
+impl BipedModels {
+    pub fn is_empty(&self) -> bool {
+        self.models.is_empty() && self.addons.is_empty()
+    }
+
+    pub(crate) fn armor_addons<'a>(&'a self, actors: &'a ActorForms, id: &FormId) -> &'a [FormId] {
+        let Some(a) = actors.armors.get(id) else { return &[] };
+        self.addons.get(id).map(Vec::as_slice).unwrap_or(&a.addons)
+    }
+}
+
+/// Session eye mesh overrides by `EYES` form (`SetEyeMesh` / `ClearEyeMesh`): `(left, right)` [design].
+pub type EyeMeshes = HashMap<FormId, (String, String)>;
 
 /// Archive path of a model given relative to `meshes\` (or already under it).
 pub fn mesh_path(p: &str) -> String {
@@ -329,14 +353,16 @@ pub fn rng_for(reference: FormId) -> ChaCha8Rng {
     ChaCha8Rng::seed_from_u64(u64::from(reference.0))
 }
 
-/// The leveled choices of one actor: each LVLN is picked once (all template groups that
-/// name it see the same actor), and whether any choice could have gone another way.
-struct Choices {
+/// The leveled choices of one actor: each LVLN/LVLC is picked once (all template groups
+/// that name it see the same actor), and whether any choice could have gone another way.
+struct Choices<'p> {
     rng: ChaCha8Rng,
     /// The level leveled lists are read at (fnv_sim::zones; [`DISPLAY_LEVEL`] for a
     /// static display).
     at: LevelAt,
     picks: HashMap<FormId, FormId>,
+    pinned: Option<&'p ActorPicks>,
+    recorded: ActorPicks,
     random: bool,
 }
 
@@ -377,12 +403,13 @@ pub struct Resolver<'a> {
 }
 
 impl<'a> Resolver<'a> {
-    /// `hair` when the race lists it (or lists none) and it is for that sex, else the
-    /// race's default hair for the sex (`Self::resolve_changed`).
+    /// `hair` when the race lists it (an empty list holds none) and it is for that sex, else the
+    /// race's default hair for the sex, which may be none [observed: docs/spec-notes/actors.md
+    /// §4.4].
     fn valid_hair(&self, hair: Option<FormId>, race: Option<FormId>, female: bool) -> Option<FormId> {
         let Some(race) = race.and_then(|r| self.actors.races.get(&r)) else { return hair };
         let Some(h) = hair else { return race.default_hair[usize::from(female)] };
-        let listed = race.hairs.is_empty() || race.hairs.contains(&h);
+        let listed = race.hairs.contains(&h);
         let sex_ok = self.actors.hairs.get(&h).is_none_or(|d| if female { !d.choosable.not_female } else { !d.choosable.not_male });
         if listed && sex_ok {
             Some(h)
@@ -411,11 +438,12 @@ impl<'a> Resolver<'a> {
     }
 
     /// [`Self::resolve_as`] with a script's race or sex change on top (AgeRace,
-    /// SexChange). The new race's head, body and race FaceGen are drawn; a hair the new
-    /// race does not list (RACE HNAM) or that is not for the new sex (HAIR Not Male, Not
+    /// SexChange). The new race's head, body and race FaceGen are drawn; as for every NPC, a
+    /// hair the race does not list (RACE HNAM) or that is not for the sex (HAIR Not Male, Not
     /// Female) gives way to the race's default hair for that sex [documented: GECK wiki
-    /// SexChange and AgeRace notes, "invalid hair falls back to default"; hypothesis: what
-    /// makes a hair invalid]. A chosen look (the player's) keeps its hair.
+    /// SexChange and AgeRace notes, "invalid hair falls back to default"; observed: what
+    /// makes a hair invalid, docs/spec-notes/actors.md §4.4]. A chosen look (the player's)
+    /// keeps its hair.
     pub fn resolve_changed(&self, base: FormId, reference: FormId, wearing: Option<&[FormId]>, look: Option<&Look>, change: Change) -> Result<Appearance, ResolveError> {
         self.resolve_changed_at(base, reference, wearing, look, change, LevelAt::plain(DISPLAY_LEVEL))
     }
@@ -424,12 +452,45 @@ impl<'a> Resolver<'a> {
     /// the game, `fnv_sim::zones`; docs/spec-notes/encounter-zones.md §3) instead of the
     /// display level.
     pub fn resolve_changed_at(&self, base: FormId, reference: FormId, wearing: Option<&[FormId]>, look: Option<&Look>, change: Change, at: LevelAt) -> Result<Appearance, ResolveError> {
-        self.resolve_with_biped_models(base, reference, wearing, look, (change, at), &BipedModels::new())
+        self.resolve_with_biped_models(base, reference, wearing, look, (change, at), &BipedModels::default())
     }
 
     /// Resolve worn models with the player's session paths, including armour addons.
     pub fn resolve_with_biped_models(&self, base: FormId, reference: FormId, wearing: Option<&[FormId]>, look: Option<&Look>, (change, at): (Change, LevelAt), biped_models: &BipedModels) -> Result<Appearance, ResolveError> {
-        let mut ch = Choices { rng: rng_for(reference), at, picks: HashMap::new(), random: false };
+        self.resolve_with_biped_models_pinned(base, reference, wearing, look, (change, at), biped_models, None).map(|(app, _)| app)
+    }
+
+    /// Resolve worn models with session paths and optional pinned leveled-actor picks,
+    /// returning both the resolved appearance and all leveled-actor picks encountered.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_with_biped_models_pinned(
+        &self,
+        base: FormId,
+        reference: FormId,
+        wearing: Option<&[FormId]>,
+        look: Option<&Look>,
+        (change, at): (Change, LevelAt),
+        biped_models: &BipedModels,
+        pinned: Option<&ActorPicks>,
+    ) -> Result<(Appearance, ActorPicks), ResolveError> {
+        self.resolve_with_biped_models_pinned_eyes(base, reference, wearing, look, (change, at), biped_models, pinned, None)
+    }
+
+    /// Resolve worn models with session paths, pinned picks, and optional ITR `SetEyeMesh`
+    /// overrides by `EYES` form [design].
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_with_biped_models_pinned_eyes(
+        &self,
+        base: FormId,
+        reference: FormId,
+        wearing: Option<&[FormId]>,
+        look: Option<&Look>,
+        (change, at): (Change, LevelAt),
+        biped_models: &BipedModels,
+        pinned: Option<&ActorPicks>,
+        eye_meshes: Option<&EyeMeshes>,
+    ) -> Result<(Appearance, ActorPicks), ResolveError> {
+        let mut ch = Choices { rng: rng_for(reference), at, picks: HashMap::new(), pinned, recorded: ActorPicks::new(), random: false };
         let npc = self.actor_base(base, &mut ch, 0)?;
         let traits = self.template_source(npc, template::TRAITS, &mut ch)?;
         let model = self.template_source(npc, template::MODEL_ANIMATION, &mut ch)?;
@@ -450,21 +511,22 @@ impl<'a> Resolver<'a> {
             }
             None => (traits, model),
         };
-        let (changed_traits, changed_model);
-        let (traits, model) = if change.is_none() {
-            (traits, model)
+        let changed_traits;
+        let traits = if change.is_none() {
+            traits
         } else {
             changed_traits = Npc { race: change.race.or(traits.race), female: change.female.unwrap_or(traits.female), ..traits.clone() };
-            let mut m = model.clone();
-            if look.is_none() {
-                m.hair = self.valid_hair(m.hair, changed_traits.race, changed_traits.female);
-            }
-            changed_model = m;
-            (&changed_traits, &changed_model)
+            &changed_traits
         };
 
         let race_id = traits.race.ok_or(ResolveError::NoRace(traits.id))?;
         let race = self.actors.races.get(&race_id).ok_or(ResolveError::UnknownRace(race_id))?;
+        // An NPC's hair and eyes as the original draws them (actors.md §4.4, §4.6); a chosen
+        // look (the player's) is drawn as chosen, without hair bald.
+        let (hair, eyes) = match look {
+            Some(_) => (model.hair, model.eyes),
+            None => (self.valid_hair(model.hair, traits.race, traits.female), model.eyes.or_else(|| race.eyes.first().copied())),
+        };
         let female = traits.female;
         let sex = usize::from(female);
         // Skeleton (§2.2): an NPC_ naming no skeleton or the editor placeholder
@@ -502,7 +564,7 @@ impl<'a> Resolver<'a> {
         let own_slots = |id: &FormId| self.actors.armors.get(id).map_or(0, |a| a.slots);
         let race_hands: Vec<String> = race.body[sex].iter().filter(|p| matches!(p.index, 1 | 2)).filter_map(|p| p.model.as_deref().map(mesh_path)).collect();
         let armor_model = |id: &FormId| {
-            if let Some(paths) = biped_models.get(id) {
+            if let Some(paths) = biped_models.models.get(id) {
                 return paths[sex].as_deref();
             }
             let armor = self.actors.armors.get(id)?;
@@ -514,7 +576,7 @@ impl<'a> Resolver<'a> {
         for w in &worn {
             pieces.push((*w, None));
             let others = worn.iter().filter(|o| *o != w).fold(0, |acc, o| acc | own_slots(o));
-            for ad in self.actors.armors.get(w).map(|a| a.addons.clone()).unwrap_or_default() {
+            for &ad in biped_models.armor_addons(self.actors, w) {
                 if !(bare_hand(&ad) && own_slots(&ad) & others != 0) {
                     pieces.push((ad, Some(*w)));
                 }
@@ -556,9 +618,8 @@ impl<'a> Resolver<'a> {
         // stay (as before) and no two items push each other out. An item that also lists
         // addons for those slots (`ArmorNVSpaceSuit`'s gloves) leaves them to the addons.
         let own_drawn = |id: &FormId| {
-            let a = self.actors.armors.get(id);
-            let addon_slots = a.map_or(0, |a| a.addons.iter().fold(0, |acc, ad| acc | own_slots(ad)));
-            a.map_or(0, |a| a.slots) & !addon_slots
+            let addon_slots = biped_models.armor_addons(self.actors, id).iter().fold(0, |acc, ad| acc | own_slots(ad));
+            own_slots(id) & !addon_slots
         };
         let by_bigger_items = |id: &FormId| {
             let mine = own_slots(id);
@@ -603,14 +664,30 @@ impl<'a> Resolver<'a> {
             }
         }
         let head_covered = covered & slot::HEAD != 0;
-        let eye_texture = model.eyes.and_then(|e| self.actors.eyes.get(&e)).and_then(|e| e.texture.as_deref()).map(texture_path);
+        let eye_texture = eyes.and_then(|e| self.actors.eyes.get(&e)).and_then(|e| e.texture.as_deref()).map(texture_path);
         if !head_covered {
+            let eye_override = eyes.and_then(|e| eye_meshes.and_then(|m| m.get(&e)));
             for p in &race.head[sex] {
                 let role = format!("head:{}", head_part_name(p.index));
                 // The eye texture comes from the actor's EYES (the race's eye parts have
-                // no ICON [observed]).
+                // no ICON [observed]). ITR `SetEyeMesh` overrides the left/right eye NIF
+                // paths for that EYES form while preserving its texture [design].
                 let texture = if matches!(p.index, 6 | 7) { eye_texture.clone() } else { None };
-                push_race_part(&mut parts, role, race_id, p, texture);
+                let custom = match (p.index, eye_override) {
+                    (6, Some((left, _))) if !left.trim().is_empty() => Some(left.as_str()),
+                    (7, Some((_, right))) if !right.trim().is_empty() => Some(right.as_str()),
+                    _ => None,
+                };
+                if let Some(path) = custom {
+                    parts.push(Part {
+                        role,
+                        form: eyes.unwrap_or(race_id),
+                        model: mesh_path(path),
+                        texture,
+                    });
+                } else {
+                    push_race_part(&mut parts, role, race_id, p, texture);
+                }
             }
             if !change.young {
                 for &hp in &model.head_parts {
@@ -621,14 +698,8 @@ impl<'a> Resolver<'a> {
         // Hair (§2.4): gone with the head; under headgear covering Hat, the hair model's
         // `Hat` shape; replaced (e.g. a wig) when Hair is covered without Hat.
         // SetPCYoung forces the race's default hair for the sex [documented: GECK wiki
-        // SetPCYoung]; otherwise a chosen look without hair is bald, not the race's default.
-        let hair = if change.young {
-            race.default_hair[sex]
-        } else if look.is_some() {
-            model.hair
-        } else {
-            model.hair.or(race.default_hair[sex])
-        };
+        // SetPCYoung].
+        let hair = if change.young { race.default_hair[sex] } else { hair };
         let hat = covered & slot::HAT != 0;
         if !head_covered && (hat || covered & slot::HAIR == 0) {
             if let Some((id, h)) = hair.and_then(|id| Some((id, self.actors.hairs.get(&id)?))) {
@@ -642,7 +713,7 @@ impl<'a> Resolver<'a> {
                 parts.push(Part { role: "armor".into(), form: w, model: mesh_path(m), texture: None });
             }
         }
-        Ok(Appearance {
+        Ok((Appearance {
             npc: npc.id,
             edid: npc.edid.clone(),
             female,
@@ -650,7 +721,7 @@ impl<'a> Resolver<'a> {
             skeleton,
             race_height: race.height[sex],
             // NAM6 sits on the Traits tab, so it comes from the Traits source (#7380).
-            height: traits.height.filter(|h| *h > 0.0).unwrap_or(1.0),
+            height: traits.height.filter(|h| *h > 0.0).unwrap_or(race.height[sex]),
             parts,
             worn,
             hat,
@@ -663,7 +734,7 @@ impl<'a> Resolver<'a> {
             weapon,
             weapon_mods: 0,
             random: ch.random,
-        })
+        }, ch.recorded))
     }
 
     /// A head part and its extra parts, each once (`seen`): a part naming itself or a
@@ -693,7 +764,12 @@ impl<'a> Resolver<'a> {
 
     /// [`Self::first_pick`] at the level `at`.
     pub fn first_pick_at(&self, list: FormId, reference: FormId, at: LevelAt) -> Option<FormId> {
-        let mut ch = Choices { rng: rng_for(reference), at, picks: HashMap::new(), random: false };
+        self.first_pick_at_pinned(list, reference, at, None)
+    }
+
+    /// [`Self::first_pick_at`], consulting `pinned` before live lists.
+    pub fn first_pick_at_pinned(&self, list: FormId, reference: FormId, at: LevelAt, pinned: Option<&ActorPicks>) -> Option<FormId> {
+        let mut ch = Choices { rng: rng_for(reference), at, picks: HashMap::new(), pinned, recorded: ActorPicks::new(), random: false };
         if self.actors.leveled.contains_key(&list) {
             self.actor_base(list, &mut ch, 0).ok().map(|n| n.id)
         } else if self.actors.leveled_creatures.contains_key(&list) {
@@ -704,12 +780,22 @@ impl<'a> Resolver<'a> {
     }
 
     /// An NPC_ base for `id`, resolving leveled NPCs (LVLN) once per actor.
-    fn actor_base(&self, id: FormId, ch: &mut Choices, depth: u32) -> Result<&'a Npc, ResolveError> {
+    fn actor_base(&self, id: FormId, ch: &mut Choices<'_>, depth: u32) -> Result<&'a Npc, ResolveError> {
         if depth > MAX_DEPTH {
             return Err(ResolveError::TooDeep(id));
         }
         if let Some(n) = self.actors.npcs.get(&id) {
             return Ok(n);
+        }
+        if let Some(&pinned) = ch.pinned.and_then(|m| m.get(&id)) {
+            ch.recorded.insert(id, pinned);
+            return match pinned {
+                Some(next) => {
+                    ch.picks.insert(id, next);
+                    self.actor_base(next, ch, depth + 1)
+                }
+                None => Err(ResolveError::LeveledNone(id)),
+            };
         }
         if let Some(l) = self.actors.leveled.get(&id) {
             let next = match ch.picks.get(&id) {
@@ -719,10 +805,15 @@ impl<'a> Resolver<'a> {
                     ch.random |= distinct(pool.iter().map(|e| e.1)) > 1;
                     // Chance none (docs/spec-notes/actor-flags.md §6), as `fnv_game::templates`.
                     if !pool.is_empty() && leveled::rolls_none(&mut ch.rng, l.chance_none) {
+                        ch.recorded.insert(id, None);
                         return Err(ResolveError::LeveledNone(id));
                     }
-                    let p = pick_leveled(&l.entries, ch.at.all(l.all_levels), ch.at.level, &mut ch.rng).ok_or(ResolveError::LeveledEmpty(id))?;
+                    let Some(p) = pick_leveled(&l.entries, ch.at.all(l.all_levels), ch.at.level, &mut ch.rng) else {
+                        ch.recorded.insert(id, None);
+                        return Err(ResolveError::LeveledEmpty(id));
+                    };
                     ch.picks.insert(id, p);
+                    ch.recorded.insert(id, Some(p));
                     p
                 }
             };
@@ -736,7 +827,7 @@ impl<'a> Resolver<'a> {
 
     /// The NPC whose data a template-flag group comes from: follow `TPLT` while the
     /// current NPC has the group's flag set (§2.2).
-    fn template_source(&self, npc: &'a Npc, group: u16, ch: &mut Choices) -> Result<&'a Npc, ResolveError> {
+    fn template_source(&self, npc: &'a Npc, group: u16, ch: &mut Choices<'_>) -> Result<&'a Npc, ResolveError> {
         let mut cur = npc;
         for _ in 0..MAX_DEPTH {
             match cur.template {
@@ -760,6 +851,12 @@ impl<'a> Resolver<'a> {
         self.resolve_creature_changed(base, reference, at, &CreatureModelChanges::new())
     }
 
+    /// [`Self::resolve_creature_at`], consulting `pinned` before live lists and returning
+    /// all leveled-actor picks encountered.
+    pub fn resolve_creature_at_pinned(&self, base: FormId, reference: FormId, at: LevelAt, pinned: Option<&ActorPicks>) -> Result<(CreatureAppearance, ActorPicks), ResolveError> {
+        self.resolve_creature_changed_pinned(base, reference, at, &CreatureModelChanges::new(), pinned)
+    }
+
     /// [`Self::resolve_creature_at`] with the skeleton and model list scripts gave
     /// creature bases (SetCRESkeletonModel, ToggleCreatureModel; actors.md §10.7): the
     /// change of the Model/Animation source is drawn in place of its record's.
@@ -770,7 +867,20 @@ impl<'a> Resolver<'a> {
         at: LevelAt,
         changes: &CreatureModelChanges,
     ) -> Result<CreatureAppearance, ResolveError> {
-        let mut ch = Choices { rng: rng_for(reference), at, picks: HashMap::new(), random: false };
+        self.resolve_creature_changed_pinned(base, reference, at, changes, None).map(|(c, _)| c)
+    }
+
+    /// [`Self::resolve_creature_changed`], consulting `pinned` before live lists and
+    /// returning all leveled-actor picks encountered.
+    pub fn resolve_creature_changed_pinned(
+        &self,
+        base: FormId,
+        reference: FormId,
+        at: LevelAt,
+        changes: &CreatureModelChanges,
+        pinned: Option<&ActorPicks>,
+    ) -> Result<(CreatureAppearance, ActorPicks), ResolveError> {
+        let mut ch = Choices { rng: rng_for(reference), at, picks: HashMap::new(), pinned, recorded: ActorPicks::new(), random: false };
         let crea = self.creature_base(base, &mut ch, 0)?;
         let model = self.creature_source(crea, template::MODEL_ANIMATION, &mut ch)?;
         let stats = self.creature_source(crea, template::STATS, &mut ch)?;
@@ -788,7 +898,7 @@ impl<'a> Resolver<'a> {
             .filter(|m| !m.trim().is_empty())
             .map(|m| Part { role: "body".into(), form: model.id, model: creature_part_path(&skeleton, m), texture: None })
             .collect();
-        Ok(CreatureAppearance {
+        Ok((CreatureAppearance {
             creature: crea.id,
             body: model.id,
             edid: crea.edid.clone(),
@@ -799,16 +909,26 @@ impl<'a> Resolver<'a> {
             anims: model.anims.iter().map(|a| a.replace('/', "\\").to_ascii_lowercase()).collect(),
             random: ch.random,
             model_source: model.id,
-        })
+        }, ch.recorded))
     }
 
     /// A CREA base for `id`, resolving leveled creatures (LVLC) once per actor.
-    fn creature_base(&self, id: FormId, ch: &mut Choices, depth: u32) -> Result<&'a Creature, ResolveError> {
+    fn creature_base(&self, id: FormId, ch: &mut Choices<'_>, depth: u32) -> Result<&'a Creature, ResolveError> {
         if depth > MAX_DEPTH {
             return Err(ResolveError::TooDeep(id));
         }
         if let Some(c) = self.actors.creatures.get(&id) {
             return Ok(c);
+        }
+        if let Some(&pinned) = ch.pinned.and_then(|m| m.get(&id)) {
+            ch.recorded.insert(id, pinned);
+            return match pinned {
+                Some(next) => {
+                    ch.picks.insert(id, next);
+                    self.creature_base(next, ch, depth + 1)
+                }
+                None => Err(ResolveError::LeveledNone(id)),
+            };
         }
         if let Some(l) = self.actors.leveled_creatures.get(&id) {
             let next = match ch.picks.get(&id) {
@@ -818,10 +938,15 @@ impl<'a> Resolver<'a> {
                     ch.random |= distinct(pool.iter().map(|e| e.1)) > 1;
                     // Chance none (docs/spec-notes/actor-flags.md §6), as `fnv_game::templates`.
                     if !pool.is_empty() && leveled::rolls_none(&mut ch.rng, l.chance_none) {
+                        ch.recorded.insert(id, None);
                         return Err(ResolveError::LeveledNone(id));
                     }
-                    let p = pick_leveled(&l.entries, ch.at.all(l.all_levels), ch.at.level, &mut ch.rng).ok_or(ResolveError::LeveledEmpty(id))?;
+                    let Some(p) = pick_leveled(&l.entries, ch.at.all(l.all_levels), ch.at.level, &mut ch.rng) else {
+                        ch.recorded.insert(id, None);
+                        return Err(ResolveError::LeveledEmpty(id));
+                    };
                     ch.picks.insert(id, p);
+                    ch.recorded.insert(id, Some(p));
                     p
                 }
             };
@@ -835,7 +960,7 @@ impl<'a> Resolver<'a> {
 
     /// The creature whose data a template-flag group comes from (as
     /// [`Self::template_source`] for NPCs).
-    fn creature_source(&self, c: &'a Creature, group: u16, ch: &mut Choices) -> Result<&'a Creature, ResolveError> {
+    fn creature_source(&self, c: &'a Creature, group: u16, ch: &mut Choices<'_>) -> Result<&'a Creature, ResolveError> {
         let mut cur = c;
         for _ in 0..MAX_DEPTH {
             match cur.template {
@@ -847,7 +972,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// The carried items of `npc`, leveled lists resolved, in carried order.
-    fn carried(&self, npc: FormId, ch: &mut Choices) -> Vec<FormId> {
+    fn carried(&self, npc: FormId, ch: &mut Choices<'_>) -> Vec<FormId> {
         let Some(entries) = self.forms.entries(npc) else { return Vec::new() };
         let mut carried = Vec::new();
         for e in entries.iter() {
@@ -1286,5 +1411,97 @@ mod tests {
         assert!(young.parts.iter().any(|p| p.role == "hair" && p.form == default_hair));
         assert!(!young.parts.iter().any(|p| p.role == "hair" && p.form == custom_hair));
         assert!(!young.parts.iter().any(|p| p.role == "head_part"));
+    }
+
+    #[test]
+    fn itr_set_eye_mesh_overrides_left_and_right_eye_models_and_clear_restores() {
+        use crate::records::{Eyes, Race};
+        let race_id = FormId(0x900);
+        let eyes_a = FormId(0x901);
+        let eyes_b = FormId(0x902);
+        let npc_a = FormId(0x910);
+        let npc_b = FormId(0x911);
+
+        let mut actors = ActorForms::default();
+        actors.races.insert(
+            race_id,
+            Race {
+                id: race_id,
+                edid: Some("TestRace".into()),
+                name: None,
+                playable: true,
+                height: [1.0, 1.0],
+                body: [Vec::new(), Vec::new()],
+                head: [
+                    vec![
+                        RacePart { index: 6, model: Some("characters\\head\\eyeleft.nif".into()), icon: None },
+                        RacePart { index: 7, model: Some("characters\\head\\eyeright.nif".into()), icon: None },
+                    ],
+                    Vec::new(),
+                ],
+                default_hair: [None, None],
+                hairs: Vec::new(),
+                eyes: vec![eyes_a, eyes_b],
+                facegen: [None, None],
+                child: false,
+                older: None,
+                younger: None,
+                voices: [None, None],
+            },
+        );
+        actors.eyes.insert(eyes_a, Eyes { edid: Some("EyesA".into()), name: None, texture: Some("characters\\eyes\\a.dds".into()), choosable: Default::default() });
+        actors.eyes.insert(eyes_b, Eyes { edid: Some("EyesB".into()), name: None, texture: Some("characters\\eyes\\b.dds".into()), choosable: Default::default() });
+        for (id, eyes) in [(npc_a, eyes_a), (npc_b, eyes_b)] {
+            actors.npcs.insert(
+                id,
+                Npc {
+                    id,
+                    edid: None,
+                    name: None,
+                    race: Some(race_id),
+                    female: false,
+                    chargen_preset: false,
+                    height: Some(1.0),
+                    skeleton: None,
+                    hair: None,
+                    hair_length: None,
+                    hair_color: None,
+                    eyes: Some(eyes),
+                    head_parts: Vec::new(),
+                    facegen: None,
+                    template: None,
+                    template_flags: 0,
+                },
+            );
+        }
+        let forms = FormStore::default();
+        let res = Resolver { actors: &actors, forms: &forms };
+        let mut overrides = EyeMeshes::new();
+        overrides.insert(eyes_a, ("custom\\left_eye.nif".into(), "custom\\right_eye.nif".into()));
+        let biped = BipedModels::default();
+
+        // 1. Actor wearing eyes_a gets custom left/right meshes while keeping eyes_a texture.
+        let (app_a, _) = res
+            .resolve_with_biped_models_pinned_eyes(npc_a, FormId(0xA01), Some(&[]), None, (Change::default(), LevelAt::plain(1)), &biped, None, Some(&overrides))
+            .unwrap();
+        let left_a = app_a.parts.iter().find(|p| p.role == "head:left_eye").unwrap();
+        let right_a = app_a.parts.iter().find(|p| p.role == "head:right_eye").unwrap();
+        assert_eq!(left_a.model, mesh_path("custom\\left_eye.nif"));
+        assert_eq!(right_a.model, mesh_path("custom\\right_eye.nif"));
+        assert_eq!(left_a.texture, Some(texture_path("characters\\eyes\\a.dds")));
+
+        // 2. Multi-form isolation: actor wearing eyes_b keeps race defaults.
+        let (app_b, _) = res
+            .resolve_with_biped_models_pinned_eyes(npc_b, FormId(0xA02), Some(&[]), None, (Change::default(), LevelAt::plain(1)), &biped, None, Some(&overrides))
+            .unwrap();
+        assert_eq!(app_b.parts.iter().find(|p| p.role == "head:left_eye").unwrap().model, mesh_path("characters\\head\\eyeleft.nif"));
+
+        // 3. ClearEyeMesh (removing override) restores race defaults for eyes_a.
+        overrides.remove(&eyes_a);
+        let (restored, _) = res
+            .resolve_with_biped_models_pinned_eyes(npc_a, FormId(0xA01), Some(&[]), None, (Change::default(), LevelAt::plain(1)), &biped, None, Some(&overrides))
+            .unwrap();
+        assert_eq!(restored.parts.iter().find(|p| p.role == "head:left_eye").unwrap().model, mesh_path("characters\\head\\eyeleft.nif"));
+        assert_eq!(restored.parts.iter().find(|p| p.role == "head:right_eye").unwrap().model, mesh_path("characters\\head\\eyeright.nif"));
     }
 }

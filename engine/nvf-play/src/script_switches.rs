@@ -1,6 +1,6 @@
-//! The engine side of JIP batch 9's switches (`fnv_game::nvse_jip9`;
+//! The engine side of JIP batch 9's switches (`fnv_extender::nvse_jip9`;
 //! docs/spec-notes/jip-ui-9.md): what scripts turned on or off reaches the controls each
-//! frame ([`ScriptSwitches`]: the HUD cursor, the mouse's axes, the vanity wheel, the
+//! frame ([`ScriptSwitches`]: the HUD cursor, the mouse's axes and speed, the vanity wheel, the
 //! camera's collision), SetCursorPos moves the pointer, SetGameVolume the volumes and
 //! SetSystemColor the HUD's and the Pip-Boy's colours; the game is told the pointer, the
 //! window's size, the volumes and the actor whose health bar the HUD shows.
@@ -21,6 +21,9 @@ pub struct ScriptSwitches {
     pub hud_cursor: bool,
     /// ToggleMouseMovement: bit 0 the horizontal look, bit 1 the vertical.
     pub mouse_axes: u8,
+    /// SetNumericINISetting `fMouseSensitivity:Controls`: how much of the player's own mouse
+    /// sensitivity the look keeps (`IniState::mouse_scale`).
+    pub mouse_scale: f32,
     /// ToggleVanityWheel: the wheel zooms the third-person camera.
     pub vanity_wheel: bool,
     /// ToggleCameraCollision: the third-person camera stops in front of walls.
@@ -29,7 +32,7 @@ pub struct ScriptSwitches {
 
 impl Default for ScriptSwitches {
     fn default() -> Self {
-        ScriptSwitches { hud_cursor: false, mouse_axes: 3, vanity_wheel: true, camera_collision: true }
+        ScriptSwitches { hud_cursor: false, mouse_axes: 3, mouse_scale: 1.0, vanity_wheel: true, camera_collision: true }
     }
 }
 
@@ -58,7 +61,7 @@ impl Plugin for ScriptSwitchesPlugin {
 /// cursor position into `Jip9State` before `PreUpdate` input callbacks and `Update`
 /// scripts run [design].
 #[cfg(not(target_os = "windows"))]
-fn refresh_cursor(mut script: Option<ResMut<ScriptState>>, windows: Query<&Window, With<PrimaryWindow>>) {
+pub(crate) fn refresh_cursor(mut script: Option<ResMut<ScriptState>>, windows: Query<&Window, With<PrimaryWindow>>) {
     let Some(game) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game) else { return };
     let Ok(window) = windows.single() else { return };
     game.other.jip9.window = Some((f64::from(window.width()), f64::from(window.height())));
@@ -93,8 +96,9 @@ pub(crate) fn sync(
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     #[cfg(target_os = "windows")]
     let cursor_context = crate::script_cursor::Context::of(&rt.game, page.as_deref());
+    let mouse_scale = rt.game.ini.mouse_scale();
     let j = &mut rt.game.other.jip9;
-    let now = ScriptSwitches { hud_cursor: j.hud_cursor, mouse_axes: j.mouse_axes, vanity_wheel: j.vanity_wheel, camera_collision: j.camera_collision };
+    let now = ScriptSwitches { hud_cursor: j.hud_cursor, mouse_axes: j.mouse_axes, mouse_scale, vanity_wheel: j.vanity_wheel, camera_collision: j.camera_collision };
     if *switches != now {
         let was = *switches;
         if was.hud_cursor != now.hud_cursor {
@@ -102,6 +106,9 @@ pub(crate) fn sync(
         }
         if was.mouse_axes != now.mouse_axes {
             info!("script switches: mouse movement {}", now.mouse_axes);
+        }
+        if was.mouse_scale != now.mouse_scale {
+            info!("script switches: mouse sensitivity x{:.2}", now.mouse_scale);
         }
         if was.vanity_wheel != now.vanity_wheel {
             info!("script switches: vanity wheel {}", if now.vanity_wheel { "on" } else { "off" });

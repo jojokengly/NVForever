@@ -5,24 +5,6 @@ use crate::tiles::draw::{Look, Select, pieces};
 use fnv_script::vm::XVal;
 use fnv_ui::MemSource;
 
-fn query(a: &mut App, body: &str) -> XVal {
-    let mut script = a.world_mut().resource_mut::<ScriptState>();
-    let g = &mut script.rt.as_mut().unwrap().game;
-    let source = format!("Begin Function {{}}\n{body}\nEnd\n");
-    let compiled = fnv_script::compile::compile_runtime(
-        &source,
-        &g.data.table,
-        &fnv_game::game::GameEnv { g: &*g },
-    );
-    assert!(
-        compiled.errors().next().is_none(),
-        "physical-prompt-compile: {:?}",
-        compiled.diags
-    );
-    g.run_query(&source, Default::default())
-        .unwrap_or_else(|e| panic!("physical-prompt-source: {body}: {e}"))
-}
-
 fn prompt_scene() -> App {
     let mut a = scene(&[(CHEST_REF, 60.0)]);
     let mut script = ScriptState::over_no_plugins();
@@ -257,7 +239,7 @@ fn item_prompt_scene() -> App {
     // `RefTable` has private fields (its base-form index): no struct update from here.
     let mut refs = RefTable::default();
     refs.refs = sim.refs.refs.clone();
-    for (id, name, value) in [(COLA, "Nuka-Cola", 20), (MUG, "Coffee Mug", 1)] {
+    for (id, name, value) in [(COLA, "Fizz-Cola", 20), (MUG, "Coffee Mug", 1)] {
         let mut data = item(ItemKind::Misc);
         if let BaseData::Item(item) = &mut data {
             item.value = Some(value);
@@ -295,19 +277,6 @@ End)"#));
     app
 }
 
-fn set_ray_target(app: &mut App, old: Option<u32>, new: Option<u32>) {
-    let mut phys = app.world_mut().resource_mut::<PhysState>();
-    if let Some(old) = old {
-        phys.world.remove_ref(old);
-    }
-    if let Some(new) = new {
-        phys.world.add_ref(
-            &RefPose { form_id: new, position: [60.0, 0.0, 100.0], rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], scale: 1.0 },
-            &[boxed(10.0)],
-        );
-    }
-}
-
 fn read_string(app: &mut App, path: &str) -> XVal {
     query(app, &format!(r#"SetFunctionValue (GetUIString "{path}")"#))
 }
@@ -332,6 +301,7 @@ fn hud_snapshot(app: &mut App, tiled: bool, stats: Option<(&str, &str, bool)>) {
         sneak_warning: false,
         prompt_key: None,
         prompt_verb: None,
+        target_crime: false,
         frame: Frame {
             prompt: stats.map(|(value, weight, item)| Prompt {
                 name: "Fixture".into(), value: value.into(), weight: weight.into(),
@@ -427,6 +397,34 @@ fn crosshair_prompt_suppression_retains_both_strings_with_eager_and_deferred_hud
             assert_eq!(target(&app), None);
             assert!(!crate::tiles::settle_hud_for_test(app.world_mut(), eager));
             assert_hud_figures(&mut app, "prior value", "prior weight");
+        }
+    }
+}
+
+#[test]
+fn eager_and_deferred_hud_writers_hide_and_restore_the_same_target_prompt() {
+    use crate::codemod_hooks::ControlConsumeState;
+
+    let visibility = format!(r#"SetFunctionValue (GetUIFloat "{VALUE}/visible")"#);
+    for eager in [false, true] {
+        let mut app = item_prompt_scene();
+        app.init_resource::<ControlConsumeState>();
+        hud_snapshot(&mut app, eager, None);
+        set_ray_target(&mut app, None, Some(COLA));
+        app.update();
+
+        // Exercise the writers directly. The draw test covers holds added after the snapshot.
+        for (held, expected) in [(false, 1.0), (true, 0.0), (false, 1.0)] {
+            let mut controls = app.world_mut().resource_mut::<ControlConsumeState>();
+            if held {
+                assert!(controls.consume_control("sample", "prompt"));
+            } else {
+                controls.clear_prompt();
+            }
+            crate::tiles::settle_hud_for_test(app.world_mut(), eager);
+            // Reading the tile also flushes a deferred write.
+            assert_eq!(query(&mut app, &visibility), XVal::Num(expected), "eager={eager}, held={held}");
+            assert_eq!(target(&app), Some((COLA, Source::Collision)));
         }
     }
 }
@@ -683,4 +681,102 @@ End)"#,
     assert_eq!(look(&mut app, None, CHEST_REF), XVal::Num(1.0), "from nothing to the chest");
     assert_eq!(look(&mut app, Some(CHEST_REF), STATIC_WALL), XVal::Num(0.0), "from the chest to a static");
     assert_eq!(look(&mut app, Some(STATIC_WALL), CHEST_REF), XVal::Num(1.0), "from the static back to the chest");
+}
+
+const COIN: u32 = 0x940;
+const LOCKER: u32 = 0x941;
+const GATE: u32 = 0x942;
+const LOCKER_REF: u32 = 0x951;
+/// A load door without a lock of its own; its partner has a placed lock.
+const GATE_REF: u32 = 0x952;
+const GATE_PARTNER_REF: u32 = 0x953;
+const ROOM: u32 = 0x960;
+
+/// The player facing `target` of a made-up plugin: a locked container, or a load door whose
+/// partner is locked. `handler` runs on OnCrosshairOn. The played world is the simulation's;
+/// the runtime holds its own stand-in over the same plugin.
+fn played_scene(target: u32, handler: &str) -> App {
+    use super::crosshair_water_tests::{group, rec};
+    let text = |s: &str| [s.as_bytes(), &[0]].concat();
+    let placed = |id: u32, base: u32, more: &[([u8; 4], Vec<u8>)]| {
+        let mut fields = vec![(*b"NAME", base.to_le_bytes().to_vec())];
+        fields.extend_from_slice(more);
+        fields.push((*b"DATA", vec![0; 24]));
+        rec(*b"REFR", id, &fields)
+    };
+    // XLOC: the level, then no key [documented: xEdit REFR XLOC].
+    let lock = || (*b"XLOC", [vec![50, 0, 0, 0], vec![0; 16]].concat());
+    let leads_to = |door: u32| (*b"XTEL", [door.to_le_bytes().to_vec(), vec![0; 28]].concat());
+    let refs = [
+        placed(LOCKER_REF, LOCKER, &[lock()]),
+        placed(GATE_REF, GATE, &[leads_to(GATE_PARTNER_REF)]),
+        placed(GATE_PARTNER_REF, GATE, &[lock(), leads_to(GATE_REF)]),
+    ]
+    .concat();
+    let cell = [rec(*b"CELL", ROOM, &[(*b"DATA", vec![1])]), group(ROOM.to_le_bytes(), 6, &group(ROOM.to_le_bytes(), 9, &refs))].concat();
+    let mut play = crate::script_draw::tests::play_over(&[
+        group(*b"MISC", 0, &rec(*b"MISC", COIN, &[(*b"EDID", text("TestCoin")), (*b"FULL", text("Test Coin")), (*b"DATA", vec![0; 8])])),
+        group(*b"CONT", 0, &rec(*b"CONT", LOCKER, &[(*b"EDID", text("TestLocker")), (*b"FULL", text("Test Locker")), (*b"DATA", vec![0; 5])])),
+        group(*b"DOOR", 0, &rec(*b"DOOR", GATE, &[(*b"EDID", text("TestGate")), (*b"FULL", text("Test Gate")), (*b"FNAM", vec![0])])),
+        group(*b"CELL", 0, &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cell))),
+    ]);
+    play.0.index = Box::leak(Box::new(WorldIndex::build(play.lo, play.schema)));
+    let mut app = scene(&[(target, 60.0)]);
+    app.init_resource::<Time>();
+    app.insert_resource(SimState::new(play.lo, play.schema, play.index));
+    app.insert_resource(ScriptState::over_plugins(play.lo.plugins));
+    app.insert_resource(play);
+    query(&mut app, &format!("SetEventHandler \"OnCrosshairOn\" (Begin Function {{ref looked}}\n{handler}\nEnd)"));
+    app
+}
+
+fn noted(app: &mut App, key: &str) -> XVal {
+    query(app, &format!("SetFunctionValue (GetModLocalData \"{key}\")"))
+}
+
+/// A lock opened in the played world reads open in the handlers, a load door's through its
+/// partner too; one still locked reads locked.
+#[test]
+fn crosshair_handlers_read_locks_from_the_played_world() {
+    for (target, lock) in [(LOCKER_REF, LOCKER_REF), (GATE_REF, GATE_PARTNER_REF)] {
+        for opened in [false, true] {
+            let mut app = played_scene(target, r#"SetModLocalData "on.locked" (looked.GetLocked)"#);
+            query(&mut app, "SetEventHandler \"OnCrosshairOff\" (Begin Function {ref left}\nSetModLocalData \"off.locked\" (left.GetLocked)\nEnd)");
+            {
+                let mut sim = app.world_mut().resource_mut::<SimState>();
+                if opened {
+                    sim.world.unlock(FormId(lock)).unwrap();
+                }
+                assert_eq!(sim.world.lock_status(FormId(target)).unwrap(), u8::from(!opened), "0x{target:X} in the played world");
+            }
+            let locked = XVal::Num(f64::from(u8::from(!opened)));
+            app.update();
+            assert_eq!(query(&mut app, &format!("SetFunctionValue (GetCrosshairRef == {target})")), XVal::Num(1.0));
+            assert_eq!(noted(&mut app, "on.locked"), locked, "OnCrosshairOn of 0x{target:X}, opened: {opened}");
+            set_ray_target(&mut app, Some(target), None);
+            app.update();
+            assert_eq!(noted(&mut app, "off.locked"), locked, "OnCrosshairOff of 0x{target:X}, opened: {opened}");
+        }
+    }
+}
+
+/// What a handler adds to the container looked at is in it afterwards, once.
+#[test]
+fn an_item_a_crosshair_handler_adds_stays_in_the_container() {
+    let mut app = played_scene(LOCKER_REF, "looked.AddItem TestCoin 2");
+    for _ in 0..3 {
+        app.update();
+    }
+    let mut sim = app.world_mut().resource_mut::<SimState>();
+    assert_eq!(sim.world.item_count(FormId(LOCKER_REF), FormId(COIN)).unwrap(), 2);
+}
+
+/// A handler's ray meets the physics world: the locker's box begins 50 units ahead.
+#[test]
+fn a_crosshair_handler_can_cast_a_ray() {
+    let mut app = played_scene(LOCKER_REF, r#"SetModLocalData "on.ray" (GetP2PRayCastRange 0 0 100 1024 0 100)"#);
+    app.insert_resource(crate::Location { world: WORLD, interior: None });
+    app.update();
+    let XVal::Num(range) = noted(&mut app, "on.ray") else { panic!("not a number") };
+    assert!((range - 50.0).abs() < 0.1, "{range}");
 }

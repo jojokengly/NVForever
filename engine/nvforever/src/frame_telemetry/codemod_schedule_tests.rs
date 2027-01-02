@@ -2,11 +2,11 @@ use super::{finish_for_exit, FrameTelemetryPlugin};
 use bevy::{diagnostic::FrameCount, prelude::*};
 use fnv_install::EngineHome;
 use fnv_save::SaveKind;
-use nvf_play::{
+use nvf_codemods::{
+    codemod_save_fixture::insert_codemod_save_fixture,
     codemods::Launch,
-    save::{read_for_load, SaveConfig, SavePlugin, SaveRequest},
-    script::fixtures::insert_codemod_save_fixture,
 };
+use nvf_play::save::{read_for_load, SaveConfig, SavePlugin, SaveRequest};
 use serde_json::Value;
 use std::{fs, path::Path, process::Command, sync::Arc};
 

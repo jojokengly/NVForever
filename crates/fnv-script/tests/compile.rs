@@ -237,7 +237,7 @@ fn x(e: &XExpr) -> String {
         XExpr::Unary { op, e } => format!("({op:?} {})", x(e)),
         XExpr::Binary { op, l, r } => format!("({} {op:?} {})", x(l), x(r)),
         XExpr::Member { l, key } => format!("{}->{key}", x(l)),
-        XExpr::Assign { op, target, value } => format!("({} {op:?}= {})", x(target), x(value)),
+        XExpr::Assign { op, target, value, .. } => format!("({} {op:?}= {})", x(target), x(value)),
         XExpr::Lambda { params, body, value, .. } => format!(
             "lambda[{}]({})",
             params.len(),
@@ -271,6 +271,21 @@ fn extender_precedence_follows_the_operator_table() {
     assert_eq!(l[2], "(v1 Add= 1)", "the Let macro");
     assert_eq!(l[3], "(v1 Set= (1 Or (0 And 2)))", "&& binds tighter than ||");
     assert_eq!(l[4], "(v1 Set= (Neg (Not v2)))");
+}
+
+/// A plain `if`, `elseif` or `set` that calls an extender function is still the original's
+/// line: `||` binds tighter than `&&`, as in one without. `if eval` and `let` are not.
+#[test]
+fn a_plain_line_calling_an_extender_function_groups_or_first() {
+    let l = lets("int a\nint b\nbegin GameMode\nif a && 1 || IsKeyPressed 14\nelseif IsKeyPressed 14 && a == 0 && b == 2 || b == 6\nendif\nif eval IsKeyPressed 14 && 1 || 2\nendif\nset a to IsKeyPressed 14 && 1 || 2\nlet a := IsKeyPressed 14 && 1 || 2\nif (a && 1) || IsKeyPressed 14\nendif\nend");
+    let ops = |s: &str| s.replace("IsKeyPressed(14)", "K");
+    let l: Vec<String> = l.iter().map(|s| ops(s)).collect();
+    assert_eq!(l[0], "if (v1 And (1 Or K))");
+    assert_eq!(l[1], "if ((K And (v1 Eq 0)) And ((v2 Eq 2) Or (v2 Eq 6)))");
+    assert_eq!(l[2], "if ((K And 1) Or 2)", "if eval keeps the extender's order");
+    assert_eq!(l[3], "(v1 Set= (K And (1 Or 2)))");
+    assert_eq!(l[4], "(v1 Set= ((K And 1) Or 2))", "let keeps the extender's order");
+    assert_eq!(l[5], "if ((v1 And 1) Or K)", "parentheses decide");
 }
 
 #[test]
@@ -1295,7 +1310,7 @@ end",
     );
     assert_eq!(h.0[&1], Value::Num(1.0));
     assert_eq!(h.0[&2], Value::Num(1.0));
-    assert_eq!(h.0[&3], Value::Num(9999.0));
+    assert_eq!(h.0[&3], Value::Num(17600.0));
     assert_eq!(h.0[&4], Value::Num(0.0));
     assert_eq!(h.0[&5], Value::Num(0.0));
     assert_eq!(h.0[&6], Value::Num(-1.0));
@@ -1791,6 +1806,17 @@ fn runtime_keeps_whole_numbers_floats_and_variables() {
 }
 
 #[test]
+fn runtime_takes_a_fraction_anywhere_in_the_additive_weight_command() {
+    // #9504: a mod's init function was dropped whole for one 0.1 here. Which parameters are
+    // whole numbers is not known (docs/spec-notes/ext-unlisted-rest.md §7), so none refuses.
+    for args in ["0.1 0 0 1", "0 0.1 0 1", "0 0 0.1 1", "0 0 0 0.1", "0 0 0 1 0.1"] {
+        for body in [format!("rP.SetAnimAdditiveInterpsWeightMult {args}"), format!("SetFunctionValue (rP.SetAnimAdditiveInterpsWeightMult {args})")] {
+            assert_eq!(runtime_errors(&body), Vec::<&str>::new(), "{body}");
+        }
+    }
+}
+
+#[test]
 fn runtime_refuses_an_untyped_result_for_a_form_parameter() {
     // [observed: nvse.misc pkg.nth0.location, nvse-seventh pkg.removeat0, ext-jg6.md's
     // GetCurrentFurnitureRef] refused under GetFormIDString in the original.
@@ -2012,6 +2038,24 @@ fn names_read_from_mods_compiled_bytes_have_their_codes() {
 }
 
 #[test]
+fn a_form_type_is_named_by_its_code_tables_word() {
+    // The names a placed object can have (scripts.md §2.2, "enum, form type"): each one's
+    // code is the one its record type has at run time, so the two tables cannot drift apart.
+    let t = table();
+    let types: [(&str, &[u8; 4]); 17] = [
+        ("Activator", b"ACTI"), ("Terminal", b"TERM"), ("Armor", b"ARMO"), ("Book", b"BOOK"), ("Container", b"CONT"), ("Light", b"LIGH"),
+        ("Static", b"STAT"), ("Tree", b"TREE"), ("Flora", b"FLOR"), ("Furniture", b"FURN"), ("Weapon", b"WEAP"), ("Ammo", b"AMMO"),
+        ("Creature", b"CREA"), ("Key", b"KEYM"), ("Note", b"NOTE"), ("Projectile", b"PROJ"), ("Explosion", b"EXPL"),
+    ];
+    for (name, sig) in types {
+        let c = compile(&format!("ref r\nbegin GameMode\nif r.GetIsObjectType {name}\nendif\nend"), &t, &World, None);
+        assert_eq!(c.errors().count(), 0, "{name}: {:?}", c.diags);
+        let [low, high] = fnv_script::vm::form_type_code(sig).unwrap().to_le_bytes();
+        assert!(c.bytes.windows(8).any(|w| w == [0xB1, 0x11, 0x04, 0x00, 0x01, 0x00, low, high]), "{name}: {:02X?}", c.bytes);
+    }
+}
+
+#[test]
 fn a_mods_variable_may_bear_an_extender_functions_name() {
     // [observed: Project Nevada - Core.esm 2.5, a variable `break` in a stage's result
     // script, shipped with compiled bytes.] The editor's compile refuses the name.
@@ -2141,6 +2185,12 @@ fn an_arrow_lambda_may_span_lines() {
     let (_, p) = mod_ok("string_var s\nbegin GameMode\nCallWhen ({} =>\n  MessageBoxExAlt TestQuest (s)\n  player.RewardXP 250\n) ({} => MenuMode == 0)\nprint \"done\"\nend");
     assert_eq!(body(&p).len(), 2, "{:?}", body(&p));
     assert_eq!(call_args(&p, "CallWhen"), Some(2));
+}
+
+#[test]
+fn multiline_sum_with_trailing_close() {
+    let (_, p) = mod_ok("begin GameMode\nSetFunctionValue (1\n + 2\n )\nend");
+    assert_eq!(call_args(&p, "SetFunctionValue"), Some(1));
 }
 
 #[test]
@@ -3190,9 +3240,31 @@ end
 
 #[test]
 fn idle_and_pipboy_anim_group_names_compile_with_expected_codes() {
-    // DynamicIdle: see scripts.md section 2.4. PipBoy groups [documented: xEdit wbDefinitionsCommon.pas wbAttackAnimationEnum].
+    // DynamicIdle: see scripts.md section 2.4. The others
+    // [documented: GECK wiki AnimGroups].
     let t = table();
-    for (group, code) in [("DynamicIdle", 1u16), ("Idle", 0), ("SpecialIdle", 2), ("PipBoy", 167u16), ("PipBoyChild", 178u16)] {
+    for (group, code) in [
+        ("DynamicIdle", 1u16),
+        ("Idle", 0),
+        ("SpecialIdle", 2),
+        ("PipBoy", 226u16),
+        ("PipBoyChild", 240u16),
+        ("AttackLeft", 26),
+        ("AttackRightIS", 35),
+        ("AttackSpin2ISDown", 91),
+        ("AttackCustom5Power", 101),
+        ("AttackThrow8ISDown", 167),
+        ("BlockHit", 171),
+        ("ReloadA", 177),
+        ("ReloadB", 178),
+        ("ReloadZ", 199),
+        ("JamZ", 222),
+        ("JumpLand", 229),
+        ("JumpLoopForward", 236),
+        ("JumpLoopRight", 239),
+        ("JumpLandForward", 241),
+        ("JumpLandRight", 244),
+    ] {
         let play = compile(&format!("begin GameMode\nPlayGroup {group} 1\nend"), &t, &World, None);
         assert_eq!(play.errors().count(), 0, "{group}: {:?}", play.diags);
         assert!(warnings(&play, "unknown_enum_name").is_empty(), "{group}: {:?}", play.diags);
@@ -3202,4 +3274,10 @@ fn idle_and_pipboy_anim_group_names_compile_with_expected_codes() {
         assert!(warnings(&check, "unknown_enum_name").is_empty(), "{group}: {:?}", check.diags);
         assert!(check.bytes.windows(8).any(|w| w[..2] == 0x1128u16.to_le_bytes() && w[6..8] == code.to_le_bytes()), "{group}: {:02X?}", check.bytes);
     }
+}
+
+#[test]
+fn adjacent_block_callbacks() {
+    let (_, p) = mod_ok("begin GameMode\nCallWhile (begin function {}\nSetFunctionValue 2\nend) (begin function {}\nSetFunctionValue 1\nend)\nend");
+    assert_eq!(call_args(&p, "CallWhile"), Some(2));
 }

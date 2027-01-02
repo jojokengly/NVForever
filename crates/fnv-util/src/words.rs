@@ -21,10 +21,10 @@
 //! [`generation`] counts the changes so that text drawn once can be drawn again.
 
 use crate::text::CodePage;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 /// The language written in the code.
 pub const ENGLISH: &str = "en";
@@ -48,6 +48,11 @@ struct File {
 }
 
 impl Table {
+    /// Every character beyond ASCII in its words.
+    pub fn letters(&self) -> BTreeSet<char> {
+        self.words.values().flat_map(|w| w.chars()).filter(|c| !c.is_ascii()).collect()
+    }
+
     /// A language from its file's text; Err says what is wrong. A translation is kept for
     /// the run (the languages are read once, so this is bounded).
     pub fn parse(id: &str, text: &str) -> Result<Table, String> {
@@ -235,8 +240,40 @@ pub fn generation() -> u32 {
 }
 
 /// `en` in the chosen language: its translation, else `en` itself.
+/// `en` too while a letter of the translation cannot be drawn ([`set_undrawn`]).
 pub fn tr(en: &'static str) -> &'static str {
-    tr_in(en, current())
+    drawable_or(tr_in(en, current()), en)
+}
+
+/// The chosen language's letters no font of this run has.
+static UNDRAWN: RwLock<BTreeSet<char>> = RwLock::new(BTreeSet::new());
+static ANY_UNDRAWN: AtomicBool = AtomicBool::new(false);
+
+/// Tell which letters of the chosen language cannot be drawn: a translation holding one is
+/// not shown, its English is (Korean on a machine without a Korean font) [design, #6511].
+/// A change counts in [`generation`].
+pub fn set_undrawn(letters: BTreeSet<char>) {
+    let mut now = UNDRAWN.write().unwrap_or_else(|e| e.into_inner());
+    if *now != letters {
+        ANY_UNDRAWN.store(!letters.is_empty(), Ordering::Relaxed);
+        *now = letters;
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Every character beyond ASCII in the chosen language's words (English: none).
+pub fn letters() -> BTreeSet<char> {
+    current().map_or_else(BTreeSet::new, Table::letters)
+}
+
+fn drawable_or<'a>(shown: &'a str, en: &'a str) -> &'a str {
+    if ANY_UNDRAWN.load(Ordering::Relaxed) && !shown.is_ascii() {
+        let undrawn = UNDRAWN.read().unwrap_or_else(|e| e.into_inner());
+        if shown.chars().any(|c| undrawn.contains(&c)) {
+            return en;
+        }
+    }
+    shown
 }
 
 fn current() -> Option<&'static Table> {
@@ -246,16 +283,35 @@ fn current() -> Option<&'static Table> {
     }
 }
 
+/// Whether the chosen language has a line for `en` (English: never), for the checks that a
+/// table of words is covered.
+pub fn has_line(en: &str) -> bool {
+    current().is_some_and(|t| t.get(en).is_some())
+}
+
 /// `en` in a given table (`None`: English).
 pub fn tr_in(en: &'static str, table: Option<&Table>) -> &'static str {
     table.and_then(|t| t.get(en)).unwrap_or(en)
+}
+
+/// [`tr`] of an English word that has another meaning elsewhere: `line` is its line in the
+/// language files, the word with what it stands for (`"Light (armour class)"`, beside the
+/// lamp's `"Light"`), and is never shown. With no such line `en` itself shows, not the other
+/// meaning's translation [design, #3399].
+pub fn tr_for(en: &'static str, line: &'static str) -> &'static str {
+    drawable_or(tr_for_in(en, line, current()), en)
+}
+
+/// [`tr_for`] in a given table (`None`: English).
+pub fn tr_for_in(en: &'static str, line: &str, table: Option<&Table>) -> &'static str {
+    table.and_then(|t| t.get(line)).unwrap_or(en)
 }
 
 /// [`tr`] of a text made at run time (a choice's name from a list, a slider's value): its
 /// translation when the chosen language has a line for it, else `text` itself, so a name
 /// with no line (a resolution, a monitor, a language's own name) shows as it is.
 pub fn tr_str(text: &str) -> &str {
-    str_in(text, current())
+    drawable_or(str_in(text, current()), text)
 }
 
 /// [`tr_str`] in a given table (`None`: English). A text with no line of its own that starts
@@ -306,6 +362,16 @@ mod tests {
     use super::*;
 
     const DE: &str = "name = \"Deutsch\"\n\n[words]\n\"Accepted.\" = \"Angenommen.\"\n\"{n} of {len} right\" = \"{len}: {n} richtig\"\n\"Empty\" = \"\"\n";
+
+    #[test]
+    fn a_word_with_two_meanings_has_a_line_for_each() {
+        let t = Table::parse("de", "name = \"Deutsch\"\n[words]\n\"Light\" = \"Licht\"\n\"Light (armour class)\" = \"Leicht\"\n\"Medium\" = \"Mittel\"\n").unwrap();
+        assert_eq!(tr_in("Light", Some(&t)), "Licht");
+        assert_eq!(tr_for_in("Light", "Light (armour class)", Some(&t)), "Leicht");
+        // No line for this meaning: English, not the other meaning's word nor the line's name.
+        assert_eq!(tr_for_in("Medium", "Medium (armour class)", Some(&t)), "Medium");
+        assert_eq!(tr_for_in("Light", "Light (armour class)", None), "Light");
+    }
 
     #[test]
     fn a_table_translates_and_falls_back_to_english() {

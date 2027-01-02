@@ -26,6 +26,17 @@ pub enum ActorKind {
     Unresolved,
 }
 
+/// A work spot ([`FurnitureFacts::work_spot`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WorkSpot {
+    /// The way its marker faces, radians added to the piece's own heading.
+    pub heading: f32,
+    /// The ways the idle tree has to a clip for it, to get on or to stay on: each the
+    /// idles from the root down to the one that names the clip. An actor has a clip when
+    /// the conditions of every idle of one way hold for it. Empty: no clip for anyone.
+    pub ways: Vec<Vec<FormId>>,
+}
+
 /// Facts that do not change during a run. Answers are looked up, never read from files
 /// while choosing.
 pub trait FurnitureFacts: Send + Sync {
@@ -37,6 +48,14 @@ pub trait FurnitureFacts: Send + Sync {
     /// fits a furniture base. An empty `skeleton` has not been resolved.
     fn fit(&self, kind: ActorKind, skeleton: &str, furniture_base: FormId) -> Fit;
 
+    /// What is known of a work spot: a furniture base whose enabled markers are all
+    /// standing work spots (ID 22). `None`: another kind of furniture, or nothing is known
+    /// (docs/spec-notes/furniture.md §7, Work spots; #7147).
+    fn work_spot(&self, furniture_base: FormId) -> Option<&WorkSpot> {
+        let _ = furniture_base;
+        None
+    }
+
     /// How many actors may use one piece of a furniture base at once: its enabled
     /// markers when every marker of its model is a seat of its own (ID 14 or 15: benches,
     /// a table's stools), one otherwise and when nothing is known. The same rule as the
@@ -44,5 +63,16 @@ pub trait FurnitureFacts: Send + Sync {
     fn users_at_once(&self, furniture_base: FormId) -> usize {
         let _ = furniture_base;
         1
+    }
+
+    /// Where in the world an actor may start getting onto a piece of a furniture base that
+    /// stands at `pos` with heading `heading` (its Z rotation) and scale `scale`: its
+    /// enabled entry markers that nobody has. `others` are where the others who have the
+    /// piece are, or are going, to use it: each has the marker the engine's seating would
+    /// give it from there. The same rule as that seating (docs/spec-notes/furniture.md §5,
+    /// questions 1 and 3) [design]. Empty when none is free or nothing is known.
+    fn free_entries(&self, furniture_base: FormId, pos: [f32; 3], heading: f32, scale: f32, others: &[[f32; 3]]) -> Vec<[f32; 3]> {
+        let _ = (furniture_base, pos, heading, scale, others);
+        Vec::new()
     }
 }

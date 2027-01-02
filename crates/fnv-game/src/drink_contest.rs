@@ -1,7 +1,7 @@
 //! The drinking contest: NVForever's own bar game; the original
 //! game has none [design]. A whiskey bottle on a bill on a bar table starts it (the prop is
-//! `crate::drink_table`, its activation and the stake page nvf-play's); this file is the contest itself, the same on every
-//! machine; the screen is `nvf-play`'s `drink_contest`.
+//! `crate::drink_table`, its activation and the stake page nvf-minigames's); this file is the contest itself, the same on every
+//! machine; the screen is `nvf-minigames`'s `drink_contest`.
 //!
 //! - **The circles** [design]: each drinker keeps a small circle (radius [`BALL`])
 //!   inside a larger target circle centred on the origin, radius [`radius`] of its drinks

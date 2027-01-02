@@ -460,7 +460,7 @@ impl Game<'_> {
             return;
         }
         let all_fire = fire_indices.len() == items.iter().enumerate().filter(|&(idx, _)| !self.effect_removed(source_item, idx)).count();
-        let applied = if all_fire {
+        let mut applied = if all_fire {
             let mods = crate::aid::Mods { hit: use_fire_resist, ..crate::aid::Mods::default() };
             self.apply_magic_item_with(target, source_item, caster, false, &mods)
         } else {
@@ -471,6 +471,8 @@ impl Game<'_> {
             }
             out
         };
+        // Not those whose conditions fail, as after a hit (`Game::start_hit_effect`).
+        applied.retain(|a| !a.inactive);
         self.effect_started_lines(target, caster, &applied);
     }
 }

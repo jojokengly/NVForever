@@ -48,6 +48,11 @@ pub struct Sound {
     /// all of it [documented: GECK wiki Sound]. Not part of any report.
     #[serde(skip)]
     pub reverb_attenuation_percent: f32,
+    /// Optional physical outdoor attenuation override installed by a code mod
+    /// (`fnv_util::sound_falloff::PhysicalFalloff`). When `Some`, replaces the 5-point
+    /// attenuation curve in `nvf_play::sfx::distance_gain`. Not part of any report.
+    #[serde(skip)]
+    pub physical_falloff: Option<fnv_util::sound_falloff::PhysicalFalloff>,
 }
 
 /// The curve the GECK starts a sound with, "a logarithmic falloff" [documented: GECK wiki
@@ -465,6 +470,7 @@ fn load_one(r: &Record, d: &[Decoded], edid: Option<String>, fid: &dyn Fn(Option
                     <[f32; 5]>::try_from(p).ok()
                 }),
                 reverb_attenuation_percent: n("reverb_attenuation_control"),
+                physical_falloff: None,
             })
         }
         b"WEAP" => {

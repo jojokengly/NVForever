@@ -25,7 +25,7 @@ use fnv_script::vm::Value;
 use fnv_sim::FormId;
 
 use crate::awareness::Cause;
-use crate::combat_group::ALARM_RADIUS;
+use crate::combat_group::FAR_ALARM_RADIUS;
 use crate::detection::Band;
 use crate::functions::{Args, Ctx};
 use crate::game::Game;
@@ -56,17 +56,16 @@ impl Game<'_> {
     }
 
     /// Whether `actor` resolves to an `NPC_` record (including placed `LVLN` leveled NPCs,
-    /// without following actor templates; same resolver as `nvse_nx::is_creature`).
+    /// without following actor templates; same resolver as `live_reads::is_creature`).
     pub fn is_human_npc(&self, actor: FormId) -> bool {
         let Some(base) = crate::functions::base_of(self, actor) else { return false };
         self.template_source(base, actor, |_| false).is_some_and(|(_, d)| &d.sig == b"NPC_")
     }
 
     /// Companion Nerve of `actor`: for a teammate, the share its damage and armour go up
-    /// by, 0.05 per point of the player's Charisma (0.25 at 5, 0.5 at 10) [documented:
-    /// Fallout Wiki, Fallout: New Vegas derived statistics, "(CHA × 5)%"; Charisma (Fallout:
-    /// New Vegas), "+5% to their damage and armor, up to a maximum of +50% at 10
-    /// Charisma"; no setting in the masters names it, observed]; 0 for anyone else. The
+    /// by, 0.05 per point of the player's Charisma (0.25 at 5, 0.5 at 10) [hypothesis:
+    /// observer check 9672-companion-nerve; no setting in the masters names it, observed];
+    /// 0 for anyone else. The
     /// player's current Charisma within 1 to 10 [hypothesis: current, not permanent, as
     /// the other derived statistics here, docs/spec-notes/actor-values.md §1].
     pub fn companion_nerve(&mut self, actor: FormId) -> f64 {
@@ -201,7 +200,14 @@ impl Game<'_> {
     ///   Wait; design: a paused follower is not brought along] (#7370).
     pub fn told_to_wait(&mut self, actor: FormId) -> bool {
         // Chosen first, so `waits` compares the wait with the package now current.
-        let guard = self.current_package(actor).and_then(|p| self.package_def(&p)).is_some_and(|d| d.ty == PackageType::Guard);
+        let _ = self.current_package(actor);
+        self.waiting_now(actor)
+    }
+
+    /// Read the existing decision without choosing a package or running its begin script.
+    pub(crate) fn waiting_now(&self, actor: FormId) -> bool {
+        let guard = self.extra.get(&actor).and_then(|e| e.current_package)
+            .and_then(|p| self.package_def(&p)).is_some_and(|d| d.ty == PackageType::Guard);
         guard || self.waits(actor) || self.ref_var_named(actor, crate::companion_wheel::var::WAITING).is_some_and(|v| v != 0.0)
     }
 
@@ -259,6 +265,8 @@ impl Game<'_> {
         let Some(a) = self.awareness.actors.get_mut(&actor) else { return };
         for o in &gone {
             a.forget(*o);
+            // Nor what it last measured of them there (#8204).
+            self.detection.pairs.remove(&(actor, *o));
         }
         if a.fighting.is_some_and(|f| gone.contains(&f)) {
             a.fighting = None;
@@ -311,13 +319,36 @@ impl Game<'_> {
 
     /// The space `r` is in: its cell's worldspace outdoors, the cell itself indoors (or
     /// when the cell's worldspace is not known).
-    pub(crate) fn space_of(&self, r: FormId) -> Option<FormId> {
+    pub fn space_of(&self, r: FormId) -> Option<FormId> {
         self.cell_of(r).map(|c| self.world.placed.world_of(c).unwrap_or(c))
+    }
+
+    /// Whether the two are known to be in different spaces ([`Game::space_of`]). In the
+    /// frame the player and its companions change space, the bodies drawn still stand in
+    /// the old one: the engine measures no detection between two that are apart, whatever
+    /// their bodies say [design, #8204: ED-E, brought into the silo, detected the coyote
+    /// left in the Mojave again 20 ms after it had forgotten it, and fought and searched
+    /// for it for half a minute (smoke `ede-commissary-silo01`, one run in four with other
+    /// games running)].
+    pub fn apart(&self, a: FormId, b: FormId) -> bool {
+        matches!((self.space_of(a), self.space_of(b)), (Some(x), Some(y)) if x != y)
+    }
+
+    /// Whether `r` is a living actor known to be in another space than the player
+    /// ([`Game::apart`]): it went through a load door, or a script moved it. The player's
+    /// own hand cannot reach it, whatever still named it as the target [design, #10267: a
+    /// player talked to a woman 0.3 s after she had left the house, and the conversation
+    /// opened on an empty hall].
+    pub fn left_the_player(&self, r: FormId) -> bool {
+        r != FormId::PLAYER_REF
+            && crate::functions::base_of(self, r).is_some_and(|b| crate::ai::is_actor_base(self.world.forms, b))
+            && !self.is_dead(r)
+            && self.apart(FormId::PLAYER_REF, r)
     }
 
     /// Whether an enabled reference is in the loaded area and, when known, in the
     /// requested space. Headless runs can supply positions before loading any cells.
-    pub(crate) fn present_in_loaded_space(&self, r: FormId, space: Option<FormId>) -> bool {
+    pub fn present_in_loaded_space(&self, r: FormId, space: Option<FormId>) -> bool {
         let Some(cell) = self.cell_of(r) else {
             let player = FormId::PLAYER_REF;
             // Script-only combat can involve the implicit player before it is placed.
@@ -353,10 +384,10 @@ impl Game<'_> {
     /// in the player faction for the purposes of combat"; design: the alarm, as for an
     /// ally's assistance, without the Assistance check]. Called with
     /// `Game::call_allies`. Only foes it could know of count: in the teammate's own space
-    /// (worldspace, or interior cell) and within [`ALARM_RADIUS`] of the teammate or of
-    /// the player [design, #3456: the wiki gives no reach for a teammate's help; this is
-    /// the reach within which comrades hear an actor's alarm, the one radius the code
-    /// already has for allies taking up a fight. Without it ED-E went Alert for a coyote
+    /// (worldspace, or interior cell) and within [`FAR_ALARM_RADIUS`] of the teammate or of
+    /// the player [design, #3456: the wiki gives no reach for a teammate's help; this was
+    /// the reach within which comrades heard an actor's alarm until #8021 narrowed that
+    /// one, kept here unchanged. Without it ED-E went Alert for a coyote
     /// left 89,686 units away in another worldspace and never walked to her Lonesome Road
     /// marker (observed: quest pilot, TTW sweep)]. Returns how many alarms were given.
     pub fn teammates_assist(&mut self) -> usize {
@@ -364,14 +395,15 @@ impl Game<'_> {
             .teammates()
             .into_iter()
             .filter(|&t| {
-                // A guest's companion perceives its leader's stand-in (`crate::coop_companions`).
+                // [design] A downed leader cannot call for help. A detected survivor
+                // can, until the leader is back up.
                 let leader = self.follow_target(t);
-                self.present(t)
-                    && self
-                        .detection
-                        .pairs
-                        .get(&(t, leader))
-                        .is_some_and(|(d, _)| d.band == Band::Detected)
+                let detected = |p| self.detection.pairs.get(&(t, p)).is_some_and(|(d, _)| d.band == Band::Detected);
+                self.present(t) && if self.coop_game && self.is_dead(leader) {
+                    self.living_players().any(detected)
+                } else {
+                    detected(leader)
+                }
             })
             .collect();
         if mates.is_empty() {
@@ -382,14 +414,7 @@ impl Game<'_> {
             .actors
             .iter()
             .filter(|(id, a)| {
-                // A foe of another teammate's counts as one of the player's, as in
-                // `Game::fights_the_players_side` (#7068).
-                a.state.in_combat()
-                    && (a.targets.contains_key(&FormId::PLAYER_REF)
-                        || self.coop_actors.keys().any(|p| a.targets.contains_key(p))
-                        || a.targets.keys().any(|t| self.is_teammate(*t)))
-                    && self.present(**id)
-                    && !self.is_teammate(**id)
+                a.state.in_combat() && a.targets.keys().any(|&t| self.on_players_side(t)) && self.present(**id) && !self.is_teammate(**id)
             })
             .filter_map(|(id, _)| {
                 self.world
@@ -400,7 +425,7 @@ impl Game<'_> {
             })
             .collect();
         let pos = |g: &Self, r: FormId| g.world.peek(r).map(|s| s.pos).or_else(|| g.world.placed.get(r).map(|p| p.pos));
-        let within = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[1] - b[1]) <= ALARM_RADIUS;
+        let within = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[1] - b[1]) <= FAR_ALARM_RADIUS;
         let player_at = self.space_of(FormId::PLAYER_REF).zip(pos(self, FormId::PLAYER_REF));
         let mut given = 0;
         for t in mates {
@@ -432,11 +457,19 @@ impl Game<'_> {
 /// `actor.OpenTeammateContainer [ignoreTeammate]`: the container menu on the actor's
 /// inventory, "which allows the player to freely swap inventory with the actor"; without
 /// the flag only for the player's teammates [documented: GECK wiki
-/// OpenTeammateContainer]. The engine shows it (`Game::teammate_containers`) once no
-/// conversation is open [design: the calls are in result scripts of companions' lines].
+/// OpenTeammateContainer]. The engine shows it (`Game::teammate_containers`). From a result
+/// script of a line of the player's conversation it opens when the line is over, over the
+/// conversation, which goes on once it is closed ([`Game::open_held_container`], #10060).
 pub fn open_teammate_container(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     if a.num_or(0, 0.0) == 0.0 && !g.is_teammate(r) {
+        return Ok(Value::NONE);
+    }
+    // A line that ends the conversation leaves the menu to open after it, over the world. A
+    // talk the host runs for a guest (party mode) holds nothing: its lines are said at once.
+    let ending = g.dialogue.as_ref().is_some_and(|c| c.ending);
+    if (g.line_beginning || ending) && g.party.acting.is_none() {
+        g.container_after_line.push(r);
         return Ok(Value::NONE);
     }
     g.teammate_containers.push(r);

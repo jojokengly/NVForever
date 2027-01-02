@@ -5,7 +5,7 @@ use fnv_ui::{TileId, TraitWriteSerial, Ui, Value};
 
 mod copies;
 mod timelines;
-pub use copies::{build, build_named, CompassMark, Enemy, MarkKind, Frame, Prompt};
+pub use copies::{build, build_named, give_box_brightness, CompassMark, Enemy, MarkKind, Frame, Prompt};
 pub use timelines::{Animation, AnimationFrame, XpFrame};
 
 /// What the engine's HUD currently shows; no drawing or engine types here [design].
@@ -52,6 +52,12 @@ pub struct Texts {
     pub sneak_warning: bool,
     pub prompt_key: Option<String>,
     pub prompt_verb: Option<String>,
+    /// The thing under the crosshair is another's: taking it is a crime (the verb is
+    /// "Steal"). The prompt box and the crosshair draw in the HUD's alternative colour
+    /// then [documented: GECK wiki IsCrimeOrEnemy, "the red color of the crosshair or the
+    /// activation prompt"; reticle.md §6]. Read with the prompt strings for the box, and
+    /// beside [`Frame::aim_hostile`] for the crosshair, which reddens for either.
+    pub target_crime: bool,
     /// Code-made tiles' changing inputs; defaults need no engine types [design].
     pub frame: Frame,
 }
@@ -73,9 +79,10 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
     let Some(root) = ui.find_tile("HUDMainMenu") else { return };
     // Most HUD traits are written each frame (`set_trait`), so a script's SetUIFloat lasts
     // until the next frame's write [hypothesis: menu-xml.md §6, ui-tile-tree.md §4.2;
-    // original overwrite frequency unobserved]. `Info`, `InfoWrap`, and `ReticleCenter`
-    // `x`/`y` are seeded at build time and written only on change (`write_changed`,
-    // hud.md §14.3) so script relocations persist across steady frames [design].
+    // original overwrite frequency unobserved]. The pieces' `x`/`y` are written only on
+    // change (`write_changed`, hud.md §14.3), so a place a script gives one stays across
+    // steady frames [design]; `Info`, `InfoWrap`, `ReticleCenter` and `Messages` are also
+    // seeded at build time, for a script that runs before the first write.
     // Root shown 1 [observed: hud.md §14], hidden 0 [hypothesis].
     ui.set_trait(root, "visible", Value::Num(f64::from(shown.root)));
     // Leave root code values alone pending hud.md §14 "Open" captures [design].
@@ -122,18 +129,15 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
             ("CNDArrows", right - 253.0, 886.0, 1.0),
         ] {
             if let Some(tile) = ui.find_child_path(root, name) {
-                // `Info` and `ReticleCenter` coordinates only rewrite when the computed
-                // screen-anchored position changes (resolution or UI scale change) so
-                // one-shot mod overrides such as `SetUIFloatMultiple "HUDMainMenu/Info"
-                // "x" -5000` or centered-mode crosshair hiding persist across frames
-                // [design: matches `HardcoreMode` `write_changed` below].
-                if matches!(name, "Info" | "ReticleCenter") {
-                    ui.write_changed(tile, "x", Value::Num(x));
-                    ui.write_changed(tile, "y", Value::Num(y + down(anchor)));
-                } else {
-                    ui.set_trait(tile, "x", Value::Num(x));
-                    ui.set_trait(tile, "y", Value::Num(y + down(anchor)));
-                }
+                // Written only when the computed place changes (another resolution or UI
+                // scale), so a place a mod gives a piece once stays [design: as the
+                // `HardcoreMode` words' `write_changed` below]. Mods count on it: one that
+                // hides the prompt or the crosshair moves `Info` or `ReticleCenter` away,
+                // one with messages or a radiation read-out of its own `Messages` or
+                // `RadiationMeter`, once at the game's load (hud.md §14.3); written each
+                // frame, the original's came back over the mod's.
+                ui.write_changed(tile, "x", Value::Num(x));
+                ui.write_changed(tile, "y", Value::Num(y + down(anchor)));
             }
         }
         if let Some(tile) = ui.find_child_path(root, "Subtitles") {
@@ -230,6 +234,32 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
                 }
             }
         }
+        // The prompt's colour goes with its strings: over something another owns the box
+        // is the crime colour, `systemcolor` 2 (`&hudalt;`), else 1 (`&hudmain;`)
+        // [documented: GECK wiki IsCrimeOrEnemy, "the red color of the crosshair or the
+        // activation prompt"; reticle.md §6]. The hand-built prompt draws the key, the
+        // verb, the name, the figures and the divider in one colour
+        // (`reticle::spawn_texts`), so every tile of the box takes it [design: #9093].
+        // That the original says it in this trait, rather than in a colour outside the
+        // traits, is NVForever's reading [hypothesis:
+        // docs/handoff/observer-checks/9093-steal-prompt-systemcolor.md]. Written only
+        // while a prompt shows, so the tiles keep their last colour once it goes, as the
+        // strings above keep their last value.
+        // The cost, the one #9086 accepts for the sneak word: writing 1 for a prompt that
+        // is no crime sets a trait a mod's own tile may have set otherwise, so a HUD mod
+        // that colours these three file tiles itself (its own `systemcolor`, or
+        // `&nosystemcolor;` with `red`/`green`/`blue`) loses that choice while a prompt is
+        // up. The reported HUDs leave them on `&hudmain;`, where writing 1 changes nothing;
+        // leaving 1 unwritten instead would strand the box red after the first Steal
+        // prompt [design, #9093].
+        if texts.prompt_verb.is_some() {
+            let colour = if texts.target_crime { 2.0 } else { 1.0 };
+            for path in ["justify_center_hotrect", "justify_center_hotrect/button_text", "justify_center_hotrect/PCShortcutLabel"] {
+                if let Some(tile) = ui.find_child_path(info, path) {
+                    ui.set_trait(tile, "systemcolor", Value::Num(colour));
+                }
+            }
+        }
     }
     // The need words are written when their text changes, not every frame: a script's
     // SetUIString on one lasts until the HUD's own word changes [observed: the jip-probes
@@ -243,6 +273,29 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
         }
     }
     copies::write_under(ui, root, shown, texts);
+    // The rest of the prompt box is code-made (§14.6): our own copies only, the paths
+    // `copies::write_prompt` fills. Coloured after `write_under`, so a copy made this
+    // frame draws in the prompt's colour from its first frame [design: maintainer's
+    // review of #9118].
+    if texts.prompt_verb.is_some() {
+        if let Some(info) = find_info(ui, root) {
+            let colour = if texts.target_crime { 2.0 } else { 1.0 };
+            for path in [
+                "info_seperator",
+                "justify_left_text:0",
+                "justify_right_text:0",
+                "justify_left_text:1",
+                "justify_right_text:1",
+                "justify_center_text:0",
+                "justify_center_text:1",
+                "justify_center_text:2",
+            ] {
+                if let Some(tile) = copies::find_under(ui, info, path) {
+                    ui.set_trait(tile, "systemcolor", Value::Num(colour));
+                }
+            }
+        }
+    }
 }
 
 /// Measures a text: font number (0 when absent) and string to its width in interface
@@ -452,6 +505,7 @@ pub fn write_text_widths(ui: &mut Ui, measure: &dyn Fn(f64, &str) -> f64) {
         let t = ui.tile(tile);
         let Some(string) = t.get("string").map(Value::text) else { continue };
         let font = t.get("font").map_or(0.0, Value::num);
-        ui.set_trait(tile, "width", Value::Num(measure(font, &string)));
+        let width = measure(font, &string) * ui.text_zoom_scale(tile);
+        ui.set_trait(tile, "width", Value::Num(width));
     }
 }

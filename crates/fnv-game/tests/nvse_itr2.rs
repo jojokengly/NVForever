@@ -1,4 +1,4 @@
-//! ITR NVSE batch 2 (`fnv_game::nvse_itr2`, docs/spec-notes/ext-itr.md §7-12) through
+//! ITR NVSE batch 2 (`fnv_extender::nvse_itr2`, docs/spec-notes/ext-itr.md §7-12) through
 //! compiled scripts, on a synthetic plugin (no game data, made-up records): dialogue
 //! rules, speech and gestures, fake hits, combat targets, ammo, aid items, resurrection,
 //! paths and cover through a lent navmesh answerer, ground through a lent ray caster,
@@ -179,7 +179,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(CELL_A)));
     // The player in cell A at the origin.
     query(&mut g, "player.MoveTo TestBeastRef
@@ -266,6 +266,49 @@ fn dialogue_rules_speech_and_gestures() {
     // An actor has no rigid body at rest [observed: itr probes, the player].
     assert_eq!(num(&mut g, "player.IsRigidBodyAtRest"), 0.0);
     assert_eq!(g.other.itr2.gestures.get(&FormId(NPC_REF)).map(|x| (x.kind.as_str(), x.speed)), Some(("nod", 0.4)));
+}
+
+#[test]
+fn dialogue_topic_entry_alpha_indexes_native_and_script_added_rows() {
+    let f = fixture();
+    let mut g = game(&f);
+    // Closed menu: rejected.
+    assert_eq!(num(&mut g, "SetDialogueTopicEntryAlpha 0 128"), 0.0);
+
+    // (a) Open dialogue with 0 native choices + 1 script-added row: index 0 accepted, 1 rejected.
+    g.dialogue = Some(fnv_game::dialogue::Conversation {
+        actor: FormId(NPC_REF),
+        through: None,
+        line: None,
+        choices: Vec::new(),
+        topic_list: true,
+        lines: 0,
+        then: None,
+        ending: false,
+    });
+    assert_eq!(num(&mut g, "AddDialogueTopicEntry \"Custom Row\" 42"), 1.0);
+    assert_eq!(num(&mut g, "SetDialogueTopicEntryAlpha 0 120"), 1.0);
+    assert_eq!(g.other.itr2.entry_alpha.get(&0).copied(), Some(120));
+    assert_eq!(num(&mut g, "SetDialogueTopicEntryAlpha 1 120"), 0.0);
+    assert_eq!(num(&mut g, "SetDialogueTopicEntryAlpha -1 120"), 0.0);
+
+    // (b) Mixed native (1) + script-added (1) rows: indices 0 and 1 accepted, 2 rejected.
+    g.dialogue.as_mut().unwrap().choices.push(fnv_game::dialogue::Choice {
+        topic: FormId(TOPIC),
+        info: FormId(INFO_A),
+        chars: 4,
+        prompt: false,
+        goodbye: false,
+        darkened: false,
+        dumb: false,
+        challenge: None,
+    });
+    assert_eq!(num(&mut g, "SetDialogueTopicEntryAlpha 0 200"), 1.0);
+    assert_eq!(num(&mut g, "SetDialogueTopicEntryAlpha 1 64"), 1.0);
+    assert_eq!(g.other.itr2.entry_alpha.get(&0).copied(), Some(200));
+    assert_eq!(g.other.itr2.entry_alpha.get(&1).copied(), Some(64));
+    // (c) Out-of-bounds index rejected cleanly.
+    assert_eq!(num(&mut g, "SetDialogueTopicEntryAlpha 2 64"), 0.0);
 }
 
 #[test]
@@ -453,6 +496,10 @@ fn recipes_containers_duplicates_races_and_menus() {
     query(&mut g, "player.AddItem Scrap 2");
     assert_eq!(values(&mut g, "GetAvailableRecipes Bench"), vec![XVal::Ref(RCPE)]);
     assert_eq!(values(&mut g, "GetAvailableRecipes TestNpc"), vec![XVal::Ref(RCPE)]);
+    // As a script left it: one Scrap more than the player has.
+    query(&mut g, "SetRecipeInputCount ScrapRecipe Scrap 3");
+    assert_eq!(num(&mut g, "Ar_Size (GetAvailableRecipes)"), 0.0);
+    query(&mut g, "SetRecipeInputCount ScrapRecipe Scrap 2");
     assert_eq!(num(&mut g, "player.GetVisibleContainerInventoryCount"), 1.0);
     let copy = form(&mut g, "TestBeastRef.Duplicate");
     assert!(copy != 0 && copy != CREA_REF);
@@ -467,7 +514,29 @@ fn recipes_containers_duplicates_races_and_menus() {
     assert!(g.other.itr2.start_new_game);
     query(&mut g, "TAP");
     assert!(g.other.itr2.primitives_shown);
+    assert!(!g.other.console_cell_move);
     assert_eq!(num(&mut g, "CenterOnCellAlt \"CellB\""), 1.0);
+    assert!(!g.other.console_cell_move);
+    assert_eq!(
+        g.console_requests.last(),
+        Some(&fnv_game::functions::console::ConsoleRequest::CenterOnCell { cell: FormId(CELL_B), name: "CellB".into() })
+    );
+    assert_eq!(num(&mut g, "coca \"CellA\""), 1.0);
+    assert!(!g.other.console_cell_move);
+    assert_eq!(
+        g.console_requests.last(),
+        Some(&fnv_game::functions::console::ConsoleRequest::CenterOnCell { cell: FormId(CELL_A), name: "CellA".into() })
+    );
+    let before = g.console_requests.len();
+    assert_eq!(num(&mut g, "CenterOnCellAlt \"NoSuchCell\""), 1.0);
+    assert_eq!(g.console_requests.len(), before);
+    assert!(!g.other.console_cell_move);
+    assert_eq!(num(&mut g, "coca \"NoSuchCell\""), 1.0);
+    assert_eq!(g.console_requests.len(), before);
+    assert!(!g.other.console_cell_move);
+    assert_eq!(num(&mut g, "CenterOnCellAlt \"\""), 0.0);
+    assert_eq!(g.console_requests.len(), before);
+    assert!(!g.other.console_cell_move);
 }
 
 /// ObjectUnderReticle casts the crosshair's ray between its two ranges, out to 50000

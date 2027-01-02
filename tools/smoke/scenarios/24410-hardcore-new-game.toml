@@ -1,0 +1,13 @@
+[[scenario]]
+name = "hardcore-new-game"
+source = "docs/spec-notes/console-toggles.md (Hardcore mode): in the original a new game after a loaded Hardcore save, without closing the game, is in Hardcore before the opening asks; the main menu starts the program again, so the mode comes on the command line (engine/nvf-play/src/console_carry.rs)"
+note = "starts as the main menu's run does after such a save; the home is empty, so the player's own setting is off"
+areas = ["hardcore", "console"]
+paths = ["engine/nvf-play/src/console_carry.rs", "engine/nvf-play/src/hardcore.rs"]
+env = { NVFOREVER_HOME = "hardcore-new-game-home" }
+args = ["--play", "--new-game", "--no-voice", "--console-toggles=SetHardcore"]
+run_seconds = 40
+expect = [
+  { text = "hardcore: Hardcore mode goes on from the game played before", count = 1, label = "the new game takes the mode" },
+  { text = "hardcore: Hardcore mode on", count = 1, label = "the game plays by it" },
+]

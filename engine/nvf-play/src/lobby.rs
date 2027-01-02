@@ -63,6 +63,7 @@
 //! `kick` / `ban` (its first guest).
 
 use crate::interface::{amber, bc_supported, u};
+use crate::lobby_settings::Remember;
 use crate::start_menu::{color, highlight, text, wrapped, Faces, Shade, ITEM, LINE};
 use crate::ui_pointer::{Button, PointerState};
 use crate::PlaySet;
@@ -220,6 +221,9 @@ enum Sink {
     Password,
     JoinPassword,
     Search,
+    /// A text row of the Lobby menu (its place in [`crate::lobby_settings::ROWS`]): the
+    /// Username.
+    Row(usize),
 }
 
 /// Which screen is up.
@@ -432,6 +436,9 @@ pub fn toggle_coop(world: &mut World) {
 pub struct LobbyScreen {
     mode: Option<Mode>,
     typed: String,
+    remember: Remember,
+    remember_ask: Option<Remember>,
+    forget_failed: bool,
     selected: usize,
     /// The frame count as of the screen's last run, and when it opened and closed: the
     /// keys of those frames were the menu's (or are the menu's again).
@@ -462,6 +469,10 @@ pub struct LobbyScreen {
     lobby_tab: LobbyTab,
     rows: Vec<crate::lobby_settings::RowView>,
     set_ask: Option<(String, String)>,
+    /// The text row being typed into (its place in the table) and its text as typed: kept
+    /// at every change ([`Self::set_ask`]), shown as typed until the box is left.
+    field_row: Option<usize>,
+    field: String,
     /// A change of the wheel's loadout asked for (slot, the emote put in it or None to
     /// empty it), made by [`input`] next frame.
     edit: Option<(usize, Option<usize>)>,
@@ -559,6 +570,7 @@ impl LobbyScreen {
 
     fn close(&mut self) {
         self.mode = None;
+        self.field_row = None;
         self.closed = Some(self.frame);
     }
 }
@@ -586,6 +598,8 @@ enum Act {
     TabCode,
     TabBrowse,
     CodeBox,
+    RememberCode,
+    UseLastCode,
     JoinPasswordBox,
     Refresh,
     HideEmpty,
@@ -744,7 +758,12 @@ fn acts(screen: &LobbyScreen, state: &LobbyState) -> Vec<Act> {
 /// row opened.
 fn join_acts(screen: &LobbyScreen, state: &LobbyState) -> Vec<Act> {
     if screen.tab == Tab::Code {
-        return vec![Act::TabCode, Act::TabBrowse, Act::CodeBox, Act::JoinPasswordBox, Act::Join, Act::Back];
+        let mut buttons = vec![Act::TabCode, Act::TabBrowse, Act::CodeBox, Act::JoinPasswordBox, Act::Join, Act::RememberCode];
+        if matches!(screen.remember, Remember::Last(_)) {
+            buttons.push(Act::UseLastCode);
+        }
+        buttons.push(Act::Back);
+        return buttons;
     }
     match opened_row(screen, state) {
         Some(_) if screen.reporting => vec![Act::ReportYes, Act::ReportNo],
@@ -845,6 +864,15 @@ fn sink(screen: &LobbyScreen, state: &LobbyState) -> Option<Sink> {
         Act::JoinPasswordBox => Some(Sink::JoinPassword),
         Act::SearchBox => Some(Sink::Search),
         Act::CodeBox | Act::Join if typing(screen, state) => Some(Sink::Code),
+        Act::Setting(i) if text_row(i).is_some() => Some(Sink::Row(i)),
+        _ => None,
+    }
+}
+
+/// The most bytes text row `i` of the Lobby menu holds; `None`: it is not a text row.
+fn text_row(i: usize) -> Option<usize> {
+    match crate::lobby_settings::ROWS.get(i)?.kind {
+        crate::lobby_settings::Kind::Text { max } => Some(max),
         _ => None,
     }
 }
@@ -857,15 +885,28 @@ fn text_of(screen: &mut LobbyScreen, to: Sink) -> &mut String {
         Sink::Password => &mut screen.host.password,
         Sink::JoinPassword => &mut screen.join_password,
         Sink::Search => &mut screen.search,
+        Sink::Row(_) => &mut screen.field,
     }
 }
 
 /// Typed characters into `to`: a code or an address (`ip:port`, an IPv6 address in
 /// brackets) in capitals, else any printable text, at most [`MAX_TEXT`] characters.
 fn type_into(screen: &mut LobbyScreen, to: Sink, t: &str) {
+    let row_max = match to {
+        Sink::Row(i) => text_row(i),
+        _ => None,
+    };
     let text = text_of(screen, to);
     for c in t.chars() {
-        if to == Sink::Code {
+        if let Some(max) = row_max {
+            if c.is_control() {
+                continue;
+            }
+            if text.len() + c.len_utf8() > max {
+                break;
+            }
+            text.push(c);
+        } else if to == Sink::Code {
             if (c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '[' | ']')) && text.len() < MAX_TYPED {
                 text.push(c.to_ascii_uppercase());
             }
@@ -883,7 +924,7 @@ fn enter_in(screen: &LobbyScreen, to: Sink) -> Option<Act> {
         Sink::JoinPassword if screen.tab == Tab::Code => Some(Act::Join),
         Sink::JoinPassword => Some(Act::JoinRow),
         Sink::Search => Some(Act::Refresh),
-        Sink::Title | Sink::Password => None,
+        Sink::Title | Sink::Password | Sink::Row(_) => None,
     }
 }
 
@@ -953,6 +994,9 @@ fn input(
         commands.queue(move |world: &mut World| {
             crate::lobby_settings::set_text(world, &k, &v);
         });
+    }
+    if let Some(settings) = lobby.as_deref() {
+        screen.remember = settings.remember;
     }
     // The rows as the menu shows them.
     let hosting = matches!(state.hosting, Hosting::Open { .. });
@@ -1208,18 +1252,35 @@ fn input(
                     screen.hovered = true;
                 }
                 PointerState::Hovered => {}
+                PointerState::Pressed if matches!(*act, Act::Setting(row) if text_row(row).is_some()) => {
+                    screen.selected = i;
+                }
                 PointerState::Pressed => chosen = Some(*act),
                 PointerState::None => {}
             }
         }
     }
+    let to = sink(&screen, &state);
+    // A text row chosen: typed from its kept text; left: shown from the store again.
+    match to {
+        Some(Sink::Row(i)) if screen.field_row != Some(i) => {
+            screen.field = screen.rows.iter().find(|r| r.row == i).map(|r| r.text.clone()).unwrap_or_default();
+            screen.field_row = Some(i);
+        }
+        Some(Sink::Row(_)) => {}
+        _ if screen.field_row.is_some() => screen.field_row = None,
+        _ => {}
+    }
+    let field_before = screen.field.clone();
     let before = screen.selected;
-    if let Some(to) = sink(&screen, &state) {
+    if let Some(to) = to {
         for k in typed.iter().filter(|k| k.state.is_pressed()) {
             match &k.logical_key {
                 Key::Backspace => {
                     text_of(&mut screen, to).pop();
                 }
+                // Holding Enter on Use last code must not also submit the filled box.
+                Key::Enter if k.repeat && to == Sink::Code => {}
                 Key::Enter => match enter_in(&screen, to) {
                     Some(act) => chosen = Some(act),
                     None => screen.selected = (screen.selected + 1) % list.len(),
@@ -1233,6 +1294,12 @@ fn input(
         }
     } else if keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space]) {
         chosen = list.get(screen.selected).copied();
+    }
+    // A text row typed into: kept at once, as a press keeps a switch.
+    if let Some(Sink::Row(i)) = to {
+        if screen.field != field_before {
+            screen.set_ask = Some((crate::lobby_settings::ROWS[i].key.to_string(), screen.field.clone()));
+        }
     }
     if keys.any_just_pressed([KeyCode::ArrowUp, KeyCode::ArrowLeft]) {
         screen.selected = (screen.selected + list.len() - 1) % list.len();
@@ -1265,6 +1332,13 @@ fn input(
     }
     if let Some(act) = chosen {
         take(&mut screen, &state, act, &mut asks);
+    }
+    // Resolve the press before the next frame can turn a retry into an opt-in.
+    if let Some(choice) = screen.remember_ask.take() {
+        commands.queue(move |world: &mut World| {
+            let saved = crate::lobby_settings::set_remember(world, choice);
+            world.resource_mut::<LobbyScreen>().forget_failed = choice == Remember::Off && !saved;
+        });
     }
 }
 
@@ -1308,6 +1382,12 @@ fn take(screen: &mut LobbyScreen, state: &LobbyState, act: Act, asks: &mut Messa
         Act::Pane(t) => {
             screen.lobby_tab = t;
             screen.selected = LobbyTab::ALL.iter().position(|x| *x == t).unwrap_or(0);
+        }
+        // A click can reach a box without a preceding hover taking the selection.
+        Act::Setting(i) if text_row(i).is_some() => {
+            if let Some(selected) = acts(screen, state).iter().position(|a| *a == act) {
+                screen.selected = selected;
+            }
         }
         Act::Setting(i) => match screen.rows.iter().find(|r| r.row == i).filter(|r| r.locked.is_none()).and_then(crate::lobby_settings::pressed) {
             Some(text) => screen.set_ask = Some((crate::lobby_settings::ROWS[i].key.to_string(), text)),
@@ -1421,6 +1501,17 @@ fn take(screen: &mut LobbyScreen, state: &LobbyState, act: Act, asks: &mut Messa
             Some(on) => screen.split_ask = Some(!on),
             None => info!("lobby: split screen cannot start here"),
         },
+        Act::RememberCode => {
+            screen.remember = if screen.remember == Remember::Off && !screen.forget_failed { Remember::On } else { Remember::Off };
+            screen.remember_ask = Some(screen.remember);
+        }
+        Act::UseLastCode => {
+            if let Remember::Last(code) = screen.remember {
+                screen.typed = code.to_string();
+                screen.join_password.clear();
+                screen.selected = CODE_AT;
+            }
+        }
         Act::Join => {
             let code = screen.typed.trim().to_string();
             if !code.is_empty() {
@@ -1727,6 +1818,8 @@ fn row_text(v: &crate::lobby_settings::RowView) -> String {
     let value = match r.kind {
         crate::lobby_settings::Kind::Switch { .. } => on_off(v.text == "1").to_string(),
         crate::lobby_settings::Kind::Choice { .. } => tr_name(&v.text),
+        crate::lobby_settings::Kind::Text { .. } if v.text.trim().is_empty() => tr("(Courier / character name)").to_string(),
+        crate::lobby_settings::Kind::Text { .. } => v.text.clone(),
         crate::lobby_settings::Kind::Number { .. } => v.text.clone(),
     };
     format!("{}: {}", tr(r.label), value)
@@ -1775,7 +1868,11 @@ fn option_pieces(v: &mut Vec<Piece>, screen: &LobbyScreen, state: &LobbyState) {
         }
     }
     for r in &rows {
-        if r.locked.is_none() {
+        if r.locked.is_none() && text_row(r.row).is_some() {
+            // A text row is a box; while typed into it shows the text as typed.
+            let typed = (screen.field_row == Some(r.row)).then(|| crate::lobby_settings::RowView { text: screen.field.clone(), ..(*r).clone() });
+            v.push(Input(Act::Setting(r.row), row_text(typed.as_ref().unwrap_or(*r))));
+        } else if r.locked.is_none() {
             v.push(Button(Act::Setting(r.row), row_text(r)));
         } else {
             v.push(Off(row_text(r)));
@@ -1940,6 +2037,15 @@ fn pieces(screen: &LobbyScreen, state: &LobbyState) -> Vec<Piece> {
                         v.push(Line(why.clone(), Shade::Bright));
                     }
                     v.push(Button(Act::Join, tr("Join").into()));
+                    if screen.forget_failed {
+                        v.push(Line(tr("Off for this session. Could not remove the saved code.").into(), Shade::Bright));
+                        v.push(Button(Act::RememberCode, tr("Try again").into()));
+                    } else {
+                        v.push(Button(Act::RememberCode, trf("Remember last online code: {state}", &[("state", &on_off(screen.remember != Remember::Off))])));
+                    }
+                    if let Remember::Last(code) = screen.remember {
+                        v.push(Button(Act::UseLastCode, trf("Use last code ({code})", &[("code", &code)])));
+                    }
                 }
                 Joining::Finding => v.push(Line(tr("Looking for the host...").into(), Shade::Bright)),
                 Joining::Found => in_lobby(&mut v, state),
@@ -2621,16 +2727,115 @@ mod tests {
     #[test]
     fn a_guest_sees_the_players_and_can_leave_not_create() {
         let screen = opened(Mode::Host);
-        let state = LobbyState { players: vec!["Cass (you)".into(), "Veronica (host)".into()], guest: true, ..default() };
+        let state = LobbyState { players: vec!["Cleo (you)".into(), "Valentia (host)".into()], guest: true, ..default() };
         assert_eq!(acts(&screen, &state), vec![Act::Leave, Act::Back]);
         let p = pieces(&screen, &state);
-        assert!(p.contains(&Piece::Line("You are in Veronica's lobby.".into(), Shade::Bright)));
-        assert!(p.contains(&Piece::Line("  Cass (you)".into(), Shade::Bright)) && p.contains(&Piece::Line("  Veronica (host)".into(), Shade::Bright)));
+        assert!(p.contains(&Piece::Line("You are in Valentia's lobby.".into(), Shade::Bright)));
+        assert!(p.contains(&Piece::Line("  Cleo (you)".into(), Shade::Bright)) && p.contains(&Piece::Line("  Valentia (host)".into(), Shade::Bright)));
         assert!(p.contains(&Piece::Button(Act::Leave, "Leave Lobby".into())));
         assert!(!p.iter().any(|x| matches!(x, Piece::Button(Act::Create | Act::Close, _))), "nothing of the host's");
         // Left: the normal choice again.
         let alone = LobbyState::default();
         assert_eq!(acts(&screen, &alone), vec![Act::Coop, Act::Public, Act::TitleBox, Act::PasswordBox, Act::ShowPassword, Act::Create, Act::Back]);
+    }
+
+    #[test]
+    fn using_the_last_code_waits_for_join_and_discards_the_previous_password() {
+        let mut screen = opened(Mode::Join);
+        let idle = LobbyState::default();
+        assert!(!acts(&screen, &idle).contains(&Act::UseLastCode));
+        screen.remember = Remember::Last(nvf_coop::online::Code::parse("K7Q-M2X").unwrap());
+        screen.join_password = "another lobby".into();
+        assert!(pieces(&screen, &idle).iter().any(|p| matches!(p, Piece::Button(Act::UseLastCode, _))));
+        assert!(run_take(&mut screen, &idle, &[Act::UseLastCode]).is_empty());
+        assert_eq!(sink(&screen, &idle), Some(Sink::Code));
+        assert_eq!(run_take(&mut screen, &idle, &[Act::Join]), vec![LobbyRequest::Find { code: "K7Q-M2X".into(), password: String::new() }]);
+        run_take(&mut screen, &idle, &[Act::RememberCode]);
+        assert!(!acts(&screen, &idle).contains(&Act::UseLastCode));
+    }
+
+    fn join_input_app(screen: LobbyScreen) -> App {
+        let mut app = App::new();
+        app.add_plugins(bevy::input::InputPlugin)
+            .insert_resource(screen)
+            .insert_resource(CoopSwitch { on: true })
+            .init_resource::<LobbyState>()
+            .init_resource::<LobbyAid>()
+            .init_resource::<Time<Real>>()
+            .add_message::<bevy::window::CursorMoved>()
+            .add_message::<LobbyRequest>()
+            .add_systems(Update, input);
+        app
+    }
+
+    #[test]
+    fn failed_opt_out_stays_off_and_offers_retry_until_the_code_is_removed() {
+        use crate::lobby_settings::{self, LobbySettings, LobbySettingsFile};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(lobby_settings::FILE_NAME);
+        let original = "[Lobby]\nlast-online-code=K7Q-M2X\n";
+        std::fs::write(&path, original).unwrap();
+        // Keep the INI readable but make saving fail even for a privileged test runner.
+        let blocker = path.with_extension("ini.lock");
+        std::fs::create_dir(&blocker).unwrap();
+        let mut app = join_input_app(opened(Mode::Join));
+        app.insert_resource(LobbySettingsFile(Some(path.clone())))
+            .insert_resource(LobbySettings::parse_in(&[], original, "").0);
+        app.update();
+        let idle = LobbyState::default();
+        assert!(acts(app.world().resource::<LobbyScreen>(), &idle).contains(&Act::UseLastCode));
+        let press = |app: &mut App| {
+            app.world_mut().spawn((PointerState::Pressed, Act::RememberCode));
+            app.update();
+            app.update(); // Include the next refresh from LobbySettings.
+        };
+        for _ in 0..2 {
+            press(&mut app);
+            let screen = app.world().resource::<LobbyScreen>();
+            assert!(!acts(screen, &idle).contains(&Act::UseLastCode));
+            let shown = pieces(screen, &idle);
+            assert!(shown.contains(&Piece::Line(tr("Off for this session. Could not remove the saved code.").into(), Shade::Bright)));
+            assert!(shown.contains(&Piece::Button(Act::RememberCode, tr("Try again").into())));
+            assert_eq!(app.world().resource::<LobbySettings>().remember, Remember::Off);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+
+        std::fs::remove_dir(blocker).unwrap();
+        lobby_settings::welcomed(app.world_mut(), nvf_coop::online::Code::parse("ABC123").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        press(&mut app);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[Lobby]\nlast-online-code=off\n");
+        let shown = pieces(app.world().resource::<LobbyScreen>(), &idle);
+        assert!(shown.contains(&Piece::Button(Act::RememberCode, "Remember last online code: Off".into())));
+    }
+
+    #[test]
+    fn holding_enter_on_use_last_code_does_not_join() {
+        use bevy::input::ButtonState;
+
+        let mut screen = opened(Mode::Join);
+        screen.remember = Remember::Last(nvf_coop::online::Code::parse("K7Q-M2X").unwrap());
+        screen.selected = acts(&screen, &LobbyState::default()).iter().position(|a| *a == Act::UseLastCode).unwrap();
+        let mut app = join_input_app(screen);
+        app.update(); // Skip the opening frame.
+        let enter = |state, repeat| KeyboardInput {
+            key_code: KeyCode::Enter, logical_key: Key::Enter, state,
+            text: None, repeat, window: Entity::PLACEHOLDER,
+        };
+        app.world_mut().write_message(enter(ButtonState::Pressed, false));
+        app.update();
+        assert_eq!(app.world().resource::<LobbyScreen>().typed, "K7Q-M2X");
+        assert!(app.world().resource::<Messages<LobbyRequest>>().is_empty());
+        app.world_mut().write_message(enter(ButtonState::Pressed, true));
+        app.update();
+        assert!(app.world().resource::<Messages<LobbyRequest>>().is_empty());
+        app.world_mut().write_message(enter(ButtonState::Released, false));
+        app.update();
+        app.world_mut().write_message(enter(ButtonState::Pressed, false));
+        app.update();
+        let mut asks = app.world_mut().resource_mut::<Messages<LobbyRequest>>();
+        assert_eq!(asks.drain().collect::<Vec<_>>(), vec![LobbyRequest::Find { code: "K7Q-M2X".into(), password: String::new() }]);
     }
 
     /// The join screen: the code, then the search, then the lobby joined.
@@ -2640,16 +2845,16 @@ mod tests {
         screen.typed = "192.168.1.20:47960".into();
         let idle = LobbyState::default();
         assert!(typing(&screen, &idle));
-        assert_eq!(acts(&screen, &idle), vec![Act::TabCode, Act::TabBrowse, Act::CodeBox, Act::JoinPasswordBox, Act::Join, Act::Back]);
+        assert_eq!(acts(&screen, &idle), vec![Act::TabCode, Act::TabBrowse, Act::CodeBox, Act::JoinPasswordBox, Act::Join, Act::RememberCode, Act::Back]);
         assert_eq!(acts(&screen, &idle)[screen.selected], Act::CodeBox, "the code box is chosen as the screen opens");
         assert_eq!(sink(&screen, &idle), Some(Sink::Code));
         assert!(pieces(&screen, &idle).contains(&Piece::Input(Act::CodeBox, "192.168.1.20:47960".into())));
         let finding = LobbyState { joining: Joining::Finding, ..default() };
         assert!(!typing(&screen, &finding));
         assert_eq!(acts(&screen, &finding), vec![Act::Back]);
-        let found = LobbyState { joining: Joining::Found, guest: true, players: vec!["Cass (you)".into(), "Veronica (host)".into()], ..default() };
+        let found = LobbyState { joining: Joining::Found, guest: true, players: vec!["Cleo (you)".into(), "Valentia (host)".into()], ..default() };
         assert_eq!(acts(&screen, &found), vec![Act::Leave, Act::Back]);
-        assert!(pieces(&screen, &found).contains(&Piece::Line("You are in Veronica's lobby.".into(), Shade::Bright)));
+        assert!(pieces(&screen, &found).contains(&Piece::Line("You are in Valentia's lobby.".into(), Shade::Bright)));
         let failed = LobbyState { joining: Joining::Failed("No answer.".into()), ..default() };
         assert!(pieces(&screen, &failed).contains(&Piece::Line("No answer.".into(), Shade::Bright)));
     }
@@ -2657,7 +2862,7 @@ mod tests {
     #[test]
     fn the_host_lets_players_in_and_kicks_or_bans_guests() {
         let screen = opened(Mode::Host);
-        let state = LobbyState { hosting: Hosting::Open { code: "K7Q-M2X".into(), note: None }, guests: vec![(1, "Cass".into())], asks: vec![(7, "Boone".into())], ..default() };
+        let state = LobbyState { hosting: Hosting::Open { code: "K7Q-M2X".into(), note: None }, guests: vec![(1, "Cleo".into())], asks: vec![(7, "Brock".into())], ..default() };
         let list = acts(&screen, &state);
         assert_eq!(list, vec![Act::LetIn(7), Act::TurnAway(7), Act::Kick(1), Act::Ban(1), Act::Close, Act::Back]);
         let buttons: Vec<Act> = pieces(&screen, &state).into_iter().filter_map(|p| if let Piece::Button(a, _) = p { Some(a) } else { None }).collect();
@@ -2668,7 +2873,7 @@ mod tests {
     fn a_full_lobby_of_six_lists_every_player_and_fits_the_screen() {
         // The lobby takes the host and `nvf_coop::net::MAX_GUESTS` (5) guests.
         let screen = opened(Mode::Host);
-        let names = ["Veronica (host, you)", "Cass", "Boone", "Arcade", "Lily", "Raul"];
+        let names = ["Valentia (host, you)", "Cleo", "Brock", "Arnold", "Lola", "Rolf"];
         let state = LobbyState { hosting: Hosting::Open { code: "ABCD-EFGH".into(), note: None }, players: names.iter().map(|n| n.to_string()).collect(), ..default() };
         let p = pieces(&screen, &state);
         for n in names {
@@ -2731,7 +2936,7 @@ mod tests {
     }
 
     fn lobby_row(code: &str, title: &str, players: u8, ping: Option<u32>) -> PublicLobby {
-        PublicLobby { code: code.into(), title: title.into(), host_name: "Host".into(), place: "Goodsprings".into(), players, max_players: 6, ping_ms: ping, host_fp: format!("fp{code}"), region: "OC/AU".into(), ..default() }
+        PublicLobby { code: code.into(), title: title.into(), host_name: "Host".into(), place: "Dustyhollow".into(), players, max_players: 6, ping_ms: ping, host_fp: format!("fp{code}"), region: "OC/AU".into(), ..default() }
     }
 
     /// The Browse tab (docs/design/coop-lobby-browser.md §7): favourites first, then by
@@ -2844,7 +3049,7 @@ mod tests {
     }
 
     fn guest_state() -> LobbyState {
-        LobbyState { players: vec!["Cass (you)".into(), "Veronica (host)".into()], guest: true, ..default() }
+        LobbyState { players: vec!["Cleo (you)".into(), "Valentia (host)".into()], guest: true, ..default() }
     }
 
     fn guest_screen(on: Option<bool>, busy: &[&str]) -> LobbyScreen {
@@ -2873,14 +3078,14 @@ mod tests {
         let mut unset = guest_screen(None, &[]);
         assert_eq!(sync_press(&mut unset, &state, Act::QuestSync), Some(Some(LobbyRequest::QuestSync(true))));
         // Part way through: the box first.
-        let mut busy = guest_screen(Some(true), &["Heartache by the Number", "Ring-a-Ding-Ding!"]);
+        let mut busy = guest_screen(Some(true), &["A Made-Up Errand", "Second Errand!"]);
         assert_eq!(sync_press(&mut busy, &state, Act::QuestSync), Some(None));
         assert_eq!(busy.confirm, Some(Confirm::SyncOff));
         assert_eq!(acts(&busy, &state), vec![Act::Confirm, Act::Cancel]);
         assert_eq!(busy.selected, 1, "Cancel chosen");
         let p = pieces(&busy, &state);
         assert!(p.contains(&Piece::Title("Turn Off Quest Sync?".into())));
-        assert!(p.iter().any(|x| matches!(x, Piece::Line(t, _) if t.contains("Heartache by the Number, Ring-a-Ding-Ding!") && t.contains("stay at their current stage"))), "{p:?}");
+        assert!(p.iter().any(|x| matches!(x, Piece::Line(t, _) if t.contains("A Made-Up Errand, Second Errand!") && t.contains("stay at their current stage"))), "{p:?}");
         assert!(p.contains(&Piece::Button(Act::Confirm, "Turn Off".into())) && p.contains(&Piece::Button(Act::Cancel, "Cancel".into())));
         assert_eq!(sync_press(&mut busy, &state, Act::Cancel), Some(None));
         assert_eq!(busy.confirm, None);
@@ -2927,12 +3132,12 @@ mod tests {
         screen.selected = house;
         // A House quest part way through: the box, naming it, then back on its row.
         screen.sync.sat_out = 0;
-        screen.sync.busy = vec!["The House Always Wins, I".into()];
-        screen.sync.busy_by_line = vec![(house, vec!["The House Always Wins, I".into()])];
+        screen.sync.busy = vec!["Third Errand, I".into()];
+        screen.sync.busy_by_line = vec![(house, vec!["Third Errand, I".into()])];
         assert_eq!(sync_press(&mut screen, &state, Act::Line(house)), Some(None));
         let p = pieces(&screen, &state);
         assert!(p.contains(&Piece::Title("Sit Out Mr. House?".into())), "{p:?}");
-        assert!(p.iter().any(|x| matches!(x, Piece::Line(t, _) if t.contains("If you sit out Mr. House now") && t.contains("The House Always Wins, I"))));
+        assert!(p.iter().any(|x| matches!(x, Piece::Line(t, _) if t.contains("If you sit out Mr. House now") && t.contains("Third Errand, I"))));
         assert_eq!(sync_press(&mut screen, &state, Act::Confirm), Some(Some(LobbyRequest::SitOut { line: house, out: true })));
         assert!(screen.lines && screen.confirm.is_none());
         assert_eq!(acts(&screen, &state)[screen.selected], Act::Line(house));
@@ -2963,7 +3168,7 @@ mod tests {
         let names: Vec<String> = (1..=5).map(|i| format!("Guest {i} (direct, {} ms)", 30 + i)).collect();
         let state = LobbyState {
             hosting: Hosting::Open { code: "ABCD-EFGH".into(), note: None },
-            players: std::iter::once("Cass (host, you)".to_string()).chain(names.clone()).collect(),
+            players: std::iter::once("Cleo (host, you)".to_string()).chain(names.clone()).collect(),
             guests: names.iter().enumerate().map(|(i, n)| (i as u8 + 1, n.clone())).collect(),
             ..default()
         };
@@ -3046,8 +3251,35 @@ mod tests {
         assert!(!acts(&host, &state).iter().any(|a| matches!(a, Act::Emotes)));
     }
 
-    /// The menu's three tabs and what is on each, for the host (everything editable but the
-    /// guest's own switch) and for a guest (only its progression switch and its emotes).
+    /// The Username row: a box chosen and typed into, cut to the wire's name limit.
+    #[test]
+    fn the_username_row_is_a_box_typed_like_the_join_code() {
+        use crate::lobby_settings::{LobbySettings, ROWS};
+        let state = LobbyState::default();
+        let mut screen = opened(Mode::Options);
+        screen.rows = view_of(&LobbySettings::default(), false);
+        screen.lobby_tab = LobbyTab::Social;
+        let name = ROWS.iter().position(|r| r.key == "username").unwrap();
+        // Clicking without a preceding hover must focus the box from another row.
+        assert_eq!(sink(&screen, &state), None);
+        run_take(&mut screen, &state, &[Act::Setting(name)]);
+        assert_eq!(sink(&screen, &state), Some(Sink::Row(name)));
+        assert_eq!(screen.set_ask, None);
+        assert!(pieces(&screen, &state).contains(&Piece::Input(Act::Setting(name), "Username: (Courier / character name)".into())));
+        screen.field_row = Some(name);
+        type_into(&mut screen, Sink::Row(name), "Six\u{7}");
+        assert_eq!(screen.field, "Six");
+        assert!(pieces(&screen, &state).contains(&Piece::Input(Act::Setting(name), "Username: Six".into())));
+        type_into(&mut screen, Sink::Row(name), &"\u{e9}".repeat(40));
+        assert!(screen.field.len() <= 32 && screen.field.len() >= 31, "cut to the wire's name limit");
+        screen.field = "x".repeat(31);
+        type_into(&mut screen, Sink::Row(name), "\u{e9}Z");
+        assert_eq!(screen.field, "x".repeat(31), "a paste keeps only the prefix that fits");
+        assert_eq!(enter_in(&screen, Sink::Row(name)), None, "Enter moves on");
+        screen.close();
+        assert_eq!(screen.field_row, None);
+    }
+
     #[test]
     fn mute_is_a_button_per_other_player_on_the_social_tab() {
         use crate::coop_mates::{Mate, SocialMates};
@@ -3062,7 +3294,7 @@ mod tests {
         let list = mutes_of(Some(&chat), Some(&mates));
         assert_eq!(list, vec![(2, "Ada".to_string(), false), (3, "Bo".to_string(), true)]);
 
-        let state = LobbyState { players: vec!["Cass (you)".into(), "Ada".into(), "Bo".into()], guest: true, ..default() };
+        let state = LobbyState { players: vec!["Cleo (you)".into(), "Ada".into(), "Bo".into()], guest: true, ..default() };
         let mut screen = opened(Mode::Options);
         screen.mutes = list;
         let tabs = LobbyTab::ALL.map(Act::Pane).to_vec();
@@ -3110,7 +3342,7 @@ mod tests {
         let tabs = LobbyTab::ALL.map(Act::Pane).to_vec();
         // Gameplay.
         let rows: Vec<&str> = acts(&host, &state).into_iter().map(key).filter(|k| !k.is_empty()).collect();
-        assert_eq!(rows, ["friendly-fire", "kill-in-conversation", "difficulty-lock", "coop-ask", "coop-voice-range", "shared-faction-standing", "shared-loot", "respawn-wait"]);
+        assert_eq!(rows, ["friendly-fire", "kill-in-conversation", "difficulty-lock", "vats-style-lock", "coop-ask", "coop-voice-range", "shared-faction-standing", "shared-loot", "respawn-wait"]);
         assert_eq!(acts(&host, &state)[..3], tabs[..]);
         let p = pieces(&host, &state);
         assert!(p.contains(&Piece::Title("Lobby".into())));
@@ -3126,9 +3358,10 @@ mod tests {
         assert!(pieces(&host, &open).contains(&Piece::Line(GUEST_ONLY.into(), Shade::Dim)));
         // Social: Emotes, and the games options.
         run_take(&mut host, &state, &[tabs[2]]);
-        let list = acts(&host, &state);
+        let list = acts(&host, &open);
         assert!(list.contains(&Act::Emotes));
-        assert_eq!(list.into_iter().map(key).filter(|k| !k.is_empty()).collect::<Vec<_>>(), ["extra-coop-games", "party-mode", "chat-limit"]);
+        assert_eq!(list.into_iter().map(key).filter(|k| !k.is_empty()).collect::<Vec<_>>(), ["extra-coop-games", "party-mode", "listen", "listen-skills", "chat-limit"]);
+        assert!(pieces(&host, &open).contains(&Piece::Off("Username: (Courier / character name)".into())));
         // A press asks for the row turned over; the store keeps it next frame.
         let games = ROWS.iter().position(|r| r.key == "extra-coop-games").unwrap();
         run_take(&mut host, &state, &[Act::Setting(games)]);
@@ -3155,7 +3388,8 @@ mod tests {
         run_take(&mut guest, &gs, &[Act::Back]);
         assert!(!guest.lines && guest.mode == Some(Mode::Options));
         run_take(&mut guest, &gs, &[tabs[2]]);
-        assert_eq!(acts(&guest, &gs), [tabs.clone(), vec![Act::Emotes, Act::Back]].concat(), "Social: Emotes only; the games options are the host's");
+        let listen = ROWS.iter().position(|r| r.key == "listen").unwrap();
+        assert_eq!(acts(&guest, &gs), [tabs.clone(), vec![Act::Emotes, Act::Setting(listen), Act::Back]].concat(), "Social: Emotes and its own listening row; the games options are the host's, the username is locked during a session");
         let p = pieces(&guest, &gs);
         assert!(p.contains(&Piece::Off("Extra co-op games: On".into())));
         assert!(fits(&p));
@@ -3260,7 +3494,7 @@ mod tests {
 
     /// The Lobby menu's buttons never move with the cursor: on every tab, for host and guest,
     /// the pieces' places are the same whichever button is chosen; the note stands under the
-    /// grid and Back, in a slot kept when it is empty; Social is a two-by-two grid.
+    /// grid and Back, in a slot kept when it is empty.
     #[test]
     fn the_lobby_menus_buttons_keep_still_as_the_cursor_moves() {
         use crate::lobby_settings::LobbySettings;
@@ -3285,18 +3519,22 @@ mod tests {
                 }
             }
         }
-        // Social (host): Emotes, the two games options, the chat length and Back, two and two
-        // (Back alone on the last row); Emotes' note under them while it is chosen, the slot
-        // kept empty while a tab is.
+        // Social (host): Username has its own line under Emotes; the games options, the two
+        // listening rows, the chat length and Back follow in even rows (as many across as the
+        // longest words leave room for, `place`).
         host.lobby_tab = LobbyTab::Social;
         let list = acts(&host, &host_state);
         host.selected = list.iter().position(|a| *a == Act::Emotes).unwrap();
         let p = pieces(&host, &host_state);
-        let grid: Vec<Slot> = slots_of(&p).into_iter().zip(&p).filter(|(_, x)| matches!(x, Piece::Button(..))).map(|(s, _)| s).collect();
-        assert_eq!(grid.len(), 5);
-        assert_eq!((grid[0].y, grid[1].y, grid[2].y, grid[3].y), (grid[0].y, grid[0].y, grid[2].y, grid[2].y), "rows of two");
-        assert!(grid[2].y > grid[0].y);
-        assert!(grid[4].y > grid[2].y, "Back on a row of its own");
+        let grid: Vec<Slot> = slots_of(&p).into_iter().zip(&p).filter(|(_, x)| matches!(x, Piece::Button(..) | Piece::Input(..))).map(|(s, _)| s).collect();
+        assert_eq!(grid.len(), 8);
+        assert!(grid[0].y < grid[1].y && grid[1].y < grid[2].y, "Username has its own line");
+        let rest = &grid[2..];
+        let across = rest.iter().filter(|s| s.y == rest[0].y).count();
+        for (k, s) in rest.iter().enumerate() {
+            assert_eq!(s.y, rest[k - k % across].y, "rows of {across}: {grid:?}");
+        }
+        assert!(rest[5].y > rest[0].y, "Back is on the last row: {grid:?}");
         assert!(matches!(p.last(), Some(Piece::Note(t, _)) if t.starts_with("Emotes:")), "{p:?}");
         assert!(!p.iter().any(|x| matches!(x, Piece::Line(t, _) if t.starts_with("Emotes:"))), "no note above the grid");
         host.selected = 0;

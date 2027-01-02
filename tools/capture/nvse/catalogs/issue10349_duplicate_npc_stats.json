@@ -1,0 +1,211 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "issue10349_duplicate_npc_stats",
+  "description": "Console-only UDF replays. Use a fresh isolated session per batch at GSProspectorSaloonInterior. See actor-flags.md section 7. Do not save.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "ShowOffNVSE Plugin": "184",
+    "JohnnyGuitarNVSE": "528",
+    "lStewieAl's Tweaks": "1005"
+  },
+  "batches": [
+    {
+      "id": "issue10349_v5",
+      "title": "DuplicateNPCStats v5",
+      "extender": "xNVSE 6.4.9",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "ShowOffNVSE.dll",
+        "johnnyguitar.dll",
+        "nvse_stewie_tweaks.dll"
+      ],
+      "probes": [
+        {
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "ShowOffNVSE.dll",
+            "johnnyguitar.dll",
+            "nvse_stewie_tweaks.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "id": "dup10_post",
+          "spec_file": "docs/spec-notes/actor-flags.md",
+          "spec_line": 166,
+          "functions_tested": [
+            "DuplicateNPCStats",
+            "GetBaseAV",
+            "GetLevel",
+            "GetClass"
+          ],
+          "claim": "DuplicateNPCStats v5",
+          "expected": "Both siblings share the new base skills and Health.",
+          "script_lines": [
+            "ref bBarrows = GetFormFromMod \"FalloutNV.esm\" \"0156F0\"",
+            "ref rA1 = Player.PlaceAtMe bBarrows 1",
+            "ref rA2 = Player.PlaceAtMe bBarrows 1",
+            "int flB = GetActorBaseFlagsLow bBarrows",
+            "SetActorBaseFlagsLow (flB | 16) bBarrows",
+            "ref bBenny = GetFormFromMod \"FalloutNV.esm\" \"0E2F82\"",
+            "ref rBenny = Player.PlaceAtMe bBenny 1",
+            "ref cB = rBenny.GetClass",
+            "PrintToConsole \"PROBE|dup10_src|bennyCls=%i bennyLvl=%g bennyStr=%g bennyGuns=%g bennyMed=%g bennySpch=%g bennyHP=%g\" cB (rBenny.GetLevel) (rBenny.GetBaseAV Strength) (rBenny.GetBaseAV Guns) (rBenny.GetBaseAV Medicine) (rBenny.GetBaseAV Speech) (rBenny.GetBaseAV Health)",
+            "PrintToConsole \"PROBE|dup10_pre|a1Lvl=%g a1Str=%g a1Guns=%g a1Med=%g a1Spch=%g a1HP=%g\" (rA1.GetLevel) (rA1.GetBaseAV Strength) (rA1.GetBaseAV Guns) (rA1.GetBaseAV Medicine) (rA1.GetBaseAV Speech) (rA1.GetBaseAV Health)",
+            "rA1.DuplicateNPCStats rBenny",
+            "ref cA = rA1.GetClass",
+            "PrintToConsole \"PROBE|dup10_post|a1Cls=%i a1Lvl=%g a1Str=%g a1Guns=%g a1Med=%g a1Spch=%g a1HP=%g\" cA (rA1.GetLevel) (rA1.GetBaseAV Strength) (rA1.GetBaseAV Guns) (rA1.GetBaseAV Medicine) (rA1.GetBaseAV Speech) (rA1.GetBaseAV Health)",
+            "PrintToConsole \"PROBE|dup10_sib|a2Lvl=%g a2Str=%g a2Guns=%g a2Spch=%g a2HP=%g\" (rA2.GetLevel) (rA2.GetBaseAV Strength) (rA2.GetBaseAV Guns) (rA2.GetBaseAV Speech) (rA2.GetBaseAV Health)"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "issue10349_v9",
+      "title": "DuplicateNPCStats v9",
+      "extender": "xNVSE 6.4.9",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "ShowOffNVSE.dll",
+        "johnnyguitar.dll",
+        "nvse_stewie_tweaks.dll"
+      ],
+      "probes": [
+        {
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "ShowOffNVSE.dll",
+            "johnnyguitar.dll",
+            "nvse_stewie_tweaks.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "id": "p4_post_pl",
+          "spec_file": "docs/spec-notes/actor-flags.md",
+          "spec_line": 166,
+          "functions_tested": [
+            "DuplicateNPCStats",
+            "GetBaseAV",
+            "GetLevel",
+            "GetClass"
+          ],
+          "claim": "DuplicateNPCStats v9",
+          "expected": "Base Health follows stored Endurance and level. Player Guns rises while tested attributes hold.",
+          "script_lines": [
+            "ref rStep0 = CompileScript \"nvseprobe_gmst.gek\"",
+            "Call rStep0",
+            "ref rStep1 = CompileScript \"nvseprobe_pair1.gek\"",
+            "Call rStep1",
+            "ref rStep2 = CompileScript \"nvseprobe_pair2.gek\"",
+            "Call rStep2",
+            "ref rStep3 = CompileScript \"nvseprobe_pair4.gek\"",
+            "Call rStep3"
+          ],
+          "helper_scripts": {
+            "nvseprobe_gmst.gek": [
+              "begin Function {}",
+              "  float fV_em = GetNumericGameSetting \"fAVDHealthEnduranceMult\"",
+              "  float fV_eo = GetNumericGameSetting \"fAVDHealthEnduranceOffset\"",
+              "  float fV_lm = GetNumericGameSetting \"fAVDHealthLevelMult\"",
+              "  float fV_nb = GetNumericGameSetting \"fNPCHealthLevelBonus\"",
+              "  float fV_pm = GetNumericGameSetting \"fPCBaseHealthMult\"",
+              "  PrintToConsole \"PROBE|gmst|fAVDHealthEnduranceMult=%g fAVDHealthEnduranceOffset=%g fAVDHealthLevelMult=%g fNPCHealthLevelBonus=%g fPCBaseHealthMult=%g\" fV_em fV_eo fV_lm fV_nb fV_pm",
+              "end"
+            ],
+            "nvseprobe_pair1.gek": [
+              "begin Function {}",
+              "  ref rV_bBarrows = GetFormFromMod \"FalloutNV.esm\" \"0156F0\"",
+              "  ref rV_bBenny = GetFormFromMod \"FalloutNV.esm\" \"0E2F82\"",
+              "  int iV_flB0 = GetActorBaseFlagsLow rV_bBarrows",
+              "  int iV_flS0 = GetActorBaseFlagsLow rV_bBenny",
+              "  PrintToConsole \"PROBE|base_init|bBarrowsFl=%g bBennyFl=%g\" iV_flB0 iV_flS0",
+              "  ref rV_a1 = Player.PlaceAtMe rV_bBarrows 1",
+              "  ref rV_a2 = Player.PlaceAtMe rV_bBarrows 1",
+              "  ref rV_benny = Player.PlaceAtMe rV_bBenny 1",
+              "  ref rV_cls",
+              "  let rV_cls := rV_a1.GetClass",
+              "  PrintToConsole \"PROBE|pre_ac_a1|lvl=%g fl=%g cls=%i bEnd=%g avEnd=%g pEnd=%g bHP=%g avHP=%g pHP=%g\" (rV_a1.GetLevel) (GetActorBaseFlagsLow rV_bBarrows) rV_cls (rV_a1.GetBaseAV Endurance) (rV_a1.GetAV Endurance) (rV_a1.GetPermanentActorValue Endurance) (rV_a1.GetBaseAV Health) (rV_a1.GetAV Health) (rV_a1.GetPermanentActorValue Health)",
+              "  SetActorBaseFlagsLow (iV_flB0 | 16) rV_bBarrows",
+              "  let rV_cls := rV_benny.GetClass",
+              "  PrintToConsole \"PROBE|p1_pre_src|lvl=%g fl=%g cls=%i bEnd=%g avEnd=%g pEnd=%g bHP=%g avHP=%g pHP=%g\" (rV_benny.GetLevel) (GetActorBaseFlagsLow rV_bBenny) rV_cls (rV_benny.GetBaseAV Endurance) (rV_benny.GetAV Endurance) (rV_benny.GetPermanentActorValue Endurance) (rV_benny.GetBaseAV Health) (rV_benny.GetAV Health) (rV_benny.GetPermanentActorValue Health)",
+              "  PrintToConsole \"PROBE|p1_pre_src_sp|S=%g P=%g E=%g C=%g I=%g A=%g L=%g\" (rV_benny.GetAV Strength) (rV_benny.GetAV Perception) (rV_benny.GetAV Endurance) (rV_benny.GetAV Charisma) (rV_benny.GetAV Intelligence) (rV_benny.GetAV Agility) (rV_benny.GetAV Luck)",
+              "  let rV_cls := rV_a1.GetClass",
+              "  PrintToConsole \"PROBE|p1_pre_a1|lvl=%g fl=%g cls=%i bEnd=%g avEnd=%g pEnd=%g bHP=%g avHP=%g pHP=%g\" (rV_a1.GetLevel) (GetActorBaseFlagsLow rV_bBarrows) rV_cls (rV_a1.GetBaseAV Endurance) (rV_a1.GetAV Endurance) (rV_a1.GetPermanentActorValue Endurance) (rV_a1.GetBaseAV Health) (rV_a1.GetAV Health) (rV_a1.GetPermanentActorValue Health)",
+              "  PrintToConsole \"PROBE|p1_pre_a1_sp|S=%g P=%g E=%g C=%g I=%g A=%g L=%g\" (rV_a1.GetAV Strength) (rV_a1.GetAV Perception) (rV_a1.GetAV Endurance) (rV_a1.GetAV Charisma) (rV_a1.GetAV Intelligence) (rV_a1.GetAV Agility) (rV_a1.GetAV Luck)",
+              "  rV_a1.DuplicateNPCStats rV_benny",
+              "  let rV_cls := rV_a1.GetClass",
+              "  PrintToConsole \"PROBE|p1_post_a1|lvl=%g fl=%g cls=%i bEnd=%g avEnd=%g pEnd=%g bHP=%g avHP=%g pHP=%g\" (rV_a1.GetLevel) (GetActorBaseFlagsLow rV_bBarrows) rV_cls (rV_a1.GetBaseAV Endurance) (rV_a1.GetAV Endurance) (rV_a1.GetPermanentActorValue Endurance) (rV_a1.GetBaseAV Health) (rV_a1.GetAV Health) (rV_a1.GetPermanentActorValue Health)",
+              "  PrintToConsole \"PROBE|p1_post_a1_sp|S=%g P=%g E=%g C=%g I=%g A=%g L=%g\" (rV_a1.GetAV Strength) (rV_a1.GetAV Perception) (rV_a1.GetAV Endurance) (rV_a1.GetAV Charisma) (rV_a1.GetAV Intelligence) (rV_a1.GetAV Agility) (rV_a1.GetAV Luck)",
+              "  let rV_cls := rV_a2.GetClass",
+              "  PrintToConsole \"PROBE|p1_post_a2|lvl=%g fl=%g cls=%i bEnd=%g avEnd=%g pEnd=%g bHP=%g avHP=%g pHP=%g\" (rV_a2.GetLevel) (GetActorBaseFlagsLow rV_bBarrows) rV_cls (rV_a2.GetBaseAV Endurance) (rV_a2.GetAV Endurance) (rV_a2.GetPermanentActorValue Endurance) (rV_a2.GetBaseAV Health) (rV_a2.GetAV Health) (rV_a2.GetPermanentActorValue Health)",
+              "  let rV_cls := rV_benny.GetClass",
+              "  PrintToConsole \"PROBE|p1_post_src|lvl=%g fl=%g cls=%i bEnd=%g avEnd=%g pEnd=%g bHP=%g avHP=%g pHP=%g\" (rV_benny.GetLevel) (GetActorBaseFlagsLow rV_bBenny) rV_cls (rV_benny.GetBaseAV Endurance) (rV_benny.GetAV Endurance) (rV_benny.GetPermanentActorValue Endurance) (rV_benny.GetBaseAV Health) (rV_benny.GetAV Health) (rV_benny.GetPermanentActorValue Health)",
+              "end"
+            ],
+            "nvseprobe_pair2.gek": [
+              "begin Function {}",
+              "  ref rV_bBarrows = GetFormFromMod \"FalloutNV.esm\" \"0156F0\"",
+              "  ref rV_bBenny = GetFormFromMod \"FalloutNV.esm\" \"0E2F82\"",
+              "  float fV_bl0 = GetActorLevelingData 0 rV_bBarrows",
+              "  float fV_bl1 = GetActorLevelingData 1 rV_bBarrows",
+              "  float fV_bl2 = GetActorLevelingData 2 rV_bBarrows",
+              "  float fV_sl0 = GetActorLevelingData 0 rV_bBenny",
+              "  float fV_sl1 = GetActorLevelingData 1 rV_bBenny",
+              "  float fV_sl2 = GetActorLevelingData 2 rV_bBenny",
+              "  PrintToConsole \"PROBE|lvl_data|bBarrows=(%g,%g,%g) bBenny=(%g,%g,%g)\" fV_bl0 fV_bl1 fV_bl2 fV_sl0 fV_sl1 fV_sl2",
+              "  SetActorLevelingData 0 6 rV_bBenny",
+              "  ref rV_a1 = Player.PlaceAtMe rV_bBarrows 1",
+              "  ref rV_benny6 = Player.PlaceAtMe rV_bBenny 1",
+              "  PrintToConsole \"PROBE|p2_pre_src|lvl=%g ld0=%g bEnd=%g avEnd=%g bHP=%g avHP=%g pHP=%g\" (rV_benny6.GetLevel) (GetActorLevelingData 0 rV_bBenny) (rV_benny6.GetBaseAV Endurance) (rV_benny6.GetAV Endurance) (rV_benny6.GetBaseAV Health) (rV_benny6.GetAV Health) (rV_benny6.GetPermanentActorValue Health)",
+              "  rV_a1.DuplicateNPCStats rV_benny6",
+              "  PrintToConsole \"PROBE|p2_post_a1|lvl=%g ld0=%g bEnd=%g avEnd=%g bHP=%g avHP=%g pHP=%g\" (rV_a1.GetLevel) (GetActorLevelingData 0 rV_bBarrows) (rV_a1.GetBaseAV Endurance) (rV_a1.GetAV Endurance) (rV_a1.GetBaseAV Health) (rV_a1.GetAV Health) (rV_a1.GetPermanentActorValue Health)",
+              "  SetActorLevelingData 0 1 rV_bBenny",
+              "  ref rV_bennyE = Player.PlaceAtMe rV_bBenny 1",
+              "  rV_bennyE.SetAV Endurance 7",
+              "  PrintToConsole \"PROBE|p3a_pre_src|lvl=%g ld0=%g bEnd=%g avEnd=%g pEnd=%g bHP=%g avHP=%g pHP=%g\" (rV_bennyE.GetLevel) (GetActorLevelingData 0 rV_bBenny) (rV_bennyE.GetBaseAV Endurance) (rV_bennyE.GetAV Endurance) (rV_bennyE.GetPermanentActorValue Endurance) (rV_bennyE.GetBaseAV Health) (rV_bennyE.GetAV Health) (rV_bennyE.GetPermanentActorValue Health)",
+              "  rV_a1.DuplicateNPCStats rV_bennyE",
+              "  PrintToConsole \"PROBE|p3a_post_a1|lvl=%g ld0=%g bEnd=%g avEnd=%g pEnd=%g bHP=%g avHP=%g pHP=%g\" (rV_a1.GetLevel) (GetActorLevelingData 0 rV_bBarrows) (rV_a1.GetBaseAV Endurance) (rV_a1.GetAV Endurance) (rV_a1.GetPermanentActorValue Endurance) (rV_a1.GetBaseAV Health) (rV_a1.GetAV Health) (rV_a1.GetPermanentActorValue Health)",
+              "  rV_bennyE.SetAV Endurance 9",
+              "  PrintToConsole \"PROBE|p3b_pre_src|lvl=%g ld0=%g bEnd=%g avEnd=%g pEnd=%g bHP=%g avHP=%g pHP=%g\" (rV_bennyE.GetLevel) (GetActorLevelingData 0 rV_bBenny) (rV_bennyE.GetBaseAV Endurance) (rV_bennyE.GetAV Endurance) (rV_bennyE.GetPermanentActorValue Endurance) (rV_bennyE.GetBaseAV Health) (rV_bennyE.GetAV Health) (rV_bennyE.GetPermanentActorValue Health)",
+              "  rV_a1.DuplicateNPCStats rV_bennyE",
+              "  PrintToConsole \"PROBE|p3b_post_a1|lvl=%g ld0=%g bEnd=%g avEnd=%g pEnd=%g bHP=%g avHP=%g pHP=%g\" (rV_a1.GetLevel) (GetActorLevelingData 0 rV_bBarrows) (rV_a1.GetBaseAV Endurance) (rV_a1.GetAV Endurance) (rV_a1.GetPermanentActorValue Endurance) (rV_a1.GetBaseAV Health) (rV_a1.GetAV Health) (rV_a1.GetPermanentActorValue Health)",
+              "end"
+            ],
+            "nvseprobe_pair4.gek": [
+              "begin Function {}",
+              "  ref rV_bBenny = GetFormFromMod \"FalloutNV.esm\" \"0E2F82\"",
+              "  ref rV_benny = Player.PlaceAtMe rV_bBenny 1",
+              "  PrintToConsole \"PROBE|p4_pre_pl|lvl=%g bEnd=%g avEnd=%g pEnd=%g bHP=%g avHP=%g pHP=%g S=%g Guns=%g Med=%g Spch=%g\" (Player.GetLevel) (Player.GetBaseAV Endurance) (Player.GetAV Endurance) (Player.GetPermanentActorValue Endurance) (Player.GetBaseAV Health) (Player.GetAV Health) (Player.GetPermanentActorValue Health) (Player.GetBaseAV Strength) (Player.GetBaseAV Guns) (Player.GetBaseAV Medicine) (Player.GetBaseAV Speech)",
+              "  Player.DuplicateNPCStats rV_benny",
+              "  PrintToConsole \"PROBE|p4_post_pl|lvl=%g bEnd=%g avEnd=%g pEnd=%g bHP=%g avHP=%g pHP=%g S=%g Guns=%g Med=%g Spch=%g\" (Player.GetLevel) (Player.GetBaseAV Endurance) (Player.GetAV Endurance) (Player.GetPermanentActorValue Endurance) (Player.GetBaseAV Health) (Player.GetAV Health) (Player.GetPermanentActorValue Health) (Player.GetBaseAV Strength) (Player.GetBaseAV Guns) (Player.GetBaseAV Medicine) (Player.GetBaseAV Speech)",
+              "end"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

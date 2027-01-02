@@ -25,6 +25,12 @@ pub const BUDGET: u64 = 512 * MIB;
 /// The longest side a background is drawn from; bigger ones are shrunk to it (or to the
 /// graphics card's largest texture, when that is smaller).
 pub const TARGET: u32 = 3840;
+/// Caps for code-mod source pictures (PNG or JPEG only) [design].
+pub const MOD_MAX_FILE: u64 = 512 * 1024;
+pub const MOD_MAX_SIDE: u32 = 4096;
+pub const MOD_MAX_PIXELS: u64 = 8 * MIB;
+pub const MOD_BUDGET: u64 = 128 * MIB;
+pub const MOD_TARGET: u32 = 640;
 /// The longest file name kept in theme.json.
 pub const MAX_NAME: usize = 255;
 /// The picture kinds read, by their usual extensions.
@@ -50,8 +56,6 @@ pub enum Reason {
     NoPath,
     StillReading,
     PlainPath,
-    Hidden,
-    Solid,
 }
 
 impl Reason {
@@ -74,8 +78,6 @@ impl Reason {
             Reason::NoPath => "Drop the file from a folder, or type its path.",
             Reason::StillReading => "A picture in this theme is still being read; try again in a moment or restart the launcher.",
             Reason::PlainPath => "Paste a plain path.",
-            Reason::Hidden => "Picture hidden: text is hard to read.",
-            Reason::Solid => "Picture hidden: these colours need solid panels to keep text readable.",
         }
     }
 }
@@ -219,10 +221,17 @@ fn progressive_components(bytes: &[u8]) -> Option<u8> {
 /// shrunk picture twice over as RGBA (the resize's output and the RGBA copy), at the largest
 /// size a picture is shrunk to: measured on 8000 px pictures, the decode's peak was up to 1.22x
 /// the estimate without them (`decode_peaks_against_the_estimate`, the design doc).
-pub fn estimate(bytes: &[u8], format: ImageFormat, width: u32, height: u32, output: u64) -> u64 {
+fn estimate_for(
+    bytes: &[u8],
+    format: ImageFormat,
+    width: u32,
+    height: u32,
+    output: u64,
+    target_side: u32,
+) -> u64 {
     let pixels = width as u64 * height as u64;
     let file = bytes.len() as u64;
-    let (sw, sh) = shrunk(width, height, TARGET);
+    let (sw, sh) = shrunk(width, height, target_side);
     let shrink = 2 * 4 * sw as u64 * sh as u64;
     shrink
         + match (format, progressive_components(bytes)) {
@@ -230,6 +239,11 @@ pub fn estimate(bytes: &[u8], format: ImageFormat, width: u32, height: u32, outp
             (ImageFormat::Jpeg, None) => output + file,
             _ => output * 2 + file,
         }
+}
+
+#[cfg(test)]
+pub fn estimate(bytes: &[u8], format: ImageFormat, width: u32, height: u32, output: u64) -> u64 {
+    estimate_for(bytes, format, width, height, output, TARGET)
 }
 
 /// The size a picture of `w` by `h` is shrunk to so its long side is at most `cap`
@@ -292,6 +306,16 @@ impl Range {
             return Range::ALL;
         }
         r
+    }
+
+    /// The range bounding both `self` and `other` (used across animated states/frames).
+    pub fn union(self, other: Range) -> Range {
+        Range {
+            lo: [self.lo[0].min(other.lo[0]), self.lo[1].min(other.lo[1]), self.lo[2].min(other.lo[2])],
+            hi: [self.hi[0].max(other.hi[0]), self.hi[1].max(other.hi[1]), self.hi[2].max(other.hi[2])],
+            alpha_lo: self.alpha_lo.min(other.alpha_lo),
+            alpha_hi: self.alpha_hi.max(other.alpha_hi),
+        }
     }
 
     /// The darkest and the brightest colour the picture can show drawn over the opaque `back`
@@ -370,15 +394,21 @@ fn alpha_copy(color: ColorType, pixels: u64) -> u64 {
     }
 }
 
-/// Opens a picture's decoder and checks its header against the caps: its size and the memory
-/// its decode is estimated to need.
-fn open(bytes: &[u8]) -> Result<(impl ImageDecoder + '_, (u32, u32), Limits), Reason> {
-    let format = sniff(bytes)?;
+/// Opens a picture's decoder and checks its header against the given caps: its size and the
+/// memory its decode is estimated to need.
+fn open_with(
+    bytes: &[u8],
+    format: ImageFormat,
+    max_side_cap: u32,
+    max_pixels: u64,
+    budget: u64,
+    target_side: u32,
+) -> Result<(impl ImageDecoder + '_, (u32, u32), Limits), Reason> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(BUDGET);
+    limits.max_image_width = Some(max_side_cap);
+    limits.max_image_height = Some(max_side_cap);
+    limits.max_alloc = Some(budget);
     reader.limits(limits.clone());
     let decoder = reader.into_decoder().map_err(|e| match e {
         image::ImageError::Limits(_) => Reason::TooLarge,
@@ -388,21 +418,32 @@ fn open(bytes: &[u8]) -> Result<(impl ImageDecoder + '_, (u32, u32), Limits), Re
     if w == 0 || h == 0 {
         return Err(Reason::Damaged);
     }
-    if w > MAX_SIDE || h > MAX_SIDE || w as u64 * h as u64 > MAX_PIXELS {
+    if w > max_side_cap || h > max_side_cap || w as u64 * h as u64 > max_pixels {
         return Err(Reason::TooLarge);
     }
-    if estimate(bytes, format, w, h, decoder.total_bytes() + alpha_copy(decoder.color_type(), w as u64 * h as u64)) > BUDGET {
+    if estimate_for(
+        bytes,
+        format,
+        w,
+        h,
+        decoder.total_bytes() + alpha_copy(decoder.color_type(), w as u64 * h as u64),
+        target_side,
+    ) > budget
+    {
         return Err(Reason::Memory);
     }
     Ok((decoder, (w, h), limits))
 }
 
-/// Decodes a picture's bytes: PNG, JPEG or WebP by their first bytes, the first frame (an
-/// animated WebP) or the default image (an APNG), EXIF orientation applied, shrunk so its long
-/// side is at most `max_side` (the smaller of [`TARGET`] and the graphics card's largest
-/// texture), RGBA. Refused before any big allocation when too large for the caps.
-pub fn decode(bytes: &[u8], max_side: u32) -> Result<Decoded, Reason> {
-    let (mut decoder, (w, h), limits) = open(bytes)?;
+fn decode_with(
+    bytes: &[u8],
+    format: ImageFormat,
+    max_side_cap: u32,
+    max_pixels: u64,
+    budget: u64,
+    target_side: u32,
+) -> Result<Decoded, Reason> {
+    let (mut decoder, (w, h), limits) = open_with(bytes, format, max_side_cap, max_pixels, budget, target_side)?;
     let _ = decoder.set_limits(limits);
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = read_pixels(decoder)?;
@@ -412,7 +453,7 @@ pub fn decode(bytes: &[u8], max_side: u32) -> Result<Decoded, Reason> {
         premultiply(&mut rgba);
         img = DynamicImage::ImageRgba8(rgba);
     }
-    let (tw, th) = shrunk(w, h, max_side.clamp(1, TARGET));
+    let (tw, th) = shrunk(w, h, target_side);
     if (tw, th) != (w, h) {
         img = img.thumbnail_exact(tw, th);
     }
@@ -424,9 +465,45 @@ pub fn decode(bytes: &[u8], max_side: u32) -> Result<Decoded, Reason> {
     Ok(Decoded { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw(), range })
 }
 
+#[cfg(test)]
+fn open(bytes: &[u8]) -> Result<(impl ImageDecoder + '_, (u32, u32), Limits), Reason> {
+    let format = sniff(bytes)?;
+    open_with(bytes, format, MAX_SIDE, MAX_PIXELS, BUDGET, TARGET)
+}
+
+/// Decodes a picture's bytes: PNG, JPEG or WebP by their first bytes, the first frame (an
+/// animated WebP) or the default image (an APNG), EXIF orientation applied, shrunk so its long
+/// side is at most `max_side` (the smaller of [`TARGET`] and the graphics card's largest
+/// texture), RGBA. Refused before any big allocation when too large for the caps.
+pub fn decode(bytes: &[u8], max_side: u32) -> Result<Decoded, Reason> {
+    let format = sniff(bytes)?;
+    decode_with(bytes, format, MAX_SIDE, MAX_PIXELS, BUDGET, max_side.clamp(1, TARGET))
+}
+
+/// Decodes a code-mod source picture under stricter caps: PNG or JPEG only (by magic bytes),
+/// at most 512 KiB, 4096 px per side, 8 MP, 128 MiB decode budget, shrunk to at most 640 px,
+/// with panics caught [design].
+pub fn decode_mod_picture(bytes: &[u8], max_side: u32) -> Result<Decoded, Reason> {
+    if bytes.len() as u64 > MOD_MAX_FILE {
+        return Err(Reason::TooBig);
+    }
+    let format = match image::guess_format(bytes) {
+        Ok(f @ (ImageFormat::Png | ImageFormat::Jpeg)) => f,
+        _ => return Err(Reason::NotPicture),
+    };
+    let target = max_side.clamp(1, MOD_TARGET);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode_with(bytes, format, MOD_MAX_SIDE, MOD_MAX_PIXELS, MOD_BUDGET, target)
+    })) {
+        Ok(result) => result,
+        Err(_) => Err(Reason::Crashed),
+    }
+}
+
 /// Where a picture of `size` (pixels) is drawn in a window of `screen` (points), and the part
-/// of the picture drawn there (texture coordinates, 0 to 1).
-pub fn place(screen: Rect, size: Vec2, fit: Fit) -> (Rect, Rect) {
+/// of the picture drawn there (texture coordinates, 0 to 1). `at` is how much of what Cover cuts off
+/// goes at the left and at the top, 0 to 1.
+pub fn place(screen: Rect, size: Vec2, fit: Fit, at: Vec2) -> (Rect, Rect) {
     let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     if screen.width() <= 0.0 || screen.height() <= 0.0 || size.x <= 0.0 || size.y <= 0.0 {
         return (Rect::from_min_size(screen.min, Vec2::ZERO), whole);
@@ -439,9 +516,9 @@ pub fn place(screen: Rect, size: Vec2, fit: Fit) -> (Rect, Rect) {
             (Rect::from_center_size(screen.center(), s), whole)
         }
         Fit::Cover => {
-            // The picture's part that has the window's proportions, around its centre.
+            // The picture's part that has the window's proportions.
             let part = if pa > sa { vec2(sa / pa, 1.0) } else { vec2(1.0, pa / sa) };
-            (screen, Rect::from_center_size(pos2(0.5, 0.5), part))
+            (screen, Rect::from_min_size(((Vec2::splat(1.0) - part) * at).to_pos2(), part))
         }
     }
 }
@@ -737,36 +814,87 @@ mod tests {
 
     #[test]
     fn placement() {
+        const MID: Vec2 = Vec2::splat(0.5);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 500.0));
         let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         // A square picture in a 2:1 window.
         let sq = vec2(800.0, 800.0);
-        assert_eq!(place(screen, sq, Fit::Stretch), (screen, whole));
-        let (r, uv) = place(screen, sq, Fit::Contain);
+        assert_eq!(place(screen, sq, Fit::Stretch, MID), (screen, whole));
+        let (r, uv) = place(screen, sq, Fit::Contain, MID);
         assert_eq!((r, uv), (Rect::from_center_size(pos2(500.0, 250.0), vec2(500.0, 500.0)), whole));
-        let (r, uv) = place(screen, sq, Fit::Cover);
+        let (r, uv) = place(screen, sq, Fit::Cover, MID);
         assert_eq!(r, screen);
         assert_eq!(uv, Rect::from_min_max(pos2(0.0, 0.25), pos2(1.0, 0.75)));
         // A wide picture in a tall window, and odd sizes.
         let tall = Rect::from_min_size(pos2(3.0, 7.0), vec2(333.0, 777.0));
-        let (r, _) = place(tall, vec2(1920.0, 1080.0), Fit::Contain);
+        let (r, _) = place(tall, vec2(1920.0, 1080.0), Fit::Contain, MID);
         assert!((r.width() - 333.0).abs() < 0.01 && r.height() < 777.0 && (r.center() - tall.center()).length() < 0.01);
-        let (_, uv) = place(tall, vec2(1920.0, 1080.0), Fit::Cover);
+        let (_, uv) = place(tall, vec2(1920.0, 1080.0), Fit::Cover, MID);
         assert!((uv.height() - 1.0).abs() < 1e-6 && uv.width() < 1.0 && (uv.center().x - 0.5).abs() < 1e-6);
         // A minimised (zero-size) window draws nothing.
         let none = Rect::from_min_size(pos2(0.0, 0.0), Vec2::ZERO);
         for f in Fit::ALL {
-            assert_eq!(place(none, sq, f).0.area(), 0.0);
+            assert_eq!(place(none, sq, f, MID).0.area(), 0.0);
+        }
+    }
+
+    #[test]
+    fn the_position_picks_what_cover_keeps() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 500.0));
+        // A tall picture in a wide window is cut at the top and bottom, a wide one at its sides.
+        let (tall, wide) = (vec2(500.0, 1000.0), vec2(4000.0, 1000.0));
+        for (at, top, left) in [(0.0, 0.0, 0.0), (0.5, 0.375, 0.25), (1.0, 0.75, 0.5)] {
+            assert_eq!(place(screen, tall, Fit::Cover, vec2(0.0, at)), (screen, Rect::from_min_size(pos2(0.0, top), vec2(1.0, 0.25))));
+            assert_eq!(place(screen, wide, Fit::Cover, vec2(at, 1.0)), (screen, Rect::from_min_size(pos2(left, 0.0), vec2(0.5, 1.0))));
+        }
+        // The other fits show all of it.
+        for fit in [Fit::Contain, Fit::Stretch] {
+            assert_eq!(place(screen, tall, fit, Vec2::ZERO), place(screen, tall, fit, vec2(0.5, 0.5)));
         }
     }
 
     #[test]
     fn every_reason_is_one_sentence() {
         use Reason::*;
-        for r in [TooBig, NotPicture, TooLarge, Memory, Damaged, NoAnswer, LinkOrNotFile, Gone, Name, Extension, Relative, Crashed, TooSlow, NotTried, NoPath, StillReading, PlainPath, Hidden, Solid] {
+        for r in [TooBig, NotPicture, TooLarge, Memory, Damaged, NoAnswer, LinkOrNotFile, Gone, Name, Extension, Relative, Crashed, TooSlow, NotTried, NoPath, StillReading, PlainPath] {
             let t = r.text();
             assert!(t.ends_with('.') && !t.ends_with("..") && t.chars().next().unwrap().is_uppercase(), "{t}");
         }
+    }
+
+    #[test]
+    fn mod_picture_decoder_enforces_format_size_dimension_and_shrink_caps() {
+        // Valid PNG and JPEG decode and shrink to <= 640 px.
+        let p = decode_mod_picture(&png(800, 400), 1024).unwrap();
+        assert_eq!((p.width, p.height), (640, 320));
+        let j = decode_mod_picture(&encode(&DynamicImage::new_rgb8(320, 180), ImageFormat::Jpeg), 640).unwrap();
+        assert_eq!((j.width, j.height), (320, 180));
+
+        // EXIF orientation applied.
+        let turned = decode_mod_picture(&turned_jpeg(400, 200), 640).unwrap();
+        assert_eq!((turned.width, turned.height), (200, 400));
+
+        // Transparent PNG premultiplies alpha.
+        let half = DynamicImage::ImageRgba8(ImageBuffer::from_vec(1, 1, vec![10, 20, 30, 128]).unwrap());
+        let want = Color32::from_rgba_unmultiplied(10, 20, 30, 128).to_array().to_vec();
+        assert_eq!(decode_mod_picture(&encode(&half, ImageFormat::Png), 640).unwrap().rgba, want);
+
+        // WebP and GIF rejected.
+        let webp = encode(&DynamicImage::new_rgba8(4, 4), ImageFormat::WebP);
+        assert_eq!(decode_mod_picture(&webp, 640), Err(Reason::NotPicture));
+        assert_eq!(decode_mod_picture(b"GIF89a\x01\x00\x01\x00\x00\x00\x00;", 640), Err(Reason::NotPicture));
+
+        // > 512 KiB rejected before decode.
+        let mut big = png(4, 4);
+        big.resize(MOD_MAX_FILE as usize + 1, 0);
+        assert_eq!(decode_mod_picture(&big, 640), Err(Reason::TooBig));
+
+        // > 4096 px side or > 8 MP rejected by header cap.
+        assert_eq!(decode_mod_picture(&header_only_png(4097, 10, 8), 640), Err(Reason::TooLarge));
+        assert_eq!(decode_mod_picture(&header_only_png(3000, 3000, 8), 640), Err(Reason::TooLarge));
+
+        // Within 8 MP (2800x2800 = 7.84 MP) at 16-bit RGBA (~62.7 MiB output, x2 = 125.4 MiB + alpha copy + shrink > 128 MiB).
+        assert_eq!(decode_mod_picture(&header_only_png(2800, 2800, 16), 640), Err(Reason::Memory));
     }
 
     /// The floors the built-ins get over real pictures (`NVF_PICTURE_SAMPLES=<folder>`), for the

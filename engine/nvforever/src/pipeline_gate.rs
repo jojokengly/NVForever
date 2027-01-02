@@ -178,7 +178,7 @@ fn pause_sample(gate: Res<PipelineGate>, mut resume: ResMut<nvf_play::graphics_r
 }
 
 /// A pipeline the screen waits for: compiling, or to be tried again.
-fn waited_for(state: &CachedPipelineState) -> bool {
+pub(crate) fn waited_for(state: &CachedPipelineState) -> bool {
     match state {
         CachedPipelineState::Queued | CachedPipelineState::Creating(_) => true,
         CachedPipelineState::Ok(_) => false,
@@ -206,7 +206,7 @@ fn draws_the_screen(label: &str) -> bool {
 /// apart is the view's projection: a directional light's shadow view is orthographic, which
 /// its key says and the pipeline's `VIEW_PROJECTION_ORTHOGRAPHIC` shader definition shows
 /// [documented: `render/light.rs`, the `light_key`; `prepass/mod.rs`]. The only cameras with
-/// a prepass here are perspective [design: main.rs `setup`, scope_view.rs's lens camera; the
+/// a prepass here are perspective [design: main.rs `setup`, codemod_render_fx.rs's cameras; the
 /// scope's orthographic cameras have none]. A point or spot light's shadow pipeline is left
 /// out of this: perspective like the camera's, the two can be one pipeline; the flashlight
 /// and the poker table's lamp are the only such casters.
@@ -216,7 +216,7 @@ fn sun_shadow(d: &PipelineDescriptor) -> bool {
         && d.vertex.shader_defs.iter().any(|v| matches!(v, ShaderDefVal::Bool(name, true) if name == "VIEW_PROJECTION_ORTHOGRAPHIC"))
 }
 
-fn label(d: &PipelineDescriptor) -> &str {
+pub(crate) fn label(d: &PipelineDescriptor) -> &str {
     match d {
         PipelineDescriptor::RenderPipelineDescriptor(d) => d.label.as_deref(),
         PipelineDescriptor::ComputePipelineDescriptor(d) => d.label.as_deref(),
@@ -747,5 +747,35 @@ mod tests {
         assert!(world.resource::<PrepareNextFrameAssets<GpuImage>>().is_empty());
         assert_eq!(gate.frames(), 2);
         assert_eq!(gate.pending_uploads(), 0);
+    }
+
+    /// The vendored `bevy_render`'s compile order (#10436), tested here because CI does not
+    /// run that crate's own tests.
+    #[test]
+    fn the_pipelines_wanted_first_are_taken_before_the_backlog() {
+        let queue = bevy::render::render_resource::NvfCompileQueue::new();
+        for id in 0..6 {
+            queue.push(id, id);
+        }
+        assert_eq!(queue.next(), Some(0), "the order asked");
+        // 4 and 2 wait already, 9 is still to come.
+        queue.set_first(&[4, 9, 2]);
+        assert_eq!((queue.next(), queue.next()), (Some(2), Some(4)));
+        queue.push(9, 9);
+        assert_eq!((queue.next(), queue.next()), (Some(9), Some(1)));
+        queue.set_first(&[]);
+        assert_eq!((queue.next(), queue.next(), queue.next()), (Some(3), Some(5), None));
+    }
+
+    /// A pipeline the frame waits for (`block_on_render_pipeline`) is taken out of its turn, once.
+    #[test]
+    fn a_pipeline_waited_for_leaves_the_queue_before_its_turn() {
+        let queue = bevy::render::render_resource::NvfCompileQueue::new();
+        for id in 0..4 {
+            queue.push(id, id);
+        }
+        assert_eq!(queue.take(3), Some(3), "the last in line");
+        assert_eq!(queue.take(3), None, "a thread has it already");
+        assert_eq!((queue.next(), queue.next(), queue.next(), queue.next()), (Some(0), Some(1), Some(2), None));
     }
 }

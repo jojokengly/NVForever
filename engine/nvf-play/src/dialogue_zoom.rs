@@ -245,6 +245,10 @@ pub struct DialogueZoom {
     /// The speaker's framing and drawn height, worked out when its zoom started and held
     /// while it is wanted (#6093).
     framed: Option<(FormId, Framing, Option<f32>)>,
+    /// The close-up goes over to another speaker of the conversation (the tweak Show Who Is
+    /// Speaking): the field of view it had for the last one, and for how many seconds it has
+    /// been going over.
+    going_over: Option<(f32, f32)>,
     /// The share of the narrowing given back while the conversation's free camera pulls
     /// back from the speaker (`crate::dialogue_orbit`, #6623): 0 the close-up's field of
     /// view, 1 the one underneath.
@@ -373,6 +377,29 @@ impl DialogueZoom {
         self.distance
     }
 
+    /// Another speaker of the same conversation is framed from now on: the distance is taken
+    /// afresh, not followed from the last one's, and the field of view goes over from the
+    /// last one's while the view turns [design]. Followed, a near speaker after a far one
+    /// was seen for about 2 s through the far one's narrow view.
+    fn go_over(&mut self) {
+        self.going_over = self.target.map(|from| (from, 0.0));
+        self.want = None;
+    }
+
+    /// The field of view to want for `own`, the speaker's: on its way from the last
+    /// speaker's while the close-up goes over, as long as the view's turn takes
+    /// (`crate::dialogue_look::OPEN_SECONDS`).
+    fn gone_over(&mut self, own: f32, dt: f32, instant: bool) -> f32 {
+        let Some((from, t)) = self.going_over else { return own };
+        let t = t + dt.max(0.0);
+        if instant || t >= crate::dialogue_look::OPEN_SECONDS {
+            self.going_over = None;
+            return own;
+        }
+        self.going_over = Some((from, t));
+        from + (own - from) * smooth(t / crate::dialogue_look::OPEN_SECONDS)
+    }
+
     /// Whether a zoom is wanted this frame.
     pub fn wanted(&self) -> bool {
         self.want.is_some()
@@ -397,8 +424,8 @@ impl DialogueZoom {
     }
 
     /// [`Self::step`], for other modules' tests.
-    #[cfg(test)]
-    pub(crate) fn test_step(&mut self, want: Option<f32>, dt: f32) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_step(&mut self, want: Option<f32>, dt: f32) {
         self.step(want, dt, false);
     }
 
@@ -449,14 +476,14 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn track(
     (time, real): (Res<Time>, Res<Time<Real>>),
-    (settings, vats, kill_cam): (Res<ZoomSettings>, Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::kill_cam::KillCam>>),
+    (settings, vats, kill_cam): (Res<ZoomSettings>, Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::camera_hooks::KillCamState>>),
     (mode, paused): (Res<MenuPause>, Res<Paused>),
     script: Option<Res<ScriptState>>,
     face: Res<SpeakerFace>,
     (phys, sim): (Res<PhysState>, Res<SimState>),
     free: Option<Res<FreeCam>>,
     player: Option<ResMut<Player>>,
-    mut control: ResMut<PlayerControl>,
+    (mut control, listen): (ResMut<PlayerControl>, Option<Res<crate::coop_listen::ListenCamera>>),
     cams: Query<&Projection, With<PlayerCamera>>,
     mut zoom: ResMut<DialogueZoom>,
 ) {
@@ -470,44 +497,57 @@ pub(crate) fn track(
     let base = zoom.underlying(base);
     let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     let conv = game.and_then(|g| g.dialogue.as_ref());
+    // Co-op: listening to another player's conversation (`crate::coop_listen`): the same
+    // framing, seen from that player's eye. Never with a conversation of this player's own.
+    let heard = listen.as_deref().and_then(|l| l.now).filter(|_| conv.is_none());
+    // Who is framed and from where: (actor, through a talking activator, the eye).
+    let shown = game.and_then(fnv_game::Game::shown_speaker);
+    let talk = conv.map(|c| (shown.unwrap_or(c.actor), c.through.is_some(), None)).or(heard.map(|h| (h.actor, h.through, Some(h.eye))));
     // The Vigor Tester has the field of view for itself (`crate::chargen::vigor`).
     let vigor = game.is_some_and(|g| g.menu == Some(menus::LOVE_TESTER));
     // Something else has the camera.
     let taken = vigor || free.is_some_and(|f| f.on) || control.portrait.is_some() || control.cinematic;
-    let found = match conv.filter(|_| settings.enabled && !taken) {
+    let found = match talk.filter(|_| settings.enabled && !taken) {
         None => Err(None),
-        Some(c) if c.through.is_some() => Err(Some("it goes through a talking activator")),
-        Some(c) if is_dead(script.as_deref(), c.actor.0) => Err(Some("the speaker is dead")),
-        Some(c) => match speaker_face(c.actor, face.0, &phys, &sim) {
+        Some((_, true, _)) => Err(Some("it goes through a talking activator")),
+        Some((actor, ..)) if is_dead(script.as_deref(), actor.0) => Err(Some("the speaker is dead")),
+        // The speaker's face as this game draws it, a listener's too: the renderer says where
+        // the head of the actor spoken to is in both (a seated one's is far from the top of
+        // its hit volume).
+        Some((actor, ..)) => match speaker_face(actor, face.0, &phys, &sim) {
             Some((_, FaceFrom::Reference)) | None => Err(Some("the speaker is not drawn")),
-            Some(found) => Ok((c.actor, found)),
+            Some(found) => Ok((actor, found)),
         },
     };
     // The classic VATS style's selected target, framed whole (the module notes).
-    let vats_target = vats.as_deref().and_then(|v| v.classic_target_point(&phys)).filter(|_| conv.is_none() && !taken);
+    let vats_target = vats.as_deref().and_then(|v| v.classic_target_point(&phys)).filter(|_| talk.is_none() && !taken);
     let found = match vats_target.map(|(id, p)| (id, (p, FaceFrom::Volume))) {
         Some(t) => Ok(t),
         None => found,
     };
-    if conv.is_none() {
+    if talk.is_none() {
         zoom.told_none = None;
     }
-    if let (Err(Some(why)), Some(c), Some(g)) = (&found, conv, game) {
-        if zoom.told_none != Some(c.actor) {
-            zoom.told_none = Some(c.actor);
-            info!("dialogue zoom: no zoom in the conversation with {}: {why}", g.data.name(c.actor));
+    if let (Err(Some(why)), Some((actor, ..)), Some(g)) = (&found, talk, game) {
+        if zoom.told_none != Some(actor) {
+            zoom.told_none = Some(actor);
+            info!("dialogue zoom: no zoom in the conversation with {}: {why}", g.data.name(actor));
         }
     }
     let classic_firing = vats.as_deref().is_some_and(crate::vats_mode::VatsMode::classic_firing);
     let instant = vigor || control.cinematic || classic_firing || (*mode == MenuPause::Original && vats_target.is_none());
     // A VATS target's ease is in real time and at its own pace: the world's clock may
     // stand still. The ease out after it is real time too, until it is over.
-    let vats_ease = vats_target.is_some() || (zoom.vats && conv.is_none());
+    let vats_ease = vats_target.is_some() || (zoom.vats && talk.is_none());
     let dt = if vats_ease { real.delta_secs().min(0.25) * if vats_target.is_some() { IN_SECONDS / VATS_IN_SECONDS } else { OUT_SECONDS / VATS_OUT_SECONDS } } else { time.delta_secs() };
     let mut said = None;
     let mut seen = None;
+    let by_line = vats_target.is_none() && conv.is_some() && game.is_some_and(|g| g.tweaks.show_line_speaker);
     let want = found.ok().map(|(actor, (point, from))| {
-        let d = distance(player.eye(), point);
+        if by_line && !zoom.vats && zoom.framed.is_some_and(|f| f.0 != actor) {
+            zoom.go_over();
+        }
+        let d = distance(talk.and_then(|t| t.2).unwrap_or_else(|| player.eye()), point);
         seen = Some(d);
         // From the start of a zoom the distance is taken as it is, then followed.
         let followed = zoom.follow_distance(d, from, dt, instant);
@@ -532,15 +572,16 @@ pub(crate) fn track(
         };
         zoom.from_top = framing.from_top;
         said = Some((actor, from, framing, tall));
-        framed_vfov(followed, framing.view_height).min(base)
+        let own = framed_vfov(followed, framing.view_height).min(base);
+        zoom.gone_over(own, dt, instant)
     });
     if want.is_none() {
-        zoom.framed = None;
+        (zoom.framed, zoom.going_over) = (None, None);
     }
     // The detached camera looks off the player's heading: the close-up looks along it, as
     // `crate::control::detach_camera` does when it stops (it runs only while playing). Here,
     // before the opening turn, so the turn starts from the view the player sees.
-    if want.is_some() && zoom.weight == 0.0 && control.orbit.free && (control.orbit.yaw != 0.0 || control.orbit.pitch != 0.0) {
+    if want.is_some() && heard.is_none() && zoom.weight == 0.0 && control.orbit.free && (control.orbit.yaw != 0.0 || control.orbit.pitch != 0.0) {
         let o = &mut control.orbit;
         player.heading = (player.heading + o.yaw).rem_euclid(std::f32::consts::TAU);
         player.pitch = (player.pitch + o.pitch).clamp(-MAX_PITCH, MAX_PITCH);
@@ -559,7 +600,7 @@ pub(crate) fn track(
             FaceFrom::Volume => "the top of its hit volume: it has no drawn head",
             FaceFrom::Reference | FaceFrom::Activator => "?",
         };
-        let close = if control.own_third_person() { "; third person: the camera at the eye, no body" } else { "" };
+        let close = if heard.is_some() { "; listening in: from the speaking player's eye" } else if control.own_third_person() { "; third person: the camera at the eye, no body" } else { "" };
         let close = if vats_target.is_some() { format!("{close}; a VATS target, framed whole") } else { close.to_string() };
         let size = tall.map_or_else(|| "a human-style actor".to_string(), |h| format!("drawn {h:.0} tall"));
         info!(
@@ -573,7 +614,8 @@ pub(crate) fn track(
         );
     }
     // The third-person camera travels with the zoom.
-    let camera = if control.own_third_person() { zoom.blend() } else { 0.0 };
+    // Not a listener's: its camera stands at the speaker's eye (`crate::coop_listen`).
+    let camera = if control.own_third_person() && heard.is_none() { zoom.blend() } else { 0.0 };
     if control.talk_camera != camera {
         control.talk_camera = camera;
     }
@@ -581,9 +623,9 @@ pub(crate) fn track(
 
 /// Put the zoom on the camera. After `crate::aim_zoom::zoom`, the other writer of a frame,
 /// which goes by [`DialogueZoom::underlying`]; a write of its own here is read as the base.
-pub(crate) fn apply(
+pub fn apply(
     script: Option<Res<ScriptState>>,
-    kill_cam: Option<Res<crate::kill_cam::KillCam>>,
+    kill_cam: Option<Res<crate::camera_hooks::KillCamState>>,
     mut zoom: ResMut<DialogueZoom>,
     mut cams: Query<&mut Projection, With<PlayerCamera>>,
 ) {
@@ -839,6 +881,40 @@ mod tests {
         z.follow_distance(200.0, FaceFrom::Head, dt, false);
         z.step(Some(0.3), dt, false);
         assert!(z.follow_distance(100.0, FaceFrom::Head, dt, false) > 190.0);
+    }
+
+    /// Show Who Is Speaking: from Dala across the room to Klein beside the player and back.
+    #[test]
+    fn the_close_up_goes_over_to_another_speaker_with_the_turn_of_the_view() {
+        let dt = 1.0 / 60.0;
+        let own = |d: f32| framed_vfov(d, HUMAN_VIEW_HEIGHT);
+        let mut z = DialogueZoom::default();
+        let see = |z: &mut DialogueZoom, d: f32| {
+            let followed = z.follow_distance(d, FaceFrom::Head, dt, false);
+            let want = z.gone_over(own(followed), dt, false);
+            z.step(Some(want), dt, false);
+            want
+        };
+        for _ in 0..60 {
+            assert_eq!(see(&mut z, 800.0), own(800.0));
+        }
+        for (d, before) in [(97.0, 800.0), (800.0, 97.0)] {
+            z.go_over();
+            let (from, to) = (own(before), own(d));
+            let mut last = from;
+            let frames = (crate::dialogue_look::OPEN_SECONDS / dt).ceil() as usize;
+            for k in 0..frames {
+                let v = see(&mut z, d);
+                assert!((v - last) * (to - from) >= 0.0 && (v - last).abs() < (to - from).abs() * 0.1, "frame {k}: {last} to {v}, no jump and no way back");
+                last = v;
+            }
+            assert!((see(&mut z, d) - to).abs() < 1e-5, "there once the view has turned");
+            assert!(z.blend() > 0.99, "the zoom stays in");
+        }
+        // A frozen picture is there at once.
+        z.go_over();
+        assert_eq!(z.gone_over(own(97.0), 0.0, true), own(97.0));
+        assert_eq!(z.going_over, None);
     }
 
     #[test]

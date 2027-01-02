@@ -46,6 +46,7 @@ use super::menus::{SizesWritten, Tiled};
 use crate::menu::look;
 use crate::menu::model::{MenuModel, Mode, Side};
 use crate::pipboy::items::Info;
+use bevy::prelude::KeyCode;
 use fnv_ui::{Ui, Value};
 
 pub use super::item_menu::{MenuTiles as ContainerTiles, MenuTile as ContainerTile, TileWheelTitle,
@@ -77,6 +78,8 @@ pub const BACKGROUND_ALPHA: f64 = 193.8;
 /// The setting of the hint beside Take All: the key that does it here (module notes) [documented:
 /// menu-xml.md §2.4 lists the setting; `fnv_ui::strings::BUILT_IN` words it as the other keys'].
 pub const TAKE_ALL_HINT: &str = "sPCMenuHintR";
+/// The setting of the hint beside Exit [documented: the file names it].
+const EXIT_HINT: &str = "sPCMenuHintE";
 
 /// [design] The container adapter's paths and click meanings.
 pub(super) const PATHS: Paths = Paths {
@@ -143,11 +146,19 @@ fn weight_label(m: &MenuModel) -> String {
     m.encumbrance.as_ref().map_or(String::new(), |e| weight_text(e.weight, e.capacity))
 }
 
+/// Take All's and Exit's hints, the load order's settings over NVForever's labels: the keys,
+/// or with a controller the buttons that press them (`crate::pad::menu_buttons`, #1662).
+pub(super) fn hints(game: &fnv_game::Game<'_>) -> [String; 2] {
+    let at = crate::pad::at_menu(crate::script::MENU_CONTAINER);
+    let hint = |setting, keys: &[KeyCode]| crate::pad::game_hint(&fnv_game::ui_loading::game_string(game, setting), keys, at);
+    [hint(TAKE_ALL_HINT, &[KeyCode::KeyR]), hint(EXIT_HINT, &[KeyCode::KeyE, KeyCode::Escape])]
+}
+
 impl Snapshot {
     /// What `m` shows; `info` the selected row's figures (`crate::pipboy::items::info_of`),
-    /// `note` the line under the menu (`crate::menu::note`) and `take_all_hint`
-    /// [`TAKE_ALL_HINT`]'s text.
-    pub fn of(m: &MenuModel, info: Option<&Info>, note: Option<String>, take_all_hint: String) -> Snapshot {
+    /// `note` the line under the menu (`crate::menu::note`) and `hints`
+    /// [`hints`]'s.
+    pub fn of(m: &MenuModel, info: Option<&Info>, note: Option<String>, [take_all_hint, exit_hint]: [String; 2]) -> Snapshot {
         let list = |side: Side| ListShown {
             rows: rows_shown(&m.list(side).rows, m.quantity_suffix),
             category: m.category[side as usize],
@@ -167,6 +178,7 @@ impl Snapshot {
             icon: selected.and_then(|r| r.icon.clone()),
             take_all: !m.list(Side::Container).rows.is_empty(),
             take_all_hint,
+            exit_hint,
             note,
             ysi_icons: m.ysi_icons,
         }
@@ -189,7 +201,10 @@ pub fn write(ui: &mut Ui, s: &Snapshot, st: &mut ContainerTiles) {
     // The file's own one blank without a note [documented].
     set(ui, SUBTITLE, "string", Value::Str(s.note.clone().unwrap_or_else(|| " ".into())));
     set(ui, TAKE_ALL, "target", on(s.take_all));
-    set(ui, TAKE_ALL, "_PCButtonText", Value::Str(s.take_all_hint.clone()));
+    for (button, hint) in [(TAKE_ALL, &s.take_all_hint), (EXIT, &s.exit_hint)] {
+        super::key_hints::show_key_at(ui, button);
+        set(ui, button, "_PCButtonText", Value::Str(hint.clone()));
+    }
     set(ui, BACKGROUND, "alpha", Value::Num(BACKGROUND_ALPHA));
 }
 
@@ -226,7 +241,7 @@ pub fn describe(ui: &Ui, s: &Snapshot) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::menu::model::{Category, RowKey};
     use super::super::list::Drag;
@@ -246,7 +261,7 @@ mod tests {
     /// list was told. With [`list::lines_size`] a row is 40 high, 30 more for each further line.
     /// The real layout's numbers are checked by the smoke scenarios `tiles-container` and
     /// `tiles-container-quantity`.
-    fn menu_changed(change: impl FnOnce(&str) -> String) -> Ui {
+    pub(in crate::tiles) fn menu_changed(change: impl FnOnce(&str) -> String) -> Ui {
         let cards: String = ["DamageResistInfo", "DPSInfo", "WeightInfo", "ValueInfo", "ConditionInfo", "AmmoInfo", "EffectsInfo", "StrengthReqInfo", "DAMInfo", "DamageThresholdInfo"]
             .iter()
             .map(|c| {
@@ -323,6 +338,7 @@ mod tests {
             icon: Some("interface\\icons\\x.dds".into()),
             take_all: !right.is_empty(),
             take_all_hint: "[R]".into(),
+            exit_hint: "[E]".into(),
             note: None,
             ysi_icons: true,
         }
@@ -375,7 +391,7 @@ mod tests {
     #[test]
     fn writes_both_lists_and_unit_figures() {
         let (mut ui, mut st) = (menu(), ContainerTiles::default());
-        let s = snapshot(&[(1, "9mm Pistol"), (2, "Long|name")], &[(3, "Bottle Cap (25)")], Side::Player, 1);
+        let s = snapshot(&[(1, "7mm Pistol"), (2, "Long|name")], &[(3, "Button Cap (25)")], Side::Player, 1);
         frame(&mut ui, &s, &mut st);
         let left = LISTS[Side::Player as usize];
         let right = LISTS[Side::Container as usize];
@@ -385,7 +401,7 @@ mod tests {
         assert_eq!(ui.tile(rows[1].tile).name, "Item 2");
         assert_eq!(ui.tile(rows[1].tile).get("height").map(Value::num), Some(70.0));
         assert_eq!(ui.tile(rows[1].tile).get("_y").map(Value::num), Some(40.0));
-        assert_eq!(ui.get_string(&format!("{}/{ROW_TEXT}/string", ui.path_of(rows[0].tile))).as_deref(), Some("9mm Pistol"));
+        assert_eq!(ui.get_string(&format!("{}/{ROW_TEXT}/string", ui.path_of(rows[0].tile))).as_deref(), Some("7mm Pistol"));
         // The highlight only in the list with the focus [observed].
         assert_eq!((at(&ui, &format!("{left}/_highlight_y")), at(&ui, &format!("{left}/_selected_height"))), (40.0, 70.0));
         assert_eq!((at(&ui, &format!("{right}/_highlight_y")), at(&ui, &format!("{right}/_selected_height"))), (-1.0, 0.0));
@@ -964,7 +980,7 @@ mod tests {
             icon: Some("icons\\stimpak.dds".into()),
             template: fnv_game::ui_ysi::YSI_DEFAULT_TEMPLATE.into(),
         };
-        let mut s = snapshot(&[(1, "Stimpak"), (2, "Tin Can")], &[], Side::Player, 0);
+        let mut s = snapshot(&[(1, "Stimlet"), (2, "Tin Lid")], &[], Side::Player, 0);
         s.lists[Side::Player as usize].rows[0].ysi = Some(tagged);
 
         // Without ySI.xml: safe fallback, zero ySIImage tiles created.
@@ -1098,7 +1114,7 @@ mod tests {
         m.selected = [0, 0];
 
         let mut st = ContainerTiles::default();
-        let snap = Snapshot::of(&m, None, None, "[R]".into());
+        let snap = Snapshot::of(&m, None, None, ["[R]".into(), "[E]".into()]);
         frame(&mut game.ui_tree, &snap, &mut st);
         let cont_tile = st.row_tile(Side::Container, 0).unwrap().tile;
         let take_all_tile = game.ui_tree.find_tile(TAKE_ALL).unwrap();
@@ -1206,13 +1222,13 @@ mod tests {
         let mut m = MenuModel::empty(Mode::Container(container_ref), "Crate".into());
         m.lists = [
             Listing::default(),
-            Listing { rows: vec![make_row(stimpak, "Stimpak"), make_row(rounds, "10mm Round")], ..Default::default() },
+            Listing { rows: vec![make_row(stimpak, "Stimlet"), make_row(rounds, "11mm Round")], ..Default::default() },
         ];
         m.focus = Side::Player;
         m.selected = [0, 0];
 
         let mut st = ContainerTiles::default();
-        let snap = Snapshot::of(&m, None, None, "[R]".into());
+        let snap = Snapshot::of(&m, None, None, ["[R]".into(), "[E]".into()]);
         frame(&mut game.ui_tree, &snap, &mut st);
         st.sync_focus(&m, CARD, game);
 
@@ -1231,9 +1247,9 @@ mod tests {
 
         // Category change updates the player list and selection under the hovered filter arrow.
         m.category[Side::Player as usize] = Category::Ammo;
-        m.lists[Side::Player as usize].rows = vec![make_row(rounds, "10mm Round")];
+        m.lists[Side::Player as usize].rows = vec![make_row(rounds, "11mm Round")];
         m.selected[Side::Player as usize] = 0;
-        let snap_ammo = Snapshot::of(&m, None, None, "[R]".into());
+        let snap_ammo = Snapshot::of(&m, None, None, ["[R]".into(), "[E]".into()]);
         frame(&mut game.ui_tree, &snap_ammo, &mut st);
         st.sync_focus(&m, CARD, game);
 
@@ -1253,8 +1269,8 @@ mod tests {
         step(game, (150.0, 58.0), false);
         assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(title_tile));
         m.category[Side::Player as usize] = Category::All;
-        m.lists[Side::Player as usize].rows = vec![make_row(stimpak, "Stimpak"), make_row(rounds, "10mm Round")];
-        let snap_all = Snapshot::of(&m, None, None, "[R]".into());
+        m.lists[Side::Player as usize].rows = vec![make_row(stimpak, "Stimlet"), make_row(rounds, "11mm Round")];
+        let snap_all = Snapshot::of(&m, None, None, ["[R]".into(), "[E]".into()]);
         frame(&mut game.ui_tree, &snap_all, &mut st);
         st.sync_focus(&m, CARD, game);
         assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(title_tile));
@@ -1278,5 +1294,29 @@ mod tests {
             game.menu_picks(crate::script::MENU_CONTAINER).selected,
             Some(MenuPick::Item { owner: FormId::PLAYER_REF, item: rounds })
         );
+    }
+
+    /// The fixture with the keys' tiles on Take All and Exit.
+    pub(in crate::tiles) fn menu_with_keys() -> Ui {
+        let keys = super::super::key_hints::FIXTURE;
+        menu_changed(|x| ["Go", "Stop"].iter().fold(x.to_string(), |x, words| {
+            let plain = format!("<string>{words}</string></text></image>");
+            assert!(x.contains(&plain));
+            x.replace(&plain, &format!("<string>{words}</string></text>{keys}</image>"))
+        }))
+    }
+
+    /// #11231.
+    #[test]
+    fn the_keys_follow_the_device_whatever_is_connected() {
+        let (mut ui, mut st) = (menu_with_keys(), ContainerTiles::default());
+        for (path, keys) in [(TAKE_ALL, ["[R]", "[X]"]), (EXIT, ["[E]", "[B]"])] {
+            super::super::key_hints::assert_follows(&mut ui, |ui| ui.find_tile(path).unwrap(), keys, |ui, device| {
+                let mut s = snapshot(&[(1, "A")], &[(2, "B")], Side::Player, 0);
+                s.take_all_hint = ["[R]", "[X]"][device].into();
+                s.exit_hint = ["[E]", "[B]"][device].into();
+                frame(ui, &s, &mut st);
+            });
+        }
     }
 }

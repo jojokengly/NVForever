@@ -43,7 +43,7 @@
 //!   model over the arms' bare hand, as before.
 
 use crate::records::Weapon;
-use crate::resolve::{slot, Appearance, Part};
+use crate::resolve::{slot, Appearance, BipedModels, Part};
 use crate::ActorForms;
 use fnv_sim::FormId;
 
@@ -545,8 +545,15 @@ pub fn first_person_worn(actors: &ActorForms, worn: &[FormId]) -> Vec<FormId> {
 /// The addons (members of an ARMO's or a WEAP's BIPL) of the items `worn` that
 /// appearance `a` draws, in its parts' order, each once.
 pub fn worn_addons(actors: &ActorForms, worn: &[FormId], a: &Appearance) -> Vec<FormId> {
-    let lists = |w: &FormId| actors.armors.get(w).map(|x| &x.addons).or_else(|| actors.weapons.get(w).map(|x| &x.addons));
-    let listed = |id: &FormId| worn.iter().any(|w| lists(w).is_some_and(|l| l.contains(id)));
+    worn_addons_with_biped_models(actors, worn, a, &BipedModels::default())
+}
+
+/// As [`worn_addons`], using the same armour lists as the resolved appearance.
+pub fn worn_addons_with_biped_models(actors: &ActorForms, worn: &[FormId], a: &Appearance, biped_models: &BipedModels) -> Vec<FormId> {
+    let listed = |id: &FormId| worn.iter().any(|w| {
+        biped_models.armor_addons(actors, w).contains(id)
+            || actors.weapons.get(w).is_some_and(|weapon| weapon.addons.contains(id))
+    });
     let mut out: Vec<FormId> = Vec::new();
     for p in a.parts.iter().filter(|p| p.role == "armor") {
         if listed(&p.form) && !out.contains(&p.form) {

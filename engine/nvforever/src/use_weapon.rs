@@ -146,6 +146,9 @@ struct Shooter {
     idle: f32,
     /// The clock at its last shot.
     last_shot: Option<f32>,
+    /// Seconds of its frames since its last shot, which its next pull waits on
+    /// ([`Shooter::spaced`]): like the cycle, it stands still while the game is held.
+    since_shot: Option<f32>,
     /// It aims down its weapon's sights.
     sights: bool,
     /// Seconds it has waited for the weapon it took up to be drawn on it ([`REARM_WAIT`]).
@@ -198,7 +201,7 @@ const KEEP_IDLE: f32 = 30.0;
 
 impl Shooter {
     fn new(seq: u64, weapon: FormId, ws: &WeaponStats, timing: Timing) -> Shooter {
-        Shooter { seq, weapon, cycle: Cycle::new(ws, timing, false, ws.clip_size.max(1)), pulled: false, wait: 0.0, held: None, told: false, reload_timed: false, idle: 0.0, last_shot: None, sights: false, rearming: 0.0 }
+        Shooter { seq, weapon, cycle: Cycle::new(ws, timing, false, ws.clip_size.max(1)), pulled: false, wait: 0.0, held: None, told: false, reload_timed: false, idle: 0.0, last_shot: None, since_shot: None, sights: false, rearming: 0.0 }
     }
 
     /// It goes on to another use with the same gun: the gun's cycle (the time left
@@ -219,10 +222,27 @@ impl Shooter {
     /// A frame without a use: the cycle and the wait run on. Whether it is kept.
     fn rest(&mut self, t: &CombatTuning, dt: f32) -> bool {
         self.idle += dt;
-        self.wait = (self.wait - dt).max(0.0);
+        self.tick(dt);
         self.pulled = false;
         let _ = self.cycle.step(t, Input { trigger: false, reload: false, dt, carried: u32::MAX / 2 });
         self.idle < KEEP_IDLE
+    }
+
+    /// A frame of `dt` seconds passes for its next pull.
+    fn tick(&mut self, dt: f32) {
+        self.wait = (self.wait - dt).max(0.0);
+        self.since_shot = self.since_shot.map(|t| t + dt);
+    }
+
+    /// Whether a pull now, in a frame of `dt` seconds already ticked, fires no sooner
+    /// than the gun's time between shots after its last shot. The cycle counts from the
+    /// moment within the frame at which the last shot was due, so on its own a shot in a
+    /// long frame and the next in a short one leave closer by the clock: about 0.6 s apart
+    /// for a gun of 0.67 s after a frame of 0.1 s (#8343). An automatic gun is left to its
+    /// cycle, which keeps its rate over many shots [design].
+    fn spaced(&self, automatic: bool, dt: f32) -> bool {
+        let Timing { interval, fire_delay, .. } = self.cycle.timing;
+        automatic || self.since_shot.is_none_or(|t| t + (fire_delay - dt).max(0.0) >= interval - 1e-3)
     }
 
     /// Seconds before it can fire again: the wait before its next pull, or what is left
@@ -683,7 +703,11 @@ pub(crate) fn shoot(
             let delay_mult = g.combat_style(me).as_deref().map_or((1.0, 1.0), |st| st.semi_auto_delay_mult);
             let shooter = s.by.get_mut(&id).expect("inserted");
             shooter.idle = 0.0;
-            shooter.wait = (shooter.wait - dt).max(0.0);
+            shooter.tick(dt);
+            // A script may change the gun while it is used (#2272).
+            if shooter.cycle.restat(ws) {
+                shooter.reload_timed = false;
+            }
             // Its reload takes as long as its reload clips in its rig, once known, between
             // reloads, and a semi-automatic gun's shots follow its attack clip there: the
             // same handoff as `npc_combat`'s gunmen (`AttackTimes::gun_timing`, #2739), so
@@ -759,9 +783,10 @@ pub(crate) fn shoot(
             // No pull while it reloads (a pull would close a round-by-round reload after a
             // round); an empty magazine is reloaded at once, as the combat AI's gunmen do.
             let reloading = shooter.cycle.reloading();
-            let trigger = ready && !reloading && shooter.wait <= 0.0 && (ws.automatic || !shooter.pulled);
+            let trigger = ready && !reloading && shooter.wait <= 0.0 && (ws.automatic || !shooter.pulled) && shooter.spaced(ws.automatic, dt);
             shooter.pulled = trigger;
             let empty = shooter.cycle.magazine < shooter.cycle.ammo_use && shooter.cycle.regen.is_none();
+            shooter.cycle.move_clip(times.beyond(id, shooter.cycle.clip_part(), dt));
             for e in shooter.cycle.step(&c.tuning, Input { trigger, reload: empty && !reloading, dt, carried: u32::MAX / 2 }) {
                 match e {
                     Event::Fired { .. } => {
@@ -779,6 +804,7 @@ pub(crate) fn shoot(
                             }
                         }
                         shooter.last_shot = Some(clock);
+                        shooter.since_shot = Some(0.0);
                         // Drawn from the weapon's muzzle; else from the skeleton's node for
                         // it ([`shot_node`]); else from the eyes.
                         let node = if muzzle_at.contains_key(&id) { None } else { shot_node(rig, ws).and_then(|(i, n)| Some((*rig.nodes.get(i)?, n))) };
@@ -802,7 +828,8 @@ pub(crate) fn shoot(
                             let skill = ws.skill.as_deref().and_then(fnv_game::functions::av_by_name).map_or(50.0, |code| fnv_game::functions::actor_value_capped(g, me, code)) as f32;
                             let strength = fnv_game::functions::actor_value_capped(g, me, fnv_game::actor_values::STRENGTH) as f32;
                             let stance = Stance { aiming: false, moving: false, running: false, sneaking: false, airborne: false, skill, strength, aiming_move_divisor: 1.0, ..Stance::default() };
-                            spread::cone_deg(spread::actor_spread(&c.rules, &c.tuning, ws, &stance), 0.0, ws, &[])
+                            let actor = spread::actor_spread(&c.rules, &c.tuning, ws, &stance);
+                            spread::cone_deg(g.other.unlisted2.npc_spread(me, actor), 0.0, ws, &[])
                         };
                         let shot = ActorFire { shooter: me, weapon: gun, origin, aim, cone, muzzle, harmless: w.no_damage, sure: w.always_hit.then_some(w.target) };
                         match times.release(id, gun).filter(|_| thrown(ws)) {
@@ -954,12 +981,14 @@ fn swing(
         info!("use weapon: {} {me} uses {with} (melee, reach {within:.0}) on {} ({from}): {blows}{flags}", x.name, x.target_name);
     }
     let sw = s.swingers.get_mut(&id).expect("inserted");
-    sw.advance(x.dt, times.swings.remove(&id));
+    // The blow's own time: its clip's, which a script may have moved (`clip_edits.rs`).
+    let blow_dt = x.dt + times.beyond(id, Some(fnv_combat::attack::ClipPart::Attack), x.dt);
+    sw.advance(blow_dt, times.swings.remove(&id));
     let tchest = [x.tfeet[0], x.tfeet[1], x.tfeet[2] + (x.teyes[2] - x.tfeet[2]) * CHEST];
     // Blows whose clip reached its `Hit` key land: within reach, or always with Always
     // Hit.
     for b in &mut sw.blows {
-        b.0 -= x.dt;
+        b.0 -= blow_dt;
     }
     let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut sw.blows).into_iter().partition(|b| b.0 <= 0.0);
     sw.blows = wait;
@@ -1038,7 +1067,7 @@ fn swing(
     let delay = times.hit.get(&id).copied().unwrap_or(DEFAULT_HIT);
     let dir = vec::normalize(vec::sub(tchest, x.eyes));
     sw.blows.push((delay, ActorStrike { attacker: me, target: w.target, weapon, creature_damage, point: tchest, dir, anim: None }));
-    let pick = SwingPick { next, rolls: [next_unit(&mut s.rng), next_unit(&mut s.rng)] };
+    let pick = SwingPick { next, rolls: [next_unit(&mut s.rng), next_unit(&mut s.rng)], turn: None };
     anims.write(PlayAttack { actor: id, weapon, melee: true, sights: false, kind: Move::Attack, power: None, swing: Some(pick) });
     s.stats.blows += 1;
     sw.strike_in = STRIKE_SECONDS / speed;
@@ -1107,6 +1136,61 @@ mod tests {
     }
     use fnv_game::use_weapon::{Source, WeaponUse};
     use fnv_sim::FormId;
+
+    /// #8343: no two shots of a semi-automatic gun leave closer by the clock than its time
+    /// between shots, also when every other shot falls in a long frame; without
+    /// [`Shooter::spaced`] they do.
+    #[test]
+    fn a_long_frame_brings_no_shot_forward() {
+        use super::Shooter;
+        use fnv_combat::attack::{ClipTiming, Event, Input, Phase, Timing};
+        use fnv_combat::data::WeaponStats;
+        use fnv_combat::tuning::CombatTuning;
+        let t = CombatTuning::default();
+        let ws = WeaponStats { attack_shots_per_sec: 1.5, clip_size: 1000, ammo_use: 1, attack_mult: 1.0, anim_mult: 1.0, ..WeaponStats::default() };
+        const INTERVAL: f32 = 1.0 / 1.5;
+        const SHORT: f32 = 0.016;
+        // The shortest and the longest time between two shots.
+        let gaps = |long: f32, fire_delay: f32, floor: bool| {
+            let mut sh = Shooter::new(1, FormId(0x10), &ws, Timing { fire_delay, ..Timing::of(&ws, &ClipTiming::default(), &t) });
+            let (mut clock, mut shots, mut least, mut most) = (0.0_f32, 0, f32::INFINITY, 0.0_f32);
+            for _ in 0..3000 {
+                // Whether a frame of `dt` seconds would pull the trigger.
+                let pulls = |sh: &Shooter, dt: f32| {
+                    let ticked = sh.since_shot.map(|t| t + dt);
+                    !sh.pulled && (!floor || Shooter { since_shot: ticked, ..Shooter::new(1, FormId(0x10), &ws, sh.cycle.timing) }.spaced(false, dt))
+                };
+                let due = match sh.cycle.phase {
+                    Phase::Ready => pulls(&sh, long),
+                    Phase::WindUp { left } => left <= SHORT,
+                    _ => false,
+                };
+                let dt = if shots % 2 == 0 && due { long } else { SHORT };
+                let trigger = pulls(&sh, dt);
+                sh.tick(dt);
+                sh.pulled = trigger;
+                clock += dt;
+                if sh.cycle.step(&t, Input { trigger, reload: false, dt, carried: 10_000 }).iter().any(|e| matches!(e, Event::Fired { .. })) {
+                    shots += 1;
+                    if let Some(gap) = sh.last_shot.map(|l| clock - l) {
+                        (least, most) = (least.min(gap), most.max(gap));
+                    }
+                    (sh.last_shot, sh.since_shot) = (Some(clock), Some(0.0));
+                }
+            }
+            assert!(shots > 20);
+            (least, most)
+        };
+        assert!(gaps(0.1, 0.0, false).0 < 0.62, "the cycle alone: {:?}", gaps(0.1, 0.0, false));
+        for long in [SHORT, 0.05, 0.1, 0.25] {
+            for fire_delay in [0.0, 0.03, 0.12, 0.3] {
+                let (least, most) = gaps(long, fire_delay, true);
+                assert!(least >= INTERVAL - 2e-3, "{least} s apart, a frame of {long} s, fire delay {fire_delay}");
+                // It costs no more than the frames it takes to pull again.
+                assert!(most <= INTERVAL + long + 3.0 * SHORT + 1e-3, "{most} s apart, a frame of {long} s, fire delay {fire_delay}");
+            }
+        }
+    }
 
     /// #2763: a second use with the same gun goes on with the first one's cycle: the
     /// time before the next shot and the magazine, not a fresh gun ready at once.

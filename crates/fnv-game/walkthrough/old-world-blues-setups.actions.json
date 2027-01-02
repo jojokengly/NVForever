@@ -265,6 +265,8 @@
     {"op": "get_item_count", "of": "player", "item": "NVDLC03ImplantGRX", "label": "GRX doses, rank 1"},
     {"op": "call", "line": "player.AddPerk NVDLC03ImplantGRXPerk"},
     {"op": "advance_seconds", "seconds": 6},
-    {"op": "get_quest", "quest": "NVDLC03GenericPerkQUEST", "fields": ["running", "stage", "var.nImplantGRXRank"], "label": "GenericPerkQUEST 11 (Implant GRX rank 2)"}
+    {"op": "get_quest", "quest": "NVDLC03GenericPerkQUEST", "fields": ["running", "stage", "var.nImplantGRXRank"], "label": "GenericPerkQUEST 11 (Implant GRX rank 2)"},
+    {"op": "note", "text": "Mobius's line on the intercom, begun by the X-13 tests, is let end: his script's SayToDone block runs then. With the pause between a line's responses (#9017) it ends later than the steps above."},
+    {"op": "advance_seconds", "seconds": 12}
   ]
 }

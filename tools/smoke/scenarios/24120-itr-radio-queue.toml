@@ -1,0 +1,20 @@
+[[scenario]]
+name = "itr-radio-queue"
+source = "docs/spec-notes/ext-itr.md (ITR QueueRadioTrack / ChangeRadioTrack): tunes the Pip-Boy radio, queues two of the game's own sound files by path, calls ChangeRadioTrack to skip the station song into the first queued track and again into the second, and checks the Pip-Boy playing lines"
+note = "Tunes vCountryRadio at 4 s, queues two vanilla sound files and calls ChangeRadioTrack at 7 s, skips to the second queued file at 11 s, and turns the Pip-Boy off at 15 s"
+areas = ["radio", "audio", "pipboy", "scripts"]
+paths = ["engine/nvf-play/src/radio.rs", "engine/nvf-play/src/save.rs", "crates/fnv-extender/src/nvse_itr1.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_RADIO = "4:next,15:off", NVF_PLAY_TEST_CONSOLE = "7:QueueRadioTrack \"voice\\falloutnv.esm\\maleadult07\\generic_death_00175180_1.ogg\";QueueRadioTrack \"voice\\falloutnv.esm\\maleadult07\\generic_death_00175181_1.ogg\";ChangeRadioTrack;7.3:close;11:ChangeRadioTrack;11.3:close" }
+args = ["--cell", "Goodsprings", "--play"]
+run_seconds = 18
+order = [
+  [
+    { re = 'pipboy radio: on, tuned to vCountryRadio', label = "Pip-Boy tuned to vCountryRadio" },
+    { re = 'the Pip-Boy tuned to vCountryRadio playing sound\\voice\\falloutnv\.esm\\maleadult07\\generic_death_00175180_1\.ogg', label = "first queued track plays after ChangeRadioTrack skips the station song" },
+    { re = 'the Pip-Boy tuned to vCountryRadio playing sound\\voice\\falloutnv\.esm\\maleadult07\\generic_death_00175181_1\.ogg', label = "second queued track plays after second ChangeRadioTrack" },
+    { re = 'pipboy radio summary: off at exit', label = "Pip-Boy turned off cleanly" },
+  ],
+]
+expect = [
+  { text = "music: the Pip-Boy radio plays: the place's music is held", label = "area music stays held while Pip-Boy plays" },
+]

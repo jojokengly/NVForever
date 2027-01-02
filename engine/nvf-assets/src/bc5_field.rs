@@ -4,7 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bevy::asset::RenderAssetUsages;
@@ -12,14 +12,11 @@ use bevy::camera::{Exposure, RenderTarget, ScalingMode, visibility::RenderLayers
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
-use bevy::render::{Render, RenderApp, RenderSystems};
-use bevy::render::camera::ExtractedCamera;
-use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
 use bevy::render::gpu_readback::{ReadbackComplete, ReadbackOnce};
 use bevy::render::render_resource::{TextureFormat, TextureUsages};
-use bevy::render::view::ViewTarget;
 
 use crate::{GameData, NifMaterial, TextureCache};
+use crate::field_clock::{FieldClock, TARGET_FORMAT};
 use crate::nif_material::TransmissionAnchor;
 use crate::nif_spawn::{Props, shape_material};
 
@@ -33,13 +30,6 @@ const REFERENCE: [[u8; 4]; 4] = [[192, 63, 217, 255], [63, 192, 217, 255], [224,
 
 #[derive(Component)]
 struct FieldOwned;
-
-#[derive(Component, Clone, ExtractComponent)]
-#[extract_app(RenderApp)]
-struct FieldCamera;
-
-#[derive(Resource, Clone, Default)]
-struct RenderFrames(Arc<AtomicU64>);
 
 #[derive(Resource)]
 struct Field {
@@ -63,32 +53,12 @@ pub(crate) fn install(app: &mut App) {
         error!("bc5 field: FAIL expected NVF_PLAY_TEST_BC5_FIELD=1");
         return;
     }
-    let frames = RenderFrames::default();
-    let Some(render) = app.get_sub_app_mut(RenderApp) else {
+    if !FieldClock::<Field>::install(app) {
         error!("bc5 field: FAIL missing normal RenderApp");
         return;
-    };
-    render.insert_resource(frames.clone()).add_systems(Render, count_rendered.in_set(RenderSystems::Cleanup));
-    app.add_plugins(ExtractComponentPlugin::<FieldCamera>::default())
-        .insert_resource(frames)
-        .insert_resource(Field { started: None, output: None, scene: None, pending: None, completed: 0, after_frame: 0, done: false })
-        .add_systems(Update, tick);
-}
-
-// Cleanup follows the render graph and command submission. An inactive camera or
-// missing target has no extracted camera/ViewTarget and does not advance this clock.
-fn count_rendered(views: Query<(&ExtractedCamera, &ViewTarget), With<FieldCamera>>, frames: Res<RenderFrames>) {
-    if let Ok((camera, _)) = views.single() {
-        if camera.physical_target_size == Some(UVec2::new(WIDTH as u32, HEIGHT as u32)) {
-            let mut count = frames.0.load(Ordering::Relaxed);
-            while let Some(next) = count.checked_add(1) {
-                match frames.0.compare_exchange_weak(count, next, Ordering::Release, Ordering::Relaxed) {
-                    Ok(_) => break,
-                    Err(current) => count = current,
-                }
-            }
-        }
     }
+    app.insert_resource(Field { started: None, output: None, scene: None, pending: None, completed: 0, after_frame: 0, done: false })
+        .add_systems(Update, tick);
 }
 
 fn tick(world: &mut World) {
@@ -111,7 +81,7 @@ fn tick(world: &mut World) {
 }
 
 fn advance(world: &mut World, field: &mut Field, elapsed: Duration) -> Result<(), String> {
-    if elapsed >= Duration::from_secs(30) { return Err("timeout before two completed rendered comparisons".into()); }
+    if elapsed >= Duration::from_secs(30) { return Err(format!("timeout before two completed rendered comparisons; {}", world.resource::<FieldClock<Field>>().waited_for())); }
     // A foreign layer user observed while a readback is pending is still a
     // failed field. Do not wait for the next request to notice it.
     check_layer(world)?;
@@ -122,13 +92,18 @@ fn advance(world: &mut World, field: &mut Field, elapsed: Duration) -> Result<()
         let output = new_output(Path::new(&home), stamp, std::process::id()).map_err(|e| format!("fresh run output: {e}"))?;
         write_fixture(&output).map_err(|e| format!("authored fixture: {e}"))?;
         let local = owned_data(&output, data.schema.clone())?;
-        field.scene = Some(make_scene(world, &local)?);
+        let scene = make_scene(world, &local)?;
+        world.resource::<FieldClock<Field>>().watch(&scene.entities[4..], &scene.entities[..3], UVec2::new(WIDTH as u32, HEIGHT as u32));
+        field.scene = Some(scene);
         info!("bc5 field: evidence directory {}", output.display());
         field.output = Some(output);
         info!("bc5 field: actual NIF material source, 3 authored panels, 4 quadrants");
     }
-    let frame = world.resource::<RenderFrames>().0.load(Ordering::Acquire);
+    let frame = world.resource::<FieldClock<Field>>().frames();
     if field.pending.is_none() && elapsed >= Duration::from_secs(5) && frame >= field.after_frame + 10 {
+        if field.completed == 0 {
+            info!("bc5 field: picture asked for {:.1} s after the start, every panel's pipeline ready", elapsed.as_secs_f32());
+        }
         let target = field.scene.as_ref().ok_or("missing owned scene")?.target.clone();
         let entity = world.spawn((FieldOwned, ReadbackOnce::texture(target))).observe(received).id();
         field.pending = Some(entity);
@@ -190,7 +165,7 @@ fn make_scene(world: &mut World, data: &GameData) -> Result<Scene, String> {
         }
         Ok(prepared)
     })?;
-    let mut image = Image::new_target_texture(WIDTH as u32, HEIGHT as u32, TextureFormat::Rgba8Unorm, None);
+    let mut image = Image::new_target_texture(WIDTH as u32, HEIGHT as u32, TARGET_FORMAT, None);
     image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
     let target = world.resource_mut::<Assets<Image>>().add(image);
     let mut entities = Vec::with_capacity(5);
@@ -203,7 +178,7 @@ fn make_scene(world: &mut World, data: &GameData) -> Result<Scene, String> {
     entities.push(world.spawn((FieldOwned, Name::new("BC5 authored light"),
         DirectionalLight { illuminance: 2.0, shadow_maps_enabled: false, contact_shadows_enabled: false, ..default() },
         Transform::from_translation(Vec3::new(0.25, 0.35, 1.0)).looking_at(Vec3::ZERO, Vec3::Y), RenderLayers::layer(LAYER))).id());
-    entities.push(world.spawn((FieldOwned, FieldCamera, Name::new("BC5 authored camera"), Camera3d::default(),
+    entities.push(world.spawn((FieldOwned, Name::new("BC5 authored camera"), Camera3d::default(),
         Camera { order: -100, clear_color: ClearColorConfig::Custom(Color::BLACK), ..default() },
         RenderTarget::Image(target.clone().into()),
         Projection::Orthographic(OrthographicProjection { scaling_mode: ScalingMode::Fixed { width: 6.0, height: 2.0 }, near: 0.1, far: 10.0, ..OrthographicProjection::default_3d() }),
@@ -214,14 +189,14 @@ fn make_scene(world: &mut World, data: &GameData) -> Result<Scene, String> {
 }
 
 fn received(
-    event: On<ReadbackComplete>, mut field: ResMut<Field>, frames: Res<RenderFrames>,
+    event: On<ReadbackComplete>, mut field: ResMut<Field>, clock: Res<FieldClock<Field>>,
     layers: Query<(&RenderLayers, Option<&TransmissionAnchor>), Without<FieldOwned>>, mut commands: Commands,
 ) {
     if field.done || field.pending != Some(event.entity) { return; }
     field.pending = None;
     commands.entity(event.entity).despawn();
     let ordinal = field.completed + 1;
-    let frame = frames.0.load(Ordering::Acquire);
+    let frame = clock.frames();
     // The last main-world update may precede a new layer user. Validate again
     // at the actual completion before either PASS marker, even for valid pixels.
     let result = if layers.iter().any(|(layers, anchor)| foreign_layer(layers, anchor)) {

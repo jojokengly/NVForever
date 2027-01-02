@@ -17,10 +17,26 @@ fn quest(g: &Game, a: &Args, i: usize) -> Result<FormId, String> {
 /// A co-op guest's world reads the host's story: quest `q` as the host has it, for a
 /// placed reference's script (`crate::coop::HostStory`), outside conditions.
 fn host<'g>(g: &'g Game, ctx: &Ctx, q: FormId) -> Option<&'g crate::coop::HostQuestState> {
-    if ctx.in_condition {
+    if ctx.in_condition && !g.reads_host {
         return None;
     }
+    if g.reads_host_only(ctx.inst) {
+        return (!g.data.quest_tools().procedures.contains(&q)).then(|| g.coop_host_story.quests.get(&q).unwrap_or(&NOT_BEGUN));
+    }
     g.host_story(ctx.inst)?.quests.get(&q)
+}
+
+/// A quest the host has nothing of.
+static NOT_BEGUN: crate::coop::HostQuestState =
+    crate::coop::HostQuestState { stage: 0, running: false, ended: false, done: Vec::new(), failed: false, objectives: std::collections::BTreeMap::new(), seen: 0 };
+
+/// [`host`] for an objective: a placed reference's script reads the host's with Party mode on,
+/// where what it does with the answer moves the host's quest (`crate::coop_party_menu`).
+/// Without it a guest's use of a quest object stays in its own game, objectives included
+/// [design].
+fn host_objective(g: &Game, ctx: &Ctx, q: FormId, i: i32) -> Option<Option<bool>> {
+    let h = host(g, ctx, q).filter(|_| g.party.remote || g.reads_host_only(ctx.inst))?;
+    Some(h.objectives.get(&i).copied())
 }
 
 /// The quest a function names, or the running quest when the argument is absent
@@ -35,7 +51,7 @@ fn quest_or_own(g: &Game, ctx: &Ctx, a: &Args) -> Result<FormId, String> {
 pub fn set_stage(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let q = quest(g, a, 0)?;
     let stage = a.int(1)?;
-    g.set_stage(q, stage);
+    g.terminal_stage(q, stage);
     none()
 }
 
@@ -56,22 +72,32 @@ pub fn get_stage_done(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String
     yes(g.quests.get(&q).is_some_and(|s| s.stages_done.contains(&stage)))
 }
 
-pub fn start_quest(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+pub fn start_quest(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let q = quest(g, a, 0)?;
     g.start_quest(q);
+    // A guest's quest weapon: its procedure runs here (`crate::coop_quest_tools`).
+    if g.guest_tool(ctx.inst) && g.data.quest_tools().procedures.contains(&q) && g.guest_own_quest(q, true) {
+        tracing::info!("co-op: this guest's quest weapon started {}: it runs here", g.data.name(q));
+    }
     none()
 }
 
 /// The quest stops; a running script finishes its current run [documented: GECK wiki
 /// StopQuest].
-pub fn stop_quest(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+pub fn stop_quest(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let q = quest(g, a, 0)?;
     g.stop_quest(q);
+    if g.guest_tool(ctx.inst) {
+        g.guest_own_quest(q, false);
+    }
     none()
 }
 
-pub fn get_quest_running(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+pub fn get_quest_running(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let q = quest(g, a, 0)?;
+    if let Some(h) = host(g, ctx, q).filter(|_| g.reads_host_only(ctx.inst)) {
+        return yes(h.running);
+    }
     yes(g.quests.get(&q).is_some_and(|s| s.running))
 }
 
@@ -99,15 +125,22 @@ pub fn set_objective_completed(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Val
     none()
 }
 
-pub fn get_objective_displayed(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+pub fn get_objective_displayed(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let q = quest(g, a, 0)?;
     let i = a.int(1)?;
+    // The story carries the objectives shown or done; one that is done was shown [design].
+    if let Some(o) = host_objective(g, ctx, q, i) {
+        return yes(o.is_some());
+    }
     yes(g.quests.get(&q).and_then(|s| s.objectives.get(&i)).is_some_and(|o| o.displayed))
 }
 
-pub fn get_objective_completed(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+pub fn get_objective_completed(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let q = quest(g, a, 0)?;
     let i = a.int(1)?;
+    if let Some(o) = host_objective(g, ctx, q, i) {
+        return yes(o == Some(true));
+    }
     yes(g.quests.get(&q).and_then(|s| s.objectives.get(&i)).is_some_and(|o| o.completed))
 }
 
@@ -121,6 +154,15 @@ pub fn get_quest_variable(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
     }
     let q = quest(g, a, 0)?;
     let i = a.int(1)? as u16;
+    // A guest's talk run by the host: whether the player is addicted is asked of the guest.
+    if ctx.in_condition {
+        if let Some(v) = g.party_guest_addicted(q, i) {
+            return Ok(Value::Num(v));
+        }
+    }
+    if let Some(v) = g.host_quest_var(ctx.inst, q, i).filter(|_| g.reads_host) {
+        return Ok(v);
+    }
     Ok(g.var(InstKey::Quest { quest: q }, i))
 }
 
@@ -166,8 +208,23 @@ pub fn complete_all_objectives(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Val
         def.objective_order.iter().copied().filter(|i| seen.insert(*i)).collect()
     };
     for i in ids {
+        // An objective never shown (nor touched) before is only completed here: it does not
+        // become GetCurrentObjective's answer, which follows objectives as they are first
+        // shown or set (#9930) [hypothesis: the capture p55e did not complete objectives
+        // that were never shown]. No callback runs for one not displayed, so nothing else
+        // can change the answer meanwhile.
+        let fresh = !g.quest_state(q).objectives.contains_key(&i);
+        let answer = g.other.last_current_objective;
+        // A temporary first touch must also leave the pre-kill answer intact for a revive.
+        let previous = g.scripted_death.as_ref().and_then(|d| d.previous_objective);
         // Also on a completed or failed quest (`Game::set_objective_whatever`).
         g.set_objective_whatever(q, i, None, Some(true));
+        if fresh {
+            g.other.last_current_objective = answer;
+            if let Some(d) = &mut g.scripted_death {
+                d.previous_objective = previous;
+            }
+        }
     }
     none()
 }
@@ -193,8 +250,10 @@ pub fn reset_quest(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let (running, delay) = g.quests.get(&q).map_or((false, None), |s| (s.running, s.delay));
     let start_enabled = g.data.quests.get(&q).is_some_and(crate::quest::QuestDef::start_enabled);
     let running = start_enabled || (running && ctx.quest == Some(q));
+    g.coop_replay_hold.remove(&q);
     g.quests.insert(q, crate::quest::QuestState { running, delay, ..Default::default() });
     g.instances.remove(&InstKey::Quest { quest: q });
+    g.scripted_quest_reset(q);
     none()
 }
 
@@ -203,6 +262,7 @@ pub fn reset_quest(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// layer5-captures.md §5.3].
 pub fn complete_quest(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let q = quest(g, a, 0)?;
+    g.scripted_quest_outcome(q, false);
     let s = g.quest(q);
     if !s.completed {
         s.completed = true;

@@ -67,14 +67,21 @@ const DIM: f32 = 128.0;
 /// owner's screenshot; the value is a guess].
 pub const BUTTON_DIM: f32 = 160.0;
 /// How dark the world is behind the menu: with the engine's lock drawn over it, and
-/// without. The owner's screenshots show the room dim behind the lock [observed], but a
-/// see-through shade lets the interface drawn under the menu (corner and quest messages,
-/// the explorer's lines) show through, so the lock stands on black for now [design].
-const SHADE_BEHIND_LOCK: f32 = 1.0;
+/// without. The owner's screenshots show the room dim behind the lock [observed]; how dim is
+/// by eye [design]. The engine blurs it too (`lockpick_view`). It stood on black while the
+/// corner and quest messages showed through; those now wait behind menus (#1239, #10563).
+const SHADE_BEHIND_LOCK: f32 = 0.3;
 /// How bright the lock is drawn while the help box is up [observed: about half as bright
 /// on the owner's screenshot of the help, all over the screen].
 const UNDER_HELP: f32 = 0.47;
 const SHADE: f32 = 0.88;
+
+/// The shade over the room behind the lock. Under the help box the room is darker by as
+/// much as the lock is ([`UNDER_HELP`]).
+fn room_shade(help: bool) -> f32 {
+    let light = if help { UNDER_HELP } else { 1.0 };
+    1.0 - (1.0 - SHADE_BEHIND_LOCK) * light
+}
 
 /// The detect area: from the main rectangle's left plus 30 (the file centres a box as wide
 /// as the main rectangle on the screen's width, inside the main rectangle) over the main
@@ -114,9 +121,38 @@ pub struct ParagraphLine(pub usize);
 #[derive(Component, Clone, Copy)]
 pub struct LockButton(pub LockpickInput);
 
-/// The alpha a node was drawn with, before the menu fades out.
+/// The alphas a node was drawn with, before the menu fades out: of its picture, its
+/// background and its text, each its own. Every node has a background, see-through unless
+/// it was given one: faded by the picture's alpha it would be a black box (#10563).
 #[derive(Component, Clone, Copy)]
-pub struct DrawnAlpha(f32);
+pub struct DrawnAlpha {
+    image: f32,
+    background: f32,
+    text: f32,
+}
+
+impl DrawnAlpha {
+    fn of(image: Option<&ImageNode>, background: Option<&BackgroundColor>, text: Option<&TextColor>) -> Self {
+        Self {
+            image: image.map_or(0.0, |i| i.color.alpha()),
+            background: background.map_or(0.0, |b| b.0.alpha()),
+            text: text.map_or(0.0, |t| t.0.alpha()),
+        }
+    }
+
+    /// Draw the node with `f` of what it was drawn with (1 all of it, 0 gone).
+    fn draw(self, f: f32, image: Option<&mut ImageNode>, background: Option<&mut BackgroundColor>, text: Option<&mut TextColor>) {
+        if let Some(i) = image {
+            i.color.set_alpha(self.image * f);
+        }
+        if let Some(b) = background {
+            b.0.set_alpha(self.background * f);
+        }
+        if let Some(t) = text {
+            t.0.set_alpha(self.text * f);
+        }
+    }
+}
 
 /// The fonts and the interface's pictures, read when the menu first opens.
 pub struct Kit {
@@ -127,7 +163,7 @@ pub struct Kit {
 }
 
 impl Kit {
-    pub(crate) fn load(data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> Kit {
+    pub fn load(data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> Kit {
         Kit {
             font: crate::interface::screen_face(FONT, plain_font(36.0, 15.0), data, images, bc),
             title: crate::interface::screen_face(TITLE_FONT, plain_font(38.0, 16.0), data, images, bc),
@@ -221,11 +257,11 @@ pub fn draw(
 }
 
 pub struct Ctx<'a> {
-    pub(crate) kit: &'a mut Kit,
-    pub(crate) data: Option<&'a GameData>,
-    pub(crate) images: &'a mut Assets<Image>,
-    pub(crate) bc: bool,
-    pub(crate) glyphs: &'a crate::pad::PadGlyphs,
+    pub kit: &'a mut Kit,
+    pub data: Option<&'a GameData>,
+    pub images: &'a mut Assets<Image>,
+    pub bc: bool,
+    pub glyphs: &'a crate::pad::PadGlyphs,
 }
 
 impl Ctx<'_> {
@@ -311,15 +347,15 @@ fn info_lines() -> crate::vector_menu::Drawing {
 /// corner. The casino games' and caravan's boxes are lockpicking's ([`sharp_info_box`])
 /// [design: "check all box UIs and make sure they have their
 /// Sharp font version"].
-pub(crate) fn info_bracket(w: f32, h: f32) -> crate::vector_menu::Drawing {
+pub fn info_bracket(w: f32, h: f32) -> crate::vector_menu::Drawing {
     crate::vector_menu::Drawing::new(w, h).vline(0.0, 0.0, h).hline_up(0.0, w, h)
 }
 
 /// An information box `w` by `h` with Sharp on, its top left at `x, y`: [`info_bracket`]
 /// over the boxes' backing (`crate::vector_menu`), as lockpicking's own. The backing takes
-/// the place of the soft glass behind the rows (`crate::casino_hud::glass`), which the game's
+/// the place of the soft glass behind the rows (`nvf_minigames::casino_hud::glass`), which the game's
 /// font keeps.
-pub(crate) fn sharp_info_box(p: &mut ChildSpawnerCommands, c: &mut Ctx, x: f32, y: f32, w: f32, h: f32, color: Color) {
+pub fn sharp_info_box(p: &mut ChildSpawnerCommands, c: &mut Ctx, x: f32, y: f32, w: f32, h: f32, color: Color) {
     crate::vector_menu::spawn(p, &info_bracket(w, h).fill(0.0, 0.0, w, h), x, y, color, c.images);
 }
 
@@ -330,7 +366,7 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&LockVi
     match view {
         // The lock as the engine draws it fills the view, the room dim behind it.
         Some(v) => {
-            root.insert(BackgroundColor(Color::srgba(0.0, 0.0, 0.0, SHADE_BEHIND_LOCK)));
+            root.insert(BackgroundColor(Color::srgba(0.0, 0.0, 0.0, room_shade(s.help.is_some()))));
             // Under the help box the lock is drawn darker.
             let light = if s.help.is_some() { UNDER_HELP } else { 1.0 };
             root.with_children(|r| {
@@ -513,26 +549,13 @@ pub fn fade(
     let f = s.fade(time.elapsed_secs());
     for root in &roots {
         for e in std::iter::once(root).chain(children.iter_descendants(root)) {
-            let Ok((image, background, text, drawn)) = nodes.get_mut(e) else { continue };
-            let current = image.as_ref().map(|i| i.color.alpha()).or(background.as_ref().map(|b| b.0.alpha())).or(text.as_ref().map(|t| t.0.alpha()));
-            let Some(current) = current else { continue };
-            let base = match drawn {
-                Some(d) => d.0,
-                None => {
-                    commands.entity(e).insert(DrawnAlpha(current));
-                    current
-                }
-            };
-            let a = base * f;
-            if let Some(mut i) = image {
-                i.color.set_alpha(a);
-            }
-            if let Some(mut b) = background {
-                b.0.set_alpha(a);
-            }
-            if let Some(mut t) = text {
-                t.0.set_alpha(a);
-            }
+            let Ok((mut image, mut background, mut text, drawn)) = nodes.get_mut(e) else { continue };
+            let drawn = drawn.copied().unwrap_or_else(|| {
+                let now = DrawnAlpha::of(image.as_deref(), background.as_deref(), text.as_deref());
+                commands.entity(e).insert(now);
+                now
+            });
+            drawn.draw(f, image.as_deref_mut(), background.as_deref_mut(), text.as_deref_mut());
         }
     }
 }
@@ -540,6 +563,29 @@ pub fn fade(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The room shows behind the lock, darker under the help box (#10563).
+    #[test]
+    fn the_room_shows_behind_the_lock() {
+        let (open, help) = (room_shade(false), room_shade(true));
+        assert_eq!(open, SHADE_BEHIND_LOCK);
+        assert!(open < help && help < 1.0, "{open} {help}");
+    }
+
+    /// A letter or the lock's picture fades without a black box growing behind it, and a
+    /// shade fades from its own alpha (#10563).
+    #[test]
+    fn a_picture_fades_without_a_box_behind_it() {
+        let (mut image, mut background, mut text) = (ImageNode::default(), BackgroundColor::default(), TextColor::default());
+        let drawn = DrawnAlpha::of(Some(&image), Some(&background), Some(&text));
+        drawn.draw(0.5, Some(&mut image), Some(&mut background), Some(&mut text));
+        assert_eq!((image.color.alpha(), background.0.alpha(), text.0.alpha()), (0.5, 0.0, 0.5));
+
+        let mut shade = BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.5));
+        let drawn = DrawnAlpha::of(None, Some(&shade), None);
+        drawn.draw(0.5, None, Some(&mut shade), None);
+        assert_eq!(shade.0.alpha(), 0.25);
+    }
 
     /// A drawing's lines as rectangles.
     pub(crate) fn rects(d: &crate::vector_menu::Drawing) -> Vec<Rect> {

@@ -40,6 +40,9 @@ from JIP LN's plugin) or unobserved edge cases (`[hypothesis]`):
   a script calls `EnableLoadingMenu`, `Loading::generic_next` passes `to = None`
   (`anywhere`), so no location-specific screen matches and generic loading screens remain
   selected as documented for `EnableLoadingMenu`.
+- **[design] Interiors:** the original shows the emblem alone on black for a door into an
+  interior, one with a screen of its own included (loading-screens.md §4b, #11297). With the row on, an interior that has screens of
+  its own shows one of them, since the row asks for them; one without shows the emblem alone.
 - **[hypothesis] Generic fallback and tiebreak under JIP LN:** the public `jip_nvse.ini`
   comment says "give priority to location-specific load screens (if any are found to match
   current location)" without specifying the exact random distribution across multiple

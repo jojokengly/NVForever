@@ -97,7 +97,13 @@ TimeScale 30), with `ForceWeather HVDustStorm 1` (DATA wind speed 127) before
   508 under 127.
 - The bodies are those in the loaded physics cells (3 × 3 around the player), so the cost
   stays bounded; the exit line `wind summary` gives how many responded, the most blown in
-  a frame, the farthest one went and the most time a frame's blowing took.
+  a frame, the farthest one went, how many gusts ended early because the body was held in
+  place, and the most time a frame's blowing took.
+- If a driven body moves slower than 30 game units/s horizontally (`tumble::PINNED_SPEED`)
+  for 0.5 s (`tumble::PINNED_SECS`) after the first 0.5 s of its gust, the gust ends early
+  so a pinned tumbleweed stops being pushed in place; once a gust is over, awake wind-blown
+  bodies' angular velocity below 30 units/s horizontal speed slows by 4 rad/s² (`tumble::SPIN_SETTLE`,
+  `PhysWorld::slow_spin`) alongside linear settling [design].
 
 ## 4. Open
 

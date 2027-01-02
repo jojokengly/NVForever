@@ -13,6 +13,15 @@ fn is_item(g: &Game, base: FormId) -> bool {
         || g.clones.get(&base).and_then(|&original| g.world.forms.sig(original)).is_some_and(|sig| &sig == b"MISC")
 }
 
+/// Give `r` the face donor its base's definition has now, if any.
+fn take_codemod_face(g: &mut Game, r: FormId, base: FormId) {
+    if let Some(donor) = g.data.runtime_face_donor(base) {
+        // Resolve leveled templates with this reference's picks, like the renderer.
+        g.pin_actor_picks_at(donor, g.pick_seed(r), g.leveled_at(r));
+        g.extra.entry(r).or_default().codemod_face = Some(donor);
+    }
+}
+
 /// Record a reference created at run time: traced, and its script (if any) runs from
 /// the next frame like a placed one; in a loaded cell its OnLoad runs at the start of
 /// the next frame, as after Enable [hypothesis].
@@ -21,6 +30,8 @@ pub fn note_created(g: &mut Game, r: FormId) {
         Some(s) => (s.base, s.cell, s.pos),
         None => return,
     };
+    g.pin_actor_picks_at(base, g.pick_seed(r), g.leveled_at(r));
+    take_codemod_face(g, r, base);
     // An actor whose base stands for another's carried items (a leveled actor list, a
     // template's Inventory source) carries that actor's, as a placed one does
     // (`GameData::inventory_sources`): the pick follows the reference as the engine draws it.
@@ -40,6 +51,22 @@ pub fn note_created(g: &mut Game, r: FormId) {
 }
 
 impl Game<'_> {
+    /// Give the created references of `base` that have no face donor the one its definition
+    /// has, in every cell. For the first definition after a load: a save keeps no donor
+    /// (`RefExtra::codemod_face`), and the renderer draws these references from that
+    /// definition too. Later definitions must leave existing references alone.
+    pub fn restore_codemod_faces(&mut self, base: FormId) {
+        let refs: Vec<FormId> = self
+            .world
+            .created()
+            .filter(|(r, s)| s.base == base && !s.deleted() && self.extra.get(r).is_none_or(|e| e.codemod_face.is_none()))
+            .map(|(r, _)| r)
+            .collect();
+        for r in refs {
+            take_codemod_face(self, r, base);
+        }
+    }
+
     /// Explicit preview admission for a direct non-actor scene clone. Preserve its
     /// alias identity and pre-placement model for both drawing and collision.
     fn place_scene_base(&mut self, base: FormId, cell: Option<FormId>, pos: [f32; 3], rot: [f32; 3], count: i32) -> Result<FormId, String> {
@@ -97,9 +124,28 @@ impl Game<'_> {
 /// as the list itself (resolving it into an actor is Layer 6 actor spawning). Returns
 /// the last reference made.
 pub fn place_at_me(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    place_near_caller(g, ctx, a.form(0)?, a.num_or(1, 1.0).max(1.0) as i32, None)
+}
+
+/// [observed] Individual references, unclamped item condition and unchanged actor HP
+/// (docs/spec-notes/vanilla-placement-and-movement.md).
+pub fn place_at_me_health_percent(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    let Some(base) = a.opt_form(0) else { return Ok(Value::NONE) };
+    let original = g.clones.get(&base).copied().unwrap_or(base);
+    let Some(sig) = g.world.forms.sig(original) else { return Ok(Value::NONE) };
+    // World::place also admits non-scene records such as cells. Only accept bases
+    // and scene types outside the simulation's interpreted base set here.
+    if !fnv_sim::forms::BASE_SIGS.contains(&&sig)
+        && !matches!(&sig, b"STAT" | b"SCOL" | b"PWAT" | b"TREE" | b"FLOR"
+            | b"LVLC" | b"LVLN" | b"EXPL" | b"SOUN" | b"IDLM")
+    {
+        return Ok(Value::NONE);
+    }
+    place_near_caller(g, ctx, base, a.int(2)?.max(1), Some(a.num(1)? as f32))
+}
+
+fn place_near_caller(g: &mut Game, ctx: &Ctx, base: FormId, count: i32, health: Option<f32>) -> Result<Value, String> {
     let at = ctx.subject_or_player();
-    let base = a.form(0)?;
-    let count = a.num_or(1, 1.0).max(1.0) as i32;
     let s = g.world.get(at).map_err(|e| e.to_string())?;
     let (cell, pos, mut rot) = (s.cell, s.pos, s.rot);
     // The player's X angle is its view's pitch (`refs::get_angle`): what is placed at it
@@ -107,21 +153,50 @@ pub fn place_at_me(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if at == FormId::PLAYER_REF {
         rot = [0.0, 0.0, rot[2]];
     }
-    let (refs, each) = if is_item(g, base) { (1, count) } else { (count, 1) };
+    let condition = health.filter(|_| g.world.forms.item(base).and_then(|item| item.health).is_some_and(|hp| hp > 0));
+    let (refs, each) = if health.is_none() && is_item(g, base) { (1, count) } else { (count, 1) };
     // A placed explosion goes off where it is placed [observed: jip-hits and showoff1, a
     // MineFragExplosion PlaceAtMe'd at the player hit the player; hypothesis: that it is
-    // nobody's blast].
-    let explodes = g.data.sig(base) == Some(*b"EXPL");
+    // nobody's blast]. Its reference is the blast's own and goes with it (#9550).
+    let sig = g.data.sig(base);
+    let explodes = sig == Some(*b"EXPL");
+    // Its model takes the caller's angles, as any other object placed here does (#10059)
+    // [hypothesis: explosion-effects.md §10]. A caller that is not turned gives none: the
+    // blast then follows the ground as one of a hit does [design].
+    let turn = Some(rot).filter(|r| r.iter().any(|a| *a != 0.0));
+    // A co-op guest's quest weapon: its blast hits the host's world's actors, so it goes off
+    // there (`crate::coop_quest_tools`); the host's shared blasts show it here.
+    if explodes && g.guest_tool(ctx.inst) && g.data.quest_tools().blasts.contains(&base) {
+        tracing::info!("co-op: this guest's quest weapon sets off {} at {pos:?}: the host's world is asked", g.data.name(base));
+        g.party.out.push(crate::coop_party::Request::Blast { explosion: base, at: pos });
+        return Ok(Value::NONE);
+    }
     let mut last = None;
     for _ in 0..refs {
         let r = g.place_scene_base(base, cell, pos, rot, each)?;
+        if let Some(fraction) = condition {
+            g.world.get(r).map_err(|e| e.to_string())?.extra.condition = Some(fraction);
+        }
         note_created(g, r);
+        g.guest_tool_made(ctx.inst, r);
+        if sig == Some(*b"PROJ") {
+            (crate::ext_calls::EXTENDER.showoff_projectile_create)(g, r);
+        }
         if explodes {
-            g.combat_requests.push(crate::combat::CombatRequest::Explode { explosion: base, at: pos, source: Some(at) });
+            g.combat_requests.push(crate::combat::CombatRequest::Explode { explosion: base, at: pos, source: Some(at), placed: r, turn });
         }
         last = Some(r);
     }
     Ok(last.map(|r| Value::Ref(r.0)).unwrap_or(Value::NONE))
+}
+
+/// Place explosion `base` at `at` in `cell`, where it goes off as one of PlaceAtMe's does; `source`
+/// as that function's calling reference (none: the explosion's own reference).
+pub(crate) fn place_blast(g: &mut Game, base: FormId, cell: Option<FormId>, at: [f32; 3], source: Option<FormId>) -> Result<FormId, String> {
+    let r = g.place_scene_base(base, cell, at, [0.0; 3], 1)?;
+    note_created(g, r);
+    g.combat_requests.push(crate::combat::CombatRequest::Explode { explosion: base, at, source: source.or(Some(r)), placed: r, turn: None });
+    Ok(r)
 }
 
 /// `PlaceAtReticle object count [minDistance] [maxDistance]`: places the object at the
@@ -133,7 +208,7 @@ pub fn place_at_me(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// heading and the cell]. maxDistance is clamped to 1-50000 [documented: the wiki's
 /// range]; left out, 50000 [hypothesis]. Nothing hit within it, or no crosshair told (a
 /// headless run): nothing is placed and 0 is returned [hypothesis].
-pub fn place_at_reticle(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+pub fn place_at_reticle(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let base = a.form(0)?;
     let count = a.num_or(1, 1.0).max(1.0) as i32;
     let max = (a.num_or(3, super::senses::RETICLE_REACH as f64) as f32).clamp(1.0, super::senses::RETICLE_REACH);
@@ -148,6 +223,7 @@ pub fn place_at_reticle(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, Str
     for _ in 0..refs {
         let r = g.place_scene_base(base, cell, pos, rot, each)?;
         note_created(g, r);
+        g.guest_tool_made(ctx.inst, r);
         last = Some(r);
     }
     Ok(last.map(|r| Value::Ref(r.0)).unwrap_or(Value::NONE))
@@ -169,7 +245,7 @@ pub fn drop_me(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
         note_created(g, r);
     }
     if g.world.item_count(holder, item).unwrap_or(0) == 0 {
-        g.instances.remove(&key);
+        g.scripted_item_removed(key);
     }
     g.request_return();
     none()
@@ -255,7 +331,7 @@ pub fn set_cell_public_flag(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value,
 /// stage; −1 without destruction data or damage [documented: GECK wiki
 /// GetDestructionStage for −1; hypothesis for the rest].
 pub fn destruction_stage(g: &Game, r: FormId) -> i32 {
-    let Some(def) = base_of(g, r).and_then(|b| g.destruction(b)) else { return -1 };
+    let Some(def) = g.ref_destruction(r) else { return -1 };
     let Some(d) = g.extra.get(&r).and_then(|e| e.damage) else { return -1 };
     if def.health <= 0 {
         return def.stages.iter().map(|s| s.index as i32).max().unwrap_or(0);
@@ -263,10 +339,11 @@ pub fn destruction_stage(g: &Game, r: FormId) -> i32 {
     def.stages.iter().filter(|s| crate::combat::destruction_threshold_reached(d, def.health as f64, s.health_percent)).map(|s| s.index as i32).max().unwrap_or(0)
 }
 
-/// `ref.DamageObject amount`: object damage on a destructible, not destroyed
-/// reference [documented: GECK wiki DamageObject]. Reaching a stage with the Destroy
-/// flag marks it destroyed and one with the Disable flag disables it; a stage change
-/// runs OnDestructionStageChange [hypothesis: as the stage flags' names say].
+/// `ref.DamageObject amount`: object damage on a destructible reference [documented: GECK
+/// wiki DamageObject], a destroyed one too ([`Game::script_damage_object`]). Reaching a
+/// stage with the Destroy flag marks it destroyed and one with the Disable flag disables
+/// it; a stage change runs OnDestructionStageChange [hypothesis: as the stage flags' names
+/// say].
 pub fn damage_object(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let amount = a.num(0)?;
@@ -275,7 +352,7 @@ pub fn damage_object(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String>
     }
     // The stages' explosions and models are the engine's: the change waits in
     // `Game::destruction_changes`, as a hit's goes to the engine directly.
-    if let Some(c) = g.damage_object(r, amount) {
+    if let Some(c) = g.script_damage_object(r, amount) {
         if c.after != c.before {
             g.destruction_changes.push((r, c));
         }
@@ -306,15 +383,15 @@ pub fn get_destruction_stage(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value
 
 /// What GetDestructionStage gives: the stage reached counted from 1 (DSTD index + 1), 0
 /// when damaged above every stage, −1 without destruction data or damage [documented −1:
-/// GECK wiki GetDestructionStage, "the current Damage Stage"; hypothesis for the counting,
+/// GECK wiki GetDestructionStage, "the current Damage Stage"; observed for the counting in
+/// the original game, 2026-12-24, #9844: a `Car01` reads 0, then 1 to 6 for its six stages;
 /// #3053: the masters' scripts compare it with values only a count from 1 reaches, Zeta's
 /// generator core (eight stages, index 0-7) disabling itself at 7, its Destroy stage, and
 /// testing 8; Point Lookout's Brain (seven stages) bursting at 7; DLC04DarMuckBubble (two
-/// stages) testing `>= 2`. The stage's own DSTD damage-stage field fits every case found too;
-/// observer check 247 tells them apart]. The rules' own stage numbers stay indices
+/// stages) testing `>= 2`. It is not the stage's own DSTD damage-stage field]. The rules' own stage numbers stay indices
 /// ([`destruction_stage`]), as OnDestructionStageChange's parameter is index + 1 already.
 pub fn script_destruction_stage(g: &Game, r: FormId) -> i32 {
-    let Some(def) = base_of(g, r).and_then(|b| g.destruction(b)) else { return -1 };
+    let Some(def) = g.ref_destruction(r) else { return -1 };
     let Some(d) = g.extra.get(&r).and_then(|e| e.damage) else { return -1 };
     let reached = if def.health <= 0 {
         def.stages.iter().map(|s| i32::from(s.index)).max()
@@ -441,13 +518,26 @@ pub fn mod_scale(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     none()
 }
 
-/// Catalogue-unnumbered vanilla object functions handled as named source calls
-/// (`docs/spec-notes/misc-stats.md` §5).
-pub(crate) fn handles_source(name: &str) -> bool {
-    name.eq_ignore_ascii_case("ModScale")
+/// One transient request for the reference, never its base or a future spawn.
+/// [design: docs/spec-notes/physics.md, Scripted reference mass]
+pub(super) fn set_rigid_body_mass(g: &mut Game, r: FormId, mass: f32) {
+    if !mass.is_finite() || mass <= 0.0 || r == FormId::PLAYER_REF || !g.world.present(r) {
+        return;
+    }
+    if base_of(g, r).is_some_and(|base| crate::ai::is_actor_base(g.world.forms, base)) {
+        return;
+    }
+    let mass = mass.min(100.0);
+    g.other.jip13.requests.push(crate::ext_state::nvse_jip13::PhysRequest::RigidBodyMass { r, mass });
 }
 
-/// Execute a catalogue-unnumbered vanilla object source call (`ModScale`).
+/// Catalogue-unnumbered vanilla object functions handled as named source calls
+/// (`docs/spec-notes/misc-stats.md` §5 and `docs/spec-notes/physics.md`).
+pub(crate) fn handles_source(name: &str) -> bool {
+    name.eq_ignore_ascii_case("ModScale") || name.eq_ignore_ascii_case("SetRigidBodyMass")
+}
+
+/// Execute a catalogue-unnumbered vanilla object source call.
 /// An explicit empty or unknown receiver fails rather than falling back to `ctx.self_ref`.
 pub(crate) fn call_source(
     g: &mut Game,
@@ -456,23 +546,29 @@ pub(crate) fn call_source(
     name: &str,
     values: &[XVal],
 ) -> Option<Result<XVal, String>> {
-    if !name.eq_ignore_ascii_case("modscale") {
+    if !handles_source(name) {
         return None;
     }
     Some((|| {
+        let rigid_mass = name.eq_ignore_ascii_case("SetRigidBodyMass");
+        let command = if rigid_mass { "SetRigidBodyMass" } else { "ModScale" };
         let r = match receiver {
             Some(value) => value.as_form().map(FormId).ok_or("invalid calling reference")?,
-            None => ctx.self_ref.ok_or("ModScale requires a calling reference")?,
+            None => ctx.self_ref.ok_or_else(|| format!("{command} requires a calling reference"))?,
         };
         if values.len() != 1 {
-            return Err("ModScale expects 1 argument".into());
+            return Err(format!("{command} expects 1 argument"));
         }
-        let delta = match &values[0] {
+        let number = match &values[0] {
             XVal::Num(n) => *n,
-            _ => return Err("ModScale expects a numeric delta argument".into()),
+            _ => return Err(format!("{command} expects a numeric argument")),
         };
+        if rigid_mass {
+            set_rigid_body_mass(g, r, number as f32);
+            return Ok(XVal::Num(0.0));
+        }
         let call_ctx = Ctx { on: Some(r), ..ctx.clone() };
-        let arg = [ArgValue::Value(Value::Num(delta))];
+        let arg = [ArgValue::Value(Value::Num(number))];
         mod_scale(g, &call_ctx, &Args(&arg))?;
         Ok(XVal::Num(0.0))
     })())
@@ -547,12 +643,7 @@ pub fn critical_stage_culls(stage: u16) -> bool {
 pub fn set_critical_stage(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let stage = a.code(0)?;
-    let e = g.extra.entry(r).or_default();
-    let was = critical_stage_culls(e.critical_stage);
-    e.critical_stage = stage;
-    if was != critical_stage_culls(stage) {
-        g.script_looks.critical_changed.push(r);
-    }
+    g.change_critical_stage(r, stage);
     none()
 }
 

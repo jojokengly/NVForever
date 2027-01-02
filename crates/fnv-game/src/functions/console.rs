@@ -101,6 +101,8 @@ pub(crate) fn expression_result(g: &Game, value: &fnv_script::vm::XVal) -> Strin
 pub enum ConsoleRequest {
     /// Put the player at `feet` (game units) in `interior`, or outdoors in `world`.
     Travel { world: Option<FormId>, interior: Option<FormId>, feet: [f32; 3], heading_deg: f32, label: String },
+    /// Move the player to `cell` via the engine's `coc` destination resolver (`CenterOnCellAlt`/`coca`).
+    CenterOnCell { cell: FormId, name: String },
     /// Select a reference (`PickRefByID`).
     Select(FormId),
     Quit,
@@ -162,9 +164,13 @@ pub fn registry() -> &'static [(&'static str, ConsoleImpl)] {
         ("PersistentRefCount", persistent_ref_count),
         ("TestRaceSexTerimnal", test_race_sex_terminal),
         ("ClearScreenBlood", clear_screen_blood),
+        ("DuplicateAllItems", duplicate_all_items),
         ("SetDefaultOpen", set_default_open),
         ("ModScale", mod_scale),
+        ("TriggerHUDShudder", trigger_hud_shudder),
+        ("SetRigidBodyMass", set_rigid_body_mass),
         ("SkipAnim", skip_anim),
+        ("DuplicateNPCStats", duplicate_npc_stats),
     ]
 }
 
@@ -553,7 +559,7 @@ pub fn get_ini_setting(g: &mut Game, _ctx: &ConsoleCtx, a: &[String]) -> Result<
     if a.is_empty() {
         return Err("GetINISetting \"<setting:section>\"".into());
     }
-    Ok(crate::nvse_console::ini_get(g, &ini_args(a)))
+    Ok((crate::ext_calls::EXTENDER.ini_get)(g, &ini_args(a)))
 }
 
 /// `SetINISetting "<setting:section>" <value>`: the store `con_SetINISetting` changes
@@ -562,7 +568,7 @@ pub fn set_ini_setting(g: &mut Game, _ctx: &ConsoleCtx, a: &[String]) -> Result<
     if a.len() < 2 {
         return Err("SetINISetting \"<setting:section>\" <value>".into());
     }
-    crate::nvse_console::ini_set(g, &ini_args(a));
+    (crate::ext_calls::EXTENDER.ini_set)(g, &ini_args(a));
     Ok(Vec::new())
 }
 
@@ -845,11 +851,12 @@ pub fn test_race_sex_terminal(g: &mut Game, _ctx: &ConsoleCtx, _a: &[String]) ->
 }
 
 /// `ClearScreenBlood`: the blood on the screen goes [documented: the catalogue's
-/// summary], as ClearScreenSplatter: the engine draws both kinds of splat, the scripts'
-/// and the player's hurts, in one layer (nvf-play `screen_splatter`).
+/// summary]: the scripts' splats, as ClearScreenSplatter, and the player's hurts too
+/// (nvf-play `screen_splatter`).
 pub fn clear_screen_blood(g: &mut Game, _ctx: &ConsoleCtx, _a: &[String]) -> Result<Vec<String>, String> {
     g.ui.splatter.triggers.clear();
     g.ui.splatter.clears += 1;
+    g.ui.splatter.blood_clears += 1;
     Ok(vec!["Screen blood cleared".into()])
 }
 
@@ -1051,6 +1058,14 @@ pub fn has_expression_operator(line: &str) -> bool {
     })
 }
 
+fn duplicate_all_items(g: &mut Game, ctx: &ConsoleCtx, args: &[String]) -> Result<Vec<String>, String> {
+    let from = ctx.on.ok_or("DuplicateAllItems requires a calling reference")?;
+    let [target] = args else { return Err("DuplicateAllItems expects one target reference".into()) };
+    let to = form(g, target)?;
+    super::items::duplicate_all_items(g, from, to)?;
+    Ok(Vec::new())
+}
+
 /// `ref.SetDefaultOpen defaultOpen`: set the calling reference's default open state
 /// [documented: GECK wiki SetDefaultOpen].
 pub fn set_default_open(g: &mut Game, ctx: &ConsoleCtx, a: &[String]) -> Result<Vec<String>, String> {
@@ -1060,6 +1075,30 @@ pub fn set_default_open(g: &mut Game, ctx: &ConsoleCtx, a: &[String]) -> Result<
     let open = v != 0;
     g.world.set_default_open(r, open).map_err(|e| e.to_string())?;
     Ok(vec![format!("SetDefaultOpen >> {r} default_open = {}", usize::from(open))])
+}
+
+/// `TriggerHUDShudder [val1 val2 val3 val4]`: accepted as a no-op matching original FNV 1.4.0.525,
+/// where no tested values moved the HUD
+/// [observed: p145_hud_shudder_values_10321, p147_hud_shudder_with_control_10321].
+fn trigger_hud_shudder(_g: &mut Game, _ctx: &ConsoleCtx, args: &[String]) -> Result<Vec<String>, String> {
+    if args.len() > 4 {
+        return Err("TriggerHUDShudder expects up to four numeric arguments".into());
+    }
+    for s in args {
+        let n = s.parse::<f64>().map_err(|_| format!("TriggerHUDShudder: {s:?} is not a number"))?;
+        if !n.is_finite() {
+            return Err(format!("TriggerHUDShudder: {s:?} is not a finite number"));
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn set_rigid_body_mass(g: &mut Game, ctx: &ConsoleCtx, a: &[String]) -> Result<Vec<String>, String> {
+    let r = ctx.on.ok_or("SetRigidBodyMass requires a calling reference")?;
+    let [arg] = a else { return Err("SetRigidBodyMass expects one mass".into()) };
+    let mass = arg.parse().map_err(|_| format!("SetRigidBodyMass: {arg:?} is not a number"))?;
+    super::objects::set_rigid_body_mass(g, r, mass);
+    Ok(Vec::new())
 }
 
 /// `ref.ModScale delta`: add `delta` to the calling reference's scale, clamped to `[0.5, 2.0]`
@@ -1081,6 +1120,14 @@ pub fn mod_scale(g: &mut Game, ctx: &ConsoleCtx, a: &[String]) -> Result<Vec<Str
     let arg = [fnv_script::vm::ArgValue::Value(Value::Num(delta))];
     super::objects::mod_scale(g, &call_ctx, &super::Args(&arg))?;
     Ok(vec![format!("ModScale >> {r} scale = {:.2}", super::objects::scale_of(g, r))])
+}
+
+fn duplicate_npc_stats(g: &mut Game, ctx: &ConsoleCtx, a: &[String]) -> Result<Vec<String>, String> {
+    let receiver = ctx.on.ok_or("DuplicateNPCStats requires a calling reference")?;
+    let [word] = a else { return Err("DuplicateNPCStats expects one actor reference".into()) };
+    let source = form(g, word)?;
+    super::actor::duplicate_npc_stats(g, receiver, source);
+    Ok(Vec::new())
 }
 
 /// `ref.SkipAnim`: skip the calling reference's current animation
@@ -1177,6 +1224,10 @@ mod tests {
 unhandled other vanilla functions: {other:?}");
         // #5258, #5444, #6306, #5605, #7376, #8788 and #9047 land as independent registrations. Account for whichever are present.
         let implemented = [
+            "GetForceRun",
+            "SetForceRun",
+            "PlaceAtMeHealthPercent",
+            "ResetFallDamageTimer",
             "GetWindSpeed",
             "GetIsPlayableRace",
             "GetArmorRatingUpperBody",
@@ -1188,12 +1239,16 @@ unhandled other vanilla functions: {other:?}");
             "SameFactionAsPC",
             "SameRace",
             "SameRaceAsPC",
+            "DuplicateNPCStats",
             "GetPCIsClass",
+            "TriggerHUDShudder",
+            "SetRigidBodyMass",
+            "LoopGroup",
         ]
             .into_iter()
-            .filter(|name| super::super::lookup_name(name).is_some())
+            .filter(|name| super::super::lookup_name(name).is_some() || lookup(name).is_some())
             .count();
-        assert_eq!((console.len(), other.len()), (33, 74 - implemented), "docs/design/console.md, What the console does not handle, sorts them");
+        assert_eq!((console.len(), other.len()), (33, 73 - implemented), "docs/design/console.md, What the console does not handle, sorts them");
         // `killall` reaches KillAllActors by its alias.
         assert_eq!(lookup_word(&t, "killall").map(|r| r.0).as_deref(), Some("KillAllActors"));
         assert_eq!(lookup_word(&t, "cam").map(|r| r.0).as_deref(), Some("CloseAllMenus"));

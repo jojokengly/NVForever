@@ -131,7 +131,11 @@ fn every_lip_file_decodes() {
         // 30 frames a second: the last mouth shape ends within a frame of the sound's end
         // for three files in four.
         let s = &c["against_sound"];
-        assert_eq!(s["files_with_a_sound"], 60702);
+        // Every file has a sound beside it, but two of the sounds have a length of zero,
+        // which `VoiceBank::seconds` refuses since b6b1f5704a (a broken file must not set a
+        // line's length); the 60,702 that stood here was from before that (#10601).
+        assert_eq!(s["files_with_a_sound"], 60700, "refused: {}", s["refused_first"]);
+        assert_eq!(s["files_whose_sound_has_a_refused_length"], 2, "refused: {}", s["refused_first"]);
         assert_eq!(s["last_mouth_shape_against_sound_end"]["within 1 frame"], 45042);
     });
 }

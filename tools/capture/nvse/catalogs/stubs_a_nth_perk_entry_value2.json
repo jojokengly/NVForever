@@ -1,0 +1,70 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "stubs-a-nth-perk-entry-value2",
+  "description": "Isolated clean-room staging probes for GetNthPerkEntryValue2 and SetNthPerkEntryValue2 on single-value entries, out-of-range indices, and non-PERK forms.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "jip_nvse.dll": "57.30"
+  },
+  "batches": [
+    {
+      "id": "stubs_a_nth_perk_entry_value2",
+      "title": "Stubs Group A: GetNthPerkEntryValue2 / SetNthPerkEntryValue2 controls",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "sa_01_nth_perk_entry_value2_controls",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9 + JIP LN 57.30",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-lutana.md",
+          "spec_line": 267,
+          "functions_tested": [
+            "GetNthPerkEntryValue1",
+            "GetNthPerkEntryValue2",
+            "SetNthPerkEntryValue2"
+          ],
+          "claim": "Verify GetNthPerkEntryValue2 returns -1.0 and SetNthPerkEntryValue2 returns 0.0 on single-value entry points (Toughness entry 0), out-of-range indices (99), and non-PERK forms (Stimpak) without mutating value1 or value2.",
+          "expected": "v1=3.00->3.00, v2=-1.00->-1.00, sSingle=0.00, oob=-1.00/0.00, bad=-1.00/0.00.",
+          "script_lines": [
+            "ref rTough = GetFormFromMod \"FalloutNV.esm\" \"31DE0\"",
+            "ref rStim = GetFormFromMod \"FalloutNV.esm\" \"15169\"",
+            "float v1Pre = GetNthPerkEntryValue1 rTough 0",
+            "float v2Pre = GetNthPerkEntryValue2 rTough 0",
+            "float sSingle = SetNthPerkEntryValue2 rTough 0 9.5",
+            "float v1Post = GetNthPerkEntryValue1 rTough 0",
+            "float v2Post = GetNthPerkEntryValue2 rTough 0",
+            "float v2Oob = GetNthPerkEntryValue2 rTough 99",
+            "float sOob = SetNthPerkEntryValue2 rTough 99 1.0",
+            "float v2Bad = GetNthPerkEntryValue2 rStim 0",
+            "float sBad = SetNthPerkEntryValue2 rStim 0 1.0",
+            "PrintToConsole \"PROBE|sa_01_nth_perk_entry_value2_controls|v1=%.2f->%.2f|v2=%.2f->%.2f|sSingle=%.2f|oob=%.2f/%.2f|bad=%.2f/%.2f\" v1Pre v1Post v2Pre v2Post sSingle v2Oob sOob v2Bad sBad"
+          ]
+        }
+      ]
+    }
+  ]
+}

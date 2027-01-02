@@ -478,11 +478,11 @@ fn report_script_weather_syncs_outgoing_with_sky_prev_across_three_way_fade() {
     assert_eq!(g.weather.outgoing, Some(FormId(WEATHER_A)));
     assert_eq!(query(&mut g, "SetFunctionValue (GetOutgoingWeather)"), XVal::Ref(WEATHER_A));
 
-    // Once C settles, last outgoing (A) remains available.
+    // Once C settles, GetOutgoingWeather returns the settled current weather (C).
     s.advance_fade(1.0);
     assert!(s.prev.is_none());
     report(&mut g, &s);
-    assert_eq!(query(&mut g, "SetFunctionValue (GetOutgoingWeather)"), XVal::Ref(WEATHER_A));
+    assert_eq!(query(&mut g, "SetFunctionValue (GetOutgoingWeather)"), XVal::Ref(WEATHER_C));
 }
 
 #[test]

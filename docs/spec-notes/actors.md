@@ -127,7 +127,19 @@ actor meshes`]:
   this layout in other rigid hats, but asymmetric meshes can be ambiguous. Owner
   review tracks the threshold; observer check 168 asks for original-game parity.
 - A rigid part on **another bone is in that bone's own axes**: an ordinary child, node
-  transforms kept, no rotation added. Over the worn models of every ARMO in the ten
+  transforms kept, no rotation added. In `pipboy3000\pipboyarm.nif`, the root `NiNode` is
+  `PipBoyArm` (`Prn = Bip01 L ForeTwist`), `PipBoyArm:0` and `PipBoyArm:1` sit directly
+  under it, and named child `NiNode`s (`pipboyscreen`, `RadNeedle`, `TabKnob`,
+  `ScrollKnob`, `StatsGlow`, `ItemsGlow`, `DataGlow`, `PipBoyButton01`..`03`) own their
+  leaf shapes [observed: `fnvtool nif decode` on `Fallout - Meshes.bsa`]. [design:
+  `engine/nvf-assets/src/actor.rs::rigid_part_chain`] Spawning rigid parts preserves the
+  NIF's named root `NiNode` and named intermediate `NiNode`s under the attachment bone
+  instead of flattening all leaf shapes directly onto the bone. Preserving this hierarchy
+  keeps exact bind-pose world transforms while ensuring `GetChildBlocks "Bip01 L ForeTwist" 2`
+  sees the part root (`PipBoyArm`) rather than its first leaf mesh (`PipBoyArm:0`), so
+  scripted resets (`SetNifBlockTranslation/Rotation/Scale`) on the first child move the
+  whole Pip-Boy together instead of detaching the casing from its screen and controls.
+  Over the worn models of every ARMO in the ten
   masters (498 models, placed or not; `fnvtool actor meshes`, `armor_rigid_bones`), 61
   have unskinned shapes: 35 name `Bip01 Head`, 20 have no `Prn`, and 6 name
   `Bip01 L ForeTwist`, all of them Pip-Boys (`pipboy3000\pipboyarm.nif`,
@@ -500,6 +512,13 @@ path. Both rigs use the normalized model paths, and the first-person rig still
 checks for its usual 1st variant. An effective path change rebuilds the rigs even
 when the equipment is unchanged.
 
+[design] For equipped player armour, use the current members of a session
+SetBipedModelList list for slot coverage, rendered parts and first-person addon
+selection. Re-read the list when comparing rig and dialogue Pip-Boy snapshots
+so edits such as ListAddForm take effect without re-equipping. With no override
+use the loaded BIPL. Omitting the list clears it, while an explicit zero leaves
+it unchanged (setter evidence in [jip-records-7.md](jip-records-7.md)).
+
 Owner statement 2026-10-08: an NPC carrying two outfits wears the one with the better
 protection by DT and DR. Rule as implemented [hypothesis for the details]:
 
@@ -597,7 +616,8 @@ the Pip-Boy light's glow is not drawn (§1.2); dismemberment caps — shapes non
 of whose partitions sets part flag bit 0 ("editor visible", nif.xml BSPartFlag) — are
 hidden [hypothesis: an intact actor shows none]. Pose: the skeleton's bind pose, frozen
 (default), or the idle clip on the skeleton's bones (§7).
-The race's height scales the actor [hypothesis]. Texture overrides: the race part ICONs,
+The race's height scales the actor, unless the NPC has its own (actor-flags.md §5)
+[observed there]. Texture overrides: the race part ICONs,
 the EYES texture and the HAIR texture replace the model's diffuse; a skin shape also
 takes the normal map beside its new diffuse (§3.1, "Normal maps"). Hair colour: texture ×
 2 × HCLR in gamma space [hypothesis: a plain multiply leaves Sunny Smiles' hair dark
@@ -799,9 +819,9 @@ over the symmetric (FGGS) and asymmetric (FGGA) modes, the coefficients being th
 plus its race's (§4.3, since 2026-10-10; before that the NPC's alone), for every part
 with an `.egm` beside its model whose vertex count covers the shape, and for the hair
 shapes that have an `.egm` each (§4.3); the face texture = the head's texture (the
-race ICON) + Σ cᵢ × scaleᵢ × EGT modeᵢ, upsampled bilinearly and flipped vertically,
-with cᵢ = the NPC's FGTSᵢ + its race's FGTSᵢ (§4.2, since 2026-10-10; before that the
-NPC's alone). The RACE "FaceGen - Main clamp" / "Face clamp" values are not used. In the
+race ICON) + Σ cᵢ × scaleᵢ × EGT modeᵢ over the first 30 modes (§4.5, since 2026-12-29;
+before that all 50), upsampled bilinearly and flipped vertically, with cᵢ = the NPC's
+FGTSᵢ + its race's FGTSᵢ (§4.2, since 2026-10-10; before that the NPC's alone). The RACE "FaceGen - Main clamp" / "Face clamp" values are not used. In the
 Goodsprings flight (`--auto-fly 4000`, 40 s) 267 shapes were morphed
 and 34 faces textured, with no EGM mismatching its shape.
 
@@ -816,7 +836,8 @@ and 34 faces textured, with no EGM mismatching its shape.
 - Rule [hypothesis: the face rule of §4 applied to the body; not checked against the
   game]: the body skin texture = the race's upper body ICON
   (`characters\male\upperbodymale.dds`, 1024 × 1024 [observed]) + Σ cᵢ × scaleᵢ × EGT
-  modeᵢ (cᵢ as for the face: the NPC's FGTS plus its race's, §4.2; the hands likewise),
+  modeᵢ over the first 30 modes (§4.5; cᵢ as for the face: the NPC's FGTS plus its
+  race's, §4.2; the hands likewise),
   upsampled bilinearly and flipped vertically. The engine gives it to every shape
   whose diffuse is that texture — the race's upper body and the body skin shapes inside
   outfits, which take that texture (§3.1, worn models) — by adding the offset in the
@@ -907,7 +928,7 @@ mode), in colour units (red, green, blue)]:
 - Every race's FGGA is all zeros (41 race and sex pairs); 2% of the NPC_ records have a
   non-zero FGGA. Adding the race's FGGA would change nothing.
 
-**Rule for textures** [hypothesis, built 2026-10-10]: the game adds the race's FGTS for
+**Rule for textures** [built 2026-10-10; supported by the game's own colour maps, §4.5]: the game adds the race's FGTS for
 the actor's sex to the NPC's, value by value, and the sum drives the face, body and hand
 `.egt` (`Appearance::skin_fgts`, `fnv_actor::facegen::add_coefficients`). Reasons: the
 GECK wiki's "baseline"; the NPCs' own values hold none of the race's colour (above), and
@@ -1018,17 +1039,32 @@ the race's HNAM list: 0x000987DA, 0x000987D8, 0x00044529, 0x00044528,
 VNovacDoctorMerc2 (`hairraiderspike.nif`, no old version), DeadSlaveFemale
 (`hairbun.nif`) and Boomer05F (`hairfemaleb.nif`, under a hat).
 
-[design: `crates/fnv-actor/src/resolve.rs`, hair selection;
-`engine/nvforever/src/facegen.rs::FaceGenCache::morph`] NVForever keeps the
-NPC's selected HAIR model (race default only when no hair is selected), then
-uses that model's own applicable EGM, including per-shape files such as
-`hairbasenohat.egm`. It does not substitute an old-head model because the hair
-is outside HNAM. [hypothesis, #2714] A model fitted to `headhuman.nif` could
-leave a gap at the back of `headold.nif`; the original might keep that gap,
-substitute an old-head hair, or use the race default. Keep the current model
-provisionally; no hair resolution or morphing change is justified yet.
-Observer check [210](../handoff/observer-checks.md) compares Roy from behind
-and VNovacDoctorMerc2 to distinguish those alternatives [design, #2714].
+**An NPC's hair that is not valid for it gives way to the race's default hair for its sex
+(RACE DNAM).** Not valid: the HAIR is flagged for the other sex (Not Male, Not Female), or
+the race's HNAM list does not hold it; an empty list holds none. A race without a default
+(Ghoul, Lobotomites) leaves the head bald. [observed, 2027-01-01, #11283: the original game with FalloutNV.esm, 60 NPCs
+photographed from the front; the four whose hair is not valid, none of the others, wear
+another hair than their record's]
+
+| NPC | HNAM | Not valid because | Drawn in the original |
+|---|---|---|---|
+| `NVMedicalStudentAM` (man, Asian) | HairBun | Not Male | HairDefault, the race's default |
+| `HVKnightEDE` (man, Asian) | HairDrLi | Not Male | HairDefault, the race's default |
+| `VNovacDoctorMerc2` (man, CaucasianOldAged) | HairRaiderSpike | not listed | HairBaldingOld, the race's default |
+| `VFSRotface` (man, Ghoul) | HairBaseF | Not Male, not listed | none; the race has no default |
+
+[observed, 2027-01-01, the original game, one person at a time] The Lobotomites race (Old
+World Blues) has an empty HNAM list and no default: `NVDLC03Lobotomite01Avg` (man) and
+`NVDLC03Lobotomite01AvgF` (woman) both set HairBun, GetHair returns it for both, and both are
+bald. Roy is bald on top with thin white hair at the sides and back, which fits his race's
+default, HairBaldingOld. `PrimmTrooper04` (woman, HairBase) has short dark hair, which fits
+her race's default, HairAfricanAmericanF, by eye. `DeadSlaveFemale` (HairBun, not listed by
+CaucasianOldAged) has full hair combed to one side, the look of `PrimmRubyNash`, who wears
+the same model (`hairfemalebold.nif`) the rule gives her. `VFSRatChasingChild03` (girl, HairChildMShort02) has a chin-length bob
+with a fringe, the boy `NellisBoomerKid06` the same record's short hair; that the bob is her
+race's default, HairChildF06, is [hypothesis: by eye, mesh not compared]. The player's chosen look keeps its hair
+[design: the creator offers only what the race lists]. Built in
+`crates/fnv-actor/src/resolve.rs::valid_hair`.
 
 [hypothesis, #2714: from a one-off look at the model files in `Fallout - Meshes.bsa` on
 2026-12-12 (main 3ccc21dfd) whose tool was not kept, so it is not a repeatable
@@ -1040,12 +1076,112 @@ while `hairbase.nif` worn on `headold.nif` sinks into the scalp in places and st
 proud of it in others. So `hairbase.nif` looks fitted to `headhuman.nif` and
 `hairbaseold.nif` to `headold.nif`.
 
-[observed: smoke `roy-hair-seated`, frames `roy_hair_front.png` / `roy_hair_talk.png`,
-with Arcade Gannon, seated in the same fort, as the control] In NVForever this looks
-like a raised cap with scalp showing at its back edge. The engine draws what the records
-name. Whether the original does the same is still observer check 210.
+[observed: smoke `roy-hair-seated`, until #11283] Drawn with his record's hair, Roy had
+what looked like a raised cap with scalp showing at its back edge.
+
+### 4.5 The game's own colour maps: only the first 30 texture modes (#10718)
+
+The game ships a ready-made colour map per NPC, a folder per plugin and a file per FormID
+within the plugin: `textures\characters\facemods\<plugin>\<id>_0.dds` (256 × 256) and
+`textures\characters\bodymods\<plugin>\<id>modbody<male|female>.dds` (8 × 8) [observed].
+`fnvtool actor facegen-maps` (§5) compares all of them with the offsets computed as §4 and
+§4.1 say. [observed, 2026-12-29: the ten masters' plugins and archives, 3,032 face and
+3,032 body maps; 1,186 NPC_ records with FaceGen data have no map. Files only: nothing was
+compared in the running game]
+
+- **A map's value is 127.5 + offset / 2**, the offset being Σ (own FGTSᵢ + race FGTSᵢ) ×
+  scaleᵢ × modeᵢ, flipped vertically as in §4 [observed: the fit]. The sum with the race's
+  values is what fits, which supports the rule of §4.2.
+- **The maps hold modes 1–30 and not 31–50** [observed]. Solved by least squares over all
+  face maps for one factor per mode, the factors of modes 1–30 are 0.79 to 1.09 and those
+  of modes 31–50 are −0.16 to +0.09.
+
+| Modes added | Face maps: mean error | Faces off by more than 1.5 | Body maps: mean error |
+|---|---|---|---|
+| all 50 (until 2026-12-29) | 1.42 | 991 | 1.03 |
+| first 35 | 1.25 | | 0.94 |
+| first 31 | 1.15 | | 0.81 |
+| **first 30** | **1.12** | **8** | **0.77** |
+| first 29 | 1.15 | | 0.76 |
+| first 25 | 1.18 | | 0.76 |
+
+  (Errors in map steps of 0–255, two colour units each.) What is left at 30 is the size
+  the maps' block compression would leave [hypothesis: not separated from other causes].
+- **The body maps point the same way but cannot place the limit by themselves**
+  [observed]: a body mode is one colour (§4.1), so a map gives three numbers for 50 unknowns,
+  and 25 to 30 modes fit about equally well; 35 and more fit worse. The face's limit is
+  used for the body and the hands, so that the neck and the wrists get the same shift
+  [hypothesis for the hands, which have no maps].
+- **Four maps fit with no number of modes** [observed]: PrimmNCRTrooper3 0x00099D05,
+  CGPresetHispanicF06 0x000568D5, CGPresetAsianF06 0x00056919 and CGPresetAsianF05
+  0x000ABE10 (mean errors 5 to 30, face and body alike). [hypothesis: the records were
+  changed after their maps were made.]
+- **What it changed**: NPCs with large values in modes 31–50 were drawn too red about the
+  lips, most visibly on dark skin; Joe Cobb's (GSJoeCobb 0x00104C67) mean error goes from
+  2.64 to 1.27.
+
+**Rule** [built 2026-12-29]: the first 30 symmetric modes of an `.egt` are added
+(`fnv_actor::facegen::TEXTURE_MODES`), for the face, body and hands. [hypothesis: the
+original draws NPCs with these maps, and stops at 30 modes too where it has none, for the
+player's face among others.] Open: whether the shape has a like limit (no shape
+reference is known; all 50 + 30 `.egm` modes are added); a side by side with the original.
+
+### 4.6 Eyes of an NPC without ENAM (#11283)
+
+**The first eye in the race's ENAM list.** [observed, 2027-01-01, the same pictures of the
+original as §4.4] Four ghouls without ENAM (`Harland`, `VFSRotface`, `Keely`,
+`REPCONGhoulPrisoner`) have the milky eye of `JacobstownCalamity`, whose record names
+EyeGhoul, the first the Ghoul race lists; EyeDefault comes second. Ten people of other
+races without ENAM fit the same rule (`JeannieMayCrawford` by eye only: tinted glasses).
+The others' irises' blue-to-red ratio, divided by that of
+the white of the same eye (one place and hour, medians):
+
+| Eyes | People | Ratio |
+|---|---|---|
+| no ENAM, race lists EyeBlue first | 7 | 0.96 (0.76 to 1.01) |
+| EyeBlue | 7 | 1.03 (0.81 to 1.07) |
+| EyeDefault | 6 | 0.69 (0.65 to 0.83) |
+| EyeDarkBrown | 7 | 0.70 (0.54 to 0.90) |
+| no ENAM, race lists EyeDarkBrown first | 2 | 0.65 and 0.76 |
+
+[observed, 2027-01-01, a second set: the face straight on, one place, hour and distance; the
+same ratio, and green to blue in the same way, left and right eye]
+
+| Person | Race | ENAM | Blue/red | Green/blue |
+|---|---|---|---|---|
+| `NellisJack` | Caucasian | EyeBlue | 1.15, 1.11 | 0.93, 0.96 |
+| `VFSJeanBaptisteCutting` | AfricanAmerican | EyeBlue | 1.04, 1.12 | 1.00, 0.96 |
+| `CrimsonCaravanBlake` | AfricanAmerican | EyeGreen | 0.86, 0.90 | 1.20, 1.17 |
+| `QJHawkins` | CaucasianRaider | EyeDarkBrown | 0.75, 0.81 | 1.22, 1.16 |
+| `WestsideHector` | CaucasianChild | EyeDarkBrown | 0.86, 0.72 | 1.18, 1.28 |
+| `188Samuel` | Caucasian | none | 1.06, 1.10 | 0.99, 0.96 |
+| `Roy` | CaucasianOldAged | none | 1.06, 1.00 | 1.00, 1.03 |
+| `PrimmTrooper04` | AfricanAmerican | none | 1.08, 1.11 | 0.99, 0.96 |
+| `MedicalClinicGuardAAM` | AfricanAmerican | none | 1.10, 1.13 | 0.97, 0.96 |
+| `NellisBoomerKid06` | CaucasianChild | none | 1.10, 1.12 | 0.97, 0.95 |
+| `VFSRatChasingChild03` | CaucasianChild | none | 1.10, 1.13 | 0.98, 0.95 |
+| `NellisBoomerKid02` | AfricanAmericanChild | none | 0.73, 0.79 | 1.20, 1.19 |
+
+Each without ENAM has the colour of the first eye its race lists: blue for all but
+AfricanAmericanChild, which lists EyeDarkBrown first. Two raiders without ENAM, `1ECookCook`
+(CaucasianRaider) and `1EFiendViolet` (AfricanAmericanRaider), have by eye the red-veined eye
+of `V03MotorRunner`, whose record names EyeRaider, the first their races list (the white being
+red, the ratio says nothing there). `1ECookCook` and `NellisBoomerKid06`, each placed twice,
+had the same eyes both times. [hypothesis] The races not photographed follow the same rule.
+Without an ENAM list the eye model keeps its own texture [design].
+
+[observed: `fnvtool actor appearance --all`, FalloutNV.esm] The rule gives 1,628 of 3,386
+placed NPCs (532 bases) their eyes, 43 of them ghouls; §4.4's gives 67 placed NPCs (51
+bases) another hair.
 
 ## 5. CLI contract
+
+- `fnvtool actor facegen-maps <Data> <plugins…> --schema <dir> [--body] [--stride n]
+  [--per-npc]` → `fnv.actor.facegen_maps/1` (§4.5): `maps`, `npcs_without_map`, `refused`
+  (maps that cannot be compared, and why), `modes_used`, `by_modes_added` (for each count
+  of modes: `mean` and `worst` error, `best_for`: how many maps fit best with it),
+  `share_per_mode` (the least-squares factor of each mode), `worst_first` (the 20 worst
+  NPCs, or all). `--stride` compares every n-th texel each way (4 unless given).
 
 - `fnvtool actor forms <Data> <plugins…> --schema <dir>` → `fnv.actor.forms/1`:
   `counts`, `templates` (NPC_ per template-group combination), `template_targets`,
@@ -1115,8 +1251,9 @@ per situation (AI, packages, movement) is Layer 6 and not done here.
   is left unbound. By rotation channel: 51 B-spline (compressed), 2 keyed (`Bip01
   Spine`, `Bip01 L ForeTwist`), 7 static (`Bip01 L Toe0`, `Bip01 Neck`, both clavicles,
   both pauldrons, `Bip01 NonAccum`).
-- The other 4 are not transforms and are not played: an `NiFloatExtraDataController` on
-  `Bip01 Head` and an `NiGeomMorpherController` on `HeadAnims:0` (both with an
+- The other 4 are not transforms: an `NiFloatExtraDataController` on `Bip01 Head` (the
+  `HeadTrack` float, §7.6 and §12.2) and, not played, an `NiGeomMorpherController` on
+  `HeadAnims:0` (both with an
   `NiFloatInterpolator`), and `NiVisController`s on `HeadAnims` and `##VisCtrl` (with an
   `NiBoolInterpolator`) [hypothesis: facial animation and visibility switches; what they
   drive is open].
@@ -1231,8 +1368,8 @@ What `nvforever` relies on to turn an actor's head to the player in a conversati
   Head` (§7.1) fits what the wiki says of skeletons: a float extra data named
   `HeadTrack` marks the bone animated for head tracking, and a clip can animate that
   float through such a controller [documented: GECK wiki "NIF Block Types" and "NIF
-  Animation Controllers", owner export]. [hypothesis: the idle's track is that float,
-  and a clip uses it to weaken or switch off head tracking while it plays.] Not played.
+  Animation Controllers", owner export]. A clip switches head tracking off with it while
+  it plays [observed: §12.1]; read since #9945 (§12.2).
 - **What follows a turned head** [observed: screenshots of Easy Pete and Sunny Smiles,
   the head at up to 60° to a side]: the skinned head and neck (no gap at the collar),
   the rigid parts under `Bip01 Head` (hair, eyes, beard, hat), and the face while its
@@ -1434,6 +1571,10 @@ All rules here are engine choices unless tagged otherwise. Layer 6 replaces the 
   (`fnv_actor::locomotion::clip_candidates`; a missing file falls back to `male\`).
   Children (`child\`) need the race's child flag, which the records reader does not take
   yet [open].
+- **A child's pace** (#9312) [design]: a person's, 85.3 and 344 units/s × Speed Mult × the
+  armour's share, whatever the race's or its own height; its clips are played faster to
+  match, as its drawn steps are shorter. No child's speed has been measured in the original
+  [open: observer check 9312-child-follower-far-behind].
 
 ### 8.4 Test aid `--actor-walk-test <speed>`
 
@@ -2173,7 +2314,16 @@ stopped and started, as Victor's walk had before #258). Code:
     the standing clip meanwhile. Rule [design]: for creatures (`Blend::set_off_at_once`, set on
     every creature's locomotion), a walk or run asked for while the clip playing is a
     standing one starts at once, fading from that clip; changes between moves still wait
-    for the fade. People keep the eased fade (their movement look is the owner's).
+    for the fade. People do too since #3670.
+  - **A walk stopped for a moment** (#9492) [observed in the code: `residents.rs` gives a
+    walker no velocity for the one frame in which it opens a door or looks for its way
+    anew]: that frame began the fade into the idle, and setting off within it started
+    from the idle alone, so the legs went from mid-stride to standing in one frame and
+    the walk began again at its first step. Rule [design]: the same walk or run (either
+    gait) asked for again while it still fades out comes back in from the weight it has,
+    in the step it was in (`Locomotion::take_up`); another direction, or a change of set,
+    sets off as above. The run's log counts them (`actor walks taken up again`).
+    [hypothesis] That this is the jump the player saw on Mabel Henderson's leg.
 - **Not done**: the aim's up and down forms for creatures that have them (ghoul,
   protectron, smbehemoth, smspinebreaker: `h2haimup.kf`, `h2haimdown.kf`; people's are
   in `attack_anims.rs`); the creature alert look is not compared with the original game
@@ -2378,7 +2528,16 @@ as their clips.
   velocity replaces it). A lunge carries its actor no nearer its target than where
   their bodies touch (`npc_combat::Fighters::lunge_room`; the melee spacing where the
   walk stops when the bodies are not known): a deathclaw strikes from where its walk
-  stops, so a clamp at the walk's stop left its lunge nothing to carry. The dog's
+  stops, so a clamp at the walk's stop left its lunge nothing to carry. A creature drawn
+  longer than its body is carried no nearer than its length (`npc_combat::lunge_end`)
+  [design, #10552: a mole rat 73 units from the player was carried on to 46, its head
+  inside them; observed in NVForever: smoke `molerat-stands-off-after-a-chase`]. One whose
+  reach was measured in the original (npc-behaviour-compare.md §3) ends its lunge where its
+  walk stops, unless its target backs away of itself: a blow's knockback on a standing
+  player is no retreat (`npc_combat::Push`; `npc_combat::lunge_stop`) [design, #10552: a
+  lunge at a standing player left a cazador at 72-82 units and a deathclaw at 72-78, where
+  the original's begin their swings at a median 162 and 284; observed in NVForever: smoke
+  `creature-lunge-spacing`]. The dog's
   `h2hattackforwardpower` goes 900 units, and carried in full it ran a dog past the
   player and back (smoke `combat-dogs`); biters no longer carry [design]. The room is the fight's distance less
   the travel given the frame before (the distance is a frame old); once a lunge reaches
@@ -2394,7 +2553,55 @@ as their clips.
   attack layer adds its root's travel each frame to the travel owed, which the next
   physics steps move the player by on top of the walk, spread over them (travel, not a
   velocity: a long frame after a short one moves the clip's own travel); it plays at the
-  swing's rate (the layer's), so a faster swing lunges faster.
+  swing's rate (the layer's), so a faster swing lunges faster. The movement keys wait
+  while the clip carries the player, as an NPC's walk does (they were added on top before
+  #11367) [design].
+- The player's standing power attack also moves them, by the small step of its plain
+  `attackpower` clip out and back (below). That clip's root gets less than the 100 units
+  that carry an actor (`anim_play::CARRY_MIN`, measured at its farthest, not at its end),
+  so it stepped in place. Now its travel is the player's as a lunge's is, for the player
+  only, and read from the first-person rig's clip in both views (`player_body::carry_from`):
+  `_male`'s clips go 0, 21 and 25 units, not what was measured [observed: #11367]. The pose
+  does not show the travel a second time: the player's rigs hold `Bip01` still. The movement
+  keys do not wait for the step; held, they walk and push as ever [design]. Sneaking plays
+  that stance's own clip (25 and 24 units) by the same rule [hypothesis; not measured], and
+  the sideways and backward power attacks do not step [design; not measured].
+- **Somebody in the player's way** [observed: the original, #11367, 2027-01-01, one
+  restrained settler on flat ground straight ahead, 62 to 250 units away, each case three
+  times; the camera was not noted, but the steps below are the first-person clips']:
+  - A forward power attack carried the player 290 units in the open (308 at the farthest)
+    with a switchblade, 284 (302) with a knife, 215 (219) with a super sledge, 271 with
+    the fists. With the settler in the way it ended 39 to 41 units from them, centre to
+    centre, at most 13 units to one side and never past them, and every blow hit.
+  - The lunge did not push the settler; only the blow moved them. The clip's way back
+    still counted after the stop: from 22 units back to 2, as from 308 to 290 in the open.
+  - A standing power attack carried the player 24 units and back to 0 with the switchblade
+    and the knife, 9 and back with the super sledge, 0 with the fists. That is the peak of
+    `_1stperson`'s plain `1hmattackpower`, `2hmattackpower` and `h2hattackpower` (24.6,
+    9.0 and no travel [observed: `fnvtool actor locomotion --attacks`]), and the group
+    that played was the plain one with all four (weapon-data-fields.md §7). 62 units away
+    the step ended at the settler too, and the way back left the player 4 to 11 units
+    behind where they began; once, when the blow did not move the settler, they stayed at
+    the settler (22 units) [not built]. Each blow landed near the step's peak. Standing, the
+    knife hit at 62 and 100 and missed at 150 and 250; the switchblade and the super sledge
+    hit at 62, 100 and 150 and missed at 250; the fists hit at 62 only.
+  - Walking into the settler without attacking pushed them about 36 units and went round,
+    as in NVForever.
+- **Rule for the player** (`blocking::clip_lunge`, `Lunge::after_stop`): a lunge goes
+  straight on to where the player's body touches the first one in its way, pushes nobody
+  and does not slide round. From then on that attack has no way forward left, also when the
+  blow sends the person away; its way back from the clip's farthest point still counts.
+  Our bodies touch at about 44 units (two radii of 22, physics.md §6.8), not at 40.
+  [design] The same for somebody a little off the line, for creatures (at their blocking
+  width) and for another player's body in a co-op game; none of these was tried in the
+  original. Walls stop a lunge as they stop a walk. The standing attack's small step ends at
+  somebody in the way by the same rule.
+- **Reach with the step** [computed: `fCombatDistance` 107 × Reach, the player's radius 22
+  and the target's margin 24, less the step at the clip's `Hit` key, 23 units one-handed and
+  6.7 two-handed; not yet played]: the knife, the switchblade and the super sledge meet who
+  the original's meet, at all four distances. The fists carry nobody and
+  hit at 62 only, as the original's, since their Reach of 0 counts as 0.5
+  (combat-rules.md §10, #11386).
   Legion Assault's lunge (perk-entry-points.md §11.4) is this rule now: its fixed 332
   units over 1.6 s (`combat::LUNGE`) went, as the clip gives the same.
 - Before: the clips' travel less its average stayed in the pose and the actor did not
@@ -2404,7 +2611,45 @@ as their clips.
   `specialidle_cageexit`, getting up, furniture) keep §8.2's rule.
 - **Smoke**: `deathclaw-lunge-carries` (a deathclaw set on the player south of
   Goodsprings: the lunge clip carries it 523 units, and each carried blow ends forward);
-  `perk-legion-lunge` (the player's Legion Assault).
+  `perk-legion-lunge` (the player's Legion Assault); `power-attack-standing-person` and
+  `power-attack-forward-person` (the player's power attacks at somebody 62 and 150 units
+  away); `power-attack-standing-step` (the knife at 100 and the super sledge at 150).
+
+### 8.14 Hit reactions that travel (#10463)
+
+- **What the clips do** [observed: the `mt_hit…` clips' own tracks in the base
+  `Fallout - Meshes.bsa`, 2026-12-28, measured by us; rounded, before the actor's scale].
+  The people's six reactions move `Bip01` along the ground, nearly all of it backwards:
+  the legs by about a quarter to a third of a body's height, the arms and the torso by
+  a little more, the head by about a whole one. The legs' and the arms' come back part of
+  the way or stay, the head's and the torso's end about where they are farthest.
+  `Bip01 NonAccum` does not move sideways in any of them. The creatures' differ: most
+  move `Bip01` (the cazador's the farthest), some move `Bip01 NonAccum` instead, by up to
+  60 units (the radscorpion's and the feral ghoul's legs, the yao guai's torso).
+- **What was wrong.** §8.2's rule left the rest of that movement in the pose (the root's
+  travel less its average, and all of the `Bip01 NonAccum`'s) while the actor's character
+  stood still, so with a wall at its back the body went through it, and shots at the body
+  behind the wall met nothing.
+- **Rule** [design]. The movement that the pose showed is the actor's now
+  (`BoundClip::drifting`, `BoundClip::drift`): the pose keeps the body over the actor and
+  the actor's character makes the movement (`residents::Core::carry`, §8.13), so walls,
+  the player and other actors stop it, and its collision and hit capsules are where the
+  body is. In the open the picture is what it was. It holds for every reaction played as
+  a `Flinch`: a crippling hit's, a broken block's, a script's; people and creatures.
+  - An actor that a wall stopped waits there until the clip's return reaches it
+    (`residents/stagger_run.rs`): it does not end in front of where it began.
+  - It stops before a drop deeper than a step (8 units looked ahead), so a stagger pushes
+    nobody off a ledge. A knockback (combat-rules.md §12) is asked apart and adds to it.
+  - On furniture nothing moves: the body stays in its seat.
+- [hypothesis] Whether the original moves the actor by all of `Bip01`'s travel, as it
+  does for a walk, instead of by what is left of it after §8.2's average, is not known.
+  Moving by all of it would change how a stagger looks in the open.
+- What is given to the actor is that movement alone: 20 to 60 units backwards for the
+  people's six, up to about 150 for the cazador, and back to where it began by the clip's
+  end [observed: the same tracks].
+- Logged as the reaction ends: `its stagger ends, moved up to N units, to (x, y), kept
+  back by up to M`.
+- **Smoke**: `stagger-beside-a-wall`.
 
 ## 9. Weapons: holstering and drawing (part H)
 
@@ -2447,8 +2692,26 @@ Per prefix (length of equip / unequip in seconds; where the weapon hangs, §9.2)
   skeleton lacks].
 - The unarmed locomotion clips are priority 30 (walk, run) and 10 (`mtidle.kf`), and none
   of them drives `Weapon` [observed: `kf_bind_check`].
-- `pa*` (power armour) variants exist for several prefixes; not used. The `sneak*`
-  (crouched) variants are §9.4's "Crouched with the weapon".
+- **Power armour (`pa*`):** `Fallout - Meshes.bsa` has 37 `pa*` weapon clips, all in
+  `characters\_male\` (none in `_1stperson\`): `pa2ha` 20 (aim, attacks 3, left, right and
+  loop with their up and down forms, jam and reload E, equip, holster, unequip), `pa2hr` 6
+  (aim with up and down, equip, holster, unequip), `pa2hm` 3 (equip, holster, unequip) and
+  `pasneak*` 8 (equip and unequip of the three, holster of `2ha` and `2hr`) [observed: the archive's file list, 2026-12-27]. Mods ship more: Titans of the New
+  West 2.0 has them for every weapon type, in kNVSE's folders [observed: its file list].
+  - An actor whose upper-body armour has the `Power Armor` flag (or got it by
+    `SetIsPowerArmor`) plays a weapon clip's `pa*` form where there is one, else the clip
+    (`fnv_actor::weapon::power_armor_clip`) [hypothesis: the flag picks them, in both
+    views; no official page found says when the original does].
+  - Each name of a choice comes after its own `pa*` form, so the posture and the sights
+    come before the armour (`sneak2haaim.kf` before `pa2haaim.kf`) [hypothesis].
+  - A kNVSE replacement for the `pa*` name plays first, then one for the plain name, then
+    the game's `pa*` clip, then its plain one [design: a mod's clips for a weapon stay in
+    power armour, as before].
+  - The player's rigs: `player_body.rs` `follow_power_armor`; everyone else:
+    `anim_paths.rs` `PowerArmorWearers` (the draw cycle through `Stance::replacements`, the
+    attacks, reloads and aim forms in `attack_anims.rs`).
+  - `pamtidle.kf` and `pamtforward.kf` (§8.1), the unarmed idle and walk, are not used.
+- The `sneak*` (crouched) variants are §9.4's "Crouched with the weapon".
 
 ### 9.2 Where the weapon hangs
 
@@ -2568,15 +2831,41 @@ Per prefix (length of equip / unequip in seconds; where the weapon hangs, §9.2)
 - That NPCs show holstered weapons at the pelvis or on the back is [hypothesis, from the
   holster clips]; an in-game screenshot of an NPC with a holstered pistol and one with a
   rifle would settle it.
-- **The held model's own root** (#4721). A shape of the held model hangs at bone ∘
-  `Weapon` (the clip's place) ∘ the model root's own transform ∘ the shape's place below
-  the root, the rule observed for a creature's rigid parts (§ on creature head parts:
-  "bone ∘ root ∘ shape") [hypothesis: held weapons are attached the same way]. NPCs
-  (`weapons::spawn_model`) always did; the player's third-person rig hung the model at
-  the identity under `Weapon` and dropped the root until #4721
-  (`player_body::held_model_root`); its first-person rig (`WNAM` files) still does
-  [design: not checked]. The 9mm pistol's root is the identity (above), so this alone
-  does not move it. The gap a player saw between a holstered pistol or dynamite and the
+- **The held model's own root is left out** (#9461). A shape of the held model hangs at
+  bone ∘ `Weapon` (the clip's place) ∘ the shape's place below the model's root; the
+  root's own transform is not applied, as a placed reference's own place replaces it.
+  Measured in the original, third person: the `ProjectileNode` of the turned model stands
+  where the plain sibling's does, relative to the `Weapon` node (game units along the
+  world's axes, the actor facing south; the hand itself moves by up to 1 unit between
+  readings) [observed: p52o_turned_weapon_root_9461, 2026-12-24, save nvfairport]:
+
+  | Who, how | Plain | Turned |
+  |---|---|---|
+  | Player, missile launcher drawn (0x00004340, 0x00162019) | (12.0, −40.4, −5.8) | (11.1, −40.6, −5.3) |
+  | Player, missile launcher holstered | (30.8, 15.7, −24.7) | the same |
+  | Player, Tesla cannon drawn (0x000E2BEC, 0x0015A47F) | (11.4, −15.6, −1.5) | (11.6, −15.2, −1.6) |
+  | Player, Tesla cannon holstered | (17.6, 6.0, −5.3) | the same |
+  | NPC, missile launcher holstered | (30.8, 15.5, −24.8) | the same |
+
+  Not measured, so the same rule is a [hypothesis] there: a weapon an NPC has drawn,
+  Elijah's own cannon (the same model file as 0x0015A47F's), the SMMG and the other turned
+  models, and first person. This holds for the player in both views (`player_body`)
+  and for NPCs, their muzzle included (`weapons::spawn_model`, `PreparedPart::muzzle`).
+  A creature's rigid parts and head parts do keep theirs ("bone ∘ root ∘ shape" below).
+  Survey of the 243 models the 506 WEAP of the ten plugins name as `MODL`: ten have a root
+  that is turned, none one that is moved or scaled [observed: `fnvtool nif decode`]. By the
+  turn: 180 degrees `missilelauncherunique.nif` and `nvdlc04smmg.nif`; 120
+  `baseballbat.nif` (about its own length); 109 `nvdlc05mfcmine.nif`; 90
+  `teslacannonproto.nif` (Elijah's Tesla cannon and `WeapNVTeslaCannonUnique`) and
+  `nvdlc03handteleporter.nif`; 5 `tireiron.nif`; about 1 `flamer.nif`, `flamerunique.nif`
+  and `nv_slavebackpackweapon.nif`. Below the root these models lie as their unturned
+  siblings do: the unique missile launcher's `ProjectileNode` is at the plain one's place,
+  Elijah's cannon's at `dlc03teslacannon.nif`'s; with the turn they are on the other side
+  or above, and the SMMG's muzzle points backwards [observed: the same decode]. From
+  #4721 until #9461 the player's third-person rig kept the root, as NPCs did from the
+  start, and Elijah's cannon was held over the head pointing sideways [observed: player
+  reports R-7BUFDZ7H, R-RBY875DU]. The 9mm pistol's root is the identity, so none of this
+  moves it. The gap a player saw between a holstered pistol or dynamite and the
   right thigh is the holster clips' own place: `1hpholster.kf` holds `Weapon` at (1.7,
   −2.2, −15.6) under `Bip01 Pelvis`, `1gtholster.kf` at (2.4, 0.2, −14.6), about 8 units
   off the right thigh bone's line posed with `mtidle.kf` (pistol 8.8, dynamite 7.5)
@@ -3205,7 +3494,7 @@ the player report of #9134) [observed].
   a model list changed and the skeleton not keeps the record's skeleton, and the other
   way round. The animation folder is the skeleton's (animation.md §4), so the clips
   follow the skeleton [design: as GetSkeletonModel already reads the change,
-  `fnv_game::nvse_nx::skeleton_model`].
+  `fnv_extender::nvse_nx::skeleton_model`].
 - **Whose change counts**: the Model/Animation source's (§10.1 templates), the creature
   whose MODL and NIFZ are drawn. A change to a creature that takes its model from a
   template changes nothing drawn [hypothesis: the creature's own fields are hidden behind
@@ -3220,6 +3509,21 @@ the player report of #9134) [observed].
   `fnv_game::Game::creature_model_changes` every frame (`appearance.rs`; a log line
   `appearance: N creature bases take a skeleton or model list from a script` when it
   changes). The changes are session state, not saved (as the game side's).
+
+### 10.8 Ravens placed off the navmesh (#11290)
+
+- A raven (`nvraven`: no movement clips, flagged Flies) whose place in the data is off the
+  navmesh stands on the centre of the navmesh triangle whose centre is nearest to that place,
+  straight through space, from the first reading after its cell loads; no fall [observed: the
+  original, GetPos against the NAVM records: 0x00161759, 0x0016177B, 0x0017B3FD (212 units over
+  the navmesh) and 0x00172B64, each within a unit]. 0x00161776, on the navmesh, stayed at its
+  data place [observed].
+- How far over or under the navmesh still counts as on it: 64 units here [hypothesis]. Of the
+  43 ravens FalloutNV.esm places, 33 have navmesh under or over them: one of them 36 units off,
+  29 nearer than that, three from 212 on, so none is near the limit.
+- Here: `fnv_ai::arrive::bird_place`, for creatures that cannot walk and are flagged Flies,
+  before the AI gets them, and only where the data put them [design]. Whether the original does
+  the same with other creatures is not measured.
 
 ## 11. Actors not enabled at the start
 
@@ -3285,13 +3589,30 @@ on are in §12.1 with the usual tags. Pure rules and their tests:
   bind rotation taken as "facing the actor's +y, z up" gives a head that turns to the
   camera as expected [observed: screenshot]; this supports the actor axes of §8.2
   [hypothesis there] for the head.
+- **The clip switches head tracking** (#9945) [observed: captures
+  `p57a_headtrack_sunny_9945`, `p57g_headtrack_clips_sunny_9945`,
+  `p57g_headtrack_clips_settler_9945` and `p57g_headtrack_clips_look_9945`, base game,
+  two people standing (and one walking) with the player 150 units away, 60° to one side
+  and then to the other; the readings are on the issue]:
+  - The playing clip's `HeadTrack` float (§7.6) is an on/off switch, not a strength. While
+    it is low the head follows the player fully, also at about half way up; while it is
+    high the head follows the clip alone. The human walk is a clip that holds it high.
+  - It switches between about 88 and 93. The exact number, 90, and that 90 itself is off,
+    are [hypothesis].
+  - A script's `Look` does not override it, standing or walking.
+  - Letting go of the head and taking it back are not instant: the head turns at its usual
+    rate, at most about 200° a second.
+  - While tracking is on, the clip's own head motion is added on top of the turn.
+  - **Not measured**: somebody talking, people on furniture, creatures. Not explained: now
+    and then a head does not look at the player for a while, with or without such a clip.
 - **Not captured**: the original's notice distance, field of view, turn limits in
-  pitch, turn speed, whom an actor prefers to look at, and whether creatures track.
+  pitch, whom an actor prefers to look at, and whether creatures track.
   A capture would be needed before any of §12.2 is called parity.
 
 ### 12.2 Rules [design]
 
-All of this section is **[design]**. Angles are measured in the frame of the bone the
+All of this section is **[design]** unless tagged otherwise. Angles are measured in the
+frame of the bone the
 turn is made against (§12.3): yaw to either side of straight ahead, pitch up and down.
 
 | What | Value |
@@ -3303,7 +3624,7 @@ turn is made against (§12.3): yaw to either side of straight ahead, pitch up an
 | Tilt, at most | 30° up, 25° down |
 | Target nearly straight behind (beyond 150°) | keeps the side the head was turned to |
 | Share of the turn on the neck bones above the head | 0.4, spread evenly; the head bone has the whole turn |
-| Easing | critically damped, time constant 0.25 s (nine tenths of the way after 0.5 s), never faster than 240°/s |
+| Easing | critically damped, time constant 0.25 s (nine tenths of the way after 0.5 s), never faster than 200°/s [observed: §12.1] |
 | Heads are turned only within | 2500 units of the camera |
 | Eye point of an actor | 9 units in front of and 7 above its head bone (the looker measures from 7 above its own) |
 
@@ -3324,6 +3645,18 @@ turn is made against (§12.3): yaw to either side of straight ahead, pitch up an
   other.
 - **A forced target** (§12.3) is looked at whatever its distance and direction; the
   turn limits and the easing still hold.
+- **The clip's `HeadTrack` float** (§12.1) decides first: at 90 or more
+  (`fnv_actor::head_look::HEAD_TRACK_OFF`) a person's head is left to the clip, walking,
+  in an idle and under a script's `Look`; it eases back and out again as for any change of
+  target. With several clips on one body the float is blended as the head bone's tracks
+  are, by priority and weight (§9.4), and a clip without the float has no say
+  [hypothesis: the original blends it so]. Left as it was, because the original was not
+  measured there: creatures, people on furniture, and the look of somebody speaking a line
+  or spoken to, in a conversation with the player (§12.6) or outside one (`speech_look.rs`).
+- **The clip's own motion under a turn** differs from the original: ours aims the head at
+  the target, so a slow movement of the clip's head is evened out and only a quick one
+  shows, where the original adds the clip's motion to the turn (§12.1). From which pose
+  the original counts that motion was not measured, so it is not changed here [open].
 - **No stare breaking**: an actor looks at its target for as long as the target counts.
   Glancing away is not built. Blinks, the eyes making up what the head's turn stops
   short of, and small glances of the eyes are the idle face of
@@ -3409,8 +3742,12 @@ turn is made against (§12.3): yaw to either side of straight ahead, pitch up an
   end of a run `head tracking summary: N of M actors with a head to turn looked at
   something (… at the player, … at another actor, … at a target forced on them), up to
   … at once, … at the end; largest turn on top of the animation …°; … us per frame on
-  average`, then one `head tracking at the end:` line for up to twelve actors still
-  looking (who, where, at whom, how far the head is turned). `debug` lines name every
+  average`, then `head tracking and clips: a clip took a head N times and gave one back N
+  times, up to N heads at once`, then one `head tracking at the end:` line for up to
+  twelve actors still
+  looking (who, where, at whom, how far the head is turned). `<actor>: its clip keeps the
+  head (HeadTrack N)` and `… gives the head back (HeadTrack N)` when the clip's float
+  switches it, the first six changes per actor. `debug` lines name every
   change of target.
 
 ### 12.5 Checks (2026-10-10, owner's install)
@@ -3515,7 +3852,18 @@ tests are in the same file).
 - **Foot on the slope**: each foot is turned from level to the ground's normal under
   it, 35° at most, fully while the animation holds the ankle within 3 units of its bind
   height and not at all from 14 units up, so a stepping foot swings as animated.
-- **Easing**: the drop, the raises and the foot turns follow their targets at a rate of
+- **Lying**: a body its animation lays down (the hips under 45 % of their height in the
+  bind pose and the trunk rising less than half its length: a mod's prone stance, an idle on
+  the floor) is not placed by its feet, which put it into the hill by what they lay lower.
+  The ground is looked for past the chest, past the hips, at both sides and in the middle;
+  the whole body turns onto the plane through them about the root, resting on the middle
+  over a crest, and the legs keep the animation. It stays level where the ground ahead or
+  behind is missing or rises more than 1 in 1 between them (a ledge, a wall), where the plane
+  passes more than 10 units from the root or from the ground under the middle (a table over
+  the body, a crate at its head), does not roll where the two sides' mean is more than 4 units
+  from the ground under the middle (something at one side only), and on the player in first person.
+- **Easing**: the drop, the raises, the body's turn and the foot turns follow their targets
+  at a rate of
   12 a second (exponential), in and out.
 - **Switch**: `--no-foot-ik`, and the settings page's "Feet follow the ground".
 

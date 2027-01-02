@@ -1,0 +1,177 @@
+blocks 1583 {'rounds': 1352, 'cut off': 231} | rounds 84966
+rounds whose status line and chips disagree: 0
+blocks whose Luck did not read back as asked: 5
+
+blackjack double, frame clamp 0, 0 traits and perks
+  Luck  5:   300 rounds,    99 won =  33.0% [27.9%, 38.5%],   18 pushes, net a round -0.517
+
+blackjack double, frame clamp 3, 0 traits and perks
+  Luck  1:  2000 rounds,   302 won =  15.1% [13.6%, 16.7%],  131 pushes, net a round -1.145
+  Luck  2:  2000 rounds,   327 won =  16.4% [14.8%, 18.0%],  126 pushes, net a round -1.119
+  Luck  3:  2000 rounds,   424 won =  21.2% [19.5%, 23.0%],  130 pushes, net a round -0.944
+  Luck  4:  2000 rounds,   630 won =  31.5% [29.5%, 33.6%],   94 pushes, net a round -0.598
+  Luck  5:  2000 rounds,   618 won =  30.9% [28.9%, 33.0%],   89 pushes, net a round -0.631
+  Luck  6:  2000 rounds,   605 won =  30.2% [28.3%, 32.3%],   86 pushes, net a round -0.660
+  Luck  7:  2000 rounds,   882 won =  44.1% [41.9%, 46.3%],  130 pushes, net a round -0.067
+  Luck  8:  2000 rounds,   999 won =  50.0% [47.8%, 52.1%],  137 pushes, net a round +0.172
+  Luck  9:  2000 rounds,  1111 won =  55.5% [53.4%, 57.7%],  167 pushes, net a round +0.423
+  Luck 10:  2000 rounds,  1185 won =  59.2% [57.1%, 61.4%],  167 pushes, net a round +0.568
+  a point of Luck: +5.17 points [+4.94, +5.40], p < 0.0001
+
+blackjack double, frame clamp 3, 18 traits and perks
+  Luck  5:  1920 rounds,   656 won =  34.2% [32.1%, 36.3%],   78 pushes, net a round -0.512
+
+blackjack stay, frame clamp 3, 0 traits and perks
+  Luck  1:  1040 rounds,   105 won =  10.1% [8.4%, 12.1%],   53 pushes, net a round -0.717
+  Luck  5:   960 rounds,   367 won =  38.2% [35.2%, 41.3%],   34 pushes, net a round -0.160
+  Luck 10:  1040 rounds,   515 won =  49.5% [46.5%, 52.6%],   70 pushes, net a round +0.209
+  a point of Luck: +4.30 points [+3.85, +4.74], p < 0.0001
+
+roulette spin, frame clamp 3, 0 traits and perks
+  Luck  1:  7000 rounds,   367 won =   5.2% [4.7%, 5.8%],    0 pushes, net a round -0.056
+  Luck  2:  1500 rounds,    77 won =   5.1% [4.1%, 6.4%],    0 pushes, net a round -0.076
+  Luck  3:  1500 rounds,    58 won =   3.9% [3.0%, 5.0%],    0 pushes, net a round -0.304
+  Luck  4:  1500 rounds,    72 won =   4.8% [3.8%, 6.0%],    0 pushes, net a round -0.136
+  Luck  5:  3000 rounds,   149 won =   5.0% [4.2%, 5.8%],    0 pushes, net a round -0.106
+  Luck  6:  1500 rounds,    76 won =   5.1% [4.1%, 6.3%],    0 pushes, net a round -0.088
+  Luck  7:  1500 rounds,    74 won =   4.9% [3.9%, 6.1%],    0 pushes, net a round -0.112
+  Luck  8:  1500 rounds,    81 won =   5.4% [4.4%, 6.7%],    0 pushes, net a round -0.028
+  Luck  9:  1500 rounds,    81 won =   5.4% [4.4%, 6.7%],    0 pushes, net a round -0.028
+  Luck 10:  7000 rounds,   356 won =   5.1% [4.6%, 5.6%],    0 pushes, net a round -0.085
+  a point of Luck: +0.01 points [-0.07, +0.08], p = 0.8377
+
+roulette spin, frame clamp 3, 18 traits and perks
+  Luck  5:  2500 rounds,   142 won =   5.7% [4.8%, 6.7%],    0 pushes, net a round +0.022
+
+roulette spin, frame clamp 20, 0 traits and perks
+  Luck  5:  2000 rounds,   110 won =   5.5% [4.6%, 6.6%],    0 pushes, net a round -0.010
+
+slots spin, frame clamp 0, 0 traits and perks
+  Luck  5:   300 rounds,    73 won =  24.3% [19.8%, 29.5%],    0 pushes, net a round -0.157
+
+slots spin, frame clamp 3, 0 traits and perks
+  Luck  1:  2000 rounds,   255 won =  12.8% [11.4%, 14.3%],    0 pushes, net a round -0.582
+  Luck  2:  2000 rounds,   333 won =  16.7% [15.1%, 18.3%],    0 pushes, net a round -0.304
+  Luck  3:  2000 rounds,   342 won =  17.1% [15.5%, 18.8%],    0 pushes, net a round -0.348
+  Luck  4:  2000 rounds,   383 won =  19.1% [17.5%, 20.9%],    0 pushes, net a round -0.294
+  Luck  5:  2000 rounds,   459 won =  22.9% [21.2%, 24.8%],    0 pushes, net a round -0.207
+  Luck  6:  2000 rounds,   479 won =  23.9% [22.1%, 25.9%],    0 pushes, net a round +0.008
+  Luck  7:  2000 rounds,   528 won =  26.4% [24.5%, 28.4%],    0 pushes, net a round +0.136
+  Luck  8:  2000 rounds,   568 won =  28.4% [26.5%, 30.4%],    0 pushes, net a round +0.556
+  Luck  9:  2000 rounds,   632 won =  31.6% [29.6%, 33.7%],    0 pushes, net a round +0.997
+  Luck 10:  2000 rounds,   708 won =  35.4% [33.3%, 37.5%],    0 pushes, net a round +1.429
+  a point of Luck: +2.35 points [+2.15, +2.55], p < 0.0001
+
+slots spin, frame clamp 3, 18 traits and perks
+  Luck  5:  1880 rounds,   409 won =  21.8% [19.9%, 23.7%],    0 pushes, net a round -0.164
+
+The planned tests
+  blackjack double, p < 0.0001, by Holm p < 0.0001
+  slots spin, p < 0.0001, by Holm p < 0.0001
+  roulette spin, p = 0.8377, by Holm p = 0.8377
+
+At Luck 5, against the fast run without traits
+  slots, slower pace: +1.38 points [-3.81, +6.58], 300 and 2000 rounds
+  slots, 18 traits and perks: -1.19 points [-3.82, +1.43], 1880 and 2000 rounds
+  blackjack, slower pace: +2.10 points [-3.59, +7.79], 300 and 2000 rounds
+  blackjack, 18 traits and perks: +3.27 points [+0.33, +6.20], 1920 and 2000 rounds
+  roulette, slower pace: +0.53 points [-0.73, +1.80], 2000 and 3000 rounds
+  roulette, 18 traits and perks: +0.71 points [-0.48, +1.91], 2500 and 3000 rounds
+
+Blocks cut off before their END line (a crash, or the game stopped by hand), by the rounds they had finished
+  blackjack double, clamp 0, traits and perks 0, Luck  5:   0 of  20 starts
+  blackjack double, clamp 3, traits and perks 0, Luck  1:  25 of  75 starts   after 21:2 22:21 23:2
+  blackjack double, clamp 3, traits and perks 0, Luck  2:  15 of  65 starts   after 21:1 22:11 23:3
+  blackjack double, clamp 3, traits and perks 0, Luck  3:  15 of  65 starts   after 21:5 22:9 23:1
+  blackjack double, clamp 3, traits and perks 0, Luck  4:  25 of  75 starts   after 20:2 21:17 22:5 23:1
+  blackjack double, clamp 3, traits and perks 0, Luck  5:   0 of  50 starts
+  blackjack double, clamp 3, traits and perks 0, Luck  6:  23 of  73 starts   after 21:3 22:11 23:9
+  blackjack double, clamp 3, traits and perks 0, Luck  7:  31 of  81 starts   after 21:10 22:14 23:6 24:1
+  blackjack double, clamp 3, traits and perks 0, Luck  8:  26 of  76 starts   after 20:2 21:12 22:9 23:3
+  blackjack double, clamp 3, traits and perks 0, Luck  9:  12 of  62 starts   after 20:1 21:4 22:5 23:2
+  blackjack double, clamp 3, traits and perks 0, Luck 10:  25 of  75 starts   after 19:1 20:2 21:7 22:10 23:5
+  blackjack double, clamp 3, traits and perks 18, Luck  5:   0 of  50 starts
+  blackjack stay, clamp 3, traits and perks 0, Luck  1:  24 of  50 starts   after 26:13 27:11
+  blackjack stay, clamp 3, traits and perks 0, Luck  5:   0 of  24 starts
+  blackjack stay, clamp 3, traits and perks 0, Luck 10:   7 of  33 starts   after 22:2 23:3 24:2
+  roulette spin, clamp 3, traits and perks 0, Luck  1:   0 of  28 starts
+  roulette spin, clamp 3, traits and perks 0, Luck  2:   0 of   6 starts
+  roulette spin, clamp 3, traits and perks 0, Luck  3:   0 of   6 starts
+  roulette spin, clamp 3, traits and perks 0, Luck  4:   0 of   6 starts
+  roulette spin, clamp 3, traits and perks 0, Luck  5:   0 of  12 starts
+  roulette spin, clamp 3, traits and perks 0, Luck  6:   0 of   6 starts
+  roulette spin, clamp 3, traits and perks 0, Luck  7:   0 of   6 starts
+  roulette spin, clamp 3, traits and perks 0, Luck  8:   0 of   6 starts
+  roulette spin, clamp 3, traits and perks 0, Luck  9:   0 of   6 starts
+  roulette spin, clamp 3, traits and perks 0, Luck 10:   0 of  28 starts
+  roulette spin, clamp 3, traits and perks 18, Luck  5:   0 of  10 starts
+  roulette spin, clamp 20, traits and perks 0, Luck  5:   3 of  19 starts   after 61:1 76:1 103:1
+  slots spin, clamp 0, traits and perks 0, Luck  5:   0 of  20 starts
+  slots spin, clamp 3, traits and perks 0, Luck  1:   0 of  50 starts
+  slots spin, clamp 3, traits and perks 0, Luck  2:   0 of  50 starts
+  slots spin, clamp 3, traits and perks 0, Luck  3:   0 of  50 starts
+  slots spin, clamp 3, traits and perks 0, Luck  4:   0 of  50 starts
+  slots spin, clamp 3, traits and perks 0, Luck  5:   0 of  50 starts
+  slots spin, clamp 3, traits and perks 0, Luck  6:   0 of  50 starts
+  slots spin, clamp 3, traits and perks 0, Luck  7:   0 of  50 starts
+  slots spin, clamp 3, traits and perks 0, Luck  8:   0 of  50 starts
+  slots spin, clamp 3, traits and perks 0, Luck  9:   0 of  50 starts
+  slots spin, clamp 3, traits and perks 0, Luck 10:   0 of  50 starts
+  slots spin, clamp 3, traits and perks 18, Luck  5:   0 of  50 starts
+  the last screen seen at blackjack: {'between two hands': 160, 'a hand just dealt': 68}
+
+Blackjack, hands 1 to 19 of every block, the ones cut off later too: no block was cut off before its 19th hand was over
+  double, Luck  1:  1425 hands,  206 won =  14.5% [12.7%, 16.4%]
+  double, Luck  2:  1235 hands,  207 won =  16.8% [14.8%, 18.9%]
+  double, Luck  3:  1235 hands,  245 won =  19.8% [17.7%, 22.2%]
+  double, Luck  4:  1425 hands,  473 won =  33.2% [30.8%, 35.7%]
+  double, Luck  5:   950 hands,  289 won =  30.4% [27.6%, 33.4%]
+  double, Luck  6:  1387 hands,  407 won =  29.3% [27.0%, 31.8%]
+  double, Luck  7:  1539 hands,  670 won =  43.5% [41.1%, 46.0%]
+  double, Luck  8:  1444 hands,  735 won =  50.9% [48.3%, 53.5%]
+  double, Luck  9:  1178 hands,  633 won =  53.7% [50.9%, 56.6%]
+  double, Luck 10:  1425 hands,  853 won =  59.9% [57.3%, 62.4%]
+  stay, Luck  1:   950 hands,   92 won =   9.7% [8.0%, 11.7%]
+  stay, Luck  5:   456 hands,  164 won =  36.0% [31.7%, 40.5%]
+  stay, Luck 10:   627 hands,  317 won =  50.6% [46.7%, 54.5%]
+
+The status line's opening, as a share of all rounds
+  blackjack double, Luck  1: lucky  0.0%, unlucky 17.8%
+  blackjack double, Luck  2: lucky  0.0%, unlucky 14.7%
+  blackjack double, Luck  3: lucky  0.0%, unlucky  8.2%
+  blackjack double, Luck  4: lucky  0.0%, unlucky  0.0%
+  blackjack double, Luck  5: lucky  0.0%, unlucky  0.0%
+  blackjack double, Luck  6: lucky  0.0%, unlucky  0.0%
+  blackjack double, Luck  7: lucky  7.2%, unlucky  0.0%
+  blackjack double, Luck  8: lucky 11.4%, unlucky  0.0%
+  blackjack double, Luck  9: lucky 15.7%, unlucky  0.0%
+  blackjack double, Luck 10: lucky 18.9%, unlucky  0.0%
+  blackjack stay, Luck  1: lucky  0.0%, unlucky 23.8%
+  blackjack stay, Luck  5: lucky  0.0%, unlucky  0.0%
+  blackjack stay, Luck 10: lucky  9.0%, unlucky  0.0%
+  roulette spin, Luck  1: lucky  0.0%, unlucky  0.0%
+  roulette spin, Luck  2: lucky  0.0%, unlucky  0.0%
+  roulette spin, Luck  3: lucky  0.0%, unlucky  0.0%
+  roulette spin, Luck  4: lucky  0.0%, unlucky  0.0%
+  roulette spin, Luck  5: lucky  0.0%, unlucky  0.0%
+  roulette spin, Luck  6: lucky  5.1%, unlucky  0.0%
+  roulette spin, Luck  7: lucky  4.9%, unlucky  0.0%
+  roulette spin, Luck  8: lucky  5.4%, unlucky  0.0%
+  roulette spin, Luck  9: lucky  5.4%, unlucky  0.0%
+  roulette spin, Luck 10: lucky  5.1%, unlucky  0.0%
+  slots spin, Luck  1: lucky  0.0%, unlucky  0.0%
+  slots spin, Luck  2: lucky  0.0%, unlucky  0.0%
+  slots spin, Luck  3: lucky  0.0%, unlucky  0.0%
+  slots spin, Luck  4: lucky  0.0%, unlucky  0.0%
+  slots spin, Luck  5: lucky  0.0%, unlucky  0.0%
+  slots spin, Luck  6: lucky  2.0%, unlucky  0.0%
+  slots spin, Luck  7: lucky  4.8%, unlucky  0.0%
+  slots spin, Luck  8: lucky  7.6%, unlucky  0.0%
+  slots spin, Luck  9: lucky 13.3%, unlucky  0.0%
+  slots spin, Luck 10: lucky 17.4%, unlucky  0.0%
+
+Chips won or lost, bet 1
+  blackjack double: -2: 13966  -1: 1480  +0: 1646  +2: 9418
+  blackjack stay: -1: 2502  +0: 214  +1: 850  +2: 270
+  roulette spin: -1: 30584  +17: 1656
+  slots spin: -1: 17011  +2: 4556  +5: 393  +10: 56  +20: 28  +30: 38  +40: 43  +60: 28  +100: 27

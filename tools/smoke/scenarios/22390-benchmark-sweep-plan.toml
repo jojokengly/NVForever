@@ -3,7 +3,7 @@ name = "benchmark-sweep-plan"
 source = "[design, #5229] docs/design/benchmark-mode.md (Settings sweep)"
 note = "The sweep's plan only: one engine process registers the rows, takes the fixture home's made-up NVForever.ini (anti-aliasing=Off) as the baseline, prints the variants and the rows left out and exits; nothing is measured"
 areas = ["benchmark"]
-paths = ["engine/nvforever/src/benchmark/**", "engine/nvforever/src/settings.rs", "engine/nvf-play/src/settings.rs", "crates/nvf-settings-layout/src/lib.rs", "tools/smoke/fixtures/benchmark-stored-settings-home/**"]
+paths = ["engine/nvforever/src/benchmark/**", "engine/nvf-platform/src/settings.rs", "engine/nvforever/src/platform_rows.rs", "engine/nvf-play/src/settings.rs", "crates/nvf-settings-layout/src/lib.rs", "tools/smoke/fixtures/benchmark-stored-settings-home/**"]
 env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/benchmark-stored-settings-home" }
 args = ["--benchmark-sweep", "--benchmark-sweep-plan", "--benchmark-sweep-baseline", "stored", "--size", "960x540"]
 run_seconds = 24

@@ -119,6 +119,45 @@ pieces with the character-creation menus (chargen.md).
   experience (`fnv_game::experience::level_up`, experience.md §3) raises the level and
   opens it the same way.
 
+### ShowLevelUpMenuEx
+
+[observed] 2026-12-27, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9,
+JIP LN NVSE 57.30, JohnnyGuitarNVSE 528, ShowOffNVSE 184, lStewieAl's Tweaks 1005,
+10 official base masters (load order in the catalog), starting in the
+`Goodsprings` exterior cell. No DLL, PDB or third-party source consulted.
+
+Probe `tail_levelup` set the player level before each series. Both commands
+returned 0 and opened menu 1027 on page 0 at the set level. At level 2,
+ShowLevelUpMenu supplied 13 points. ShowLevelUpMenuEx supplied its argument
+as `_MaxPoints` (-1, 0, 1, 2, 15, 20), with `_EndPage` 1. At level 3 the
+extended command supplied 0, 1 or 15 with `_EndPage` 0. Read the denominator
+of `pts` for the budget. For zero, the displayed counter still said 13 or 12.
+
+Use `tools/capture/nvse/catalogs/issue10364_extender_tail.json`.
+Stage one probe at a time in a fresh isolated copy. Replace the generated
+`gr_nvseprobe.txt` with that probe's `script_lines` and stage its helper
+scripts. The callback (interval 4) enters the cell and quits after the test.
+Only the output is read-only (`PrintToConsole`). The scripts change session
+state. The original runner used `WriteStringToFile` to write the following
+lines to `nvseprobe_out.log`.
+
+```text
+PROBE|v7_L2_vanilla|ret=0 mm=1027 lvl=2 curP=0 endP=1 pts=0/13 sk=1 pk=0 pc='ASSIGN 13 SKILL POINTS' hd='WELCOME TO LEVEL 2'
+PROBE|v7_L2_m0|ret=0 mm=1027 lvl=2 curP=0 endP=1 pts=0/0 sk=1 pk=0 pc='ASSIGN 13 SKILL POINTS' hd='WELCOME TO LEVEL 2'
+PROBE|v7_L2_m1|ret=0 mm=1027 lvl=2 curP=0 endP=1 pts=0/1 sk=1 pk=0 pc='ASSIGN 1 SKILL POINT' hd='WELCOME TO LEVEL 2'
+PROBE|v7_L2_m2|ret=0 mm=1027 lvl=2 curP=0 endP=1 pts=0/2 sk=1 pk=0 pc='ASSIGN 2 SKILL POINTS' hd='WELCOME TO LEVEL 2'
+PROBE|v7_L2_m15|ret=0 mm=1027 lvl=2 curP=0 endP=1 pts=0/15 sk=1 pk=0 pc='ASSIGN 15 SKILL POINTS' hd='WELCOME TO LEVEL 2'
+PROBE|v7_L2_m20|ret=0 mm=1027 lvl=2 curP=0 endP=1 pts=0/20 sk=1 pk=0 pc='ASSIGN 20 SKILL POINTS' hd='WELCOME TO LEVEL 2'
+PROBE|v7_L2_mNeg1|ret=0 mm=1027 lvl=2 curP=0 endP=1 pts=0/-1 sk=1 pk=0 pc='ASSIGN -1 SKILL POINTS' hd='WELCOME TO LEVEL 2'
+PROBE|v7_L3_m0|ret=0 mm=1027 lvl=3 curP=0 endP=0 pts=0/0 sk=1 pk=0 pc='ASSIGN 12 SKILL POINTS' hd='WELCOME TO LEVEL 3'
+PROBE|v7_L3_m1|ret=0 mm=1027 lvl=3 curP=0 endP=0 pts=0/1 sk=1 pk=0 pc='ASSIGN 1 SKILL POINT' hd='WELCOME TO LEVEL 3'
+PROBE|v7_L3_m15|ret=0 mm=1027 lvl=3 curP=0 endP=0 pts=0/15 sk=1 pk=0 pc='ASSIGN 15 SKILL POINTS' hd='WELCOME TO LEVEL 3'
+```
+
+[design] Use the supplied budget once when constructing the skill sheet.
+Clamp negative spendable points to zero so the page can complete. Discard
+an unused budget on close. Keep normal perk eligibility and skill caps.
+
 ## 5. Drawing and keys (`nvf_play::levelup`)
 
 - As §2–§3. Without the game's pictures the arrows are drawn as "+" and "−" signs.
@@ -126,6 +165,15 @@ pieces with the character-creation menus (chargen.md).
   Right/Left raise/lower the chosen skill (the keyboard's repeat while held), Enter or
   Space raise it or take the chosen perk, the wheel scrolls. The pointer chooses the row
   it is on; a click on "+" or "−" raises or lowers, on a perk row takes or gives back.
+- On a controller the D-pad's and left stick's Left and Right raise and lower too, and
+  held they repeat, as the keyboard's do: `nvf_play::key_repeat` presses the key again
+  after 0.4 s and then every 0.1 s, those timings being NVForever's own [design, #9088].
+  This is the one menu whose held push sideways repeats
+  (`nvf_play::pad::sideways_repeats`); the Vigor Tester and the SPECIAL page give one
+  point a push [design, #3640]. That the original repeats a held D-pad or stick here is a
+  [hypothesis] from the rows' `repeathorizontal` (§2) and the keyboard's repeat; not captured
+  (observer check 9088-levelup-held-dpad-repeat). What the player reported is only that
+  NVForever did not repeat [observed, #9088].
 - Sounds (`ui_sounds`, menu `level up`): the arrows and perk rows `UIMenuPrevNext`,
   Continue, Back and Done `UIMenuOK` [documented]; the row moving and the pointer onto a
   button `UIMenuFocus`, Reset and anything refused `UIMenuCancel` [design, as the
@@ -209,6 +257,11 @@ pieces with the character-creation menus (chargen.md).
   Attributes page"]. NVForever opens it as menu 1048 [hypothesis: the MenuMode code is
   not captured]. When a perk's stage opens a menu during Done, that menu takes the
   level-up menu's place (`nvf_play::chargen::finish`).
+- **More than one such perk at one level-up** (the Perks per Level tweak above 1, e.g.
+  Tag! with Intense Training): each perk's page opens in turn, in the order the stages ran
+  (the perks by FormID), the next one when the one before closes; a request of the character menu made while an earlier one
+  waits is queued (`fnv_game::functions::ui::request_char_menu`, #9265) [design: vanilla
+  takes one perk a level, so the original never shows this case].
 - **The attributes page**: title "ATTRIBUTES: 0/1 Points Assigned", then "1/1"; counter
   "Distribute 1 Point" in the body font, gone at 1/1 ("Distribute 2 Points"
   [hypothesis]); Reset and Done, Done dim until every point is given; no Back. Seven

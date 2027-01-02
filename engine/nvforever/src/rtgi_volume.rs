@@ -16,6 +16,7 @@
 //! in [`gpu`], the only code that makes one of its GPU objects or changes the component. A request
 //! of a volume solved on the GPU as a room is entered comes from [`entry`], behind its own aid.
 
+use fnv_extender::traits::*;
 use bevy::asset::{load_internal_asset, uuid_handle};
 use bevy::pbr::{NVF_RTGI_VIEW_BIND_GROUPS, NVF_RT_EFFECTS_VIEW_BIND_GROUPS, NVF_VIEW_BIND_GROUPS};
 use bevy::prelude::*;
@@ -33,7 +34,7 @@ mod gpu;
 mod made;
 mod plan;
 pub(crate) use gpu::{Held, RtgiGpu};
-pub(crate) use admit::{DriverRule, KNOWN_CRASH_AID, KNOWN_CRASH_KEY, KNOWN_CRASH_WHY};
+pub(crate) use admit::{DriverRule, Override, KNOWN_CRASH_AID, KNOWN_CRASH_KEY, KNOWN_CRASH_WHY};
 #[cfg(test)]
 pub(crate) use admit::{driver_rule as rule_of, AMD};
 

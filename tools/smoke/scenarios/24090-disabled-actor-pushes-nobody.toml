@@ -1,0 +1,14 @@
+[[scenario]]
+name = "disabled-actor-pushes-nobody"
+source = "#10587: geckos a script disabled while they ran at the player went on pushing the player, unseen; a disabled actor's walking character is taken away at once (docs/spec-notes/physics.md §6.8)"
+note = "the geckos about the spot south of Goodsprings (VERGSGecko2-4REF, the three GSHunter spawns 0x00165185-87) go for the player, in god mode and standing still, and are disabled at 2 s, when three of the six are on their run (at 1 s none was, so the scene tested nothing). One run per moment, disabled at 1.2, 1.5, 2, 2.5 and 3 s: without the fix the player was pushed in 40, 72, 33, 54 and 84 steps, to x -69066, -69067, -69128, -69161 and -69047; with it in none, at x -69100 every time"
+areas = ["physics", "combat", "creatures"]
+paths = ["engine/nvforever/src/residents.rs", "engine/nvforever/src/residents/character_tests.rs", "engine/nvf-play/src/player.rs", "engine/nvf-play/src/blocking.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "2:call:0x00157B3D:Disable,2:call:0x00157B3E:Disable,2:call:0x00157B3F:Disable,2:call:0x00165185:Disable,2:call:0x00165186:Disable,2:call:0x00165187:Disable", NVF_PLAY_TEST_CONSOLE = "7:player.getpos x;8:close" }
+args = ["--play", "--pos=-69100,-17219,9000", "--heading", "0", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 10
+expect = [
+  { re = 'its character stops \(disabled or deleted\) at \(-?\d+, -?\d+, -?\d+\), walking at [1-9]\d* units/s', label = "at least one is disabled on its run and its character is taken away" },
+  { re = 'actors pushed aside:.*one the player in (?P<n>\d+)', range = [0, 0], label = "nobody pushes the player" },
+  { re = 'console: GetPos on player >> (?P<n>-?\d+)', range = [-69101, -69099], label = "the player stands where they stood" },
+]

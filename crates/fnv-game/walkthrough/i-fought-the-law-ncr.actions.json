@@ -5,7 +5,7 @@
     {"kind": "actor_value", "of": "player", "av": "Speech", "value": 30}
   ],
   "actions": [
-    {"op": "note", "text": "Path, the NCR's side: as i-fought-the-law to Johnson Nash (stage 35); Lieutenant Hayes in Primm (VMS02AnyNPCAboutNCR, LtHayesPrisonAttack: allied with the NCR, Sergeant Lee enabled, stage 40); Sergeant Lee's greeting (the prison attack starts: stage 50); Eddie killed by the player (kill stands in for the fight; the quest script and Eddie's death script then set stage 105). Travel is move_player. Sergeant Lee's greeting is a Goodbye line of 20 s; wait_talk returns before such a line ends (soft stall of §9), so the chain waits it out with advance_seconds."},
+    {"op": "note", "text": "Path, the NCR's side: as i-fought-the-law to Johnson Nash (stage 35); Lieutenant Hayes in Primm (VMS02AnyNPCAboutNCR, LtHayesPrisonAttack: allied with the NCR, Sergeant Lee enabled, stage 40); Sergeant Lee's greeting (the prison attack starts: stage 50); Eddie killed by the player (kill stands in for the fight; the quest script and Eddie's death script then set stage 105). Travel is move_player. Sergeant Lee's greeting is a Goodbye line of about 21.6 s (20 s of responses and the pauses between them, #9017); wait_talk returns before such a line ends (soft stall of §9), so the chain waits it out with advance_seconds."},
     {"op": "note", "text": "Dawes at the NCRCF gate lets the player into the visitor center for 100 caps (INFO 0x0015438C: NCRCFVisitorsCenterDoorRef unlocked, VFreeformNCRCF.bPermissionToEnter 1)."},
     {"op": "add_item", "to": "player", "item": "Caps001", "count": 100},
     {"op": "say_info", "info": "0x0015438C", "speaker": "placed:NCRCFDawes"},
@@ -55,7 +55,7 @@
     {"op": "get_quest", "quest": "VMS02", "fields": ["stage", "done.40"], "label": "milestone: VMS02 40"},
     {"op": "move_player", "to": "PrimmSergeantLeeREF"},
     {"op": "talk", "actor": "PrimmSergeantLeeREF", "label": "lee"},
-    {"op": "advance_seconds", "seconds": 21},
+    {"op": "advance_seconds", "seconds": 24},
     {"op": "get_quest", "quest": "VMS02", "fields": ["stage", "done.50"], "label": "milestone: VMS02 50"},
     {"op": "note", "text": "Stand-in for the attack on the prison: the player kills Eddie."},
     {"op": "move_player", "to": "NCRCFEddieREF"},

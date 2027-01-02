@@ -110,7 +110,8 @@ people building the same thing:
   `good first issue` are free to take.
 - **Open your pull request early, as a draft**, once you have a first commit, and mark it
   ready for review when it is done. If you stop, say so on the issue so someone else can
-  pick it up.
+  pick it up. CI runs only its quick checks on a draft (the Python suites, licences); the
+  build and the Rust tests start when you mark it ready, and on every push after that.
 - **Graphics work has a board**: the
   [graphics board](https://github.com/users/LootJunkieAzza/projects/2) shows which rendering
   issues are free (Ready), taken (In progress) or waiting on something. Anyone can read it.
@@ -127,6 +128,7 @@ people building the same thing:
    cargo test --workspace --release --locked
    cargo clippy --workspace --all-targets --release --locked -- -D warnings
    (cd engine && cargo test --release --locked)
+   (cd engine && cargo test --release --locked -p gilrs --lib)
    (cd engine && cargo test --release --locked -p nvforever --lib)
    (cd engine && cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support)
    (cd engine && cargo clippy --release --locked --all-targets -- -D warnings)
@@ -217,6 +219,18 @@ add or change one. A new row needs its place in `crates/nvf-settings-layout/src/
 `SECTIONS` (shared with the launcher; the engine's `settings_layout.rs` re-exports it) and a
 line under the same tab and category in `docs/settings-reference.md`; the tests fail until it
 has one.
+
+### A button in the launcher
+
+Every launcher button is built with `theme::button` (or `theme::selectable` for one that
+shows whether it is on) from `crates/nvf-launcher/src/theme.rs`, naming its kind
+(`theme::Kind::Regular`, `Tab`, `Play` or `Own`), so a theme can dress each kind in one
+place. Write `ui.add(theme::button(theme::Kind::Regular, "Label"))`, not `ui.button("Label")`
+or `egui::Button::new`: the launcher's `clippy.toml` refuses those. A button with colours of
+its own (red danger, gold Save-style) uses `Kind::Own`.
+
+Text boxes, headings, cards, side bar entries and colours have a place of their own too, so that
+every theme and every style dresses them: `docs/design/launcher.md`, "Adding to the launcher".
 
 ## Licence
 

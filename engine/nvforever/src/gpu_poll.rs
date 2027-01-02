@@ -20,6 +20,19 @@
 //! poll holds its read side. Pipeline creation holds the same read side in vendored
 //! `bevy_render::render_resource::pipeline_cache::create_pipeline_task`.
 //!
+//! **A lost device** (#10017): once the loss is known (`crash::device_is_lost`, set as Bevy's
+//! loss line is logged) the thread polls no more and ends. wgpu does not stop by itself
+//! [documented: wgpu-core 30.0.1 `device/resource.rs`: `lose` marks the device invalid and
+//! calls the loss callback; `maintain` reads the fence whether or not the device is valid].
+//! Each poll of a lost device then went on asking the driver for the fence's value
+//! (`vkGetSemaphoreCounterValue`) and freeing what had finished, every millisecond until the
+//! process ended [observed: 2 s of it on NVIDIA's driver without a fault, `crash.rs`'s panic
+//! hook, #5282]. An access violation in Qualcomm's driver was on this thread [observed: a
+//! player's dump, #10017]; whether the device was lost before it is not known, so that this
+//! prevents it is a [hypothesis]. A poll under way as the device is lost still finishes, and
+//! the loss a poll finds itself still panics in wgpu, as before; the run ends for it through
+//! the crash report either way.
+//!
 //! [`stop`]: `main` ends the thread and waits for it (at most [`STOP_LIMIT`], #8480) once `App::run` has returned, before
 //! `dlss::shutdown` and before `main` returns (#1825). Left running, it went on polling
 //! while the process exited, and on Linux `exit` runs the libraries' destructors with every
@@ -71,7 +84,7 @@ fn start_poll(device: Res<RenderDevice>, mut started: Local<bool>) {
     let aid = exit_race_aid(std::env::var("NVF_PLAY_TEST_EXIT_RACE").ok().as_deref()).then(|| device.clone());
     let spawned = Poller::spawn(move || {
         let _gate = GATE.read().unwrap_or_else(PoisonError::into_inner);
-        device.poll(wgpu::PollType::Poll).map(drop).map_err(|e| e.to_string())
+        poll_unless_lost(crate::crash::device_is_lost, || device.poll(wgpu::PollType::Poll).map(drop).map_err(|e| e.to_string()))
     });
     match spawned {
         Ok(p) => *POLLER.lock().unwrap_or_else(PoisonError::into_inner) = Some(p),
@@ -80,6 +93,15 @@ fn start_poll(device: Res<RenderDevice>, mut started: Local<bool>) {
     if let Some(device) = aid {
         start_exit_race(device);
     }
+}
+
+/// `poll`, unless the device is `lost`: then an error, which ends the thread (the module
+/// comment, "A lost device").
+fn poll_unless_lost(lost: impl Fn() -> bool, poll: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if lost() {
+        return Err("the graphics device is lost".into());
+    }
+    poll()
 }
 
 /// Whether the exit-race test aid is asked for: `NVF_PLAY_TEST_EXIT_RACE=1`.
@@ -215,6 +237,39 @@ mod tests {
     #[test]
     fn a_failed_poll_ends_the_thread_and_stop_still_returns() {
         let poller = Poller::spawn(|| Err("device lost".into())).unwrap();
+        assert!(poller.stop(super::STOP_LIMIT));
+    }
+
+    /// #10017: once the device is known to be lost, the driver is asked nothing more and the
+    /// thread ends by itself, dropping the device it holds.
+    #[test]
+    fn a_lost_device_is_polled_no_more() {
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (polls, after, dropped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (l, p, a, held) = (Arc::clone(&lost), Arc::clone(&polls), Arc::clone(&after), Held(Arc::clone(&dropped)));
+        let poller = Poller::spawn(move || {
+            let _ = &held;
+            super::poll_unless_lost(
+                || l.load(Ordering::SeqCst),
+                || {
+                    // Lost during the third poll, as by another thread's submit.
+                    if l.load(Ordering::SeqCst) {
+                        a.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if p.fetch_add(1, Ordering::SeqCst) == 2 {
+                        l.store(true, Ordering::SeqCst);
+                    }
+                    Ok(())
+                },
+            )
+        })
+        .unwrap();
+        let start = Instant::now();
+        while dropped.load(Ordering::SeqCst) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "the thread went on");
+            std::thread::yield_now();
+        }
+        assert_eq!((polls.load(Ordering::SeqCst), after.load(Ordering::SeqCst)), (3, 0));
         assert!(poller.stop(super::STOP_LIMIT));
     }
 
