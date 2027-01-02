@@ -682,10 +682,14 @@ pub(crate) fn attach_nifs(
 pub(crate) fn show_current_cell(
     location: Option<Res<nvf_play::Location>>,
     sim: Option<Res<SimState>>,
-    mut roots: Query<(&RefVisual, &mut Visibility), With<CodemodContentVisual>>,
+    destruct: Option<Res<crate::codemod_destruct::CodemodDestructAssets>>,
+    mut roots: Query<(Entity, &RefVisual, &mut Visibility), With<CodemodContentVisual>>,
 ) {
     let (Some(location), Some(sim)) = (location, sim) else {return};
-    for (reference, mut visibility) in &mut roots {
+    for (entity, reference, mut visibility) in &mut roots {
+        if destruct.as_deref().is_some_and(|d| d.is_hidden_original(entity)) {
+            continue;
+        }
         let Some(r) = sim.world.peek(fnv_sim::FormId(reference.0)) else { continue };
         let Some(cell) = r.cell else {continue};
         let here = match location.interior {
@@ -1287,5 +1291,113 @@ mod tests {
             .iter(app.world())
             .count();
         assert_eq!(mesh_count, 1, "only legacy package assets/*.nif spawns a fallback box");
+    }
+
+    #[test]
+    fn show_current_cell_keeps_destruct_hidden_original_hidden() {
+        use crate::codemod_destruct::{spawn_and_sync_destructibles, CodemodDestructAssets};
+        use nvf_codemods::codemod_p2a::fnv_codemod::modifiers::{
+            InstanceGeneration, OwnerScope, SessionEpoch, TierKind,
+        };
+        use nvf_codemods::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
+        use nvf_codemods::codemod_p2a::fnv_codemod::phase4b::{
+            DestructTarget, DestructibleSpec, FractureStage, Phase4bCommand, Phase4bHost,
+        };
+        use nvf_codemods::codemod_p4b::Phase4bBridge;
+
+        const DESTROYED_REF: u32 = 0x5555;
+        const INTACT_REF: u32 = 0x5556;
+
+        let mut sim = SimState::over_placed([
+            nvf_play::sim::placed_ref(DESTROYED_REF),
+            nvf_play::sim::placed_ref(INTACT_REF),
+        ]);
+        sim.world.set_enabled(fnv_sim::FormId(DESTROYED_REF), true).unwrap();
+        sim.world.set_enabled(fnv_sim::FormId(INTACT_REF), true).unwrap();
+
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "destruct-mod",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let tok = HandleToken::new(888).unwrap();
+        let p4b = Phase4bBridge::new();
+        p4b.execute(Phase4bCommand::RegisterDestructible {
+            owner: owner.clone(),
+            token: tok,
+            target: DestructTarget::WorldRef(DESTROYED_REF),
+            spec: DestructibleSpec {
+                max_hp: 100.0,
+                stages: vec![FractureStage {
+                    hp_threshold: 0.5,
+                    replacement_asset: Some("assets/rubble.glb".into()),
+                    sound_asset: None,
+                    vfx_id: None,
+                }],
+                debris: None,
+                disable_collision_on_breach: false,
+                invalidate_navmesh: false,
+            },
+        })
+        .unwrap();
+
+        let mut app = App::new();
+        app.insert_resource(sim)
+            .insert_resource(nvf_play::Location {
+                world: 0,
+                interior: Some(0x200),
+            })
+            .insert_resource(p4b.clone())
+            .init_resource::<CodemodDestructAssets>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .add_systems(
+                Update,
+                (spawn_and_sync_destructibles, show_current_cell).chain(),
+            );
+
+        let destroyed = app
+            .world_mut()
+            .spawn((
+                CodemodContentVisual,
+                RefVisual(DESTROYED_REF),
+                GlobalTransform::from(Transform::IDENTITY),
+                Visibility::Inherited,
+            ))
+            .id();
+        let intact = app
+            .world_mut()
+            .spawn((
+                CodemodContentVisual,
+                RefVisual(INTACT_REF),
+                GlobalTransform::from(Transform::IDENTITY),
+                Visibility::Hidden,
+            ))
+            .id();
+
+        p4b.execute(Phase4bCommand::FractureProp {
+            owner,
+            token: tok,
+            impact_point: [0.0; 3],
+            impulse: [0.0; 3],
+            damage: 60.0,
+        })
+        .unwrap();
+
+        app.update();
+        app.update();
+
+        assert_eq!(
+            *app.world().get::<Visibility>(destroyed).unwrap(),
+            Visibility::Hidden,
+            "destroyed mod object recorded in hidden_originals must stay hidden across show_current_cell"
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(intact).unwrap(),
+            Visibility::Inherited,
+            "undestroyed sibling in the current cell must restore to Visibility::Inherited"
+        );
     }
 }

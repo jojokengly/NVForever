@@ -30,7 +30,6 @@
 use crate::pipboy_arm::Posed;
 pub(crate) mod projection;
 mod dialogue;
-pub(crate) mod world;
 pub(crate) use dialogue::DialogueTerminalPlugin;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
@@ -260,11 +259,9 @@ fn show(
     mut models: ModelCtx,
     mut plain: ResMut<Assets<StandardMaterial>>,
     window: Query<&Window, With<PrimaryWindow>>,
-    world: Option<Res<nvf_play::terminal::WorldScreen>>,
     mut drawn: Local<Drawn>,
 ) {
-    let own_screen = world.is_some_and(|w| w.holds_back());
-    let Some(picture) = picture.filter(|_| screen.0.is_some() && !own_screen) else {
+    let Some(picture) = picture.filter(|_| screen.0.is_some()) else {
         let was_failed = drawn.failed;
         if !drawn.entities.is_empty() || view.is_some() || drawn.failed {
             for e in drawn.entities.drain(..) {
