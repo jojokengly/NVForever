@@ -2813,7 +2813,7 @@ setdeadzonels	nvse_jip2	partial	Stores the left stick dead zone read back by Get
 setdeadzoners	nvse_jip2	partial	Stores the right stick dead zone read back by GetDeadZoneRS. Engine stick input keeps its own dead zones and never reads the stored value.
 setdeathitem	nvse_jip8	partial	Sets the base actor's INAM death item list for the session, read by GetDeathItem. Death loot still rolls from the authored traits death item.
 setdebugmode	script	implemented	Turns DebugPrint output on or off for the calling mod (or the mod at the given load-order index). The choice is not saved.
-setdefaultmessagetime	nvse_lutana	partial	Stores the default corner message seconds for this session and for its getters, but corner messages on screen keep their own timing.
+setdefaultmessagetime	nvse_lutana	implemented	Stores the default corner message seconds for this session and for its getters, and applies positive values as the default duration of corner messages without an explicit Display Time.
 setdelayelapsed	nvse_jip3	implemented	Adjusts the quest's script delay and returns zero.
 setdestructiondatahealth	nvse_gaps	implemented	Sets DEST health on the base form (resolving placed references) for destructible forms so damage thresholds obey it while non-finite and non-destructible targets are ignored.
 setdestructiondatatargetable	nvse_jip6	implemented	Sets the DEST VATS-targetable flag on the session copy, a no-op without destruction data, returning 0. Read by VATS targeting. Tested including load reset and same-run carry.
@@ -2833,7 +2833,7 @@ setdialoguetopicorder	nvse_itr2	implemented	Ordered entries are sorted first whe
 setdisableplayercontrolshudvisibilityflags	nvse_jg7	partial	Stores the HUD visibility bitmask clamped at zero. The HUD does not read it yet.
 setdismemberedlimbvelocity	nvse_itr1	stub	Stores a velocity for a limb that is already gone, but the gore effects never read it so severed pieces fly with their usual speeds.
 setdismlimbvel	nvse_itr1	stub	Stores a velocity for a limb that is already gone, but the gore effects never read it so severed pieces fly with their usual speeds.
-setdmt	nvse_lutana	partial	Alias of SetDefaultMessageTime sharing the same stored seconds, while corner messages on screen keep their own timing.
+setdmt	nvse_lutana	implemented	Alias of SetDefaultMessageTime sharing the same stored seconds and default corner-message duration.
 setdoorteleport	nvse_other	partial	Stores a session teleport destination (omitted coordinates take the target door's position. Heading in degrees, observed) read by the door-teleport getters. Door travel by player and AI still uses the placed record's teleport.
 setdpchudflags	script	stub	Alias of SetDisablePlayerControlsHUDVisibilityFlags. Stores the HUD visibility bitmask for the session, but no HUD code reads it so disabled-controls HUD visibility never changes.
 setebm	script	implemented	Updates the armor general flag byte used for armor class, power armor and playability.

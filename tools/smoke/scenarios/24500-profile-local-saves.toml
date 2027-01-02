@@ -1,0 +1,23 @@
+[[scenario]]
+name = "profile-local-saves"
+source = "[design] docs/spec-notes/launcher-profile.md (#10798): --profile with LocalSaves=true saves and handoff-loads strictly inside the profile's saves folder"
+areas = ["save"]
+paths = ["crates/fnv-install/src/lib.rs", "engine/nvforever/src/main.rs", "tools/smoke/fixtures/profile-local-saves-home/**"]
+env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/profile-local-saves-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "16:save profile-local-test;18:load profile-local-test", NVF_PLAY_TEST_HANDOFF_EXIT = "1" }
+args = ["--play", "--cell", "Goodsprings", "--pos=-68375,4800,8700", "--profile", "Courier"]
+run_seconds = 90
+ends = "test aid NVF_PLAY_TEST_HANDOFF_EXIT: the new run took over and its world is in"
+expect = [
+  { re = 'saves: launcher profile local saves enabled \(.*profiles[/\\]Courier[/\\]saves\)', label = "local saves enabled for profile Courier" },
+  { re = 'save: wrote .*profiles[/\\]Courier[/\\]saves[/\\]profile-local-test\.nvfsave', count = 1, label = "the save is written inside the profile saves folder" },
+  { re = 'load: restored .*profiles[/\\]Courier[/\\]saves[/\\]profile-local-test\.nvfsave', count = 1, label = "the handoff load restores from the profile saves folder" },
+]
+forbid = [
+  { re = 'profile-local-saves-home[/\\]saves[/\\]profile-local-test\.nvfsave', label = "never written to shared saves" },
+  { text = "panicked", label = "no panic" },
+]
+order = [[
+  { re = 'saves: launcher profile local saves enabled \(.*profiles[/\\]Courier[/\\]saves\)', label = "profile saves chosen" },
+  { re = 'save: wrote .*profiles[/\\]Courier[/\\]saves[/\\]profile-local-test\.nvfsave', label = "save written to profile" },
+  { re = 'load: restored .*profiles[/\\]Courier[/\\]saves[/\\]profile-local-test\.nvfsave', label = "save loaded from profile" },
+]]
