@@ -1897,16 +1897,16 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // textures folder or `#0`–`#6` the page's default faces, the sound a SOUN's Editor
         // ID after `$` [documented: MessageExAlt].
         "messageexalt" => {
-            let seconds = num(args, 0, 2.0) as f32;
+            let seconds = num(args, 0, g.default_corner_seconds()) as f32;
             let (text, icon, sound) = split_styled(&text(args, 1));
             if let Some(s) = sound.and_then(|s| g.data.by_edid(&s)) {
                 g.ask_sound(fnv_game::sound::SoundRequest { sound: s, at: None, system: true, id: 0, point: None });
             }
             if !text.trim().is_empty() {
-                g.count_corner_message();
-                // ShowOff's and ITR's handlers hear it too, at once [observed: o48a, o49e,
-                // #9310]; no sound is passed [observed: o49e, MessageExAlt 5 "alt probe"].
-                g.notify_corner_message(&text, icon.as_deref().unwrap_or(""), f64::from(seconds));
+                // ShowOff's and ITR's queue-time handlers hear it at once [observed:
+                // o48a, o49e, #9310]; no sound is passed [observed: o49e, MessageExAlt 5
+                // "alt probe"]. `ShowOff:OnShowCornerMessage` is paced at show time (#11364).
+                g.queue_corner_message(&text, icon.as_deref().unwrap_or(""), f64::from(seconds));
             }
             g.emit(fnv_game::trace::EventKind::NoteShown { text, icon, seconds });
             zero

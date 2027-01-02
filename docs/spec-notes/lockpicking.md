@@ -87,12 +87,9 @@ torque, wear, Force Lock, what opening and breaking do). Engine:
   a ring around it (§3).
 
 The lock itself is not in the menu file: the game draws the two models (§2.1) behind it,
-the room dim behind them [observed: screenshots] and blurred [hypothesis: a player's memory
-of the original, #10563]. NVForever draws the lock over the room, a third darker (under the
-help box darker, as the lock is) and blurred at radius 3, as behind the menus drawn from
-their tiles (image-modifiers.md §5); both go with the menu's fade [design: the amounts, by
-eye]. Until #10563 the lock stood on black, because the corner and quest messages showed
-through; since #1239 they wait behind menus.
+the room dim behind them [observed: screenshots]. NVForever draws the lock on black: a
+see-through shade let the interface under the menu (corner and quest messages) show
+through [design; open].
 
 ### 2.0 The help message the first time
 
@@ -131,12 +128,8 @@ has them.
   its `Backward` (0.97 s) twists `bobbypin` back and forth by up to about 80° and ends
   where `Left` (0.47 s) starts; `Left` holds `bobbypin` and sends `Pin2` off sideways and
   towards the viewer, turning it.
-- NVForever plays the lock's `Forward` as the menu opens and holds its end; until then the
-  pin does not turn [hypothesis: a player's memory of the original, who could turn it only
-  after the opening] and torque does nothing [design]; the pin's
-  `Forward` as each pin goes in, and a new pin after a broken one waits for its end (1.0 s)
-  the same way [design], so torque held since the break does not wear a pin that is not in
-  yet; for a broken pin `Backward` then `Left`, hiding `Pin2`
+- NVForever plays the lock's `Forward` as the menu opens and holds its end; the pin's
+  `Forward` as each pin goes in; for a broken pin `Backward` then `Left`, hiding `Pin2`
   at the end and leaving `bobbypin`, the short piece, in the keyhole until the next pin
   [hypothesis: by the keys; observed: a short piece in the keyhole after a break on a
   screenshot]; and the pin's `Forward` backwards in 0.5 s when the player leaves with a
@@ -199,8 +192,7 @@ pin and the left stick holds no torque (the touch controls, #2436).
 | Ring around it | 45° beyond each edge; the lock turns 90° at the edge down to nothing at the ring's end, in a straight line | [design] (the file's "Concentric") |
 | Least turn | 3° anywhere, so torque always shows some play | [design] |
 | Turn speed | 120°/s under torque, back at 240°/s without | [design] |
-| The pin moves | whenever no torque is held, also while the lock is still springing back (#10562) | [hypothesis: a player's memory of the original, not measured] |
-| Torque again before the lock is back at rest | the lock goes on from where it is; turned further than the pin's new angle allows, it springs back to there first and only then strains the pin | [design] |
+| The pin moves | only with no torque held and the lock back at rest | [design] |
 | Pin health | 1.0 new | [documented: SetBobbyPinHealth] |
 | Wear | only while torque is held against a stopped lock: a pin lasts 1 s at the lock's own skill, +0.02 s per point above | [design]; the owner: strain once it stops |
 | Broken pin | taken from the inventory; the next goes in after 1.45 s (the pin's break sequences, 0.97 + 0.47 s); none left: wait for Exit | the owner; [observed: ext-showoff.md §15] last pin |

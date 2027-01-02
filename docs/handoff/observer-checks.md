@@ -3856,34 +3856,19 @@ already talking takes over at once, same topic or another; nothing is queued or 
 ## Added 2026-11-21 (the music under the Pip-Boy radio, #3311)
 
 266. **What does the Pip-Boy radio do to the music?** (P2; #3311, audio.md §13.2 item 9,
-     radio.md §8.) A player's report says the place's music should stop while the radio
-     is on. Ours: while the Pip-Boy plays its station (a line or song sounding now or
-     within 8 s) the place's music and battle music are turned down to silence over 0.5 s
-     and play on unheard, in the Esc menu too, a placed radio leaves the music alone, and
-     the music fades back in over 3 s where it has got to when the radio is turned off
-     (#10983). **Partly answered 2026-12-30** [observed: p320], Goodsprings, two rounds
-     with the radio off and two with it on: under the radio only the station is heard,
-     before, in and after a fight (no battle loop, no opening or closing sound) and in and
-     after the Esc menu, as in ours; the station itself goes on in the Esc menu, where
-     ours is paused. With the radio off the place's track started again from its beginning
-     about 3 s later (seen once: at 4 s, where it would have been at about 34 s), where
-     ours goes on from where it has got to. Still open: how fast the music goes as the
-     radio comes on, the radio turned off in the middle of a fight, and the last cases
-     below (static, out of reception, the Radio volume at 0). As asked: in Goodsprings at noon
-     (`player.setpos x -69000`, `y 3500`, `z 8900`), with the music playing, turn the
-     Pip-Boy radio on to Mojave Music Radio: does the music fade or cut, and how fast?
-     Turn the radio off: does the music come back at once, after a wait, or only on the
-     next place, and does it resume or start its track again? With the radio on, let
-     Violet's dogs see the player (north of town): does the battle music play over the
-     radio, and does the radio go quiet under it? Open and close the Esc menu: is any other
-     music heard in it or after it? Then two cases apart, which ours
+     radio.md §8.) Answered [observed: own run p320, Goodsprings; #11473]: neither the
+     place's music nor a battle's is heard while the radio is on and tuned, in a fight and
+     in the Esc menu too, where the station goes on; switched off, the place's track
+     starts from its beginning about 3 s later (seen once). Still open: in Goodsprings at
+     noon (`player.setpos x -69000`, `y 3500`, `z 8900`), with the music playing, turn the
+     Pip-Boy radio on to Mojave Music Radio: does the music fade or cut, and how fast
+     (ours: 3 s)? Then two cases apart, which ours
      treats differently: (a) at the edge of a Radius station's range, where the station
      is still received but heard as nearly all static (Black Mountain Radio near
-     `x -47300`, `y 5300`, `z 9000`, radio.md §8), does the music stay away (ours: yes
-     while any of the song is heard under the static, no once it is all static)? (b) walked out of reception
+     `x -47300`, `y 5300`, `z 9000`, radio.md §8), does the music stay away (ours: yes,
+     as long as the station is received)? (b) walked out of reception
      altogether, the Pip-Boy still on, does the music come back (ours: yes)? Last, with
-     the Radio volume at 0 and a station playing: is the music still turned down (ours:
-     no)?
+     the Radio volume at 0 and a station playing: is the music still quiet (ours: no)?
 
 ## Added 2026-11-21 (relief on the landscape's texture layers, #3322)
 
