@@ -70,9 +70,10 @@ pub const ROLL_GATE_SECONDS: f32 = 0.5;
 /// The third-person body's forward lean at a full sprint, radians (4°).
 pub const LEAN: f32 = 4.0 * std::f32::consts::PI / 180.0;
 
-/// How much larger the head bob is at a sprint share (0–1).
-pub fn head_bob_gain(share: f32) -> f32 {
-    1.0 + (HEAD_BOB - 1.0) * share.clamp(0.0, 1.0)
+/// How much larger the head bob is at a sprint share (0–1), scaled by the walking and
+/// sprinting head bob multipliers (`walk_scale`, `sprint_scale`, each `0.0..=2.0`) [design].
+pub fn head_bob_gain(share: f32, walk_scale: f32, sprint_scale: f32) -> f32 {
+    walk_scale + (HEAD_BOB * sprint_scale - walk_scale) * share.clamp(0.0, 1.0)
 }
 
 /// How much larger the gun's bob is at a sprint share (0–1).
@@ -130,21 +131,24 @@ impl SprintView {
     }
 
     /// The view's side sway this frame, radians (right side down positive): [`ROLL`] once a
-    /// stride at movement-clip `phase` (0–1), by the sprint's `share`, while `on` (Camera
-    /// Motion, first person, the view the player's). 0 at rest.
-    pub fn roll(&mut self, phase: f32, share: f32, on: bool, dt: f32) -> f32 {
+    /// stride at movement-clip `phase` (0–1), by the sprint's `share`, scaled by `scale`
+    /// (`0.0..=2.0`, from the Sprinting head bob slider [design]), while `on` (Camera Motion,
+    /// first person, the view the player's). 0 at rest.
+    pub fn roll(&mut self, phase: f32, share: f32, scale: f32, on: bool, dt: f32) -> f32 {
         self.roll_gate.step(f32::from(u8::from(on)), omega_for(ROLL_GATE_SECONDS), dt);
         // Camera Motion off: once faded the view is exactly the heading and pitch's again.
         if !on && self.roll_gate.value < crate::view_sway::GAIN_FLOOR {
             self.roll_gate = Spring::REST;
         }
+        let scale = crate::head_bob::HeadBobStrength::clamp_scale(scale);
         let a = std::f32::consts::TAU * (phase - crate::view_sway::FOOTFALL_PHASE);
-        let target = ROLL * a.sin() * share.clamp(0.0, 1.0) * self.roll_gate.value.clamp(0.0, 1.0);
+        let target = ROLL * a.sin() * share.clamp(0.0, 1.0) * self.roll_gate.value.clamp(0.0, 1.0) * scale;
         self.roll.step(target, omega_for(ROLL_SETTLE_SECONDS), dt);
         if target == 0.0 {
             self.roll.snap(0.0, 1e-6, 1e-5);
         }
-        self.roll.value.clamp(-ROLL, ROLL)
+        let limit = ROLL * scale.max(1.0);
+        self.roll.value.clamp(-limit, limit)
     }
 }
 
@@ -167,7 +171,7 @@ mod tests {
     const DT: f32 = 1.0 / 60.0;
 
     fn bob(speed: f32, phase: f32) -> BobInput {
-        BobInput { dt: DT, speed, phase, heading: 0.0, sights: false, sneaking: false, airborne: false, velocity: Vec2::ZERO, vertical: 0.0, out_of_breath: true, hard_landings: true, landing: true, on: true, breathing: true, kick: 0.0, punch: Vec3::ZERO, sprint: 0.0, winded: 0.0 }
+        BobInput { dt: DT, speed, phase, heading: 0.0, sights: false, sneaking: false, airborne: false, velocity: Vec2::ZERO, vertical: 0.0, out_of_breath: true, hard_landings: true, landing: true, on: true, breathing: true, kick: 0.0, punch: Vec3::ZERO, sprint: 0.0, winded: 0.0, walk_scale: 1.0, sprint_scale: 1.0 }
     }
 
     /// The view's rise and fall over `seconds` after `warm` seconds (peak to peak, units)
@@ -228,20 +232,31 @@ mod tests {
         // The side sway: 0 off and at rest, within its bounds, smooth, about the view's line.
         let mut v = SprintView::default();
         for f in 0..300 {
-            assert_eq!(v.roll(f as f32 / 40.0 % 1.0, 1.0, false, DT), 0.0, "Camera Motion off: none");
+            assert_eq!(v.roll(f as f32 / 40.0 % 1.0, 1.0, 1.0, false, DT), 0.0, "Camera Motion off: none");
         }
         let mut v = SprintView::default();
         for f in 0..300 {
-            assert_eq!(v.roll(f as f32 / 40.0 % 1.0, 0.0, true, DT), 0.0, "no sprint: none");
+            assert_eq!(v.roll(f as f32 / 40.0 % 1.0, 0.0, 1.0, true, DT), 0.0, "no sprint: none");
         }
         let mut v = SprintView::default();
-        let rolls: Vec<f32> = (0..600).map(|f| v.roll((f as f32 / 42.0).fract(), 1.0, true, DT)).collect();
+        let rolls: Vec<f32> = (0..600).map(|f| v.roll((f as f32 / 42.0).fract(), 1.0, 1.0, true, DT)).collect();
         let most = rolls.iter().fold(0.0f32, |m, r| m.max(r.abs()));
         assert!(most <= ROLL && most > 0.5 * ROLL, "{most}");
         assert!(rolls.windows(2).all(|w| (w[1] - w[0]).abs() < 0.2 * ROLL), "no step: about the stride curve's own speed");
         // Switched off part-way: it fades, no step.
-        let off: Vec<f32> = (0..120).map(|f| v.roll((f as f32 / 42.0).fract(), 1.0, false, DT)).collect();
+        let off: Vec<f32> = (0..120).map(|f| v.roll((f as f32 / 42.0).fract(), 1.0, 1.0, false, DT)).collect();
         assert!(off.windows(2).all(|w| (w[1] - w[0]).abs() < 0.2 * ROLL) && off[119] == 0.0, "faded to exactly none: {}", off[119]);
+        // Sprinting head bob scale controls side sway too: 0 silences it, 0.5 halves it, 2.0 doubles it.
+        let mut zero = SprintView::default();
+        for f in 0..300 {
+            assert_eq!(zero.roll((f as f32 / 42.0).fract(), 1.0, 0.0, true, DT), 0.0, "0% sprint bob: no roll");
+        }
+        let peak_roll = |scale: f32| {
+            let mut s = SprintView::default();
+            (0..600).map(|f| s.roll((f as f32 / 42.0).fract(), 1.0, scale, true, DT).abs()).fold(0.0f32, f32::max)
+        };
+        assert!((peak_roll(0.5) / most - 0.5).abs() < 0.02);
+        assert!((peak_roll(2.0) / most - 2.0).abs() < 0.02 && peak_roll(2.0) <= 2.0 * ROLL);
         // The rolled view looks along the same line: the crosshair's point stays.
         for (h, p) in [(0.0, 0.0), (1.2, 0.4), (-2.5, -0.7)] {
             let line = |r: f32| nvf_play::space::view_rotation(rolled_view(h, p, r)) * Vec3::NEG_Z;

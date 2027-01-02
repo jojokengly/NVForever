@@ -825,7 +825,7 @@ impl Job {
         let mode = self
             .lamp_shadows_for(index)
             .unwrap_or(crate::light_shadows::LightShadowMode::Off);
-        let wanted = crate::light_shadows::LightShadows::of(mode);
+        let wanted = crate::light_shadows::LightShadows { choice: mode as usize, interior_only: lamps.interior_only };
         if *lamps != wanted {
             *lamps = wanted;
         }
