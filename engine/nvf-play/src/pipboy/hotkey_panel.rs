@@ -285,6 +285,32 @@ pub fn assign_row(hotkeys: &mut Hotkeys, slot: usize, r: &Row, deselect: bool) -
     }
 }
 
+/// Spawn the Ammo Swap icon on the hotkey panel, attaching [`crate::vector_hud::Decor`]
+/// for [`crate::vector_hud::Decoration::AmmoSwap`] unless a mod overrides [`SWAP`] so Sharp
+/// renders the high-resolution vector silhouette while Original keeps the game's picture
+/// [design].
+fn spawn_swap_icon(p: &mut ChildSpawnerCommands, c: &mut Ctx, node: Node, color: Color, sharp: bool) -> Option<Entity> {
+    let modded = crate::vector_hud::is_modded_texture(SWAP, c.data);
+    if let Some((image, rect)) = c.picture(SWAP) {
+        let mut e = p.spawn((node, ImageNode { rect, color, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) }));
+        if !modded {
+            e.insert(crate::vector_hud::Decor::new(crate::vector_hud::Decoration::AmmoSwap));
+        }
+        Some(e.id())
+    } else if !modded && sharp {
+        Some(
+            p.spawn((
+                node,
+                ImageNode { color, image_mode: NodeImageMode::Stretch, ..default() },
+                crate::vector_hud::Decor::new(crate::vector_hud::Decoration::AmmoSwap),
+            ))
+            .id(),
+        )
+    } else {
+        None
+    }
+}
+
 /// The panel, at the menus' rectangle's `IM_HotKeyWheel`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(p: &mut ChildSpawnerCommands, c: &mut Ctx, hotkeys: &Hotkeys, hold: &HotkeyHold, pointed: Option<&Row>, sim: &SimState, combat: Option<&crate::combat::Combat>, script: Option<&crate::script::ScriptState>) {
@@ -303,7 +329,7 @@ pub fn draw(p: &mut ChildSpawnerCommands, c: &mut Ctx, hotkeys: &Hotkeys, hold: 
             if hold.slot == Some(slot) {
                 c.boxed(p, Rect::from_corners(b, b + Vec2::splat(SWAP_SIDE)), line, Some(bright.with_alpha(CHOSEN_ALPHA)));
             }
-            c.image(p, SWAP, at(b.x, b.y, SWAP_SIDE, SWAP_SIDE), bright);
+            spawn_swap_icon(p, c, at(b.x, b.y, SWAP_SIDE, SWAP_SIDE), bright, crate::vector_font::sharp());
             continue;
         }
         if hold.slot == Some(slot) {
@@ -678,5 +704,30 @@ mod tests {
         assert_ne!(third, second, "draw_over_tiles must redraw when SetItemHotkeyIconPath clears");
         let after_clear = icon_of(WEAPON, app.world().resource::<SimState>(), None, Some(app.world().resource::<crate::script::ScriptState>()));
         assert_eq!(after_clear.as_deref(), Some(type_icon(ItemKind::Weapon, None)));
+    }
+
+    #[test]
+    fn hotkey_panel_ammo_swap_attaches_vector_decor_in_sharp_mode() {
+        let mut world = World::new();
+        let mut kit = Kit::default();
+        let mut images = Assets::<Image>::default();
+        let glyphs = crate::pad::PadGlyphs::default();
+        let mut c = Ctx::new(&mut kit, None, &mut images, None, &glyphs);
+        let color = c.bright();
+        let mut sharp_entity = None;
+        let mut original_entity = None;
+        let root = world.spawn_empty().id();
+        world.commands().entity(root).with_children(|p| {
+            sharp_entity = spawn_swap_icon(p, &mut c, at(0.0, 0.0, SWAP_SIDE, SWAP_SIDE), color, true);
+            original_entity = spawn_swap_icon(p, &mut c, at(0.0, 0.0, SWAP_SIDE, SWAP_SIDE), color, false);
+        });
+        world.flush();
+
+        let e = sharp_entity.expect("Sharp mode spawns vector AmmoSwap node");
+        let decor = world.get::<crate::vector_hud::Decor>(e).expect("AmmoSwap node carries Decor");
+        assert_eq!(decor.kind(), crate::vector_hud::Decoration::AmmoSwap);
+        let img = world.get::<ImageNode>(e).expect("AmmoSwap node carries ImageNode");
+        assert_eq!(img.color, color);
+        assert!(original_entity.is_none(), "Original mode without game data keeps fallback behaviour");
     }
 }

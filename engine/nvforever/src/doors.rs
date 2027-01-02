@@ -125,11 +125,6 @@ impl DoorRig {
         DoorRig { form_id, model, source: source.to_string(), nodes, open_by_default, shown: None }
     }
 
-    /// The drawn entity of the node (or shape) `name`.
-    pub(crate) fn node(&self, name: &str) -> Option<Entity> {
-        self.nodes.get(name).copied()
-    }
-
     fn timing(&self) -> Option<DoorTiming> {
         let d = self.model.rig.as_ref()?.door.as_ref()?;
         Some(DoorTiming::new((d.open.start, d.open.stop, &d.open.text_keys), (d.close.start, d.close.stop, &d.close.text_keys)))

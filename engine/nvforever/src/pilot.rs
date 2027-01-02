@@ -353,6 +353,16 @@ pub const SILENCE_SECS: f64 = 5.0;
 /// How long after walking out of an unswitchable speaker's range the player does not do it
 /// again: going back in, the collar's 10 s start afresh and the step's walk crosses it.
 pub const AWAY_AGAIN_SECS: f64 = 30.0;
+/// How long a door that stays shut is waited at while an unswitchable speaker counts the
+/// player in, for [`LOCKED_SECS`]: waited out in full, twice (the terminal tried, then the
+/// lock), the collar went off at the substation door of the Puesta del Sol (#5176) [design].
+const COLLAR_DOOR_SECS: f64 = 1.0;
+/// In such a range this long, and standing still for [`COLLAR_STILL_SECS`] of it, the player
+/// leaves it again: the collar leaves 10 s, and the way out takes some 3 to 4 [design].
+const COLLAR_TURN_SECS: f64 = 5.0;
+const COLLAR_STILL_SECS: f64 = 3.0;
+/// Standing still: within this of one place (units) [design].
+const COLLAR_STILL_UNITS: f32 = 100.0;
 /// Seconds an errand may take.
 pub const ERRAND_SECS: f64 = 90.0;
 /// Seconds a message box nobody waits for stays up before the pilot closes it.
@@ -931,6 +941,12 @@ struct Pilot {
     /// When the player last walked out of each unswitchable speaker's range: once in
     /// [`AWAY_AGAIN_SECS`], then the step's walk dashes through, as a player does.
     away_from: Vec<(FormId, f64)>,
+    /// The stay in an unswitchable speaker's range that is running: since when, since when
+    /// the player has stood about where it is, and where that is.
+    collar: Option<CollarStay>,
+    /// Where the player last walked with no such speaker counting it in, newest last
+    /// ([`quiet_step`]): the way back out of one's range.
+    quiet: Vec<Place>,
     /// Packages each actor of an upcoming package step has been on, in order.
     pkg_history: std::collections::HashMap<FormId, Vec<FormId>>,
     title: String,
@@ -1039,6 +1055,8 @@ impl Pilot {
             threat_check: 0.0,
             speakers: None,
             speaker_check: 0.0,
+            collar: None,
+            quiet: Vec::new(),
             away_from: Vec::new(),
             pkg_history: std::collections::HashMap::new(),
             title: String::new(),
@@ -2664,7 +2682,7 @@ fn walk_inner(
             let sim_open = h.sim.world.peek(FormId(door)).is_some_and(|d| d.open);
             let action = in_place_door_action(&mut w.opening_door, door, motion, sim_open, w.door_since, p.now);
             let attempted = action == InPlaceDoorAction::CheckAttempt;
-            let timed_out = action == InPlaceDoorAction::Recover || (attempted && w.door_since.is_some_and(|t| p.now - t > LOCKED_SECS));
+            let timed_out = action == InPlaceDoorAction::Recover || (attempted && w.door_since.is_some_and(|t| p.now - t > door_patience(p.collar)));
             if action == InPlaceDoorAction::Pass || h.game(|g| is_disabled(g, door)).unwrap_or(false) {
                 f.door_opened();
                 w.door_since = None;
@@ -3476,6 +3494,68 @@ fn try_beside(p: &Pilot, poked: &mut Vec<(u32, u32)>, side: &mut Option<(FormId,
 }
 
 #[cfg(test)]
+mod collar_tests {
+    use super::*;
+
+    /// #5176: held up at a door in the range, the player leaves; crossing it, it goes on.
+    #[test]
+    fn a_player_held_up_by_an_unswitchable_speaker_turns_back() {
+        let mut held = CollarStay::go_on(None, 10.0, [0.0; 3]);
+        let mut crossing = held;
+        for s in 1..=9 {
+            let now = 10.0 + f64::from(s);
+            held = CollarStay::go_on(Some(held), now, [30.0 * (s % 2) as f32, 0.0, 0.0]);
+            crossing = CollarStay::go_on(Some(crossing), now, [250.0 * s as f32, 0.0, 0.0]);
+            assert_eq!(held.turns_back(now), now - 10.0 >= COLLAR_TURN_SECS, "after {s} s");
+            assert!(!crossing.turns_back(now));
+        }
+        // A run up to the door first: the stand there is what counts.
+        let late = CollarStay::go_on(Some(crossing), 19.5, [2250.0, 0.0, 0.0]);
+        assert!(!late.turns_back(20.0) && late.turns_back(22.5));
+    }
+
+    #[test]
+    fn the_way_out_is_the_way_the_player_came() {
+        let hall = |x: f32| Place { space: Space::Interior(1), pos: [x, 0.0, 0.0] };
+        let mut quiet = Vec::new();
+        for x in 0..=10 {
+            quiet_step(&mut quiet, hall(100.0 * x as f32));
+        }
+        assert_eq!(quiet.iter().map(|q| q.pos[0]).collect::<Vec<_>>(), [300.0, 600.0, 900.0]);
+        // Back out on the same side they stay; across the range they go.
+        quiet_step(&mut quiet, hall(1000.0));
+        assert_eq!(quiet.len(), 3);
+        quiet_step(&mut quiet, hall(2400.0));
+        assert_eq!(quiet.iter().map(|q| q.pos[0]).collect::<Vec<_>>(), [2400.0]);
+        // Another cell: nothing of the last one is kept.
+        quiet_step(&mut quiet, Place { space: Space::Interior(2), ..hall(2400.0) });
+        assert_eq!(quiet.len(), 1);
+    }
+
+    /// The way out ends outside the speaker's range, also where the last place the player
+    /// stood unheard lies just past its edge.
+    #[test]
+    fn the_way_out_of_a_speakers_range_ends_outside_it() {
+        let at = |x: f32| Place { space: Space::Interior(1), pos: [x, 0.0, 0.0] };
+        let out = |quiet: &[Place]| way_out(quiet, Space::Interior(1), [0.0; 3], 768.0);
+        // The edge of the Puesta del Sol's speaker: 26 units outside, reached to 13.
+        let (place, near) = out(&[at(794.0)]).unwrap();
+        assert_eq!((place.pos[0], near), (794.0, 13.0));
+        // The oldest place is taken, with the usual nearness where there is room.
+        let (place, near) = out(&[at(1200.0), at(1000.0), at(794.0)]).unwrap();
+        assert_eq!((place.pos[0], near), (1200.0, 64.0));
+        // One inside the range, on its very edge or in another cell is no way out.
+        assert!(out(&[at(500.0), at(770.0), Place { space: Space::Interior(2), ..at(1200.0) }]).is_none());
+    }
+
+    #[test]
+    fn a_shut_door_is_not_waited_at_while_the_collar_beeps() {
+        assert_eq!(door_patience(None), LOCKED_SECS);
+        assert_eq!(door_patience(Some(CollarStay::go_on(None, 0.0, [0.0; 3]))), COLLAR_DOOR_SECS);
+    }
+}
+
+#[cfg(test)]
 mod switch_detour_tests {
     use super::*;
     use bevy::ecs::system::SystemState;
@@ -3884,6 +3964,70 @@ fn death_words(g: &Game, speakers: &[FormId]) -> String {
         .collect();
     let counting = if counting.is_empty() { "none".into() } else { counting.join(", ") };
     format!("At {at}; {killer}; collar speakers counting the player in: {counting}")
+}
+
+/// A stay in the range of a speaker no player can switch off ([`Pilot::collar`]).
+#[derive(Clone, Copy, Debug)]
+struct CollarStay {
+    since: f64,
+    still: (f64, [f32; 3]),
+}
+
+impl CollarStay {
+    /// The stay going on at `now` with the player at `feet`.
+    fn go_on(was: Option<Self>, now: f64, feet: [f32; 3]) -> Self {
+        let mut stay = was.unwrap_or(Self { since: now, still: (now, feet) });
+        if hdist(feet, stay.still.1) > COLLAR_STILL_UNITS {
+            stay.still = (now, feet);
+        }
+        stay
+    }
+
+    /// Whether the player is held up in the range and has to leave it again. One who is
+    /// still covering ground goes on through.
+    fn turns_back(&self, now: f64) -> bool {
+        now - self.since >= COLLAR_TURN_SECS && now - self.still.0 >= COLLAR_STILL_SECS
+    }
+}
+
+/// Places [`quiet_step`] keeps, and how far apart: the oldest lies some 400 units back from
+/// the edge of a range the player has just walked into [design].
+const QUIET_STEPS: usize = 3;
+const QUIET_APART: f32 = 200.0;
+/// A step from the last such place longer than this crossed a range: what lies behind it is
+/// no way out. The theater locked the door there meanwhile, and the way to it led through
+/// another speaker's range, where the collar went off (#5176) [observed: pilot log].
+const QUIET_GAP: f32 = 500.0;
+/// How far outside a speaker's range such a place has to lie to be walked back to [design].
+const QUIET_OUTSIDE: f32 = 16.0;
+
+/// Note that the player stands at `here` with no unswitchable speaker counting it in.
+fn quiet_step(quiet: &mut Vec<Place>, here: Place) {
+    if quiet.last().is_some_and(|q| q.space != here.space || hdist(q.pos, here.pos) > QUIET_GAP) {
+        quiet.clear();
+    }
+    if quiet.last().is_none_or(|q| hdist(q.pos, here.pos) > QUIET_APART) {
+        quiet.push(here);
+        if quiet.len() > QUIET_STEPS {
+            quiet.remove(0);
+        }
+    }
+}
+
+/// The place to walk back to out of the range (`radius`) of a speaker at `speaker`, and how
+/// near to it counts as there: the oldest of `quiet` outside the range, and never so near
+/// that the player stops inside it. 64 units short of a place 26 units outside, the speaker
+/// still counted the player in and the collar ran on (#5176) [observed: pilot log].
+fn way_out(quiet: &[Place], space: Space, speaker: [f32; 3], radius: f32) -> Option<(Place, f32)> {
+    quiet.iter().filter(|q| q.space == space).find_map(|q| {
+        let outside = hdist(q.pos, speaker) - radius;
+        (outside >= QUIET_OUTSIDE).then(|| (*q, (outside / 2.0).min(64.0)))
+    })
+}
+
+/// How long a door that stays shut is waited at ([`COLLAR_DOOR_SECS`]).
+fn door_patience(collar: Option<CollarStay>) -> f64 {
+    if collar.is_some() { COLLAR_DOOR_SECS } else { LOCKED_SECS }
 }
 
 /// Every other speaker still counting the player in, switched off where it is: the
@@ -5317,6 +5461,20 @@ fn approach(p: &mut Pilot, h: &mut Hands, name: &str, what: &str) -> Result<Opti
         p.phase = new_walk(place, Some(r), NEAR_TARGET, p.now, h.feet());
     }
     let mut phase = std::mem::replace(&mut p.phase, Phase::Begin);
+    // While the collar counts, what comes within the crosshair's reach on the way is used from
+    // there. The theater's speaker terminal stands in the corridor the player walks along,
+    // 107 units off; walking on to within [`NEAR_TARGET`] of it led through the next door and
+    // behind its wall, where the collar went off (#5176) [observed: pilot log].
+    if p.collar.is_some() {
+        if let Phase::Walk(Walk { target: Some(target), goal, .. }) = &phase {
+            let (target, space) = (*target, goal.space);
+            let at = h.game(|g| g.dialogue.is_none().then(|| where_is(g, target)).flatten()).flatten();
+            if h.here().space == space && at.is_some_and(|(_, pos)| switch_in_reach(h, target, pos)) {
+                info!("pilot: step {}: {name} is within reach on the way: used from here, the collar counting", p.i);
+                phase = Phase::Aim(Aim { target, candidate: 0, since: p.now, had: None });
+            }
+        }
+    }
     let out = match &mut phase {
         Phase::Walk(w) => match walk(p, w, h) {
             Walked::Going => Ok(None),
@@ -7040,7 +7198,14 @@ fn run_errand(p: &mut Pilot, h: &mut Hands) -> bool {
     }
     match &errand {
         Errand::Away(speaker) => {
-            info!("pilot: step {}: out of the range of speaker {speaker}", p.i);
+            let speaker = *speaker;
+            if h.game(|g| g.ref_var_named(speaker, "binradius")).flatten() == Some(1.0) {
+                // Not out yet: the next check sends the player on.
+                info!("pilot: step {}: still in the range of speaker {speaker} at {:?}", p.i, h.feet());
+                p.away_from.retain(|(s, _)| *s != speaker);
+            } else {
+                info!("pilot: step {}: out of the range of speaker {speaker}", p.i);
+            }
             true
         }
         Errand::Silence(speaker) => {
@@ -8828,10 +8993,19 @@ fn drive(
         let list = p.speakers.clone().unwrap_or_default();
         let beeping = h.game(|g| beeping_speaker(g, &list, feet)).flatten();
         let fixed = beeping.filter(|s| h.game(|g| g.extra.get(s).is_some_and(|e| e.destroyed)) == Some(true));
+        p.collar = fixed.map(|_| CollarStay::go_on(p.collar, p.now, feet));
+        if fixed.is_none() {
+            quiet_step(&mut p.quiet, Place { space: space_of(h.location), pos: feet });
+        }
         if let Some(speaker) = fixed {
-            // One no player can switch off: out of its range, once a while.
+            // One no player can switch off: out of its range, once a while, and again when
+            // something holds the player up in it.
             let now = p.now;
             p.away_from.retain(|(_, t)| now - *t < AWAY_AGAIN_SECS);
+            if p.collar.is_some_and(|c| c.turns_back(now)) && !p.errands.iter().any(|e| matches!(e, Errand::Away(_))) {
+                info!("pilot: step {}: held up in the range of speaker {speaker}: the player turns back before the collar goes off", p.i);
+                p.away_from.retain(|(s, _)| *s != speaker);
+            }
             if !p.away_from.iter().any(|(s, _)| *s == speaker) {
                 info!("pilot: step {}: the collar beeps near speaker {speaker}, which no player can switch off: the player walks out of its range", p.i);
                 p.away_from.push((speaker, now));
@@ -8938,17 +9112,26 @@ fn drive(
                 let feet = h.feet();
                 let world = h.world;
                 let (place, radius) = match &next {
-                    // Straight away from the speaker, to 200 units past its radius.
+                    // Back the way the player came; with none known, straight away from the
+                    // speaker, to 200 units past its radius.
                     Errand::Away(s) => {
-                        let s = *s;
-                        let out = h.game(|g| {
+                        let (s, space) = (*s, space_of(h.location));
+                        let range = h.game(|g| {
                             let (_, at) = where_is(g, s)?;
-                            let reach = g.ref_var_named(s, "iradius").filter(|r| *r > 0.0).unwrap_or(768.0) as f32 + 200.0;
-                            let (dx, dy) = (feet[0] - at[0], feet[1] - at[1]);
-                            let len = dx.hypot(dy).max(1.0);
-                            Some([at[0] + dx / len * reach, at[1] + dy / len * reach, feet[2]])
+                            Some((at, g.ref_var_named(s, "iradius").filter(|r| *r > 0.0).unwrap_or(768.0) as f32))
                         });
-                        (out.flatten().map(|pos| Place { space: space_of(h.location), pos }), 64.0)
+                        match range.flatten() {
+                            Some((at, radius)) => way_out(&p.quiet, space, at, radius).map_or_else(
+                                || {
+                                    let (dx, dy) = (feet[0] - at[0], feet[1] - at[1]);
+                                    let (len, reach) = (dx.hypot(dy).max(1.0), radius + 200.0);
+                                    let pos = [at[0] + dx / len * reach, at[1] + dy / len * reach, feet[2]];
+                                    (Some(Place { space, pos }), 64.0)
+                                },
+                                |(place, near)| (Some(place), near),
+                            ),
+                            None => (None, 64.0),
+                        }
                     }
                     Errand::Search(r) | Errand::Take { from: r, .. } | Errand::Terminal { reference: r, .. } | Errand::Silence(r) => {
                         let target = *r;

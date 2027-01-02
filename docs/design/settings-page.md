@@ -59,7 +59,8 @@ one is broken. Read §1–§4 for how the page works.
    `few_step_slider`): the renderer's rows' test and the start's log
    (`settings: N sliders checked, 0 with 7 or fewer values`) say so. A slider is for a
    quantity of many steps (volumes, distances, field of view). When a slider becomes a list,
-   its `load` still takes the older number (`settings::choice_of`, `nearest`).
+   its `load` still takes the older number (`settings::choice_of`, `nearest`). Frame Rate Limit
+   (`frame-cap`) is the single approved list-row exception that also accepts a typed numeric value.
 6. **A row that cannot apply** is greyed with its value kept and the reason in its note:
    name it in `settings_layout::NEEDS` (the row, the row it needs on, why) or `NEEDS_CHOICE`
    (the row, a list row and the choices it needs, why). Hide it instead, by
@@ -187,9 +188,10 @@ show ("91" on 60°–120° every 5° is 90°); past an end, the end. A text the 
 changes nothing (`settings::typed_slider`; the parse is `nvf_settings_layout::menu::Step::parse`,
 shared with the launcher, whose egui sliders take a typed value the same way). While the
 number has the keys, they are its own, as the search's are. A controller types nothing: A
-on a slider only chooses it, as before. List rows (7 or fewer values, §0.5) take no typed
-value: the Frame rate limit is such a list (Off, 30 … 144), so a limit between its choices
-is not offered.
+on a slider only chooses it, as before. Most list rows (7 or fewer values, §0.5) take no typed value; lists opted in with
+`settings::set_choice_typed` (such as Frame rate limit: presets Off, 30 … 144 plus any
+typed integer 15–1000 or 0/Off) accept both preset picks and direct numeric typing (clicking
+the value portion of the box, pressing Enter/Space, or typing a digit on the row).
 
 The earlier tables (#1953):
 
@@ -212,7 +214,7 @@ Audio and Controls, observed in the original's pause menu, 2026-11-09].
 | Audio | (none) | `volume-master`, `volume-music`, `volume-footstep`, `volume-voice`, `volume-effects`, `volume-radio`, `music`, `voice`, `reverb`, `voice-reverb`, `sound-occlusion` |
 | Controls | (none) | the Controls tab's own rows (§4), then `button-style`, `aim-assist`, `aim-slowdown`, `aim-lock` |
 | NVF Features | Advanced Movement | `advanced-movement` (the Global Toggle), `movement-weight` (a dropdown, 25-100 %) |
-| NVF Features | Gameplay (after an empty line) | `movement-inertia`, `weapon-handling`, `advanced-recoil`, `sprint` (#3000; not greyed under the Global Toggle, as its neighbours; its binding at the end of Controls › Movement, unbound by default and greyed while off; Run keeps Left Shift, the maintainer's decision on #3002), `sprint-ap-combat-only` (off by default, #10465), `poker-tables`, `PipBoyGlance` (the owner's word, 2026-11-27), `real-terminals` (#10281; moved here from Gameplay › Camera, the owner 2026-12-28, #10519) |
+| NVF Features | Gameplay (after an empty line) | `movement-inertia`, `weapon-handling`, `advanced-recoil`, `sprint` (#3000; not greyed under the Global Toggle, as its neighbours; its binding at the end of Controls › Movement, unbound by default and greyed while off; Run keeps Left Shift, the maintainer's decision on #3002), `sprint-ap-combat-only` (off by default, #10465), `poker-tables`, `PipBoyGlance` (the owner's word, 2026-11-27) |
 | NVF Features | Visual Only (after an empty line) | `weapon-inertia`, `animation-smoothing`, `camera-motion` (player-body.md §1.4a.3), then Third-person body motion (owner 2026-12-07, #6536, off by default): `third-person-motion` (its main switch), `third-person-head-look` (a list Off, Always, While moving), `third-person-diagonal`, `third-person-lean`, `third-person-lag`, `third-person-turn-sway`, `third-person-head-bob`, `third-person-interior-drop` (each greyed while the main switch is off) |
 | Graphics | Quality | `quality` (#1966; only when the install has its preset files: docs/spec-notes/quality-presets.md) |
 | Graphics | Picture | `enhanced` (#1966; removed by the overhaul), `grade`, `sun-shadows`, `upscaler`, `upscaler-quality`, `dlss-model`, `fsr-library`, `frame-generation`, `frame-generation-frames`, `anti-aliasing`, `latency-reduction`, `shadow-filter`, `ambient-occlusion`, `fine-shadows`, `cloud-shadows` (#2670), `terrain-shadows` (#2671), `light-shadows`, `bloom`, `glow`, `eye-adaptation`, `neon-glow`, `sharpen`, `anisotropic`, `terrain-height-blend` (#2550), `terrain-anti-tiling` (#2551), `terrain-parallax` (#3322; under Detail and Distance after `terrain-anti-tiling`, greyed while `authored-materials` is off), `terrain-parallax-depth` (#7342; right after it), `terrain-parallax-contrast` (#7403; right after the depth, greyed as it is), `light-shafts`, `heat-haze`, `desert-haze` (#2675; under Lighting and Effects since the overhaul), `aerial-perspective` (#2993, after `desert-haze`), `night-sky-detail` (#2995, after `aerial-perspective`), `water-reflections`, `water-mirror`, `smooth-terrain` (#2149) |
