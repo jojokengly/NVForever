@@ -3090,17 +3090,6 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   screen. Not in the original (#6621).
 - Registered in `engine/nvf-play/src/pipboy/glance.rs`
 
-### `real-terminals`: Use real terminal screens (experimental)
-
-- On the page: On: using a terminal moves the view up to its own screen in the world. Off: a
-  close-up monitor is shown, as in the original.
-- In full: Experimental, off by default. On: the view moves up to the glass of the terminal you
-  use, which shows its live screen, and back to you when you close it. Menus, hacking, sounds
-  and controls are the same. The close-up monitor is still shown from behind the terminal or
-  far to its side, with touch controls, and for a terminal model NVForever does not know (a
-  mod's own). In co-op another player standing before the terminal can block your view of it.
-- Registered in `engine/nvf-play/src/terminal.rs`
-
 ## NVF Features › Visual Only
 
 ### `weapon-inertia`: Weapon Inertia

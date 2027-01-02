@@ -400,18 +400,30 @@ pub fn build_actor_soft_body_rig(
     let pelvis_skel_idx = find_skel_bone_ci(&rig.skel, &rules.secondary.parent_bone);
     let pelvis_ent = pelvis_skel_idx.and_then(|i| rig.nodes.get(i).copied());
 
-    let want_primary = is_female && enable_primary && spine2_ent.is_some();
-    let want_secondary = (if is_female {
+    let primary_requested = if is_female {
+        enable_primary
+    } else {
+        enable_male_primary
+    };
+    let secondary_requested = if is_female {
         enable_secondary
     } else {
         enable_male_secondary
-    }) && pelvis_ent.is_some();
-    let want_male_primary =
-        !is_female && enable_male_primary && !wearing_rigid_armor && spine2_ent.is_some();
-
-    if !want_primary && !want_secondary && !want_male_primary {
+    };
+    let has_required_parent = if primary_requested || secondary_requested {
+        (primary_requested && spine2_ent.is_some())
+            || (secondary_requested && pelvis_ent.is_some())
+    } else {
+        spine2_ent.is_some() || pelvis_ent.is_some()
+    };
+    if !has_required_parent {
         return None;
     }
+
+    let want_primary = is_female && enable_primary && spine2_ent.is_some();
+    let want_secondary = secondary_requested && pelvis_ent.is_some();
+    let want_male_primary =
+        !is_female && enable_male_primary && !wearing_rigid_armor && spine2_ent.is_some();
 
     let spine2_bind_world = spine2_skel_idx
         .and_then(|i| rig.skel.bind_world.get(i).copied())

@@ -783,3 +783,22 @@ for rejected requests. Malformed Luau arguments can raise a script error.
   `primary_bones = {left_bones={"Panel.L"}, right_bones={"Panel.R"}, parent_bone="Frame", fallback_substrings={}}`.
 - Luau global: `soft_body.configure`, `soft_body.clear`, `soft_body.set_enabled`,
   `soft_body.set_debug_mode`, `soft_body.stats`.
+
+## Goodbye replies
+
+[design] For mods with `dialogue.write` and API 0.4 or later, choosing a
+`goodbye = true` row calls the owner's `on_dialogue_choice` handler once.
+Tab or Escape chooses the first such row, or closes immediately if none is
+offered. Keep actions that need an explicit choice off goodbye rows.
+
+Return nonempty text and a positive duration for a final line. It has no
+further choices and closes on timeout or another Tab or Escape. Without a
+timed reply the dialogue closes immediately.
+
+```luau
+function on_dialogue_choice(ev)
+    if ev.choice_id == "bye" then
+        return { text = "See you at the ridge.", duration_secs = 1.5 }
+    end
+end
+```
