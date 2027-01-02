@@ -10,8 +10,9 @@
 //! - Each slot's picture: its `SetItemHotkeyIconPath` override when set, else its item's
 //!   own (`ICON`, the Pip-Boy's), tinted with the interface colour, else the game's hotkey
 //!   type icon for its kind (`interface\icons\typeicons\hot_keys_icon_*.dds`); slot 2 the
-//!   Ammo Swap icon. Its number by the hub, its count (ammunition carried, or items) under
-//!   the picture.
+//!   Ammo Swap icon (while Sharp and unmodded, swapped to the vector silhouette
+//!   `crate::vector_hud::Decoration::AmmoSwap`). Its number by the hub, its count
+//!   (ammunition carried, or items) under the picture.
 //! - The hub: the picked slot's kind and name, its figures as bars (DAM, DPS, WG, VAL, CND
 //!   of a weapon; DT … of apparel), its ammunition; for slot 2 the equipped weapon's
 //!   ammunition choices and what of each is carried.
@@ -47,9 +48,11 @@ pub(crate) const RIM: [f32; 2] = [380.0, 392.0];
 // The rim stays inside the square, the hub inside the slices.
 const _: () = assert!(RIM[1] < SIZE / 2.0 && HUB < INNER && INNER < OUTER && OUTER < RIM[0]);
 
-/// An item picture's size, and the Ammo Swap icon's.
+/// An item picture's size, the vanilla Ammo Swap icon's, and the vector Ammo Swap
+/// icon's (transparent silhouette with glow margin, balanced beside [`ICON`]) [design].
 const ICON: f32 = 132.0;
 const SWAP_ICON: f32 = 70.0;
+const SWAP_VECTOR_ICON: f32 = crate::vector_hud::AMMO_SWAP_BOX;
 /// The hub's text keeps this far inside its outline; a figure's row, a rule's room, and
 /// how far out the figures' labels and values stand at most.
 const HUB_PAD: f32 = 12.0;
@@ -310,10 +313,57 @@ pub fn text(p: &mut ChildSpawnerCommands, face: &Face, s: &str, x: f32, top: f32
     set_line(p, face, &line, left, top + base_of(face), color);
 }
 
+/// Box size for the Ammo Swap slice icon: [`SWAP_VECTOR_ICON`] when Sharp draws the
+/// transparent vector silhouette (and no mod overrides [`SWAP`]), else [`SWAP_ICON`]
+/// for the vanilla or modded texture [design].
+fn swap_icon_side(sharp: bool, modded: bool) -> f32 {
+    if sharp && !modded {
+        SWAP_VECTOR_ICON
+    } else {
+        SWAP_ICON
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn picture(p: &mut ChildSpawnerCommands, kit: &mut Kit, data: Option<&GameData>, images: &mut Assets<Image>, bc: bool, path: &str, node: Node, color: Color) {
     if let Some((image, rect)) = kit.pictures.picture(path, data, images, bc) {
         p.spawn((node, ImageNode { rect, color, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) }));
+    }
+}
+
+/// Spawn the Ammo Swap icon node, attaching [`crate::vector_hud::Decor`] for
+/// [`crate::vector_hud::Decoration::AmmoSwap`] unless a mod overrides [`SWAP`] so Sharp
+/// renders the high-resolution vector silhouette while Original keeps the game's picture
+/// [design].
+#[allow(clippy::too_many_arguments)]
+fn spawn_swap_icon(
+    p: &mut ChildSpawnerCommands,
+    kit: &mut Kit,
+    data: Option<&GameData>,
+    images: &mut Assets<Image>,
+    bc: bool,
+    node: Node,
+    color: Color,
+    sharp: bool,
+) -> Option<Entity> {
+    let modded = crate::vector_hud::is_modded_texture(SWAP, data);
+    if let Some((image, rect)) = kit.pictures.picture(SWAP, data, images, bc) {
+        let mut e = p.spawn((node, ImageNode { rect, color, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) }));
+        if !modded {
+            e.insert(crate::vector_hud::Decor::new(crate::vector_hud::Decoration::AmmoSwap));
+        }
+        Some(e.id())
+    } else if !modded && sharp {
+        Some(
+            p.spawn((
+                node,
+                ImageNode { color, image_mode: NodeImageMode::Stretch, ..default() },
+                crate::vector_hud::Decor::new(crate::vector_hud::Decoration::AmmoSwap),
+            ))
+            .id(),
+        )
+    } else {
+        None
     }
 }
 
@@ -347,7 +397,7 @@ fn draw(
     let width = windows.single().map_or(1280.0, |w| 960.0 * w.width() / w.height().max(1.0));
     let keep_chosen = tweaks.as_deref().is_some_and(|t| t.keep_chosen_ammo);
     let now = wheel.open.map(|o| shown(&hotkeys, &mut sim, combat.as_deref(), script.as_deref(), keep_chosen, o.picked, width.round() as i32));
-    if now == view.shown {
+    if now == view.shown && (now.is_none() || !view.kit.stale()) {
         return;
     }
     view.shown = now.clone();
@@ -399,8 +449,14 @@ fn draw(
                     continue;
                 }
                 if let Some(icon) = &v.icon {
-                    let side = if v.swap { SWAP_ICON } else { ICON };
-                    picture(m, kit, data, &mut images, bc, icon, at(mid.x - side / 2.0, mid.y - side / 2.0 - 6.0, side, side), bright.with_alpha(strength));
+                    if v.swap {
+                        let sharp = crate::vector_menu::on();
+                        let modded = crate::vector_hud::is_modded_texture(SWAP, data);
+                        let side = swap_icon_side(sharp, modded);
+                        spawn_swap_icon(m, kit, data, &mut images, bc, at(mid.x - side / 2.0, mid.y - side / 2.0 - 6.0, side, side), bright.with_alpha(strength), sharp);
+                    } else {
+                        picture(m, kit, data, &mut images, bc, icon, at(mid.x - ICON / 2.0, mid.y - ICON / 2.0 - 6.0, ICON, ICON), bright.with_alpha(strength));
+                    }
                 }
                 if let Some(n) = &v.count {
                     text(m, &kit.medium, n, mid.x, mid.y + 40.0, 0, bright.with_alpha(strength.max(0.68)));
@@ -787,5 +843,37 @@ mod tests {
         run(&mut script, &format!(r#"SetItemHotkeyIconPath {} """#, PISTOL.0));
         let restored = shown(&hotkeys, &mut sim, None, Some(&script), false, 0, 1280);
         assert_eq!(restored, baseline);
+    }
+
+    #[test]
+    fn ammo_swap_slot_attaches_vector_decor_and_preserves_original_fallback() {
+        assert_eq!(swap_icon_side(true, false), SWAP_VECTOR_ICON);
+        assert_eq!(swap_icon_side(false, false), SWAP_ICON);
+        assert_eq!(swap_icon_side(true, true), SWAP_ICON);
+        assert_eq!(swap_icon_side(false, true), SWAP_ICON);
+
+        let mut world = World::new();
+        let mut images = Assets::<Image>::default();
+        let mut kit = Kit {
+            large: crate::interface::face(FONT_1, plain_font(31.0, 12.0), None, &mut images, true),
+            medium: crate::interface::face(FONT_3, plain_font(25.0, 10.0), None, &mut images, true),
+            pictures: Pictures::load(None),
+        };
+        let tint = amber(255.0).with_alpha(DIM);
+        let mut sharp_entity = None;
+        let mut original_entity = None;
+        let root = world.spawn_empty().id();
+        world.commands().entity(root).with_children(|p| {
+            sharp_entity = spawn_swap_icon(p, &mut kit, None, &mut images, true, at(0.0, 0.0, SWAP_VECTOR_ICON, SWAP_VECTOR_ICON), tint, true);
+            original_entity = spawn_swap_icon(p, &mut kit, None, &mut images, true, at(0.0, 0.0, SWAP_ICON, SWAP_ICON), tint, false);
+        });
+        world.flush();
+
+        let e = sharp_entity.expect("Sharp mode spawns vector AmmoSwap node even without game data");
+        let decor = world.get::<crate::vector_hud::Decor>(e).expect("AmmoSwap node carries Decor");
+        assert_eq!(decor.kind(), crate::vector_hud::Decoration::AmmoSwap);
+        let img = world.get::<ImageNode>(e).expect("AmmoSwap node carries ImageNode");
+        assert_eq!(img.color, tint);
+        assert!(original_entity.is_none(), "Original mode without game data does not spawn a blank placeholder");
     }
 }
