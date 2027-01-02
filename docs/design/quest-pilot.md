@@ -103,7 +103,10 @@ that names the door, then another way round (a load door that is not locked but 
 In the range of a radio or speaker that sets the collar counting (Dead Money) and that nobody
 can switch off, the pilot waits 1 s at a door that stays shut instead of 8, and after 5 s in the
 range, 3 of them standing still, goes back the way it came to the last place where nothing
-beeped (#5176). The collar leaves some 20 s with Christine along, 10 alone.
+beeped (#5176). The collar leaves some 20 s with Christine along, 10 alone. What it
+came to use (a terminal, a holotape) it uses there as soon as that is within the crosshair's
+reach with nothing between, not only from 100 units. The way back out is never one across a
+range it has already crossed: a door behind it may have been locked since.
 
 [design, #5319] A message box stays open for a button press or dismissal within
 the next 24 actions if only time advances, frame waits, notes, or quest and reference

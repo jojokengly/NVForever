@@ -3522,8 +3522,13 @@ mod collar_tests {
             quiet_step(&mut quiet, hall(100.0 * x as f32));
         }
         assert_eq!(quiet.iter().map(|q| q.pos[0]).collect::<Vec<_>>(), [300.0, 600.0, 900.0]);
+        // Back out on the same side they stay; across the range they go.
+        quiet_step(&mut quiet, hall(1000.0));
+        assert_eq!(quiet.len(), 3);
+        quiet_step(&mut quiet, hall(2400.0));
+        assert_eq!(quiet.iter().map(|q| q.pos[0]).collect::<Vec<_>>(), [2400.0]);
         // Another cell: nothing of the last one is kept.
-        quiet_step(&mut quiet, Place { space: Space::Interior(2), ..hall(950.0) });
+        quiet_step(&mut quiet, Place { space: Space::Interior(2), ..hall(2400.0) });
         assert_eq!(quiet.len(), 1);
     }
 
@@ -3973,10 +3978,14 @@ impl CollarStay {
 /// the edge of a range the player has just walked into [design].
 const QUIET_STEPS: usize = 3;
 const QUIET_APART: f32 = 200.0;
+/// A step from the last such place longer than this crossed a range: what lies behind it is
+/// no way out. The theater locked the door there meanwhile, and the way to it led through
+/// another speaker's range, where the collar went off (#5176) [observed: pilot log].
+const QUIET_GAP: f32 = 500.0;
 
 /// Note that the player stands at `here` with no unswitchable speaker counting it in.
 fn quiet_step(quiet: &mut Vec<Place>, here: Place) {
-    if quiet.last().is_some_and(|q| q.space != here.space) {
+    if quiet.last().is_some_and(|q| q.space != here.space || hdist(q.pos, here.pos) > QUIET_GAP) {
         quiet.clear();
     }
     if quiet.last().is_none_or(|q| hdist(q.pos, here.pos) > QUIET_APART) {
@@ -5423,6 +5432,20 @@ fn approach(p: &mut Pilot, h: &mut Hands, name: &str, what: &str) -> Result<Opti
         p.phase = new_walk(place, Some(r), NEAR_TARGET, p.now, h.feet());
     }
     let mut phase = std::mem::replace(&mut p.phase, Phase::Begin);
+    // While the collar counts, what comes within the crosshair's reach on the way is used from
+    // there. The theater's speaker terminal stands in the corridor the player walks along,
+    // 107 units off; walking on to within [`NEAR_TARGET`] of it led through the next door and
+    // behind its wall, where the collar went off (#5176) [observed: pilot log].
+    if p.collar.is_some() {
+        if let Phase::Walk(Walk { target: Some(target), goal, .. }) = &phase {
+            let (target, space) = (*target, goal.space);
+            let at = h.game(|g| g.dialogue.is_none().then(|| where_is(g, target)).flatten()).flatten();
+            if h.here().space == space && at.is_some_and(|(_, pos)| switch_in_reach(h, target, pos)) {
+                info!("pilot: step {}: {name} is within reach on the way: used from here, the collar counting", p.i);
+                phase = Phase::Aim(Aim { target, candidate: 0, since: p.now, had: None });
+            }
+        }
+    }
     let out = match &mut phase {
         Phase::Walk(w) => match walk(p, w, h) {
             Walked::Going => Ok(None),
