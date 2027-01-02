@@ -2,15 +2,19 @@
 
 Which comes off first, Damage Resistance (DR) or Damage Threshold (DT), when a non-player character
 run by the host hits a co-op guest (#10893). This is a check of NVForever, not a measurement of the original.
-It shows that a relayed shot takes DR first, as
-[damage-armour.md](../../../docs/spec-notes/damage-armour.md) §2 says, and that a relayed blast takes DT first,
-which is a choice of ours (`[design]`).
+The run below showed that a relayed shot takes DR first, as
+[damage-armour.md](../../../docs/spec-notes/damage-armour.md) §2 says, and that a relayed blast took DT first,
+which was a choice of ours. Since then blasts were measured in the original, and they take DR first too, so
+`check.py` now asks for DR first in both. On the log of the first run below it would therefore say FAIL for the
+blasts. The run was repeated after that change, and both take DR first: see "Again, with blasts changed".
 
 | File | What it is |
 |---|---|
 | `layer/` | script files that set the guest's Health, armor and DR. The prefix `gl_` runs only when a save is loaded, so only in player 2's game |
 | `check.py` | reads player 2's log and prints each hit beside both orders |
-| `counts/split-screen.txt` | what it printed for the run below |
+| `counts/split-screen.txt` | what it printed for the first run, when it still asked for DT first in blasts |
+| `counts/split-screen-blasts.txt` | what it printed for the second run, when it did not know head shots yet |
+| `counts/split-screen-blasts-2.txt` | what it printed for the third run |
 
 ## The run
 
@@ -58,3 +62,26 @@ The log rounds to a tenth, so a loss counts as a fit within 0.2. After the third
 its fists: `check.py` lists those 12 blows as shots of 1.2. They are too small to tell the orders apart.
 Two earlier setups set the guest's armor before it picked a character. The game starts again on that
 pick and drops such settings, so those runs showed nothing.
+
+## Again, with blasts changed
+
+December 31, 2026, the same steps and PC, NVForever at 7655952bbd: 41 shots at DR 30 fit only DR first, the other 18
+are too small to tell. The Grenade Rifle's blasts at DR 30:
+
+| Sent by the host | Lost | DR first | DT first |
+|---|---|---|---|
+| 95.9 | 61.1 | 61.13 | 62.93 |
+| 74.1 | 45.9 | 45.87 | 47.67 |
+| 55.8 | 33.1 | 33.06 | 34.86 |
+| 99.3 | 63.5 | 63.51 | 65.31 |
+
+## Again, with main's own change to these hits
+
+January 1, 2027, 1:04 to 1:08 PM, the same steps and PC, NVForever at c6cd201ff1. Main was merged in, where #10386 had changed
+how a guest takes a shot from a non-player character. At DR 30, 41 shots and all 9 blasts fit only DR first; the other
+13 shots are too small to tell.
+
+One of the shots at DR 0 hit the head: sent 32.1, lost 20.1. In the two runs before, such a shot lost 26.1. A head shot
+is sent doubled, and since #10386 armor is taken off the single damage and the rest is doubled, as damage-armour.md §1 says:
+(16.05 - 6) x 2. `check.py` reads head shots that way now, so it prints NEITHER for the one in the older logs.
+At DR 0 both orders give the same, so no run shows a head shot with DR.

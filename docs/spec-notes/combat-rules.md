@@ -120,7 +120,9 @@ For one projectile (or one swing) that hits [documented unless marked]:
    - The body part's multiplier comes last, on what armour let through.
    - DR, DT, the floor and the part in this order are the original's without JIP LN's
      patches [observed 2026-12-29: damage-armour.md §2, the player with DR 20 to 70 as the target;
-     the floor and the part also 2026-11-21, §1 and §2]. Explosions take DT first [design].
+     the floor and the part also 2026-11-21, §1 and §2]. Explosions take DR, DT and the floor in
+     this order too [observed 2026-12-31: a frag grenade's and a frag mine's blast at DR 50, the same §2;
+     hypothesis: other explosions].
    - A teammate's DT and DR are × (1 + Companion Nerve) before the ammo effects and
      perks [hypothesis: as step 3; that it raises both, and the order] (`Target::nerve`). Its energy and fire resistances are not changed.
 8. **Child flag.** A target whose race has the Child flag takes nothing.
@@ -1397,10 +1399,37 @@ Goodsprings, read from its log [observed in NVForever, 2026-12-24].
 
 - **The pace is not steady.** Between blows comes a pause that varies from blow to blow, up
   to several seconds, on top of the attack itself (action 2 and 3 together 0.34 s in the
-  median for the gecko, 0.94 for the radscorpion, 0.78 for the mutant). What chooses its
-  length was not found. In NVForever the mutant strikes like a clock, and the mole rat,
+  median for the gecko, 0.94 for the radscorpion, 0.78 for the mutant). Part of it is the
+  hit's push: it moves the standing player back over about a second (some 80 to 90
+  units), often out of reach, while a slow creature stands through its swing and then
+  walks up again [observed: the recordings of 2026-12-28, below]. What chooses the rest was
+  not found. In NVForever the mutant strikes like a clock, and the mole rat,
   the giant rat, the gecko and the mutant land 1.7 to 2.7 times as many blows a second as in
   the original; the night stalker's pace is the same, the deathclaw's nearly.
+- **Creatures seldom chain blows** [observed: campaigns `creature_blows` and
+  `creature_idles`, recorded anew 2026-12-28, one creature at a time against a standing
+  player who was not in god mode, #9452]. The shortest gaps
+  fall on the clips' `a:` keys: 0.97 s for the deathclaw, 1.0 the cazador, 0.54 the fire
+  gecko, 1.38 the night stalker, so creatures do go on at the key. But of the 204 blows that
+  found the player still within reach at the key (within the distance nine in ten of that
+  fight's swings began from), 28 were followed by one there: deathclaw 8 of 89, cazador 9 of
+  45, fire gecko 5 of 13, night stalker 4 of 8, radscorpion 2 of 38, mole rat 0 of 9, giant
+  rat 0 of 2; the gecko never had the player in reach then. The 204 count every blow, power
+  attacks too: the recordings do not say which kind a blow was. The player stood in the open,
+  out of reach by the key after 510 of all 714 blows, so the share holds for the open, not
+  for a player who can't be pushed away. Another count, of left and right attacks alone, has 15 of 27 go on for a player
+  free to be pushed, 81 of 123 with a fence behind the player and 295 of 388 with the player
+  put back on one spot every frame [observed: BruTalc's recordings, on #10898, 2026-12-31].
+  NVForever uses one chance for all creatures, 0.14 [design: it gives about the right pace in
+  the open, and is too low where the player can't be pushed away, a known gap, #9452;
+  docs/design/combat-ai.md §15.1].
+- **Walk or run back after a blow** [observed: the same recordings]. A creature whose hit
+  pushed the player out of reach walks up again when the player is no more than about 100
+  units beyond where its swings begin (gecko at 48 units/s, mole rat 38, giant rat 54), and
+  runs from farther off, usually until it is there. That one distance tells 569 of 630 such
+  choices; the night stalker often ran from nearer. NVForever:
+  `fnv_ai::alert::creature_pace` [the one distance for all: design]. How it follows a
+  player who keeps walking away was not recorded.
 - **Damage of a hit.** Every blow that was no critical did the same amount: for a creature
   with its own attack, its CREA DATA Damage whole. NVForever does the same. The mutant's
   varied from one spawned mutant to the next (45.2, 49.8; NVForever's did 55.3), never within a
@@ -2815,7 +2844,7 @@ npc-behaviour-compare.md §9.
     Flamer, not the Incinerator the original's drew (both are in his inventory), and
     lost 0.005 a shot from firing (49 shots) but went from 80 % to 61 % condition from
     the troopers' shots on its hit volume.
-- **Explosions** do the EXPL's damage with its falloff, then DT and DR (§11), with no
+- **Explosions** do the EXPL's damage with its falloff, then DR and DT (§11), with no
   skill or condition. They are their cause's hits (§11). The Incinerator does damage
   only this way: its WEAP damage is 1, its glob's NVIncineratorFireBurst does 20 in 212
   units, and its enchantment burns. The original's burn from it drained NPCs 1–2
