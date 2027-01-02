@@ -106,7 +106,11 @@ fn shed_one(world: &mut World) -> Option<Shed> {
     match step {
         Shed::Shadows => graphics::set_shadow_resolution_choice(world, 0),
         Shed::LampsQuality | Shed::LampsPerformance => {
-            world.insert_resource(crate::light_shadows::LightShadows { choice: lamps - 1 });
+            if let Some(mut s) = world.get_resource_mut::<crate::light_shadows::LightShadows>() {
+                s.choice = lamps - 1;
+            } else {
+                world.insert_resource(crate::light_shadows::LightShadows { choice: lamps - 1, interior_only: false });
+            }
         }
         // 8x to 4x, then 4x to off: a half-count step lands on 2x, which is not among the
         // sample counts every device guarantees (the WebGPU spec guarantees {1, 4}), so

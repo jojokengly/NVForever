@@ -1,0 +1,5 @@
+$ python tools/capture/emittance_fade/measure.py pictures
+lamp-L2          lamp head (173, 160, 161)  beam ( 18,  16,  20)  wall ( 47,  42,  48)
+lamp-nofw        lamp head (179, 168, 169)  beam ( 18,  16,  20)  wall ( 55,  48,  54)
+lamp-L6          lamp head (183, 173, 174)  beam ( 18,  16,  20)  wall ( 63,  54,  60)
+lamp-L5          lamp head ( 53,  73, 174)  beam (  5,   7,  20)  wall ( 49,  44,  54)
