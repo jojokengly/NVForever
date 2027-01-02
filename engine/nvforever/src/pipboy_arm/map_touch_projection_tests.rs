@@ -81,23 +81,3 @@ mod map_projection_controls {
         }}
     }
 }
-
-pub(crate) fn attach_map_pointer_fixture(app:&mut App) {
-    let mut authored=model_control_fixture();
-    let rows={let world=authored.world_mut();let mut q=world.query::<(&PipBoyPart,&PartMesh,&GlobalTransform,&Visibility,&InheritedVisibility)>();
-        q.iter(world).map(|(p,m,g,v,i)|(*p,PartMesh(m.0.clone()),*g,*v,*i)).collect::<Vec<_>>()};
-    for row in rows {app.world_mut().spawn(row);}
-    let mut camera=Camera::default();camera.computed.clip_from_view=bevy::camera::CameraProjection::get_clip_from_view(&PerspectiveProjection{fov:45f32.to_radians(),aspect_ratio:1.,..default()});
-    camera.computed.target_info=Some(bevy::camera::RenderTargetInfo{physical_size:UVec2::splat(1000),scale_factor:1.});
-    app.world_mut().spawn((camera,GlobalTransform::IDENTITY,PlayerCamera));
-    app.init_resource::<Assets<SkinnedMeshInverseBindposes>>().init_resource::<crate::touch::pipboy_model::Geometry>()
-        .add_systems(Update,follow_pointer.in_set(nvf_play::pipboy::PointerSet).before(nvf_play::pipboy::data::draw));
-    {let mut pip=app.world_mut().resource_mut::<PipBoy>();pip.frame=Frame::Device;}
-    app.world_mut().resource_mut::<PipBoyScreen>().on_model=true;
-}
-pub(crate) fn map_pointer_fixture_raw(app:&mut App,canvas:Vec2)->Vec2 {
-    let world=app.world_mut();let mut parts=world.query::<(&PipBoyPart,&PartMesh,&GlobalTransform)>();
-    let (_,mesh,global)=parts.iter(world).find(|(p,_,_)|**p==PipBoyPart::Screen).unwrap();
-    let shape=pointer_pose(&mesh.0,None,global.to_matrix()).unwrap();let world_point=shape.at_uv(canvas/CANVAS*UV_EXTENT).unwrap();
-    let mut q=world.query_filtered::<(&Camera,&GlobalTransform),With<PlayerCamera>>();let (c,g)=q.single(world).unwrap();c.world_to_viewport(g,world_point).unwrap()
-}

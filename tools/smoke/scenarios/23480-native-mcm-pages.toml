@@ -1,0 +1,26 @@
+[[scenario]]
+name = "native-mcm-pages"
+source = "issue #10522 (docs/spec-notes/mcm.md 7.3): with opt-in Native MCM on (NVF_PLAY_NATIVE_MCM=1), opens the native Mods page with both a legacy MCM mod (synthetic shim + virtual tree, no external MCM.xml) and an MCM Extender JSON mod, toggles a value on each, closes, and saves the game for native-mcm-pages-load"
+note = "needs no mod in Data: the legacy plugin text, JSON menu and fallback INI live in tools/smoke/fixtures/native-mcm-home (its README.md)"
+areas = ["ui", "menus", "scripts", "save"]
+paths = ["crates/fnv-game/src/mcm_driver.rs", "crates/fnv-game/src/mcm_json.rs", "crates/fnv-game/src/mcm_shim.rs", "crates/fnv-ui/src/mcm_virtual.rs", "engine/nvf-play/src/pause/mods_native.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/tiles/draw.rs", "engine/nvf-play/src/tiles/input.rs", "engine/nvf-play/src/tiles/mod.rs", "tools/smoke/fixtures/native-mcm-home/**"]
+env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/native-mcm-home", NVF_PLAY_NATIVE_MCM = "1", NVF_PLAY_TEST_MOD_LOG = "1", NVF_PLAY_TEST_WAIT_READY = "1", NVF_PLAY_TEST_PAUSE = "2:16", NVF_PLAY_TEST_PAUSE_MENU = "3:mods,12:shot,14:back", NVF_PLAY_TEST_KEYS = "5:right,6:enter,8:left,9:down,10:right,11:enter", NVF_PLAY_TEST_CONSOLE = "18:save native-mcm-value;19:close" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice", "--no-messages", "--plugins", "FalloutNV.esm", "NVFNativeMcmMod.esp"]
+run_seconds = 32
+plain_data = true
+expect = [
+  { re = 'pause menu: the column draws Continue, Save, Load, .*Mods, Quit', label = "the pause column is drawn, the Mods entry in it" },
+  { text = "native mcm: discovered 1 Data/MCM/*.json mod(s)", label = "the JSON mod is discovered" },
+  { text = "native mcm: opened (2 total mods: 1 legacy, 1 json, 0 codemods)", count = 1, label = "Native MCM opens with both the legacy mod and the JSON mod" },
+  { text = "pause menu: mods page closed", label = "Native MCM closes cleanly" },
+  { re = 'save: wrote .*native-mcm-value\.nvfsave \(manual', label = "the game is saved" },
+]
+order = [
+  [
+    { text = 'native mcm: mod "Native Smoke JSON" [JSON] options: 1 "JSON toggle"=0, 2 "JSON scale"=50', label = "JSON mod opens with toggle off" },
+    { text = 'native mcm: mod "Native Smoke JSON" [JSON] options: 1 "JSON toggle"=1, 2 "JSON scale"=50', label = "JSON toggle turns on" },
+    { text = 'native mcm: mod "Native Smoke Legacy" [Legacy] options: 1 "Legacy toggle"=0', label = "legacy mod opens with toggle off" },
+    { text = 'native mcm: mod "Native Smoke Legacy" [Legacy] options: 1 "Legacy toggle"=1', label = "legacy toggle turns on" },
+    { text = "save: wrote", label = "and the game is saved" },
+  ],
+]

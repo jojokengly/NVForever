@@ -11,6 +11,7 @@ pub mod bone_overrides;
 pub mod camera_shot;
 pub mod data;
 pub mod env_map;
+mod field_clock;
 pub mod guard;
 pub mod load_times;
 pub mod material_anim;

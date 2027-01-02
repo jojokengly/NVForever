@@ -41,7 +41,7 @@ fn write(label: &str, plugins: &[PluginEntry], body: &SaveBody) -> (OwnedDir, Pa
     let path = dir.join("lambda.nvfsave");
     let mut header = SaveHeader::new(SaveKind::Manual);
     header.plugins = plugins.to_vec();
-    fnv_save::write(&path, &header, &[], &serde_json::to_vec(body).unwrap(), false).unwrap();
+    fnv_save::write(&path, &header, &[], &fnv_game::snapshot_serde::save_body_to_vec(body).unwrap(), false).unwrap();
     (OwnedDir(dir), path)
 }
 
@@ -56,7 +56,7 @@ fn ref_tokens(body: &SaveBody) -> Vec<u32> {
         }
     }
     let mut out = Vec::new();
-    walk(&serde_json::to_value(&body.game).unwrap(), &mut out);
+    walk(&fnv_game::snapshot_serde::snapshot_to_value(&body.game).unwrap(), &mut out);
     out.sort_unstable();
     out
 }
@@ -141,7 +141,7 @@ fn legacy_positional_lambda_loads_and_the_restored_token_calls_its_body() {
     assert_eq!(body.game.lambdas[0].handle, None);
 
     let world = fnv_sim::World::restore(game.world.forms, game.world.placed, &body.game.sim).unwrap();
-    let mut restored = fnv_game::Game::restore(game.data, world, game.cfg, &body.game).unwrap();
+    let mut restored = fnv_extender::restore(game.data, world, game.cfg, &body.game).unwrap();
     let Value::Ref(token) = restored.instances[&owner].vars[&2] else { panic!("the legacy token must restore as a reference") };
     assert_eq!(token, LAMBDA_BASE);
     assert_eq!(restored.run_function(&XVal::Ref(token), None, vec![], None, Default::default()).unwrap(), XVal::Num(17.0));

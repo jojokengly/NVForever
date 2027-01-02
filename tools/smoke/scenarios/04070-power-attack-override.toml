@@ -1,12 +1,15 @@
 [[scenario]]
 name = "power-attack-override"
-source = "ESM audit 2026-10-24 gap 12 (docs/spec-notes/weapon-data-fields.md §7): the Machete Gladius (0015430B, DNAM Power Attack Animation Override AttackCustom3Power): a standing power attack plays 1hmattackcustom3power.kf"
+source = "ESM audit 2026-10-24 gap 12 and #11367 (docs/spec-notes/weapon-data-fields.md §7): the Machete Gladius (0015430B, DNAM Power Attack Animation Override AttackCustom3Power): a forward power attack plays 1hmattackcustom3power.kf, a standing one the plain 1hmattackpower.kf"
+note = "Until #11367 this expected the override for the standing attack, a guess. The original's player steps 24 units and back standing with a Custom3 knife, as the plain clip does, where the override runs 281 forward [observed, 2027-01-01]. Standing at 17 s; at 20 s with the forward key from just before the swing begins"
 areas = ["combat", "melee"]
 paths = ["crates/fnv-combat/src/melee.rs", "crates/fnv-actor/src/player_clips.rs", "engine/nvf-play/src/combat.rs", "engine/nvforever/src/player_body.rs", "engine/nvforever/src/attack_anims.rs"]
-env = { RUST_LOG = "info,nvforever::player_body=debug", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_EQUIP = "0015430B", NVF_PLAY_TEST_CONTROL = "14:weapon,17:fire,18.5:fire" }
+env = { RUST_LOG = "info,nvforever::player_body=debug", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_EQUIP = "0015430B", NVF_PLAY_TEST_CONTROL = "14:weapon,17:fire,18.5:fire,20:fire,21.5:fire", NVF_PLAY_TEST_MOVE = "20.3:1:0,21.2:0:0" }
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice", "--no-messages"]
 run_seconds = 24
-expect = [
-  { re = 'combat: WeapNVMacheteGladius swing attackcustom3power', label = "the standing power attack is the override" },
+order = [[
+  { re = 'combat: WeapNVMacheteGladius swing attackpower', label = "the standing power attack is the plain one" },
+  { re = 'player Third rig: Attack\(Stand, "1hm", "attackpower", false\) plays \S+1hmattackpower\.kf', label = "the body plays its clip" },
+  { re = 'combat: WeapNVMacheteGladius swing attackcustom3power', label = "the forward power attack is the override" },
   { re = 'player Third rig: Attack\(Stand, "1hm", "attackcustom3power", false\) plays \S+1hmattackcustom3power\.kf', label = "the body plays the override's clip" },
-]
+]]

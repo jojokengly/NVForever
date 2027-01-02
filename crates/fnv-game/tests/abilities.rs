@@ -291,7 +291,7 @@ fn fixture() -> Fixture {
 /// The player in the test cell with Perception 5, Agility 5 and Luck 5.
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     for (code, v) in [(PERCEPTION, 5.0), (AGILITY, 5.0), (LUCK, 5.0)] {
         set_actor_value_current(&mut g, P, code, v).unwrap();
@@ -699,7 +699,7 @@ fn abilities_and_worn_effects_are_saved() {
     let text = serde_json::to_string(&s).unwrap();
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&text).unwrap();
     let world = World::restore(&f.forms, &f.refs, &back.sim).unwrap();
-    let mut h = Game::restore(&f.data, world, g.cfg, &back).unwrap();
+    let mut h = fnv_extender::restore(&f.data, world, g.cfg, &back).unwrap();
     let n = h.effects.len();
     h.tick();
     assert_eq!(h.effects.len(), n);
@@ -1192,4 +1192,46 @@ fn resurrect_actor_1_keeps_what_scripts_gave_and_rolls_nothing() {
     }
     g.extra.get_mut(&p).unwrap().rolls = 0;
     assert_eq!(g.record_abilities(p), pick);
+}
+
+/// A worn enchantment and an actor effect take the magnitude and base effect scripts gave
+/// them (#9747), and the changes outlast a load in the session, clones' excluded, as a
+/// SetObjectEffect does.
+#[test]
+fn changed_effects_apply_to_worn_items_and_spells_and_outlast_a_load() {
+    let f = fixture();
+    let mut g = game(&f);
+    let q = |g: &mut Game<'_>, body: &str| {
+        g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), Default::default()).expect("query runs")
+    };
+    let worn_and_cast = |g: &mut Game<'_>| {
+        g.world.add_item(P, FormId(HAT), 1).unwrap();
+        call(g, P, EQUIP, &[form(HAT)]);
+        call(g, P, ADD_SPELL, &[form(TOUGHNESS)]);
+        (av(g, P, PERCEPTION), av(g, P, RAD_RESIST))
+    };
+    let rads = av(&mut g, P, RAD_RESIST);
+    q(&mut g, "SetNthEffectTraitNumeric EnchHat 0 0 3\nSetNthEffectBase NightkinToughness 0 IncRad\nSetNthEffectTraitNumeric NightkinToughness 0 0 7");
+    q(&mut g, "AddNewEffect EnchGlasses IncRad 0 11 0 0 1\nRemoveNthEffect EnchFourEyes 0");
+    let fnv_script::vm::XVal::Ref(clone) = q(&mut g, "ref r\nlet r := TempCloneForm EnchHat\nSetFunctionValue r") else { panic!("a clone") };
+    assert_eq!(g.applied_effects(FormId(clone))[0].magnitude, 3, "a clone starts from the changed one");
+    assert_eq!(g.item_effect_text(P, FormId(HAT)), "Perception +3");
+    let session = g.take_session();
+
+    let mut g2 = game(&f);
+    g2.put_session(session);
+    assert_eq!(g2.item_effect_text(P, FormId(HAT)), "Perception +3");
+    assert_eq!(worn_and_cast(&mut g2), (8.0, rads + 7.0));
+    assert_eq!((g2.effect_list(FormId(ENCH_GLASSES)).len(), g2.effect_list(FormId(ENCH_FOUR_EYES)).len()), (2, 1));
+    assert!(!g2.effects_edited(FormId(clone)), "a clone's end with its game");
+
+    // A cloned enchantment put on an item works as the one it copies.
+    let mut g3 = game(&f);
+    q(&mut g3, "ref r\nlet r := TempCloneForm EnchHat\nSetNthEffectTraitNumeric r 0 0 4\nSetObjectEffect Hat r");
+    assert_eq!(g3.item_effect_text(P, FormId(HAT)), "Perception +4");
+    assert_eq!(worn_and_cast(&mut g3).0, 9.0);
+
+    // Without the scripts' changes: the records'.
+    let mut plain = game(&f);
+    assert_eq!(worn_and_cast(&mut plain), (6.0, rads));
 }

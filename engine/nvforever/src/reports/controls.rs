@@ -79,11 +79,11 @@ struct Builtins<'w> {
 
 #[derive(SystemParam)]
 struct Games<'w> {
-    blackjack: Option<Res<'w, nvf_play::blackjack::BlackjackScreen>>,
-    roulette: Option<Res<'w, nvf_play::roulette::RouletteScreen>>,
-    slots: Option<Res<'w, nvf_play::slots::SlotsScreen>>,
-    poker: Option<Res<'w, nvf_play::poker::PokerScreen>>,
-    caravan: Option<Res<'w, nvf_play::caravan::CaravanScreen>>,
+    blackjack: Option<Res<'w, nvf_minigames::blackjack::BlackjackScreen>>,
+    roulette: Option<Res<'w, nvf_minigames::roulette::RouletteScreen>>,
+    slots: Option<Res<'w, nvf_minigames::slots::SlotsScreen>>,
+    poker: Option<Res<'w, nvf_minigames::poker::PokerScreen>>,
+    caravan: Option<Res<'w, nvf_minigames::caravan::CaravanScreen>>,
 }
 
 fn hash_debug(value: &impl std::fmt::Debug, hash: &mut impl Hasher) {
@@ -393,18 +393,18 @@ impl Games<'_> {
         // timestamps and attempted-input counters from these local-only fingerprints.
         if let Some(s) = self.blackjack.as_ref().and_then(|m| m.0.as_ref()) {
             let t = &s.table;
-            hash_debug(&(s.casino, s.bet, s.chips, s.earnings, &s.status, &s.help), hash);
+            hash_debug(&(s.casino, s.bet, s.chips, s.earnings, &s.status), hash);
             hash_debug(&(t.phase, &t.hands, t.active, &t.dealer, t.hole_shown, t.rounds, s.leaving.is_some()), hash);
             *name = Some("BlackjackMenu".into());
         }
         if let Some(s) = self.roulette.as_ref().and_then(|m| m.0.as_ref()) {
             hash_debug(&(s.casino, s.bet, &s.cursor, &s.table, std::mem::discriminant(&s.phase),
-                s.chips, s.earnings, &s.status, &s.help, s.last, s.banned), hash);
+                s.chips, s.earnings, &s.status, s.last, s.banned), hash);
             *name = Some("RouletteMenu".into());
         }
         if let Some(s) = self.slots.as_ref().and_then(|m| m.0.as_ref()) {
             hash_debug(&(s.casino, s.bet, s.stops, std::mem::discriminant(&s.phase), s.chips,
-                s.earnings, &s.status, &s.help, s.payouts, s.banned), hash);
+                s.earnings, &s.status, s.payouts, s.banned), hash);
             *name = Some("SlotsMenu".into());
         }
         if let Some(s) = self.poker.as_ref().and_then(|m| m.0.as_ref()) {
@@ -566,7 +566,8 @@ mod tests {
 
     #[test]
     fn detect_every_hold_player_screen_resets_for_progress_but_not_attempt_counters() {
-        use nvf_play::{blackjack, caravan, companion_wheel, console, crafting, creator, lockpick, poker, repair, roulette, slots};
+        use nvf_minigames::{blackjack, caravan, poker, roulette, slots};
+        use nvf_play::{companion_wheel, console, crafting, creator, lockpick, repair};
         macro_rules! check {
             ($module:ident, $last:expr, $name:expr) => {
                 for step in 1..=$last {

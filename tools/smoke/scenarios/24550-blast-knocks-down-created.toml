@@ -1,0 +1,14 @@
+[[scenario]]
+name = "blast-knocks-down-created"
+source = "#11279: a person made by a script (PlaceAtMe) was never knocked down by a blast, whatever the explosion's flags; the rule is a placed actor's (docs/spec-notes/unconscious.md §5) [documented: the EXPL flags; Explosion Knockdown Formula]"
+note = "in Goodsprings an NCR trooper is made by a script at 3 s, moved 900 units north of the player, given 660 health on the console so that he lives, and a Fat Man explosion (FatManNukeExplosion) is placed at him at 9 s; the player is GOD"
+areas = ["combat", "knockouts"]
+paths = ["engine/nvf-play/src/combat.rs", "crates/fnv-game/src/unconscious.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "5:FF000000.setav health 660;5.3:close", NVF_PLAY_TEST_SCRIPT = "3:call:player:PlaceAtMe:SpawnOVSewerNCRTrooper1Gun:1,4:moveto:0xFF000000:player:0:900:0,9:call:0xFF000000:PlaceAtMe:FatManNukeExplosion:1" }
+args = ["--play", "--cell", "Goodsprings", "--pos=-68375,4800,8700", "--heading", "0", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 24
+expect = [
+  { re = 'ai \[[^\]]*\] SpawnOVSewerNCRTrooper1Gun 0xFF000000: created by a script \(PlaceAtMe\)', label = "precondition: the trooper is 0xFF000000" },
+  { re = 'combat: blast FatManNukeExplosion on 0xFF000000 at .*, knocked down', label = "the blast lays him down" },
+  { re = 'combat: blast .* on 0xFF000000 .*knockdown refused', count = 0, label = "it is not refused" },
+]

@@ -1,0 +1,7 @@
+# Two-target lead-pipe investigation (#10187)
+
+Original Steam Fallout New Vegas 1.4.0.525 on Proton 11.0, xNVSE 6.4.9, JIP LN 57.30, only FalloutNV.esm. No hitstop mod. Isolated disposable session in GSGasStation. Standard standing first-person attack, no VATS or power attacks. Global AI off, god mode on, combat stopped, both actors restrained. Earlier unrestrained setup attempts excluded because actors moved. Each scored trial reset the actors and checked positions before attacking. Impact still displaces actors.
+
+In an isolated test copy, stage gr_melee.txt under Data/NVSE/Plugins/Scripts and .gek files under Data/NVSE/user_defined_functions. Console batch files go beside the executable. Use coc GSGasStation, bat x, I for the lead pipe and actors, R to draw, bat y to restrain, bat z and bat v to bind attack and extra placements. Console typing can invoke key handlers, so check equipment and positions after closing it. Do not save.
+
+Each trial uses J (±32), U (±48), B (±32 reversed), or N (±25), 100 units forward, pitch and yaw zero. For aimed controls follow J with L (−18°) or O (+18°). K logs positions and health, H taps attack once, wait for impact, K again. Repeat J, U, JL, JO three times, then B, N three times. A is Ringo, B is Boone. In summary.txt columns are attack tick, yaw, A and B offsets, victim, and A and B health loss. Each of 18 swings yielded one player OnHit and health loss on that actor only. All 12 centered swings selected the actor on the right in this setup. This does not establish a general tie-break rule.

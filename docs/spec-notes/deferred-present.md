@@ -4,7 +4,7 @@ Not a behaviour of the original game: how a finished frame reaches the window. N
 plan, item 5. Tags: **[documented]** cites a crate or API source, **[observed]** was
 measured on this machine, **[hypothesis]** needs checking, **[design]** is our choice.
 Code: `engine/nvforever/src/deferred_present.rs`, the row in
-`engine/nvforever/src/settings.rs`; the surface's `COPY_DST` in vendored
+`engine/nvf-platform/src/settings.rs`; the surface's `COPY_DST` in vendored
 `engine/vendor/bevy_render/src/view/window/mod.rs`; the stand-ins in the same file
 (`DeferredSwapchain`, `SharedSurface`).
 

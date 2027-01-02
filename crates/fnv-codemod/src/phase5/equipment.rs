@@ -4,6 +4,17 @@
 use super::{Attachment, OwnerScope, Scene, State};
 use fnv_sim::{inventory::Inventory, FormId};
 
+/// Record of a previously untagged equipped weapon copy that just received a fresh
+/// `equipment_id` via `equipment.identity`, so player hotkeys bound to that untagged
+/// copy can adopt the tag (#8867).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IdentifiedEquipment {
+    pub item: u32,
+    pub mods: u8,
+    pub condition: f32,
+    pub equipment_id: [u8; 16],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Loadout {
     pub weapon: u32,
@@ -101,10 +112,23 @@ impl Scene {
 
     pub fn clear_equipment(&self) {
         let mut s = self.lock();
+        s.identified.clear();
         if !s.equipment.is_empty() {
             s.equipment.clear();
             s.revision = s.revision.wrapping_add(1);
         }
+    }
+
+    pub fn record_identified_equipment(&self, identified: IdentifiedEquipment) {
+        self.lock().identified.push(identified);
+    }
+
+    pub fn drain_identified_equipment(&self) -> Vec<IdentifiedEquipment> {
+        let mut s = self.lock();
+        if s.identified.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut s.identified)
     }
 
     pub fn refresh_equipment<'a>(&self, inventory: impl FnOnce() -> Option<&'a Inventory>) {

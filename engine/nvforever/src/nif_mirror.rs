@@ -51,6 +51,14 @@ impl Plugin for NifMirrorPlugin {
     }
 }
 
+/// A rig's root, posed in the world, as the reference at `pos` with `angles` (radians)
+/// holds it: what `fnv_game::nif_blocks::node_place` turns and moves back, with the
+/// rotation a reference is drawn with (`fnv_world::transform::ref_rotation`, #9109).
+fn root_in_reference(posed: Transform, pos: [f32; 3], angles: [f32; 3]) -> Transform {
+    let undo = Quat::from_euler(EulerRot::ZYX, angles[2], angles[1], angles[0]);
+    Transform { translation: undo * (posed.translation - Vec3::from(pos)), rotation: undo * posed.rotation, scale: posed.scale }
+}
+
 /// Record the host setting before the first Update initializes or restores the runtime.
 fn enable_separate_player_models(script: Option<ResMut<ScriptState>>) {
     if let Some(mut script) = script {
@@ -79,24 +87,22 @@ struct PublishedModelKey {
     has_data: bool,
     has_assets: bool,
     has_placed_particles: bool,
+    has_bounds: bool,
 }
 
-/// Cached per-node static metadata for a published `(ref, view)` tree so animation-only
-/// updates can rebuild `Vec<SceneNode>` without walking ECS trees, hashing names, or
-/// probing material/property tables [design].
+/// Cached per-node metadata for a published `(ref, view)` tree so animation-only updates
+/// can patch the published `SceneMirror` tree in place without walking ECS trees, hashing
+/// names, reallocating `SceneNode`s, or probing material/property tables [design, #10864].
 struct CachedSceneNode {
     entity: Entity,
     walked_index: usize,
-    parent: Option<usize>,
     is_rig_root_node: bool,
     shown: String,
     attached_flags_base: u32,
     material: Option<[f32; 9]>,
-    alpha: Option<[f32; 2]>,
-    stencil: Option<[f32; 3]>,
-    uses_live_material: bool,
     last_rot: Quat,
     last_euler: [f32; 3],
+    last_hidden: bool,
 }
 
 struct PublishedModelCache {
@@ -105,10 +111,12 @@ struct PublishedModelCache {
     rig_nodes: Vec<Entity>,
     walked: Vec<(Entity, Option<usize>)>,
     walked_has_transform: Vec<bool>,
+    /// Indices into `nodes` whose material uses the live `NifMaterial` fallback, so
+    /// unrelated `Assets<NifMaterial>` mutations only inspect live-material shapes [design, #10864].
+    live_mat_indices: Vec<usize>,
     nodes: Vec<CachedSceneNode>,
     bounds: Vec<Option<[f32; 4]>>,
     model: Option<String>,
-    has_live_material_fallback: bool,
     has_attached_emitters: bool,
     last_checked_epoch: u64,
 }
@@ -136,6 +144,7 @@ struct Memory {
     /// `>= 1.0` restores `AlphaMode::Opaque` [hypothesis, #6760].
     alpha_promoted_opaque: HashSet<Entity>,
     attachment_materials: HashMap<Entity, [f32; 9]>,
+    shared_materials: HashMap<Entity, [f32; 9]>,
     attachment_alpha: HashMap<Entity, [f32; 2]>,
     attachment_stencil: HashMap<Entity, [f32; 3]>,
     /// Each model's shapes' NiAlphaProperty and NiStencilProperty values, by shape name.
@@ -165,6 +174,12 @@ struct Memory {
     /// turn or a place this frame (gathered, then swapped in).
     held_nodes: HashSet<Entity>,
     held_nodes_now: HashSet<Entity>,
+    /// Reusable per-frame scratch buffers to avoid repeated heap allocations on
+    /// steady-state frames [design, #10864].
+    wanted_refs_scratch: HashSet<u32>,
+    placed_particle_refs_scratch: HashSet<u32>,
+    dirty_nodes_scratch: Vec<(usize, Transform, bool)>,
+    live_mat_updates_scratch: Vec<(usize, Option<[f32; 9]>)>,
     /// Which of the watched references are looked at each frame.
     watch: WatchedDrawn,
 }
@@ -188,13 +203,53 @@ struct WatchedDrawn {
     visual: Vec<u32>,
     /// The watched references with a model last frame.
     told: Vec<u32>,
+    /// Scratch buffer swapped into `told` at the end of each frame [design, #10864].
+    told_next: Vec<u32>,
+    /// Reusable dedup set and candidate buffer for [`Self::populate_candidates`] [design, #10864].
+    have: HashSet<u32>,
+    candidates_buf: Vec<FormId>,
 }
 
 impl WatchedDrawn {
-    /// This frame's references, each once: watched is read only when stamp differs
-    /// from the last call's, marked (the references with a marked entity) only then or
-    /// when marked_revision differs; others are the references drawn some other way
-    /// (rigs, dropped items, the player).
+    /// Populates `self.candidates_buf` (and `self.have`) with this frame's references, each
+    /// once: watched is read only when stamp differs from the last call's, marked (the
+    /// references with a marked entity) only then or when marked_revision differs; others
+    /// are the references drawn some other way (rigs, dropped items, the player) [design, #10864].
+    fn populate_candidates(
+        &mut self,
+        stamp: u64,
+        watched: impl Iterator<Item = FormId>,
+        marked_revision: u64,
+        marked: impl Iterator<Item = u32>,
+        others: impl Iterator<Item = u32>,
+    ) {
+        self.candidates_buf.clear();
+        self.have.clear();
+        let same = self.stamp == Some(stamp);
+        if !same {
+            let before = std::mem::replace(&mut self.seen, watched.map(|r| r.0).collect());
+            for &r in &self.seen {
+                if !before.contains(&r) && self.have.insert(r) {
+                    self.candidates_buf.push(FormId(r));
+                }
+            }
+            self.stamp = Some(stamp);
+        }
+        if !same || self.cache_revision != Some(marked_revision) {
+            self.visual.clear();
+            self.visual.extend(marked.filter(|r| self.seen.contains(r)));
+            self.cache_revision = Some(marked_revision);
+        }
+        // Watched ones only: what another mirror was told (a loaded game) is not this one's.
+        let drawn = self.told.iter().chain(&self.visual).copied().chain(others).filter(|r| self.seen.contains(r));
+        for r in drawn {
+            if self.have.insert(r) {
+                self.candidates_buf.push(FormId(r));
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn candidates(
         &mut self,
         stamp: u64,
@@ -203,27 +258,8 @@ impl WatchedDrawn {
         marked: impl Iterator<Item = u32>,
         others: impl Iterator<Item = u32>,
     ) -> Vec<FormId> {
-        let mut out: Vec<u32> = Vec::new();
-        let same = self.stamp == Some(stamp);
-        if !same {
-            let before = std::mem::replace(&mut self.seen, watched.map(|r| r.0).collect());
-            out.extend(self.seen.iter().filter(|r| !before.contains(r)));
-            self.stamp = Some(stamp);
-        }
-        if !same || self.cache_revision != Some(marked_revision) {
-            self.visual.clear();
-            self.visual.extend(marked.filter(|r| self.seen.contains(r)));
-            self.cache_revision = Some(marked_revision);
-        }
-        let mut have: HashSet<u32> = out.iter().copied().collect();
-        // Watched ones only: what another mirror was told (a loaded game) is not this one's.
-        let drawn = self.told.iter().chain(&self.visual).copied().chain(others).filter(|r| self.seen.contains(r));
-        for r in drawn {
-            if have.insert(r) {
-                out.push(r);
-            }
-        }
-        out.into_iter().map(FormId).collect()
+        self.populate_candidates(stamp, watched, marked_revision, marked, others);
+        self.candidates_buf.clone()
     }
 }
 
@@ -386,12 +422,15 @@ impl std::hash::Hash for CiStr<'_> {
 /// shapes' boxes, or the node's own place (radius 0) without any. Computes all nodes in one
 /// `O(N + S * depth)` pass (only visiting entities that actually carry an `Aabb`) and reuses
 /// `buckets` across rigs to avoid per-node heap allocations [design].
-fn compute_node_bounds(
+/// Computes each node's bounding sphere in game space into `out` (reusing its allocation
+/// and `buckets` across frames) [design, #10864].
+fn compute_node_bounds_into(
     tree: &[(Entity, Option<usize>)],
     globals: &Query<&GlobalTransform>,
     boxes: &Query<&Aabb>,
     buckets: &mut Vec<Vec<(Vec3, f32)>>,
-) -> Vec<Option<[f32; 4]>> {
+    out: &mut Vec<Option<[f32; 4]>>,
+) {
     if buckets.len() < tree.len() {
         buckets.resize_with(tree.len(), Vec::new);
     }
@@ -412,22 +451,38 @@ fn compute_node_bounds(
             }
         }
     }
-    tree.iter()
-        .enumerate()
-        .map(|(at, &(e, _))| {
-            let own = globals.get(e).ok()?.translation();
+    out.clear();
+    out.reserve(tree.len());
+    for (at, &(e, _)) in tree.iter().enumerate() {
+        let bound = globals.get(e).ok().map(|g| {
             let spheres = &buckets[at];
             let (centre, radius) = if spheres.is_empty() {
-                (own, 0.0)
+                (g.translation(), 0.0)
             } else {
-                let (lo, hi) = spheres.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), (c, r)| (lo.min(*c - *r), hi.max(*c + *r)));
+                let (lo, hi) = spheres.iter().fold(
+                    (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+                    |(lo, hi), (c, r)| (lo.min(*c - *r), hi.max(*c + *r)),
+                );
                 let mid = (lo + hi) / 2.0;
                 (mid, spheres.iter().map(|(c, r)| c.distance(mid) + r).fold(0.0, f32::max))
             };
             let g = nvf_play::space::to_game(centre);
-            Some([g[0], g[1], g[2], radius])
-        })
-        .collect()
+            [g[0], g[1], g[2], radius]
+        });
+        out.push(bound);
+    }
+}
+
+#[cfg(test)]
+fn compute_node_bounds(
+    tree: &[(Entity, Option<usize>)],
+    globals: &Query<&GlobalTransform>,
+    boxes: &Query<&Aabb>,
+    buckets: &mut Vec<Vec<(Vec3, f32)>>,
+) -> Vec<Option<[f32; 4]>> {
+    let mut out = Vec::with_capacity(tree.len());
+    compute_node_bounds_into(tree, globals, boxes, buckets, &mut out);
+    out
 }
 
 /// What the mirror reads beside the nodes: their places in the world and boxes (bounds),
@@ -466,9 +521,9 @@ fn material_table(data: &GameData, model: &str) -> HashMap<String, [f32; 9]> {
 }
 
 /// A shape's material drawn with these values: the specular tint, the emitted light
-/// (colour times mult), the roughness of the glossiness, the alpha [hypothesis: the
-/// spawn's own display tuning of the emitted light is not redone here]. `changed` is the
-/// index of the value the script set (the others are written back as they were). On a
+/// (colour times mult, with spawn's display tuning for unlit additive shapes
+/// [design]), the roughness of the glossiness and the alpha. `changed` is the
+/// index of the value the script set. Only colour or multiplier edits rewrite emission. On a
 /// material shaded from an authored set (#2981) the glossiness and the specular colour go to
 /// its legacy look, so an edit of another value leaves the set's roughness and highlight as
 /// they are, and the scripted values apply if the set comes off
@@ -477,9 +532,18 @@ fn material_table(data: &GameData, model: &str) -> HashMap<String, [f32; 9]> {
 /// (`changed == 7`) below `1.0` onto an `AlphaMode::Opaque` shape, promote it to
 /// `AlphaMode::Blend` and record `promoted_opaque` so resetting alpha to `>= 1.0` restores
 /// `AlphaMode::Opaque` without altering pre-existing `Mask`/`Blend` modes [hypothesis, #6760].
+/// A shape that is not drawn by its stored alpha of 0 (`extension.unseen`, #8838) is blended in
+/// place of opaque from the start, and is given back the same way.
 fn set_material(m: &mut NifMaterial, v: &[f32; 9], changed: usize, promoted_opaque: &mut bool) {
     nvf_assets::authored::set_legacy_specular_tint(m, Color::linear_rgb(v[0], v[1], v[2]), changed < 3);
-    m.base.emissive = LinearRgba::rgb(v[3] * v[8], v[4] * v[8], v[5] * v[8]);
+    // Live material values can already contain display-adjusted emission.
+    if matches!(changed, 3..=5 | 8) {
+        m.base.emissive = if m.base.unlit && m.base.alpha_mode == AlphaMode::Add {
+            nvf_assets::nif_spawn::unlit_additive_emission([v[3], v[4], v[5]], v[8])
+        } else {
+            LinearRgba::rgb(v[3] * v[8], v[4] * v[8], v[5] * v[8])
+        };
+    }
     nvf_assets::authored::set_legacy_roughness(m, nvf_assets::nif_spawn::gloss_roughness(v[6]));
     let alpha = v[7].clamp(0.0, 1.0);
     m.base.base_color.set_alpha(alpha);
@@ -490,8 +554,9 @@ fn set_material(m: &mut NifMaterial, v: &[f32; 9], changed: usize, promoted_opaq
                 *promoted_opaque = true;
                 nvf_assets::authored::recheck_height(m);
             }
-        } else if *promoted_opaque {
+        } else if *promoted_opaque || m.extension.unseen {
             m.base.alpha_mode = AlphaMode::Opaque;
+            m.extension.unseen = false;
             *promoted_opaque = false;
         }
     }
@@ -521,7 +586,7 @@ fn live_material_values(
     assets: Option<&Assets<NifMaterial>>,
 ) -> Option<[f32; 9]> {
     let assets = assets?;
-    let (handle, blend, drawing, fading, holed, projected) = drawn.get(e).ok()?;
+    let (handle, blend, drawing, fading, holed, projected, stored) = drawn.get(e).ok()?;
     let handle = nvf_assets::nif_surface_blend::source_material(handle, blend)?;
     let persistent = nvf_play::fade::persistent_material(handle, drawing, fading, holed, projected);
     let m = assets.get(persistent)?;
@@ -530,9 +595,17 @@ fn live_material_values(
         None => (m.base.specular_tint, m.base.perceptual_roughness),
     };
     let spec = spec_color.to_linear();
-    let em = m.base.emissive;
+    // Equipped shapes retain the NIF inputs even when the draw has already
+    // converted them for display. Only meshes without a stored look need readback.
+    let ([r, g, b], mult) = match stored {
+        Some(look) => (look.0.colour, look.0.mult),
+        None => {
+            let em = m.base.emissive;
+            ([em.red, em.green, em.blue], 1.0)
+        }
+    };
     let gloss = roughness_gloss(roughness);
-    Some([spec.red, spec.green, spec.blue, em.red, em.green, em.blue, gloss, m.base.base_color.alpha(), 1.0])
+    Some([spec.red, spec.green, spec.blue, r, g, b, gloss, m.base.base_color.alpha(), mult])
 }
 
 /// Apply live `NiAlphaProperty` values (`[flags, threshold]`) to a shape's private
@@ -566,6 +639,7 @@ type DrawnMaterials<'w, 's> = Query<
         Option<&'static nvf_play::fade::Fading>,
         Option<&'static nvf_assets::nif_material::HoledCopy>,
         Option<&'static nvf_assets::nif_material::ProjectedCopy>,
+        Option<&'static nvf_assets::material_anim::StoredLook>,
     ),
 >;
 
@@ -590,7 +664,7 @@ fn mutate_shape_material(
     mutate: impl FnOnce(&mut NifMaterial),
 ) {
     let Some(assets) = assets else { return };
-    let Ok((handle, blend, drawing, fading, holed, projected)) = drawn.get(e) else { return };
+    let Ok((handle, blend, drawing, fading, holed, projected, _)) = drawn.get(e) else { return };
     let Some(handle) = nvf_assets::nif_surface_blend::source_material(handle, blend) else { return };
     // A private copy made earlier in this drain is not drawn yet (deferred
     // insert): a later edit of the same shape goes to that copy, or a second
@@ -631,9 +705,45 @@ fn prune_owned(owned: &mut HashMap<Entity, Handle<NifMaterial>>, keep: impl Fn(E
 /// Whether shape `e` lives and wears `h` as its own material (seen through a mesh-terrain
 /// blend, a fade's see-through copy and an effect shader's holed copy).
 fn wears(drawn: &DrawnMaterials, e: Entity, h: &Handle<NifMaterial>) -> bool {
-    drawn.get(e).is_ok_and(|(m, blend, drawing, fading, holed, projected)| {
+    drawn.get(e).is_ok_and(|(m, blend, drawing, fading, holed, projected, _)| {
         nvf_assets::nif_surface_blend::source_material(m, blend).is_some_and(|m| nvf_play::fade::persistent_material(m, drawing, fading, holed, projected) == h)
     })
+}
+
+impl Memory {
+    // Entity-bound edits already expire by generation. Keep unbound startup writes.
+    fn expire_replaced(&mut self, ids: &HashSet<u32>) {
+        self.held.retain(|(r, _, _), _| !ids.contains(r));
+        self.materials.retain(|(r, _, _), _| !ids.contains(r));
+        self.alpha_props.retain(|(r, _, _), _| !ids.contains(r));
+        self.stencil_props.retain(|(r, _, _), _| !ids.contains(r));
+        self.flat_published.retain(|r, _| !ids.contains(r));
+        self.published_models.retain(|(r, _), _| !ids.contains(r));
+    }
+}
+
+#[test]
+fn update3d_expires_only_replaced_file_edits_and_keeps_cold_writes() {
+    let mut mem = Memory::default();
+    for r in [41, 702] {
+        let key = (r, ModelView::Reference, "joint".to_owned());
+        mem.held.insert(key.clone(), Held { scale: Some(2.0), ..default() });
+        mem.materials.insert(key.clone(), [1.0; 9]);
+        mem.alpha_props.insert(key.clone(), [0.0; 2]);
+        mem.stencil_props.insert(key.clone(), [1.0; 3]);
+        mem.pending_held.insert(key, PendingHeld::default());
+        mem.flat_published.insert(r, ("same.nif".into(), 3));
+    }
+    mem.expire_replaced(&HashSet::from([702]));
+    for r in [41, 702] {
+        let key = (r, ModelView::Reference, "joint".to_owned());
+        assert_eq!(mem.held.contains_key(&key), r == 41);
+        assert_eq!(mem.materials.contains_key(&key), r == 41);
+        assert_eq!(mem.alpha_props.contains_key(&key), r == 41);
+        assert_eq!(mem.stencil_props.contains_key(&key), r == 41);
+        assert_eq!(mem.flat_published.contains_key(&r), r == 41);
+        assert!(mem.pending_held.contains_key(&key));
+    }
 }
 
 /// A node transform a script set, held over the animation.
@@ -691,18 +801,21 @@ pub(crate) type NodeQuery<'w, 's> = Query<
     'w,
     's,
     (
-        Option<&'static Name>,
+        Option<Ref<'static, Name>>,
         &'static mut Transform,
-        Option<&'static Children>,
+        Option<Ref<'static, Children>>,
         Has<NifHidden>,
-        Has<RenamedNifNode>,
-        Option<&'static crate::nif_attachments::AttachedNode>,
+        Option<Ref<'static, RenamedNifNode>>,
+        Option<Ref<'static, crate::nif_attachments::AttachedNode>>,
         Has<ScriptTransformedNode>,
     ),
 >;
 
-/// The actors' rigs and both built player models.
-pub(crate) type Rigs<'w, 's> = (Query<'w, 's, (Entity, &'static ActorRig)>, Option<Res<'w, crate::player_body::PlayerBody>>);
+/// The actors' rigs (excluding draw-only full-detail copies) and both built player models.
+pub(crate) type Rigs<'w, 's> = (
+    Query<'w, 's, (Entity, &'static ActorRig), Without<nvf_play::DrawOnly>>,
+    Option<Res<'w, crate::player_body::PlayerBody>>,
+);
 
 pub(crate) fn concrete_view(r: u32, view: ModelView) -> ModelView {
     if r != FormId::PLAYER_REF.0 { ModelView::Reference }
@@ -812,16 +925,22 @@ fn walk_ref(root: Entity, nodes: &NodeQuery, rig: &RigNamesRef<'_>) -> Vec<(Enti
 }
 
 fn name_of_ref<'a>(e: Entity, nodes: &'a NodeQuery, rig: &RigNamesRef<'a>) -> &'a str {
-    let node = nodes.get(e).ok();
-    if let Some(name) = node.as_ref().filter(|n| n.4).and_then(|n| n.0) {
-        return name.as_str();
+    let name_and_renamed = nodes.get(e).ok().and_then(|n| {
+        let renamed = n.4.is_some();
+        n.0.map(|name| (Ref::into_inner(name).as_str(), renamed))
+    });
+    if let Some((name, true)) = name_and_renamed {
+        return name;
     }
     if rig.root == Some(e) {
         if let Some(&n) = rig.names.get(&e) {
             return n;
         }
     }
-    node.and_then(|n| n.0.map(|n| n.as_str())).or_else(|| rig.names.get(&e).copied()).unwrap_or("")
+    name_and_renamed
+        .map(|(name, _)| name)
+        .or_else(|| rig.names.get(&e).copied())
+        .unwrap_or("")
 }
 
 fn find_ref(root: Entity, name: &str, nodes: &NodeQuery, rig: &RigNamesRef<'_>) -> Option<Entity> {
@@ -851,7 +970,15 @@ fn find_ref(root: Entity, name: &str, nodes: &NodeQuery, rig: &RigNamesRef<'_>) 
             stack.extend(ch.iter().rev());
         }
     }
-    ci_match
+    if ci_match.is_some() {
+        return ci_match;
+    }
+    if name.contains('\\') {
+        let all = walk_ref(root, nodes, rig);
+        let names: Vec<&str> = all.iter().map(|&(e, _)| name_of_ref(e, nodes, rig)).collect();
+        return find_sparse(&all, &names, name, true).or_else(|| find_sparse(&all, &names, name, false));
+    }
+    None
 }
 
 /// The node entities under `root`, depth first, with their parent's index; an actor's
@@ -905,7 +1032,7 @@ pub(crate) fn rig_names(r: u32, view: ModelView, rigs: &Rigs) -> RigNames {
 /// A node's name: an actor root's from its skeleton, else its `Name`, else the rig's.
 fn name_of(e: Entity, nodes: &NodeQuery, rig: &RigNames) -> String {
     let node = nodes.get(e).ok();
-    if let Some(name) = node.as_ref().filter(|n| n.4).and_then(|n| n.0) {
+    if let Some(name) = node.as_ref().filter(|n| n.4.is_some()).and_then(|n| n.0.as_deref()) {
         return name.as_str().to_string();
     }
     if rig.root == Some(e) {
@@ -913,13 +1040,53 @@ fn name_of(e: Entity, nodes: &NodeQuery, rig: &RigNames) -> String {
             return n.clone();
         }
     }
-    node.and_then(|n| n.0.map(|n| n.as_str().to_string())).or_else(|| rig.names.get(&e).cloned()).unwrap_or_default()
+    node.and_then(|n| n.0.as_deref().map(|n| n.as_str().to_string())).or_else(|| rig.names.get(&e).cloned()).unwrap_or_default()
 }
 
-/// The node of that name under `root`: exactly, else without regard to case.
+fn find_sparse<S: AsRef<str>>(all: &[(Entity, Option<usize>)], names: &[S], path: &str, exact: bool) -> Option<Entity> {
+    let segs: Vec<&str> = path.split('\\').filter(|s| !s.is_empty()).collect();
+    let (&leaf, ancestors) = segs.split_last()?;
+    let eq = |a: &str, b: &str| if exact { a == b } else { a.eq_ignore_ascii_case(b) };
+    'cand: for (idx, &(e, parent)) in all.iter().enumerate() {
+        if !eq(names[idx].as_ref(), leaf) {
+            continue;
+        }
+        let mut cur = parent;
+        let mut steps = 0usize;
+        for &want in ancestors.iter().rev() {
+            loop {
+                let Some(p) = cur else { continue 'cand };
+                if steps >= all.len() {
+                    continue 'cand;
+                }
+                steps += 1;
+                cur = all[p].1;
+                if eq(names[p].as_ref(), want) {
+                    break;
+                }
+            }
+        }
+        return Some(e);
+    }
+    None
+}
+
+/// The node of that name (literal name first, exact case then case-insensitive; falling
+/// back to JIP PP LN sparse `"Ancestor\\...\\Leaf"` path only when no literal node holds
+/// that name) under `root`.
 pub(crate) fn find(root: Entity, name: &str, nodes: &NodeQuery, rig: &RigNames) -> Option<Entity> {
     let all = walk(root, nodes, rig);
-    all.iter().map(|(e, _)| *e).find(|&e| name_of(e, nodes, rig) == name).or_else(|| all.iter().map(|(e, _)| *e).find(|&e| name_of(e, nodes, rig).eq_ignore_ascii_case(name)))
+    let names: Vec<String> = all.iter().map(|&(e, _)| name_of(e, nodes, rig)).collect();
+    if let Some((e, _)) = all.iter().zip(&names).find(|&(_, n)| n == name).map(|(p, _)| *p) {
+        return Some(e);
+    }
+    if let Some((e, _)) = all.iter().zip(&names).find(|&(_, n)| n.eq_ignore_ascii_case(name)).map(|(p, _)| *p) {
+        return Some(e);
+    }
+    if name.contains('\\') {
+        return find_sparse(&all, &names, name, true).or_else(|| find_sparse(&all, &names, name, false));
+    }
+    None
 }
 
 type HeldModels = HashMap<(u32, ModelView, String), Held>;
@@ -1084,7 +1251,7 @@ fn apply_held(root: Entity, node: &str, held: Held, nodes: &mut NodeQuery, rig: 
 }
 
 /// The material side of [`mirror`]: the data files, the shapes' materials, the assets.
-type Materials<'w, 's> = (Option<Res<'w, GameData>>, DrawnMaterials<'w, 's>, Option<ResMut<'w, Assets<NifMaterial>>>);
+type Materials<'w, 's> = (Option<Res<'w, GameData>>, DrawnMaterials<'w, 's>, Option<ResMut<'w, Assets<NifMaterial>>>, Query<'w, 's, &'static nvf_assets::actor::SharedMaterialBlock>);
 
 /// The roots of created items (`nvf_play::dropped`) and the entities with children: an
 /// item whose shapes hang straight from its root is drawn flat.
@@ -1106,7 +1273,7 @@ struct MirrorIndex<'a> {
     player_first: Option<RigRef<'a>>,
     rigs_by_ref: HashMap<u32, RigRef<'a>>,
     visual_roots: HashMap<u32, Entity>,
-    flat_by_ref: HashMap<u32, String>,
+    flat_by_ref: HashMap<u32, &'a str>,
 }
 
 impl<'a> MirrorIndex<'a> {
@@ -1114,7 +1281,7 @@ impl<'a> MirrorIndex<'a> {
         wanted_refs: &HashSet<u32>,
         rigs: &'a Rigs,
         visuals: &Visuals,
-        (roots, nested): &Dropped,
+        (roots, nested): &'a Dropped,
         cache: &VisualRootCache,
     ) -> Self {
         if wanted_refs.is_empty() {
@@ -1147,7 +1314,7 @@ impl<'a> MirrorIndex<'a> {
                 && ch.is_some_and(|c| c.iter().all(|e| !nested.contains(e)))
             {
                 let m = m.map(|m| m.0.as_str()).unwrap_or_default();
-                let m = m.get(..7).filter(|p| p.eq_ignore_ascii_case("meshes\\")).map_or(m, |_| &m[7..]).to_string();
+                let m = m.get(..7).filter(|p| p.eq_ignore_ascii_case("meshes\\")).map_or(m, |_| &m[7..]);
                 flat_by_ref.insert(d.0, m);
             }
         }
@@ -1168,7 +1335,7 @@ impl<'a> MirrorIndex<'a> {
         wanted_refs: &HashSet<u32>,
         rigs: &'a Rigs,
         visuals: &Visuals,
-        (roots, nested): &Dropped,
+        (roots, nested): &'a Dropped,
     ) -> Self {
         if wanted_refs.is_empty() {
             return Self::default();
@@ -1201,7 +1368,7 @@ impl<'a> MirrorIndex<'a> {
             {
                 // The drop's path is under meshes already; the tables here take it without.
                 let m = m.map(|m| m.0.as_str()).unwrap_or_default();
-                let m = m.get(..7).filter(|p| p.eq_ignore_ascii_case("meshes\\")).map_or(m, |_| &m[7..]).to_string();
+                let m = m.get(..7).filter(|p| p.eq_ignore_ascii_case("meshes\\")).map_or(m, |_| &m[7..]);
                 flat_by_ref.insert(d.0, m);
             }
         }
@@ -1260,8 +1427,8 @@ impl<'a> MirrorIndex<'a> {
             .unwrap_or_default()
     }
 
-    fn drawn_flat(&self, r: u32) -> Option<&str> {
-        self.flat_by_ref.get(&r).map(String::as_str)
+    fn drawn_flat(&self, r: u32) -> Option<&'a str> {
+        self.flat_by_ref.get(&r).copied()
     }
 }
 
@@ -1274,6 +1441,7 @@ fn edit_ref(edit: &SceneEdit) -> Option<FormId> {
         | SceneEdit::ChildFlags { r, .. }
         | SceneEdit::Rename { r, .. }
         | SceneEdit::Remove { r, .. }
+        | SceneEdit::RemoveInserted { r, .. }
         | SceneEdit::Insert { r, .. }
         | SceneEdit::Attach { r, .. }
         | SceneEdit::Light { r, .. }
@@ -1311,16 +1479,7 @@ type ChangedNodes<'w, 's> = (
             Changed<ActorRig>,
         )>,
     >,
-    Query<
-        'w,
-        's,
-        (),
-        Or<(
-            Changed<NifHidden>,
-            Changed<GlobalTransform>,
-            Changed<Aabb>,
-        )>,
-    >,
+    Query<'w, 's, (), Or<(Changed<GlobalTransform>, Changed<Aabb>)>>,
     Query<
         'w,
         's,
@@ -1339,7 +1498,7 @@ type ChangedNodes<'w, 's> = (
 #[derive(Default)]
 struct RemovedSets {
     structure: HashSet<Entity>,
-    visual: HashSet<Entity>,
+    bounds: HashSet<Entity>,
     material: HashSet<Entity>,
 }
 
@@ -1361,7 +1520,6 @@ struct RemovedNodes<'w, 's> {
     attached: RemovedComponents<'w, 's, crate::nif_attachments::AttachedNode>,
     transform: RemovedComponents<'w, 's, Transform>,
     rig: RemovedComponents<'w, 's, ActorRig>,
-    hidden: RemovedComponents<'w, 's, NifHidden>,
     aabb: RemovedComponents<'w, 's, Aabb>,
     global_transform: RemovedComponents<'w, 's, GlobalTransform>,
     material: RemovedMaterialNodes<'w, 's>,
@@ -1375,9 +1533,8 @@ impl RemovedNodes<'_, '_> {
         out.structure.extend(self.attached.read());
         out.structure.extend(self.transform.read());
         out.structure.extend(self.rig.read());
-        out.visual.extend(self.hidden.read());
-        out.visual.extend(self.aabb.read());
-        out.visual.extend(self.global_transform.read());
+        out.bounds.extend(self.aabb.read());
+        out.bounds.extend(self.global_transform.read());
         out.material.extend(self.material.mesh_mat.read());
         out.material.extend(self.material.blend_shape.read());
         out.material.extend(self.material.mat_override.read());
@@ -1393,7 +1550,6 @@ impl RemovedNodes<'_, '_> {
         self.attached.read().for_each(drop);
         self.transform.read().for_each(drop);
         self.rig.read().for_each(drop);
-        self.hidden.read().for_each(drop);
         self.aabb.read().for_each(drop);
         self.global_transform.read().for_each(drop);
         self.material.mesh_mat.read().for_each(drop);
@@ -1417,6 +1573,7 @@ fn mirror(
     mut removed_nodes: RemovedNodes,
     commands: Commands,
     mut mem: Local<Memory>,
+    refresh: Option<Res<nvf_play::script_draw::ModelRefresh>>,
     materials: Materials,
     shapes: Shapes,
     extra: Extra,
@@ -1428,6 +1585,12 @@ fn mirror(
         mem.flat_published.clear();
         return;
     };
+    if let Some(batch) = refresh.filter(|b| !b.replaced.is_empty()) {
+        mem.expire_replaced(&batch.replaced);
+        for &id in &batch.replaced {
+            rt.game.scene.forget(FormId(id));
+        }
+    }
     mirror_game_impl(
         &mut rt.game,
         rigs,
@@ -1479,7 +1642,7 @@ fn mirror_game_impl(
     removed_nodes: Option<&mut RemovedNodes>,
     mut commands: Commands,
     mem: &mut Memory,
-    (data, drawn, mut assets): Materials,
+    (data, drawn, mut assets, shared_blocks): Materials,
     (shapes, meshes): Shapes,
     (globals, boxes, mut particles, world, sim): Extra,
     dropped: Dropped,
@@ -1498,6 +1661,7 @@ fn mirror_game_impl(
         owned,
         alpha_promoted_opaque,
         attachment_materials,
+        shared_materials,
         attachment_alpha,
         attachment_stencil,
         props,
@@ -1513,6 +1677,10 @@ fn mirror_game_impl(
         fast_updates,
         held_nodes,
         held_nodes_now,
+        wanted_refs_scratch,
+        placed_particle_refs_scratch,
+        dirty_nodes_scratch,
+        live_mat_updates_scratch,
         watch,
     } = mem;
     *cache_epoch = cache_epoch.wrapping_add(1);
@@ -1533,49 +1701,56 @@ fn mirror_game_impl(
     // indexes rigs, flat drops, and RefVisual roots for every ref touched this frame.
     // With the marked entities' index, only the watched references that can have a model
     // ([WatchedDrawn]); without it (tests) all of them.
-    let mut watched: Vec<FormId> = match visual_cache {
-        Some(cache) => watch.candidates(
+    match visual_cache {
+        Some(cache) => watch.populate_candidates(
             game.scene.watched_stamp(),
             game.scene.watched(),
             cache.refs_revision(),
             cache.references(),
             rigs.0.iter().map(|(_, a)| a.reference).chain(dropped.0.iter().map(|(d, _, _)| d.0)).chain([FormId::PLAYER_REF.0]),
         ),
-        None => game.scene.watched().collect(),
-    };
-    let mut told_now: Vec<u32> = Vec::new();
+        None => {
+            watch.candidates_buf.clear();
+            watch.have.clear();
+            for r in game.scene.watched() {
+                if watch.have.insert(r.0) {
+                    watch.candidates_buf.push(r);
+                }
+            }
+        }
+    }
     // The player's and created references' trees, every frame from the first, when the
     // load order's scripts use NIF block functions; a load order without them walks
     // only the watched trees (docs/design/nif-blocks.md, #2133, #5247).
     if game.scene.tells_created_trees() {
-        let mut seen_watched: HashSet<u32> = watched.iter().map(|r| r.0).collect();
         let created = rigs.0.iter().map(|(_, a)| a.reference).filter(|r| r >> 24 == 0xFF).chain(dropped.0.iter().map(|(d, _, _)| d.0));
         for r in std::iter::once(FormId::PLAYER_REF.0).chain(created) {
-            if seen_watched.insert(r) {
-                watched.push(FormId(r));
+            if watch.have.insert(r) {
+                watch.candidates_buf.push(FormId(r));
             }
         }
     }
     let wanted: Vec<(FormId, String)> = game.scene.wanted_vertices().cloned().collect();
-    let mut wanted_refs: HashSet<u32> = HashSet::with_capacity(
-        edits.len() + held.len() + pending_held.len() + bound_held.len() + watched.len() + wanted.len(),
+    wanted_refs_scratch.clear();
+    wanted_refs_scratch.reserve(
+        edits.len() + held.len() + pending_held.len() + bound_held.len() + watch.candidates_buf.len() + wanted.len(),
     );
     for queued in &edits {
         if let Some(r) = edit_ref(&queued.edit) {
-            wanted_refs.insert(r.0);
+            wanted_refs_scratch.insert(r.0);
         }
     }
-    wanted_refs.extend(held.keys().map(|(r, _, _)| *r));
-    wanted_refs.extend(pending_held.keys().map(|(r, _, _)| *r));
-    wanted_refs.extend(bound_held.keys().map(|(r, _, _)| *r));
-    wanted_refs.extend(watched.iter().map(|r| r.0));
-    wanted_refs.extend(wanted.iter().map(|(r, _)| r.0));
-    let index = if wanted_refs.is_empty() {
+    wanted_refs_scratch.extend(held.keys().map(|(r, _, _)| *r));
+    wanted_refs_scratch.extend(pending_held.keys().map(|(r, _, _)| *r));
+    wanted_refs_scratch.extend(bound_held.keys().map(|(r, _, _)| *r));
+    wanted_refs_scratch.extend(watch.candidates_buf.iter().map(|r| r.0));
+    wanted_refs_scratch.extend(wanted.iter().map(|(r, _)| r.0));
+    let index = if wanted_refs_scratch.is_empty() {
         MirrorIndex::default()
     } else if let Some(visual_cache) = visual_cache {
-        MirrorIndex::build_from_cache(&wanted_refs, &rigs, &visuals, &dropped, visual_cache)
+        MirrorIndex::build_from_cache(wanted_refs_scratch, &rigs, &visuals, &dropped, visual_cache)
     } else {
-        MirrorIndex::build(&wanted_refs, &rigs, &visuals, &dropped)
+        MirrorIndex::build(wanted_refs_scratch, &rigs, &visuals, &dropped)
     };
     let mut edits_rest = Vec::new();
     for queued in edits {
@@ -1644,6 +1819,9 @@ fn mirror_game_impl(
     let mut rig_cache: HashMap<(u32, ModelView), RigNamesRef<'_>> = HashMap::new();
     // The private material copies made in this drain, by shape (`SceneEdit::Material`).
     let mut made_now: HashMap<Entity, Handle<NifMaterial>> = HashMap::new();
+    // Runtime helpers spawned earlier in this same drain (`SceneEdit::Insert`), so a
+    // same-frame `SceneEdit::RemoveInserted` can unwrap and despawn them cleanly.
+    let mut inserted_now: HashMap<(u32, ModelView, String), Entity> = HashMap::new();
     for (view, edit, entity) in edits_rest {
         let Some(r) = edit_ref(&edit) else { continue };
         let Some(root) = index.root_of(r.0, view) else { continue };
@@ -1657,7 +1835,8 @@ fn mirror_game_impl(
                     .and_then(|p| nodes.get(p).ok().and_then(|(_, _, ch, _, _, _, _)| ch.and_then(|c| c.iter().nth(*child)))),
                 SceneEdit::Insert { target, .. } | SceneEdit::Attach { target, .. } | SceneEdit::Light { target, .. } => find_ref(root, target, &nodes, rig),
                 SceneEdit::Flags { node, .. } | SceneEdit::Rename { node, .. }
-                | SceneEdit::Remove { node, .. } | SceneEdit::Material { node, .. }
+                | SceneEdit::Remove { node, .. } | SceneEdit::RemoveInserted { node, .. }
+                | SceneEdit::Material { node, .. }
                 | SceneEdit::AlphaProperty { node, .. } | SceneEdit::StencilProperty { node, .. }
                 | SceneEdit::Particle { node, .. } => find_ref(root, node, &nodes, rig),
                 _ => None,
@@ -1667,23 +1846,13 @@ fn mirror_game_impl(
             SceneEdit::ForModel { .. } => {}
             SceneEdit::Translation { .. } | SceneEdit::Rotation { .. } | SceneEdit::Scale { .. } => {}
             // Published ChildFlags captures the actual child identity; the cold
-            // compatibility branch resolves its name/index once above.
+            // compatibility branch resolves its name/index once above. When the target
+            // is a hidden-ancestor wrapper carrying `NifHiddenGroup`, synchronize every
+            // replica of that logical source block across distinct attachment bases.
             SceneEdit::Flags { flags, .. } | SceneEdit::ChildFlags { flags, .. } => {
                 if let Some(entity) = entity {
                     commands.queue(move |world: &mut World| {
-                        let Ok(mut node) = world.get_entity_mut(entity) else { return };
-                        let visibility = if flags & 1 != 0 {
-                            node.insert(NifHidden);
-                            Visibility::Hidden
-                        } else {
-                            node.remove::<NifHidden>();
-                            Visibility::Inherited
-                        };
-                        let next_rev = node.get::<NifHiddenRevision>().map_or(1, |r| r.0.wrapping_add(1));
-                        node.insert(NifHiddenRevision(next_rev));
-                        if !node.get_mut::<crate::player_body::BipedShape>().is_some_and(|mut shape| shape.remember_visibility(visibility)) {
-                            node.insert(visibility);
-                        }
+                        apply_nif_hidden_flags(world, entity, flags);
                     });
                 }
             }
@@ -1705,9 +1874,38 @@ fn mirror_game_impl(
                     *flat_revision = flat_revision.wrapping_add(1);
                 }
             }
+            SceneEdit::RemoveInserted { node, as_parent, .. } => {
+                let target_entity = entity.or_else(|| inserted_now.remove(&(r.0, view, node.to_ascii_lowercase())));
+                if let Some(entity) = target_entity {
+                    commands.queue(move |world: &mut World| {
+                        // Never despawn a pre-existing model node lacking `InsertedNode`.
+                        if world.get::<InsertedNode>(entity).is_none() {
+                            return;
+                        }
+                        let parent = world.get::<ChildOf>(entity).map(|p| p.parent());
+                        let children: Vec<Entity> = world
+                            .get::<Children>(entity)
+                            .map(|c| c.iter().collect())
+                            .unwrap_or_default();
+                        if as_parent || !children.is_empty() {
+                            let restore_to = parent.unwrap_or(root);
+                            for child in children {
+                                world.entity_mut(restore_to).add_child(child);
+                            }
+                        }
+                        world.entity_mut(entity).despawn();
+                    });
+                    bound_held.retain(|(reference, model, identity), _| !(*reference == r.0 && *model == view && identity.node == entity.to_bits()));
+                }
+                if held.remove(&(r.0, view, node)).is_some() {
+                    *flat_revision = flat_revision.wrapping_add(1);
+                }
+            }
             SceneEdit::Insert { name, as_parent, .. } => {
                 let Some(t) = entity else { continue };
+                let key = (r.0, view, name.to_ascii_lowercase());
                 let new = commands.spawn((Name::new(name), Transform::IDENTITY, Visibility::Inherited, InsertedNode)).id();
+                inserted_now.insert(key, new);
                 if as_parent {
                     let above = parents.get(t).map(|p| p.parent()).unwrap_or(root);
                     commands.entity(above).add_child(new);
@@ -1730,15 +1928,9 @@ fn mirror_game_impl(
                 if r.0 == FormId::PLAYER_REF.0 || index.rig_of(r.0, view).is_some() {
                     commands.entity(new).insert(OnActor);
                 }
-                if let Some(l) = data.filter(|l| l.radius > 0.0) {
-                    let color = crate::lights::display_color(l.color.map(|b| b as f32 / 255.0));
-                    let intensity = crate::lights::lumens(l.fade.max(0.0), crate::sky::light_unit());
-                    // It casts lamp shadows as a placed light does (`crate::light_shadows`).
-                    commands.entity(new).insert((
-                        PointLight { color, intensity, range: l.radius, shadow_maps_enabled: false, ..default() },
-                        crate::light_shadows::ShadowSource(crate::light_shadows::SourceKind::Attached),
-                    ));
-                    info!("nif mirror: light {:08X} on {:08X}'s {target}, radius {:.0}", light.0, r.0, l.radius);
+                if let Some(original) = data {
+                    let radius = crate::lights::attach_script_light(&mut commands, new, game, light, original);
+                    info!("nif mirror: light {:08X} on {:08X}'s {target}, radius {:.0}", light.0, r.0, radius);
                 }
                 commands.entity(t).add_child(new);
             }
@@ -1747,7 +1939,7 @@ fn mirror_game_impl(
             // SetNiPSysModifierValue / SetParticleEmitterSpawnRate). Attached nodes
             // mutate only their own instance's emitter, never a namesake placed system.
             SceneEdit::Particle { node, id, v, .. } => {
-                let attached = entity.and_then(|e| nodes.get(e).ok()).and_then(|n| n.5).cloned();
+                let attached = entity.and_then(|e| nodes.get(e).ok()).and_then(|n| n.5.as_deref().cloned());
                 if let Some(attached) = attached {
                     let Some(owner) = attached.emitter_owner else { continue };
                     if let Some(p) = particles.as_deref_mut() {
@@ -1773,8 +1965,25 @@ fn mirror_game_impl(
             SceneEdit::Material { node, id, v, .. } => {
                 // The player's base MODL is not an owned first-person shape source.
                 // Refuse this unqualified path instead of borrowing third-person data.
-                let attached = entity.and_then(|e| nodes.get(e).ok()).and_then(|n| n.5).cloned();
-                let vals = if let Some(attached) = attached {
+                let attached = entity.and_then(|e| nodes.get(e).ok()).and_then(|n| n.5.as_deref().cloned());
+                // Use the instance's actual property, not a name shared with another
+                // part or a color already transformed for the GPU. Each draw keeps
+                // its private texture and any active effect or fade.
+                let group = entity.and_then(|e| shared_blocks.get(e).ok());
+                let vals = if let (Some(group), Some(e)) = (group, entity) {
+                    let Some(mut values) = shared_materials.get(&e).copied().or_else(|| {
+                        let mut v = live_material_values(e, &drawn, assets.as_deref())?;
+                        v[3..6].copy_from_slice(&group.colour);
+                        v[8] = group.mult;
+                        Some(v)
+                    }) else { continue };
+                    values[id] = v;
+                    for &member in group.members.iter() {
+                        shared_materials.insert(member, values);
+                    }
+                    *flat_revision = flat_revision.wrapping_add(1);
+                    values
+                } else if let Some(attached) = attached {
                     let Some(initial) = attached.material else { continue };
                     let values = attachment_materials.entry(entity.expect("attached entity")).or_insert(initial);
                     values[id] = v;
@@ -1798,21 +2007,24 @@ fn mirror_game_impl(
                     *vals
                 };
                 let Some(e) = entity else { continue };
-                let mut promoted = alpha_promoted_opaque.contains(&e);
-                mutate_shape_material(e, &drawn, assets.as_deref_mut(), owned, &mut made_now, &mut commands, |m| {
-                    set_material(m, &vals, id, &mut promoted);
-                });
-                if promoted {
-                    alpha_promoted_opaque.insert(e);
-                } else {
-                    alpha_promoted_opaque.remove(&e);
+                let members = group.map_or(std::slice::from_ref(&e), |g| g.members.as_ref());
+                for &member in members {
+                    let mut promoted = alpha_promoted_opaque.contains(&member);
+                    mutate_shape_material(member, &drawn, assets.as_deref_mut(), owned, &mut made_now, &mut commands, |m| {
+                        set_material(m, &vals, id, &mut promoted);
+                    });
+                    if promoted {
+                        alpha_promoted_opaque.insert(member);
+                    } else {
+                        alpha_promoted_opaque.remove(&member);
+                    }
                 }
             }
             // Live NiAlphaProperty override (JohnnyGuitar's SetAlphaPropertyValue):
             // updates the drawn shape's private NifMaterial `alpha_mode` across items 0..=5.
             SceneEdit::AlphaProperty { node, item, v, .. } => {
                 if item >= 6 { continue; }
-                let attached = entity.and_then(|e| nodes.get(e).ok()).and_then(|n| n.5).cloned();
+                let attached = entity.and_then(|e| nodes.get(e).ok()).and_then(|n| n.5.as_deref().cloned());
                 let vals = if let Some(attached) = attached {
                     let Some(initial) = attached.source.alpha else { continue };
                     let values = attachment_alpha.entry(entity.expect("attached entity")).or_insert(initial);
@@ -1840,7 +2052,7 @@ fn mirror_game_impl(
             // when drawMode (item 1) changes; other items (0, 2..=7) stay mirrored.
             SceneEdit::StencilProperty { node, item, v, .. } => {
                 if item >= 8 { continue; }
-                let attached = entity.and_then(|e| nodes.get(e).ok()).and_then(|n| n.5).cloned();
+                let attached = entity.and_then(|e| nodes.get(e).ok()).and_then(|n| n.5.as_deref().cloned());
                 let vals = if let Some(attached) = attached {
                     let Some(initial) = attached.source.stencil else { continue };
                     let values = attachment_stencil.entry(entity.expect("attached entity")).or_insert(initial);
@@ -1936,6 +2148,7 @@ fn mirror_game_impl(
     // and would hold the copy and its images for the session (#5134).
     prune_owned(owned, |e, h| made_now.contains_key(&e) || wears(&drawn, e, h));
     alpha_promoted_opaque.retain(|e| owned.contains_key(e));
+    shared_materials.retain(|e, _| shared_blocks.contains(*e));
     // The trees of the references scripts asked about.
     // Once scripts use the NIF functions (a reference was asked about; the set never
     // shrinks), the player's tree and those of references scripts created (actors placed
@@ -1944,407 +2157,468 @@ fn mirror_game_impl(
     // set's first reads of the player, of Doc's copy and of the pistol, #2132]. Any other
     // reference is told from the frame after a script first asks about it. A game whose
     // scripts never use them walks no tree here.
-    let placed_particle_refs: HashSet<u32> = particles.as_deref().map(crate::particles::placed_ref_set).unwrap_or_default();
+    if let Some(p) = particles.as_deref() {
+        crate::particles::placed_ref_set_into(p, placed_particle_refs_scratch);
+    } else {
+        placed_particle_refs_scratch.clear();
+    }
     let mut undrawn_new = 0usize;
     let mut undrawn_first: Option<u32> = None;
-    for r in watched {
-        let views: &[ModelView] = if r == FormId::PLAYER_REF {
-            &[ModelView::ThirdPerson, ModelView::FirstPerson]
-        } else { &[ModelView::Reference] };
-        if watch.seen.contains(&r.0) && (index.drawn_flat(r.0).is_some() || views.iter().any(|v| index.root_of(r.0, *v).is_some())) {
-            told_now.push(r.0);
-        }
-        if let Some(model) = index.drawn_flat(r.0) {
-            for &view in views {
-                published_models.remove(&(r.0, view));
+    let assets_changed = assets.as_ref().is_some_and(DetectChanges::is_changed);
+    let has_removed_struct = !removed_sets.structure.is_empty();
+    let has_removed_mat = !removed_sets.material.is_empty();
+    let has_removed_bounds = !removed_sets.bounds.is_empty();
+    watch.told_next.clear();
+    {
+        let WatchedDrawn { seen: watch_seen, told_next, candidates_buf, .. } = watch;
+        for &r in candidates_buf.iter() {
+            let views: &[ModelView] = if r == FormId::PLAYER_REF {
+                &[ModelView::ThirdPerson, ModelView::FirstPerson]
+            } else { &[ModelView::Reference] };
+            if watch_seen.contains(&r.0) && (index.drawn_flat(r.0).is_some() || views.iter().any(|v| index.root_of(r.0, *v).is_some())) {
+                told_next.push(r.0);
             }
-            if flat_published.get(&r.0).is_some_and(|(m, rev)| m == model && *rev == *flat_revision)
-                && game.scene.has_tree(r, ModelView::Reference)
-            {
-                continue;
-            }
-            let Some(d) = data.as_deref() else { continue };
-            let file = files.entry(model.to_string()).or_insert_with(|| file_tree(d, model));
-            let table = tables.entry(model.to_string()).or_insert_with(|| material_table(d, model));
-            let tree = file_scene(r, file, table, held, materials);
-            if logged.insert(r.0 ^ 0x4000_0000) {
-                info!("nif mirror: {:08X} told from its model file {model:?} (drawn flat), {} nodes, first {:?}", r.0, tree.len(), tree.iter().take(4).map(|n| n.name.as_str()).collect::<Vec<_>>());
-            }
-            game.scene.set_tree(r, tree);
-            flat_published.insert(r.0, (model.to_string(), *flat_revision));
-            continue;
-        }
-        flat_published.remove(&r.0);
-        for &view in views {
-            let Some(root) = index.root_of(r.0, view) else {
-                // Each such reference is counted once per run and told in one line per
-                // frame below: a load order whose scripts give runtime nodes to thousands
-                // of forms watches them all, and a line each flooded the log [design].
-                if logged.insert(r.0) {
-                    undrawn_new += 1;
-                    undrawn_first.get_or_insert(r.0);
+            if let Some(model) = index.drawn_flat(r.0) {
+                for &view in views {
+                    published_models.remove(&(r.0, view));
                 }
-                published_models.remove(&(r.0, view));
-                game.scene.forget_model(r, view);
-                // No first-person rig will come (the body failed or has none, or this run
-                // draws no player body): what waits for it stops waiting (#7900).
-                if r == FormId::PLAYER_REF && view == ModelView::FirstPerson && rigs.1.as_deref().is_none_or(|p| p.first_person_built() == Some(false)) {
-                    game.scene.set_model_missing(r, view);
-                }
-                continue;
-            };
-            // A rig resource can outlive the root's drawable Transform query.
-            // Observing that absence must not publish authority for a later node.
-            if nodes.get(root).is_err() {
-                published_models.remove(&(r.0, view));
-                game.scene.forget_model(r, view);
-                continue;
-            }
-            // A player rig's root is told in the reference's own frame (its position and
-            // angles), as the world positions compose it back (`fnv_game::nif_blocks::
-            // node_place`): its pose, not the entity's transform, which the first-person
-            // lens holds at the eye and the third person in the world. Without it a
-            // first-person node's world position was the player's feet [observed: B42
-            // True Leaning's `B42TLCamB` at the feet, its sideways ray along the ground].
-            let posed = rigs.1.as_deref().filter(|_| r == FormId::PLAYER_REF).and_then(|p| p.posed_root(view == ModelView::FirstPerson));
-            let placed = sim.as_deref().and_then(|s| s.world.peek(r)).map(|s| (s.pos, s.rot));
-            let root_told = posed.zip(placed).map(|(p, (rp, ra))| {
-                let rr = Quat::from_euler(EulerRot::ZYX, ra[2], ra[1], ra[0]);
-                Transform { translation: rr.inverse() * (p.translation - Vec3::from(rp)), rotation: rr.inverse() * p.rotation, scale: p.scale }
-            });
-            let rig_entry = index.rig_of(r.0, view);
-            let is_rig_root = rig_entry.is_some_and(|rig| rig.root == root);
-            let has_placed_particles = view != ModelView::FirstPerson && placed_particle_refs.contains(&r.0);
-            let assets_changed = assets.as_ref().is_some_and(DetectChanges::is_changed);
-            let mut resolved_model: Option<Option<String>> = None;
-            // Fast path: check cached subtree entities without calling rig_names_ref or walk_ref.
-            // Tier 1 skips Vec<SceneNode> rebuilding completely when nothing changed.
-            // Tier 2 (animation-only / bound-only / hidden-only) reuses cached names, materials,
-            // properties, and unchanged Euler angles without tree walks or hash lookups [design].
-            if let (Some((changed_struct, changed_vis, changed_mat)), Some(cached)) =
-                (changed_nodes, published_models.get_mut(&(r.0, view)))
-            {
-                let rig_matches = match (&cached.skel, rig_entry) {
-                    (Some(cached_skel), Some(live)) => {
-                        std::sync::Arc::ptr_eq(cached_skel, live.skel)
-                            && cached.rig_nodes.as_slice() == live.nodes
-                    }
-                    (None, None) => cached.rig_nodes.is_empty(),
-                    _ => false,
-                };
-                let key_meta_matches = !has_placed_particles
-                    && !cached.key.has_placed_particles
-                    && !dirty_refs.contains(&r.0)
-                    && cached.key.root == root
-                    && cached.key.is_rig_root == is_rig_root
-                    && rig_matches
-                    && cached.key.has_data == data.is_some()
-                    && cached.key.has_assets == assets.is_some()
-                    && game.scene.has_tree(r, view);
-                if key_meta_matches && !cached.has_attached_emitters {
-                    let mut struct_ok = !changed_struct.contains(root)
-                        && !removed_sets.structure.contains(&root)
-                        && !changed_mat.contains(root)
-                        && !removed_sets.material.contains(&root);
-                    let mut vis_bounds_changed = changed_vis.contains(root) || removed_sets.visual.contains(&root);
-                    let mut any_transform_changed = false;
-                    if struct_ok {
-                        for (&(e, _), &had_transform) in cached.walked.iter().zip(&cached.walked_has_transform) {
-                            if changed_struct.contains(e)
-                                || removed_sets.structure.contains(&e)
-                                || changed_mat.contains(e)
-                                || removed_sets.material.contains(&e)
-                            {
-                                struct_ok = false;
-                                break;
-                            }
-                            if !vis_bounds_changed && (changed_vis.contains(e) || removed_sets.visual.contains(&e)) {
-                                vis_bounds_changed = true;
-                            }
-                            match nodes.get_mut(e) {
-                                Ok(n) => {
-                                    if !had_transform {
-                                        struct_ok = false;
-                                        break;
-                                    }
-                                    if n.1.is_changed() {
-                                        any_transform_changed = true;
-                                    }
-                                }
-                                Err(_) => {
-                                    if had_transform {
-                                        struct_ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if struct_ok {
-                        // Resolve and verify current MODL before allowing Tier 1 so a same-root
-                        // base/MODL replacement refreshes material and property tables immediately.
-                        let model = if view == ModelView::FirstPerson { None }
-                            else { fnv_game::nif_blocks::model_of(game, r) };
-                        if model == cached.model {
-                            let mat_ok = !cached.has_live_material_fallback || !assets_changed;
-                            if !vis_bounds_changed
-                                && !any_transform_changed
-                                && mat_ok
-                                && cached.key.root_told == root_told
-                            {
-                                cached.last_checked_epoch = epoch;
-                                continue;
-                            }
-                            if vis_bounds_changed {
-                                cached.bounds = compute_node_bounds(&cached.walked, &globals, &boxes, bounds_scratch);
-                            }
-                            let refresh_live_mats = cached.has_live_material_fallback && assets_changed;
-                            let mut tree = Vec::with_capacity(cached.nodes.len());
-                            let mut aborted = false;
-                            for c in &mut cached.nodes {
-                                let Ok((_, raw_t, _, hidden, _, _, _)) = nodes.get(c.entity) else {
-                                    aborted = true;
-                                    break;
-                                };
-                                let t = root_told.filter(|_| c.is_rig_root_node).unwrap_or(*raw_t);
-                                let rotation = if t.rotation == c.last_rot {
-                                    c.last_euler
-                                } else {
-                                    let (z, y, x) = t.rotation.inverse().to_euler(EulerRot::ZYX);
-                                    let euler = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
-                                    c.last_rot = t.rotation;
-                                    c.last_euler = euler;
-                                    euler
-                                };
-                                if refresh_live_mats && c.uses_live_material {
-                                    c.material = if view == ModelView::FirstPerson {
-                                        live_material_values(c.entity, &drawn, assets.as_deref()).map(|live| {
-                                            (!materials.is_empty())
-                                                .then(|| materials.get(&(r.0, view, c.shown.clone())).copied())
-                                                .flatten()
-                                                .unwrap_or(live)
-                                        })
-                                    } else {
-                                        live_material_values(c.entity, &drawn, assets.as_deref())
-                                    };
-                                }
-                                let info = NodeInfo {
-                                    identity: Some(SceneIdentity { model: root.to_bits(), node: c.entity.to_bits() }),
-                                    bound: cached.bounds[c.walked_index],
-                                    emitter: None,
-                                    alpha: c.alpha,
-                                    stencil: c.stencil,
-                                };
-                                tree.push(SceneNode {
-                                    name: c.shown.clone(),
-                                    parent: c.parent,
-                                    translation: t.translation.to_array(),
-                                    rotation,
-                                    scale: t.scale.x,
-                                    flags: c.attached_flags_base | u32::from(hidden),
-                                    material: c.material,
-                                    info: Some(Box::new(info)),
-                                });
-                            }
-                            if !aborted {
-                                cached.key.root_told = root_told;
-                                cached.last_checked_epoch = epoch;
-                                #[cfg(test)]
-                                {
-                                    *fast_updates += 1;
-                                }
-                                game.scene.set_identified_model_for(r, view, root.to_bits(), tree);
-                                continue;
-                            }
-                        }
-                        resolved_model = Some(model);
-                    }
-                }
-            }
-            let rig = rig_cache.entry((r.0, view)).or_insert_with(|| index.rig_names_ref(r.0, view));
-            let walked = walk_ref(root, &nodes, rig);
-            let publish_key = PublishedModelKey {
-                root,
-                is_rig_root,
-                root_told,
-                node_count: walked.len(),
-                has_data: data.is_some(),
-                has_assets: assets.is_some(),
-                has_placed_particles,
-            };
-            // Per-view cache keys do not establish per-view file ownership. Until
-            // the first-person model's actual shape source is supplied, metadata
-            // from MODL/placed systems of the reference is unavailable for that rig.
-            let model = resolved_model.unwrap_or_else(|| {
-                if view == ModelView::FirstPerson { None }
-                else { fnv_game::nif_blocks::model_of(game, r) }
-            });
-            if let (Some(d), Some(m)) = (data.as_deref(), model.as_deref()) {
-                tables.entry(m.to_string()).or_insert_with(|| material_table(d, m));
-                props.entry(m.to_string()).or_insert_with(|| property_table(d, m));
-            }
-            let table = model.as_deref().and_then(|m| tables.get(m));
-            let prop_table = model.as_deref().and_then(|m| props.get(m));
-            let systems: Vec<(String, Option<String>, [f32; 21])> = if !has_placed_particles { Vec::new() } else { particles
-                .as_deref_mut()
-                .map(|p| crate::particles::placed_systems(p, r.0).into_iter().map(|d| (d.name.clone(), d.emitter.object.clone(), crate::particles::script_values(d))).collect())
-                .unwrap_or_default() };
-            let bounds = compute_node_bounds(&walked, &globals, &boxes, bounds_scratch);
-            let mut attached_emitters: HashMap<Entity, Vec<EmitterSummary>> = HashMap::new();
-            let mut has_attached_emitters = false;
-            if let Some(p) = particles.as_deref_mut() {
-                for &(e, _) in &walked {
-                    if let Some(owner) = nodes.get(e).ok().and_then(|n| n.5).and_then(|a| a.emitter_owner) {
-                        has_attached_emitters = true;
-                        attached_emitters.entry(owner).or_insert_with(|| {
-                            crate::particles::instance_systems(p, owner)
-                                .into_iter()
-                                .map(|d| (d.name.clone(), d.emitter.object.clone(), crate::particles::script_values(d)))
-                                .collect()
-                        });
-                    }
-                }
-            } else {
-                has_attached_emitters = walked.iter().any(|&(e, _)| nodes.get(e).ok().and_then(|n| n.5).and_then(|a| a.emitter_owner).is_some());
-            }
-            let mut seen: HashMap<CiStr<'_>, u32> = HashMap::with_capacity(walked.len());
-            let mut walked_has_transform = Vec::with_capacity(walked.len());
-            let mut cached_nodes = Vec::with_capacity(walked.len());
-            let mut has_live_material_fallback = false;
-            let mut tree: Vec<SceneNode> = Vec::with_capacity(walked.len());
-            for (k, &(e, parent)) in walked.iter().enumerate() {
-                let base = name_of_ref(e, &nodes, rig);
-                let Ok((_, t, _, hidden, _, attached, _)) = nodes.get(e) else {
-                    walked_has_transform.push(false);
+                if flat_published.get(&r.0).is_some_and(|(m, rev)| m == model && *rev == *flat_revision)
+                    && game.scene.has_tree(r, ModelView::Reference)
+                {
                     continue;
-                };
-                walked_has_transform.push(true);
-                let is_rig_root_node = k == 0 && rig.root == Some(e);
-                let t = root_told.filter(|_| is_rig_root_node).unwrap_or(*t);
-                // A name seen before gets ":0", ":1" … [observed: "Object", "Object:0"].
-                let n = seen.entry(CiStr(base)).or_insert(0);
-                let shown = if *n == 0 { base.to_string() } else { format!("{base}:{}", *n - 1) };
-                *n += 1;
-                // Told in the scripts' angles: the drawn rotation's inverse (`apply_value`).
-                let (z, y, x) = t.rotation.inverse().to_euler(EulerRot::ZYX);
-                let euler = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
-                let mut uses_live_material = false;
-                let material = if let Some(attached) = attached {
-                    attachment_materials.get(&e).copied().or(attached.material)
-                } else if view == ModelView::FirstPerson {
-                    uses_live_material = drawn.get(e).is_ok_and(|(m, blend, ..)| m.is_some() || blend.is_some());
-                    live_material_values(e, &drawn, assets.as_deref()).map(|live| {
-                        (!materials.is_empty())
-                            .then(|| materials.get(&(r.0, view, shown.clone())).copied())
-                            .flatten()
-                            .unwrap_or(live)
-                    })
-                } else {
-                    let from_override = (!materials.is_empty())
-                        .then(|| materials.get(&(r.0, view, shown.clone())).copied())
-                        .flatten();
-                    let from_table = from_override.or_else(|| table.and_then(|t| t.get(base)).copied());
-                    from_table.or_else(|| {
-                        uses_live_material = drawn.get(e).is_ok_and(|(m, blend, ..)| m.is_some() || blend.is_some());
-                        live_material_values(e, &drawn, assets.as_deref())
-                    })
-                };
-                has_live_material_fallback |= uses_live_material;
-                let (alpha, stencil) = if let Some(attached) = attached {
-                    (
-                        attachment_alpha.get(&e).copied().or(attached.source.alpha),
-                        attachment_stencil.get(&e).copied().or(attached.source.stencil),
-                    )
-                } else {
-                    let (base_alpha, base_stencil) = prop_table.and_then(|p| p.get(base)).copied().unwrap_or_default();
-                    (
-                        (!alpha_props.is_empty()).then(|| alpha_props.get(&(r.0, view, shown.clone())).copied()).flatten().or(base_alpha),
-                        (!stencil_props.is_empty()).then(|| stencil_props.get(&(r.0, view, shown.clone())).copied()).flatten().or(base_stencil),
-                    )
-                };
-                let emitter = if let Some(attached) = attached {
-                    attached.emitter_owner
-                        .and_then(|owner| attached_emitters.get(&owner))
-                        .and_then(|list| list.iter().find(|(n, o, _)| n.eq_ignore_ascii_case(base) || o.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(base))).map(|s| s.2))
-                } else {
-                    systems.iter().find(|(n, o, _)| n.eq_ignore_ascii_case(base) || o.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(base))).map(|s| s.2)
-                };
-                let attached_flags_base = attached.map_or(0, |n| n.source.flags & !1);
-                let info = NodeInfo { identity: Some(SceneIdentity { model: root.to_bits(), node: e.to_bits() }), bound: bounds[k], emitter, alpha, stencil };
-                cached_nodes.push(CachedSceneNode {
-                    entity: e,
-                    walked_index: k,
-                    parent,
-                    is_rig_root_node,
-                    shown: shown.clone(),
-                    attached_flags_base,
-                    material,
-                    alpha,
-                    stencil,
-                    uses_live_material,
-                    last_rot: t.rotation,
-                    last_euler: euler,
-                });
-                tree.push(SceneNode {
-                    name: shown,
-                    parent,
-                    translation: t.translation.to_array(),
-                    rotation: euler,
-                    scale: t.scale.x,
-                    flags: attached_flags_base | u32::from(hidden),
-                    material,
-                    info: Some(Box::new(info)),
-                });
-            }
-            // A model drawn without its nodes' names, or without node entities (a cell model's,
-            // TestTraps' pitching machine, #3128), is told from its file instead, as
-            // a flat-drawn item is, so scripts and FireWeapon find its nodes by name.
-            let unnamed = tree.iter().all(|n| n.name.is_empty() || n.name.starts_with(':'));
-            if let (true, ModelView::Reference, Some(d), Some(model)) = (unnamed, view, data.as_deref(), model.as_deref()) {
+                }
+                let Some(d) = data.as_deref() else { continue };
                 let file = files.entry(model.to_string()).or_insert_with(|| file_tree(d, model));
-                if !file.is_empty() {
-                    let table = tables.entry(model.to_string()).or_insert_with(|| material_table(d, model));
-                    let tree = file_scene(r, file, table, held, materials);
-                    if logged.insert(r.0 ^ 0x2000_0000) {
-                        info!("nif mirror: {:08X} drawn without node names: told from its model file {model:?}, {} nodes, first {:?}", r.0, tree.len(), tree.iter().take(4).map(|n| n.name.as_str()).collect::<Vec<_>>());
+                let table = tables.entry(model.to_string()).or_insert_with(|| material_table(d, model));
+                let tree = file_scene(r, file, table, held, materials);
+                if logged.insert(r.0 ^ 0x4000_0000) {
+                    info!("nif mirror: {:08X} told from its model file {model:?} (drawn flat), {} nodes, first {:?}", r.0, tree.len(), tree.iter().take(4).map(|n| n.name.as_str()).collect::<Vec<_>>());
+                }
+                game.scene.set_tree(r, tree);
+                flat_published.insert(r.0, (model.to_string(), *flat_revision));
+                continue;
+            }
+            flat_published.remove(&r.0);
+            for &view in views {
+                let Some(root) = index.root_of(r.0, view) else {
+                    // Each such reference is counted once per run and told in one line per
+                    // frame below: a load order whose scripts give runtime nodes to thousands
+                    // of forms watches them all, and a line each flooded the log [design].
+                    if logged.insert(r.0) {
+                        undrawn_new += 1;
+                        undrawn_first.get_or_insert(r.0);
                     }
                     published_models.remove(&(r.0, view));
-                    game.scene.set_tree(r, tree);
+                    game.scene.forget_model(r, view);
+                    // No first-person rig will come (the body failed or has none, or this run
+                    // draws no player body): what waits for it stops waiting (#7900).
+                    if r == FormId::PLAYER_REF && view == ModelView::FirstPerson && rigs.1.as_deref().is_none_or(|p| p.first_person_built() == Some(false)) {
+                        game.scene.set_model_missing(r, view);
+                    }
+                    continue;
+                };
+                // A rig resource can outlive the root's drawable Transform query.
+                // Observing that absence must not publish authority for a later node.
+                if nodes.get(root).is_err() {
+                    published_models.remove(&(r.0, view));
+                    game.scene.forget_model(r, view);
                     continue;
                 }
-            }
-            if logged.insert(r.0 | 0x8000_0000) {
-                info!("nif mirror: {:08X} told, {} nodes, first {:?}", r.0, tree.len(), tree.iter().take(4).map(|n| n.name.as_str()).collect::<Vec<_>>());
-            }
-            #[cfg(test)]
-            {
-                *full_rebuilds += 1;
-            }
-            game.scene.set_identified_model_for(r, view, root.to_bits(), tree);
-            if has_placed_particles {
-                published_models.remove(&(r.0, view));
-            } else {
-                published_models.insert(
-                    (r.0, view),
-                    PublishedModelCache {
-                        key: publish_key,
-                        skel: rig_entry.map(|rig| std::sync::Arc::clone(rig.skel)),
-                        rig_nodes: rig_entry.map_or_else(Vec::new, |rig| rig.nodes.to_vec()),
-                        walked,
-                        walked_has_transform,
-                        nodes: cached_nodes,
-                        bounds,
-                        model,
-                        has_live_material_fallback,
-                        has_attached_emitters,
-                        last_checked_epoch: epoch,
-                    },
-                );
+                // A player rig's root is told in the reference's own frame (its position and
+                // angles), as the world positions compose it back (`fnv_game::nif_blocks::
+                // node_place`): its pose, not the entity's transform, which the first-person
+                // lens holds at the eye and the third person in the world. Without it a
+                // first-person node's world position was the player's feet [observed: B42
+                // True Leaning's `B42TLCamB` at the feet, its sideways ray along the ground].
+                let posed = rigs.1.as_deref().filter(|_| r == FormId::PLAYER_REF).and_then(|p| p.posed_root(view == ModelView::FirstPerson));
+                let placed = sim.as_deref().and_then(|s| s.world.peek(r)).map(|s| (s.pos, s.rot));
+                let root_told = posed.zip(placed).map(|(p, (rp, ra))| root_in_reference(p, rp, ra));
+                let rig_entry = index.rig_of(r.0, view);
+                let is_rig_root = rig_entry.is_some_and(|rig| rig.root == root);
+                let has_placed_particles = view != ModelView::FirstPerson && placed_particle_refs_scratch.contains(&r.0);
+                // `GetNiBound` is the sole reader of `NodeInfo::bound` and reads `ModelView::Reference`
+                // (player third-person), never `FirstPerson`; skip per-node bounds entirely when no
+                // script calls `GetNiBound` or on the first-person rig [design, #10864].
+                let want_bounds = view != ModelView::FirstPerson && game.scene.needs_bounds();
+                let mut resolved_model: Option<Option<String>> = None;
+                // Fast path: check cached subtree entities without calling rig_names_ref or walk_ref.
+                // Tier 1 skips updating completely when nothing changed.
+                // Tier 2 (animation-only / bound-only / hidden-only / live-material-only) updates the
+                // already-published `SceneMirror` tree in place without allocating `Vec`/`String`/`Box`
+                // or re-querying ECS nodes [design, #10864].
+                if let (Some((changed_struct, changed_bounds, changed_mat)), Some(cached)) =
+                    (changed_nodes, published_models.get_mut(&(r.0, view)))
+                {
+                    let rig_matches = match (&cached.skel, rig_entry) {
+                        (Some(cached_skel), Some(live)) => {
+                            std::sync::Arc::ptr_eq(cached_skel, live.skel)
+                                && cached.rig_nodes.as_slice() == live.nodes
+                        }
+                        (None, None) => cached.rig_nodes.is_empty(),
+                        _ => false,
+                    };
+                    let key_meta_matches = !has_placed_particles
+                        && !cached.key.has_placed_particles
+                        && !dirty_refs.contains(&r.0)
+                        && cached.key.root == root
+                        && cached.key.is_rig_root == is_rig_root
+                        && rig_matches
+                        && cached.key.has_data == data.is_some()
+                        && cached.key.has_assets == assets.is_some()
+                        && cached.key.has_bounds == want_bounds
+                        && game.scene.has_tree(r, view);
+                    if key_meta_matches && !cached.has_attached_emitters {
+                        let mut struct_ok = !changed_struct.contains(root)
+                            && !(has_removed_struct && removed_sets.structure.contains(&root))
+                            && !changed_mat.contains(root)
+                            && !(has_removed_mat && removed_sets.material.contains(&root));
+                        let mut bounds_changed = want_bounds
+                            && (changed_bounds.contains(root)
+                                || (has_removed_bounds && removed_sets.bounds.contains(&root)));
+                        let root_told_changed = cached.key.root_told != root_told;
+                        dirty_nodes_scratch.clear();
+                        if struct_ok {
+                            let mut node_idx = 0usize;
+                            for (&(e, _), &had_transform) in cached.walked.iter().zip(&cached.walked_has_transform) {
+                                if (has_removed_struct && removed_sets.structure.contains(&e))
+                                    || changed_mat.contains(e)
+                                    || (has_removed_mat && removed_sets.material.contains(&e))
+                                {
+                                    struct_ok = false;
+                                    break;
+                                }
+                                if want_bounds
+                                    && !bounds_changed
+                                    && (changed_bounds.contains(e)
+                                        || (has_removed_bounds && removed_sets.bounds.contains(&e)))
+                                {
+                                    bounds_changed = true;
+                                }
+                                match nodes.get_mut(e) {
+                                    Ok(n) => {
+                                        if !had_transform
+                                            || n.0.as_ref().is_some_and(DetectChanges::is_changed)
+                                            || n.2.as_ref().is_some_and(DetectChanges::is_changed)
+                                            || n.4.as_ref().is_some_and(DetectChanges::is_changed)
+                                            || n.5.as_ref().is_some_and(DetectChanges::is_changed)
+                                        {
+                                            struct_ok = false;
+                                            break;
+                                        }
+                                        let c = &cached.nodes[node_idx];
+                                        debug_assert_eq!(c.entity, e);
+                                        let hidden = n.3;
+                                        if n.1.is_changed()
+                                            || hidden != c.last_hidden
+                                            || (root_told_changed && c.is_rig_root_node)
+                                        {
+                                            dirty_nodes_scratch.push((node_idx, *n.1, hidden));
+                                        }
+                                        node_idx += 1;
+                                    }
+                                    Err(_) => {
+                                        if had_transform || changed_struct.contains(e) {
+                                            struct_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if struct_ok {
+                            // Verify current MODL before allowing Tier 1/2 so a same-root
+                            // base/MODL replacement refreshes material and property tables immediately.
+                            let model_ok = view == ModelView::FirstPerson
+                                || fnv_game::nif_blocks::model_of_matches(game, r, cached.model.as_deref());
+                            if model_ok {
+                                live_mat_updates_scratch.clear();
+                                if assets_changed && !cached.live_mat_indices.is_empty() {
+                                    for &idx in &cached.live_mat_indices {
+                                        let c = &cached.nodes[idx];
+                                        let new_mat = if view == ModelView::FirstPerson {
+                                            live_material_values(c.entity, &drawn, assets.as_deref()).map(|live| {
+                                                (!materials.is_empty())
+                                                    .then(|| materials.get(&(r.0, view, c.shown.clone())).copied())
+                                                    .flatten()
+                                                    .unwrap_or(live)
+                                            })
+                                        } else {
+                                            live_material_values(c.entity, &drawn, assets.as_deref())
+                                        };
+                                        if new_mat != c.material {
+                                            live_mat_updates_scratch.push((idx, new_mat));
+                                        }
+                                    }
+                                }
+                                if !bounds_changed
+                                    && dirty_nodes_scratch.is_empty()
+                                    && live_mat_updates_scratch.is_empty()
+                                    && !root_told_changed
+                                {
+                                    cached.last_checked_epoch = epoch;
+                                    continue;
+                                }
+                                if bounds_changed {
+                                    compute_node_bounds_into(
+                                        &cached.walked,
+                                        &globals,
+                                        &boxes,
+                                        bounds_scratch,
+                                        &mut cached.bounds,
+                                    );
+                                }
+                                let updated_in_place = game.scene.update_identified_tree_in_place(
+                                    r,
+                                    view,
+                                    root.to_bits(),
+                                    cached.nodes.len(),
+                                    |tree| {
+                                        for &(idx, raw_t, hidden) in dirty_nodes_scratch.iter() {
+                                            let c = &mut cached.nodes[idx];
+                                            let t = root_told.filter(|_| c.is_rig_root_node).unwrap_or(raw_t);
+                                            let rotation = if t.rotation == c.last_rot {
+                                                c.last_euler
+                                            } else {
+                                                let (z, y, x) = t.rotation.inverse().to_euler(EulerRot::ZYX);
+                                                let euler = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
+                                                c.last_rot = t.rotation;
+                                                c.last_euler = euler;
+                                                euler
+                                            };
+                                            c.last_hidden = hidden;
+                                            let node = &mut tree[idx];
+                                            node.translation = t.translation.to_array();
+                                            node.rotation = rotation;
+                                            node.scale = t.scale.x;
+                                            node.flags = c.attached_flags_base | u32::from(hidden);
+                                        }
+                                        for &(idx, new_mat) in live_mat_updates_scratch.iter() {
+                                            cached.nodes[idx].material = new_mat;
+                                            tree[idx].material = new_mat;
+                                        }
+                                        if bounds_changed {
+                                            for (node, c) in tree.iter_mut().zip(&cached.nodes) {
+                                                let Some(info) = node.info.as_mut() else {
+                                                    return false;
+                                                };
+                                                info.bound = cached.bounds[c.walked_index];
+                                            }
+                                        }
+                                        true
+                                    },
+                                );
+                                if updated_in_place {
+                                    cached.key.root_told = root_told;
+                                    cached.last_checked_epoch = epoch;
+                                    #[cfg(test)]
+                                    {
+                                        *fast_updates += 1;
+                                    }
+                                    continue;
+                                }
+                                resolved_model = Some(cached.model.clone());
+                            }
+                        }
+                    }
+                }
+                let rig = rig_cache.entry((r.0, view)).or_insert_with(|| index.rig_names_ref(r.0, view));
+                let walked = walk_ref(root, &nodes, rig);
+                let publish_key = PublishedModelKey {
+                    root,
+                    is_rig_root,
+                    root_told,
+                    node_count: walked.len(),
+                    has_data: data.is_some(),
+                    has_assets: assets.is_some(),
+                    has_placed_particles,
+                    has_bounds: want_bounds,
+                };
+                // Per-view cache keys do not establish per-view file ownership. Until
+                // the first-person model's actual shape source is supplied, metadata
+                // from MODL/placed systems of the reference is unavailable for that rig.
+                let model = resolved_model.unwrap_or_else(|| {
+                    if view == ModelView::FirstPerson { None }
+                    else { fnv_game::nif_blocks::model_of(game, r) }
+                });
+                if let (Some(d), Some(m)) = (data.as_deref(), model.as_deref()) {
+                    tables.entry(m.to_string()).or_insert_with(|| material_table(d, m));
+                    props.entry(m.to_string()).or_insert_with(|| property_table(d, m));
+                }
+                let table = model.as_deref().and_then(|m| tables.get(m));
+                let prop_table = model.as_deref().and_then(|m| props.get(m));
+                let systems: Vec<(String, Option<String>, [f32; 21])> = if !has_placed_particles { Vec::new() } else { particles
+                    .as_deref_mut()
+                    .map(|p| crate::particles::placed_systems(p, r.0).into_iter().map(|d| (d.name.clone(), d.emitter.object.clone(), crate::particles::script_values(d))).collect())
+                    .unwrap_or_default() };
+                let mut bounds = Vec::new();
+                if want_bounds {
+                    bounds.reserve(walked.len());
+                    compute_node_bounds_into(&walked, &globals, &boxes, bounds_scratch, &mut bounds);
+                }
+                let mut attached_emitters: HashMap<Entity, Vec<EmitterSummary>> = HashMap::new();
+                let mut has_attached_emitters = false;
+                if let Some(p) = particles.as_deref_mut() {
+                    for &(e, _) in &walked {
+                        if let Some(owner) = nodes.get(e).ok().and_then(|n| n.5).and_then(|a| a.emitter_owner) {
+                            has_attached_emitters = true;
+                            attached_emitters.entry(owner).or_insert_with(|| {
+                                crate::particles::instance_systems(p, owner)
+                                    .into_iter()
+                                    .map(|d| (d.name.clone(), d.emitter.object.clone(), crate::particles::script_values(d)))
+                                    .collect()
+                            });
+                        }
+                    }
+                } else {
+                    has_attached_emitters = walked.iter().any(|&(e, _)| nodes.get(e).ok().and_then(|n| n.5).and_then(|a| a.emitter_owner).is_some());
+                }
+                let mut seen: HashMap<CiStr<'_>, u32> = HashMap::with_capacity(walked.len());
+                let mut walked_has_transform = Vec::with_capacity(walked.len());
+                let mut cached_nodes = Vec::with_capacity(walked.len());
+                let mut live_mat_indices = Vec::new();
+                let mut tree: Vec<SceneNode> = Vec::with_capacity(walked.len());
+                for (k, &(e, parent)) in walked.iter().enumerate() {
+                    let base = name_of_ref(e, &nodes, rig);
+                    let Ok((_, t, _, hidden, _, attached, _)) = nodes.get(e) else {
+                        walked_has_transform.push(false);
+                        continue;
+                    };
+                    let attached = attached.as_deref();
+                    walked_has_transform.push(true);
+                    let is_rig_root_node = k == 0 && rig.root == Some(e);
+                    let t = root_told.filter(|_| is_rig_root_node).unwrap_or(*t);
+                    // A name seen before gets ":0", ":1" … [observed: "Object", "Object:0"].
+                    let n = seen.entry(CiStr(base)).or_insert(0);
+                    let shown = if *n == 0 { base.to_string() } else { format!("{base}:{}", *n - 1) };
+                    *n += 1;
+                    // Told in the scripts' angles: the drawn rotation's inverse (`apply_value`).
+                    let (z, y, x) = t.rotation.inverse().to_euler(EulerRot::ZYX);
+                    let euler = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
+                    let mut uses_live_material = false;
+                    let material = if let Some(shared) = shared_materials.get(&e) {
+                        Some(*shared)
+                    } else if let Some(attached) = attached {
+                        attachment_materials.get(&e).copied().or(attached.material)
+                    } else if view == ModelView::FirstPerson {
+                        uses_live_material = drawn.get(e).is_ok_and(|(m, blend, ..)| m.is_some() || blend.is_some());
+                        live_material_values(e, &drawn, assets.as_deref()).map(|live| {
+                            (!materials.is_empty())
+                                .then(|| materials.get(&(r.0, view, shown.clone())).copied())
+                                .flatten()
+                                .unwrap_or(live)
+                        })
+                    } else {
+                        let from_override = (!materials.is_empty())
+                            .then(|| materials.get(&(r.0, view, shown.clone())).copied())
+                            .flatten();
+                        let from_table = from_override.or_else(|| table.and_then(|t| t.get(base)).copied());
+                        from_table.or_else(|| {
+                            uses_live_material = drawn.get(e).is_ok_and(|(m, blend, ..)| m.is_some() || blend.is_some());
+                            live_material_values(e, &drawn, assets.as_deref())
+                        })
+                    };
+                    let (alpha, stencil) = if let Some(attached) = attached {
+                        (
+                            attachment_alpha.get(&e).copied().or(attached.source.alpha),
+                            attachment_stencil.get(&e).copied().or(attached.source.stencil),
+                        )
+                    } else {
+                        let (base_alpha, base_stencil) = prop_table.and_then(|p| p.get(base)).copied().unwrap_or_default();
+                        (
+                            (!alpha_props.is_empty()).then(|| alpha_props.get(&(r.0, view, shown.clone())).copied()).flatten().or(base_alpha),
+                            (!stencil_props.is_empty()).then(|| stencil_props.get(&(r.0, view, shown.clone())).copied()).flatten().or(base_stencil),
+                        )
+                    };
+                    let emitter = if let Some(attached) = attached {
+                        attached.emitter_owner
+                            .and_then(|owner| attached_emitters.get(&owner))
+                            .and_then(|list| list.iter().find(|(n, o, _)| n.eq_ignore_ascii_case(base) || o.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(base))).map(|s| s.2))
+                    } else {
+                        systems.iter().find(|(n, o, _)| n.eq_ignore_ascii_case(base) || o.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(base))).map(|s| s.2)
+                    };
+                    let attached_flags_base = attached.map_or(0, |n| n.source.flags & !1);
+                    let info = NodeInfo {
+                        identity: Some(SceneIdentity { model: root.to_bits(), node: e.to_bits() }),
+                        bound: bounds.get(k).copied().flatten(),
+                        emitter,
+                        alpha,
+                        stencil,
+                    };
+                    if uses_live_material {
+                        live_mat_indices.push(cached_nodes.len());
+                    }
+                    cached_nodes.push(CachedSceneNode {
+                        entity: e,
+                        walked_index: k,
+                        is_rig_root_node,
+                        shown: shown.clone(),
+                        attached_flags_base,
+                        material,
+                        last_rot: t.rotation,
+                        last_euler: euler,
+                        last_hidden: hidden,
+                    });
+                    tree.push(SceneNode {
+                        name: shown,
+                        parent,
+                        translation: t.translation.to_array(),
+                        rotation: euler,
+                        scale: t.scale.x,
+                        flags: attached_flags_base | u32::from(hidden),
+                        material,
+                        info: Some(Box::new(info)),
+                    });
+                }
+                // A model drawn without its nodes' names, or without node entities (a cell model's,
+                // TestTraps' pitching machine, #3128), is told from its file instead, as
+                // a flat-drawn item is, so scripts and FireWeapon find its nodes by name.
+                let unnamed = tree.iter().all(|n| n.name.is_empty() || n.name.starts_with(':'));
+                if let (true, ModelView::Reference, Some(d), Some(model)) = (unnamed, view, data.as_deref(), model.as_deref()) {
+                    let file = files.entry(model.to_string()).or_insert_with(|| file_tree(d, model));
+                    if !file.is_empty() {
+                        let table = tables.entry(model.to_string()).or_insert_with(|| material_table(d, model));
+                        let tree = file_scene(r, file, table, held, materials);
+                        if logged.insert(r.0 ^ 0x2000_0000) {
+                            info!("nif mirror: {:08X} drawn without node names: told from its model file {model:?}, {} nodes, first {:?}", r.0, tree.len(), tree.iter().take(4).map(|n| n.name.as_str()).collect::<Vec<_>>());
+                        }
+                        published_models.remove(&(r.0, view));
+                        game.scene.set_tree(r, tree);
+                        continue;
+                    }
+                }
+                if logged.insert(r.0 | 0x8000_0000) {
+                    info!("nif mirror: {:08X} told, {} nodes, first {:?}", r.0, tree.len(), tree.iter().take(4).map(|n| n.name.as_str()).collect::<Vec<_>>());
+                }
+                #[cfg(test)]
+                {
+                    *full_rebuilds += 1;
+                }
+                game.scene.set_identified_model_for(r, view, root.to_bits(), tree);
+                if has_placed_particles {
+                    published_models.remove(&(r.0, view));
+                } else {
+                    published_models.insert(
+                        (r.0, view),
+                        PublishedModelCache {
+                            key: publish_key,
+                            skel: rig_entry.map(|rig| std::sync::Arc::clone(rig.skel)),
+                            rig_nodes: rig_entry.map_or_else(Vec::new, |rig| rig.nodes.to_vec()),
+                            walked,
+                            walked_has_transform,
+                            live_mat_indices,
+                            nodes: cached_nodes,
+                            bounds,
+                            model,
+                            has_attached_emitters,
+                            last_checked_epoch: epoch,
+                        },
+                    );
+                }
             }
         }
     }
     published_models.retain(|_, c| c.last_checked_epoch == epoch && nodes.get(c.key.root).is_ok());
-    watch.told = told_now;
+    std::mem::swap(&mut watch.told, &mut watch.told_next);
     if let Some(first) = undrawn_first {
         info!("nif mirror: {undrawn_new} more watched reference(s) not drawn, first {first:08X}");
     }
@@ -2367,6 +2641,24 @@ fn mirror_game_impl(
                 _ => None,
             });
         game.scene.set_vertices(r, &node, verts);
+    }
+    // Report every live actor rig's 3D lifecycle to code mods, not only references
+    // watched by NIF-block scripts [design, #10521]. Skipped when no code-mod host
+    // is attached so sessions without code mods pay zero per-frame work.
+    if game.scene.tracks_code_mod_transitions() {
+        let player_third = rigs
+            .1
+            .as_deref()
+            .and_then(|p| p.script_rig_ref(false))
+            .map(|(root, _, _)| root)
+            .filter(|&root| nodes.get(root).is_ok())
+            .map(|root| (FormId::PLAYER_REF, root.to_bits()));
+        let actors = rigs
+            .0
+            .iter()
+            .filter(|&(root, _)| nodes.get(root).is_ok())
+            .map(|(root, rig)| (FormId(rig.reference), root.to_bits()));
+        game.scene.sync_actor_3d(actors.chain(player_third));
     }
 }
 
@@ -2395,6 +2687,34 @@ mod camera_overlay_tests;
 #[cfg(test)]
 #[path = "nif_mirror/visual_index_tests.rs"]
 mod visual_index_tests;
+
+/// Apply a `SceneEdit::Flags` / `SceneEdit::ChildFlags` bit-0 visibility edit to `entity`
+/// and, when `entity` is a hidden-ancestor wrapper carrying [`nvf_assets::actor::NifHiddenGroup`],
+/// synchronize every replica of that logical `(actor_root, part_instance, block)` across
+/// distinct attachment bases [design].
+fn apply_nif_hidden_flags(world: &mut World, entity: Entity, flags: u32) {
+    let targets: Vec<Entity> = if let Some(&group) = world.get::<nvf_assets::actor::NifHiddenGroup>(entity) {
+        let mut q = world.query::<(Entity, &nvf_assets::actor::NifHiddenGroup)>();
+        q.iter(world).filter(|&(_, &g)| g == group).map(|(e, _)| e).collect()
+    } else {
+        vec![entity]
+    };
+    for target in targets {
+        let Ok(mut node) = world.get_entity_mut(target) else { continue };
+        let visibility = if flags & 1 != 0 {
+            node.insert(NifHidden);
+            Visibility::Hidden
+        } else {
+            node.remove::<NifHidden>();
+            Visibility::Inherited
+        };
+        let next_rev = node.get::<NifHiddenRevision>().map_or(1, |r| r.0.wrapping_add(1));
+        node.insert(NifHiddenRevision(next_rev));
+        if !node.get_mut::<crate::player_body::BipedShape>().is_some_and(|mut shape| shape.remember_visibility(visibility)) {
+            node.insert(visibility);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2661,6 +2981,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn standalone_material_edit_scales_only_unlit_additive_emission() {
+        use fnv_script::vm::XVal;
+
+        let forms = Box::leak(Box::<fnv_sim::FormStore>::default());
+        let refs = Box::leak(Box::<fnv_sim::RefTable>::default());
+        let mut game = crate::outfits::tests::game(fnv_sim::World::new(forms, refs, Default::default()));
+        let r = FormId(1);
+        game.scene.set_tree(r, vec![SceneNode {
+            name: "Card".into(),
+            parent: None,
+            translation: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: 1.0,
+            flags: 0,
+            material: Some([0.0, 0.0, 0.0, 0.5, 0.25, 0.0, 10.0, 1.0, 1.0]),
+            info: None,
+        }]);
+        let args = [XVal::Str("Card".into()), XVal::Num(8.0), XVal::Num(3.0)];
+        fnv_game::nif_blocks::call(&mut game, "setmaterialpropertyvalue", Some(r), &args).unwrap().unwrap();
+        let values = game.scene.node_now(r, "Card").unwrap().material.unwrap();
+        let glow = nvf_assets::nif_spawn::unlit_additive_emission([0.5, 0.25, 0.0], 3.0);
+        let linear = LinearRgba::rgb(1.5, 0.75, 0.0);
+        assert_ne!(glow, linear);
+        for (unlit, alpha_mode, expected) in [
+            (true, AlphaMode::Add, glow),
+            (false, AlphaMode::Add, linear),
+            (true, AlphaMode::Blend, linear),
+        ] {
+            let mut m = nvf_assets::nif_material(StandardMaterial { unlit, alpha_mode, ..default() });
+            let mut promoted = false;
+            set_material(&mut m, &values, 8, &mut promoted);
+            assert_eq!(m.base.emissive, expected);
+        }
+    }
+
     /// Runtime `SetMaterialPropertyValue` trait 7 (material alpha) below `1.0` promotes an
     /// `AlphaMode::Opaque` shape to `AlphaMode::Blend`, restores `AlphaMode::Opaque` when
     /// raised back to `>= 1.0`, and preserves pre-existing `Mask`/`Blend`/`Add` modes.
@@ -2690,6 +3046,16 @@ mod tests {
         assert_eq!(opaque.base.base_color.alpha(), 1.0);
         assert!(!promoted);
 
+        // A shape not drawn by its stored alpha (#8838) starts blended: a part of it shows at a
+        // part of the alpha, and it is drawn opaque at the whole.
+        let mut unseen = nvf_assets::nif_material(StandardMaterial { base_color: Color::NONE, alpha_mode: AlphaMode::Blend, ..default() });
+        unseen.extension.unseen = true;
+        let mut shown = false;
+        set_material(&mut unseen, &emissive_only, 7, &mut shown);
+        assert_eq!((unseen.base.alpha_mode, unseen.base.base_color.alpha()), (AlphaMode::Blend, 0.4));
+        set_material(&mut unseen, &full_opaque, 7, &mut shown);
+        assert!(unseen.base.alpha_mode == AlphaMode::Opaque && !unseen.extension.unseen);
+
         // Pre-existing Mask, Blend, and Add modes are preserved across < 1.0 and >= 1.0 edits.
         for initial_mode in [AlphaMode::Mask(0.5), AlphaMode::Blend, AlphaMode::Add] {
             let mut mat = nvf_assets::nif_material(StandardMaterial {
@@ -2704,6 +3070,71 @@ mod tests {
             assert_eq!(mat.base.alpha_mode, initial_mode);
             assert!(!mat_promoted);
         }
+    }
+
+    #[test]
+    fn first_person_ungrouped_multiplier_edits_start_from_authored_emission() {
+        use fnv_script::vm::XVal;
+        use nvf_assets::material_anim::{Look, StoredLook};
+        use nvf_assets::nif_spawn::unlit_additive_emission;
+        use super::player_models_tests::{call, unpublished_fixture};
+
+        let (mut app, _files, _third, first) = unpublished_fixture();
+        let colour = [1.0, 0.5, 0.0];
+        let emissive = unlit_additive_emission(colour, 2.0);
+        let material = nvf_assets::nif_material(StandardMaterial {
+            unlit: true,
+            alpha_mode: AlphaMode::Add,
+            emissive,
+            ..default()
+        });
+        let source = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(material);
+        let shape = app.world_mut().spawn((
+            Name::new("Card"), Transform::IDENTITY, ChildOf(first.1.nodes[1]),
+            MeshMaterial3d(source.clone()), StoredLook(Look::stored(colour, 2.0, 1.0)),
+        )).id();
+
+        // Watch the first-person tree, then read the separate multiplier before editing.
+        let get = [XVal::Str("Card".into()), XVal::Num(8.0), XVal::Num(2.0)];
+        call(&mut app, "getmaterialpropertyvalue", &get);
+        app.update();
+        assert_eq!(call(&mut app, "getmaterialpropertyvalue", &get), XVal::Num(2.0));
+        for (mult, expected) in [(2.0, emissive), (3.0, unlit_additive_emission(colour, 3.0))] {
+            let args = [XVal::Str("Card".into()), XVal::Num(8.0), XVal::Num(mult), XVal::Num(2.0)];
+            call(&mut app, "setmaterialpropertyvalue", &args);
+            app.update();
+            let drawn = &app.world().get::<MeshMaterial3d<NifMaterial>>(shape).unwrap().0;
+            assert_ne!(drawn, &source, "the edit must reach the private material");
+            assert_eq!(app.world().resource::<Assets<NifMaterial>>().get(drawn).unwrap().base.emissive, expected);
+        }
+    }
+
+    #[test]
+    fn alpha_edit_preserves_live_unlit_additive_emission() {
+        let mut world = World::new();
+        let mut assets = Assets::<NifMaterial>::default();
+        let emissive = LinearRgba::rgb(2.44, 0.53, 0.0);
+        let handle = assets.add(nvf_assets::nif_material(StandardMaterial {
+            unlit: true,
+            alpha_mode: AlphaMode::Add,
+            emissive,
+            ..default()
+        }));
+        let shape = world.spawn((Transform::IDENTITY, MeshMaterial3d(handle.clone()))).id();
+        world.insert_resource(assets);
+
+        let mut values = world
+            .run_system_once(move |drawn: DrawnMaterials, assets: Res<Assets<NifMaterial>>| {
+                live_material_values(shape, &drawn, Some(&assets)).unwrap()
+            })
+            .unwrap();
+        values[7] = 0.25;
+        let mut assets = world.resource_mut::<Assets<NifMaterial>>();
+        let mut m = assets.get_mut(&handle).unwrap();
+        let mut promoted = false;
+        set_material(&mut m, &values, 7, &mut promoted);
+        assert_eq!(m.base.base_color.alpha(), 0.25);
+        assert_eq!(m.base.emissive, emissive);
     }
 
     #[test]
@@ -3148,5 +3579,36 @@ mod tests {
             app.world().resource::<ScriptState>().separate_player_models_enabled(),
             "NifMirrorPlugin::enable_separate_player_models must record separate player models even while ScriptState::rt is None"
         );
+    }
+
+    #[test]
+    fn apply_nif_hidden_flags_synchronizes_only_matching_hidden_group_replicas() {
+        use nvf_assets::actor::NifHiddenGroup;
+        let mut world = World::new();
+        let actor_a = world.spawn_empty().id();
+        let actor_b = world.spawn_empty().id();
+
+        let group = NifHiddenGroup { actor_root: actor_a, part_instance: 1, block: 10 };
+        let replica_1 = world.spawn((NifHidden, Visibility::Hidden, group)).id();
+        let replica_2 = world.spawn((NifHidden, Visibility::Hidden, group)).id();
+        let other_part = world.spawn((NifHidden, Visibility::Hidden, NifHiddenGroup { actor_root: actor_a, part_instance: 2, block: 10 })).id();
+        let other_block = world.spawn((NifHidden, Visibility::Hidden, NifHiddenGroup { actor_root: actor_a, part_instance: 1, block: 20 })).id();
+        let other_actor = world.spawn((NifHidden, Visibility::Hidden, NifHiddenGroup { actor_root: actor_b, part_instance: 1, block: 10 })).id();
+
+        apply_nif_hidden_flags(&mut world, replica_1, 0);
+        for &e in &[replica_1, replica_2] {
+            assert!(!world.entity(e).contains::<NifHidden>());
+            assert_eq!(world.get::<Visibility>(e), Some(&Visibility::Inherited));
+        }
+        for &e in &[other_part, other_block, other_actor] {
+            assert!(world.entity(e).contains::<NifHidden>());
+            assert_eq!(world.get::<Visibility>(e), Some(&Visibility::Hidden));
+        }
+
+        apply_nif_hidden_flags(&mut world, replica_2, 1);
+        for &e in &[replica_1, replica_2] {
+            assert!(world.entity(e).contains::<NifHidden>());
+            assert_eq!(world.get::<Visibility>(e), Some(&Visibility::Hidden));
+        }
     }
 }

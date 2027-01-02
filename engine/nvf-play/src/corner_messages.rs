@@ -18,6 +18,7 @@
 //!   then [observed: hud.md §14.3]), the area is hidden and its clock stands still
 //!   [design], so a message is not used up behind a menu ([`held`], issue #1239).
 
+use fnv_extender::traits::*;
 use crate::interface::{amber, at, bc_supported, file_name, plain_font, set_text, u, Face, Picture, Pictures, Set};
 use crate::message_menu::MessagePanel;
 use crate::script_events::Note;
@@ -250,14 +251,34 @@ pub struct CornerMessagesPlugin;
 
 impl Plugin for CornerMessagesPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<CornerMessages>().add_systems(Update, (note_notices, draw).chain().in_set(crate::PlaySet::Ui));
+        app.init_resource::<CornerMessages>()
+            .add_systems(Update, (note_notices, failing_mods, draw).chain().in_set(crate::PlaySet::Ui));
+    }
+}
+
+/// The corner line for a code mod that keeps failing the same way (#10443).
+pub fn failing_mod_text(id: &str) -> String {
+    fnv_util::words::trf("Code mod {id} is not working: it keeps reporting the same error. The log says which.", &[("id", &id)])
+}
+
+/// A code mod whose same warning or error came again and again (fnv-codemod's log
+/// counts, `take_failing_mods`) is named in the corner once a run: its log line is no
+/// longer written each time, so the player is told the mod is not working [design, #10443].
+pub fn failing_mods(source: Option<Res<crate::codemod_hooks::FailingMods>>, mut told: Local<std::collections::HashSet<String>>, mut corner: ResMut<CornerMessages>) {
+    let Some(source) = source else { return };
+    for (id, line) in (source.0)() {
+        // Both tiers of one mod (gameplay, visual) can fail: it is named once.
+        if told.insert(id.clone()) {
+            warn!("codemod[{id}]: not working: the same error keeps coming ({line}); the player is told");
+            corner.push(Note::from(failing_mod_text(&id)));
+        }
     }
 }
 
 /// A note given to the player (picked up, taken, added by a script or a terminal) is
 /// named in the corner, with the default icon (`fnv_game::Game::file_note`, issue #1163).
 /// One given behind a menu waits for it to close ([`held`]).
-fn note_notices(mut script: Option<ResMut<crate::script::ScriptState>>, mut corner: ResMut<CornerMessages>) {
+fn note_notices(mut script: Option<ResMut<crate::script::ScriptState>>, mut corner: ResMut<CornerMessages>, mut sim: Option<ResMut<crate::sim::SimState>>) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else {
         corner.take_announced();
         return;
@@ -271,9 +292,13 @@ fn note_notices(mut script: Option<ResMut<crate::script::ScriptState>>, mut corn
         info!("note notice: {text}");
         corner.push(Note::from(text));
     }
-    // ShowOff's and ITR's corner-message handlers (#9041); they run on the game's next tick.
+    // ShowOff's and ITR's corner-message handlers (#9041): they run now, in the frame the
+    // line was queued (#9310), in the played world.
     for (text, icon, seconds) in corner.take_announced() {
-        rt.game.notify_corner_message(&text, &icon, seconds);
+        match sim.as_deref_mut() {
+            Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.notify_corner_message(&text, &icon, seconds)),
+            None => rt.game.notify_corner_message(&text, &icon, seconds),
+        }
     }
     let total = corner.total();
     if rt.game.events.is_empty() && (rt.game.hud.corner_queue != total || !rt.game.hud.corner_queue_synced) {
@@ -281,9 +306,16 @@ fn note_notices(mut script: Option<ResMut<crate::script::ScriptState>>, mut corn
     }
 }
 
+/// Whether a script moved the original's message area off the screen (`Messages` far above
+/// or left of it, a mod showing the messages itself): the hand-built area is hidden then
+/// too, its clock running [design: 1000 units, well past any place on the screen].
+fn moved_away(g: &fnv_game::Game) -> bool {
+    ["x", "y"].iter().any(|t| g.ui_tree.get_float(&format!("HUDMainMenu/Messages/{t}")).is_some_and(|v| !(-1000.0..=10000.0).contains(&v)))
+}
+
 // The area's root; the marker lives with the tile HUD's, which hides it while the HUD is
 // drawn from tiles (`crate::tiles::vanilla::hide_hand_built`).
-pub(crate) use crate::tiles::vanilla::MessagesArea as AreaRoot;
+pub use crate::tiles::vanilla::MessagesArea as AreaRoot;
 
 /// A picture or text that carries the interface's colour, to come and go with the
 /// message, and how strongly it is drawn when the message is fully there.
@@ -335,7 +367,7 @@ fn spawn_area(commands: &mut Commands, note: &Note, kit: &mut Kit, data: Option<
 /// menu open; for a terminal in particular a hypothesis; that the original's timers stop
 /// there is not observed: decision, issue #1239]; while an idle holds the camera (the
 /// opening's wake-up, `crate::player::ViewDriven`): only subtitles then [owner
-/// 2026-10-24]; and while a kill camera plays (`crate::kill_cam`) [owner's playtest
+/// 2026-10-24]; and while a kill camera plays (`nvf_play_photo::kill_cam`) [owner's playtest
 /// request #1034].
 pub(crate) fn held(panel_open: bool, state: Option<crate::PlayState>, driven: bool, kill_cam: bool) -> bool {
     panel_open || state.is_some_and(|s| s != crate::PlayState::Playing) || driven || kill_cam
@@ -357,7 +389,7 @@ fn draw(
     mut kit: Local<crate::interface::Kept<Kit>>,
     state: Option<Res<State<crate::PlayState>>>,
     driven: Option<Res<crate::player::ViewDriven>>,
-    (kill_cam, vats, photo, mut rebuild): (Option<Res<crate::kill_cam::KillCam>>, Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::photo_mode::PhotoMode>>, crate::interface::HudRebuild),
+    (kill_cam, vats, photo, mut rebuild): (Option<Res<crate::camera_hooks::KillCamState>>, Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::camera_hooks::PhotoModeState>>, crate::interface::HudRebuild),
 ) {
     // The HUD's lengths at the UI scale (`crate::interface::hud_units`, #1631).
     let _hud = crate::interface::hud_units();
@@ -378,12 +410,13 @@ fn draw(
     // (As under a kill camera while the classic VATS style plays its queued attacks.)
     let cut = kill_cam.is_some_and(|k| k.active()) || vats.is_some_and(|v| v.playing_back());
     // Photo mode holds them as a menu does, hidden with their clocks stopped, like the
-    // rest of the HUD (`crate::photo_mode`; its "Photo saved" is its own).
+    // rest of the HUD (`nvf_play_photo::photo_mode`; its "Photo saved" is its own).
     let photo = photo.is_some_and(|p| p.on);
     let held = held(panel.view.is_some(), state.map(|s| *s.get()), driven.is_some_and(|d| d.0), cut || photo);
+    let away = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| moved_away(&rt.game));
     if !despawned {
         for (_, mut v) in &mut roots {
-            v.set_if_neq(if held { Visibility::Hidden } else { Visibility::Inherited });
+            v.set_if_neq(if held || away { Visibility::Hidden } else { Visibility::Inherited });
         }
     }
     let sync_count = |script: &mut Option<ResMut<crate::script::ScriptState>>, total: usize| {
@@ -615,6 +648,28 @@ mod tests {
         }
     }
 
+    /// The handlers read the played world, not the stand-in the runtime holds between turns.
+    #[test]
+    fn a_corner_messages_handler_reads_the_played_world() {
+        let mut app = corner_test_app();
+        let (forms, refs) = {
+            let mut script = app.world_mut().resource_mut::<crate::script::ScriptState>();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            let handler = r#"SetEventHandler "ITR:OnCornerMessage" (Begin Function {string_var text, int type, string_var icon, string_var sound, float seconds, int meta}
+PrintC "%g" (PlayerREF.GetPos X)
+End)"#;
+            game.run_source(handler, fnv_game::game::RunCtx::default()).unwrap();
+            (game.world.forms, game.world.placed)
+        };
+        let mut world = fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default());
+        world.get(fnv_sim::FormId::PLAYER_REF).unwrap().pos[0] = 25.0;
+        app.insert_resource(crate::sim::SimState { forms, refs, world });
+        assert!(app.world_mut().resource_mut::<CornerMessages>().push(note("Test line", Some(3.0))));
+        app.update();
+        let script = app.world().resource::<crate::script::ScriptState>();
+        assert_eq!(script.rt.as_ref().unwrap().game.console_out, ["25"]);
+    }
+
     fn corner_test_app() -> App {
         let mut app = App::new();
         app.add_plugins(bevy::state::app::StatesPlugin)
@@ -702,8 +757,7 @@ End)"#;
         app.update();
         let mut script = app.world_mut().resource_mut::<crate::script::ScriptState>();
         let game = &mut script.rt.as_mut().unwrap().game;
-        game.console_out.clear();
-        game.tick();
+        // In the frame it was queued (#9310), not on the next tick.
         assert_eq!(game.console_out, ["Challenge completed: Test|3"]);
         game.console_out.clear();
         game.tick();
@@ -948,7 +1002,7 @@ End)"#;
             rt.game.run_source(handler, fnv_game::game::RunCtx::default()).unwrap();
         }
         app.world_mut().resource_mut::<CornerMessages>().push(Note {
-            text: "Critical hit on Radroach's torso".into(),
+            text: "Critical hit on Mudroach's torso".into(),
             icon: Some("interface\\icons\\pain.dds".into()),
             seconds: Some(3.5),
             ..Note::default()
@@ -965,7 +1019,7 @@ End)"#;
             }
         };
         assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue (GetModLocalData \"heard\")"), 1.0, "one message, one call");
-        assert_eq!(string(&mut app, "text"), "Critical hit on Radroach's torso");
+        assert_eq!(string(&mut app, "text"), "Critical hit on Mudroach's torso");
         assert_eq!(string(&mut app, "icon"), "interface\\icons\\pain.dds");
         assert_eq!(run_query_num(app.world_mut(), "SetFunctionValue (GetModLocalData \"seconds\")"), 3.5);
 

@@ -97,7 +97,10 @@ fn armo_with(sig: &[u8; 4], id: u32, edid: &str, slots: u32, dt: f32, male: &str
 const RACE: u32 = 0x100;
 const HAIR: u32 = 0x101;
 const HAIR_DEFAULT: u32 = 0x102;
-const EYES: u32 = 0x103;
+const EYES: u32 = 0x103; // the first the race lists
+const EYES_2: u32 = 0x106;
+const HAIR_WOMEN: u32 = 0x107; // the race lists it; Not Male
+const HAIR_UNLISTED: u32 = 0x108; // for both sexes, not in the race's list
 const BEARD: u32 = 0x104;
 const BROW: u32 = 0x105;
 const OUTFIT: u32 = 0x110; // upper body, DT 2
@@ -133,6 +136,10 @@ const WIGGED: u32 = 0x203;
 const WOMAN: u32 = 0x204; // female, outfit (with a female model), no hair: race default
 const TEMPLATED: u32 = 0x205; // traits + model from LVLN -> BASE; own inventory (wig)
 const MARKER: u32 = 0x206; // names marker_creature.nif
+const MAN_WOMENS_HAIR: u32 = 0x209;
+const WOMAN_WOMENS_HAIR: u32 = 0x20A;
+const MAN_UNLISTED_HAIR: u32 = 0x20B;
+const EYES_SET: u32 = 0x20C; // EYES_2; every other NPC here but MARKER has EYES
 const LEVELED: u32 = 0x300; // LVLN -> BASE
 
 fn plugin_bytes() -> Vec<u8> {
@@ -158,8 +165,8 @@ fn plugin_bytes() -> Vec<u8> {
     race.extend(part(3, Some("Characters\\_Male\\UpperBodyHumanMale.egt"), None));
     race.push(sub(b"FNAM", vec![]));
     race.extend(part(0, Some("Characters\\_Male\\FemaleUpperBody.NIF"), None));
-    race.push(sub(b"HNAM", cat(&[&fid(HAIR), &fid(HAIR_DEFAULT)])));
-    race.push(sub(b"ENAM", fid(EYES)));
+    race.push(sub(b"HNAM", cat(&[&fid(HAIR), &fid(HAIR_DEFAULT), &fid(HAIR_WOMEN)])));
+    race.push(sub(b"ENAM", cat(&[&fid(EYES), &fid(EYES_2)])));
     race.push(sub(b"MNAM", vec![]));
     race.push(sub(b"FGGS", floats(50, 0.5)));
     race.push(sub(b"FGGA", floats(30, 0.0)));
@@ -175,8 +182,14 @@ fn plugin_bytes() -> Vec<u8> {
     let hair = cat(&[
         &record(b"HAIR", HAIR, &[sub(b"EDID", z("HairA")), sub(b"MODL", z("Characters\\Hair\\HairA.NIF")), sub(b"ICON", z("Characters\\Hair\\HairA.dds")), sub(b"DATA", vec![1])]),
         &record(b"HAIR", HAIR_DEFAULT, &[sub(b"EDID", z("HairDefault")), sub(b"MODL", z("Characters\\Hair\\HairBase.NIF")), sub(b"ICON", z("Characters\\Hair\\HairBase.dds")), sub(b"DATA", vec![1])]),
+        // DATA: 1 Playable, 2 Not Male.
+        &record(b"HAIR", HAIR_WOMEN, &[sub(b"EDID", z("HairWomen")), sub(b"MODL", z("Characters\\Hair\\HairWomen.NIF")), sub(b"DATA", vec![3])]),
+        &record(b"HAIR", HAIR_UNLISTED, &[sub(b"EDID", z("HairUnlisted")), sub(b"MODL", z("Characters\\Hair\\HairUnlisted.NIF")), sub(b"DATA", vec![1])]),
     ]);
-    let eyes = record(b"EYES", EYES, &[sub(b"EDID", z("EyeBlue")), sub(b"ICON", z("Characters\\Eyes\\EyeBlue.dds")), sub(b"DATA", vec![1])]);
+    let eyes = cat(&[
+        &record(b"EYES", EYES, &[sub(b"EDID", z("EyeBlue")), sub(b"ICON", z("Characters\\Eyes\\EyeBlue.dds")), sub(b"DATA", vec![1])]),
+        &record(b"EYES", EYES_2, &[sub(b"EDID", z("EyeGreen")), sub(b"ICON", z("Characters\\Eyes\\EyeGreen.dds")), sub(b"DATA", vec![1])]),
+    ]);
     let hdpt = cat(&[
         &record(b"HDPT", BEARD, &[sub(b"EDID", z("Beard")), sub(b"MODL", z("Characters\\Hair\\Beard.nif")), sub(b"DATA", vec![1]), sub(b"HNAM", fid(BROW))]),
         &record(b"HDPT", BROW, &[sub(b"EDID", z("Brow")), sub(b"MODL", z("Characters\\Hair\\EyebrowM.nif")), sub(b"DATA", vec![1])]),
@@ -244,6 +257,10 @@ fn plugin_bytes() -> Vec<u8> {
             template::TRAITS | template::MODEL_ANIMATION,
             vec![sub(b"TPLT", fid(LEVELED)), cnto(WIG), sub(b"NAM6", 0.9f32.to_le_bytes().to_vec())],
         ),
+        &npc(MAN_WOMENS_HAIR, "ManWomensHair", 0, 0, vec![sub(b"HNAM", fid(HAIR_WOMEN))]),
+        &npc(WOMAN_WOMENS_HAIR, "WomanWomensHair", 1, 0, vec![sub(b"HNAM", fid(HAIR_WOMEN))]),
+        &npc(MAN_UNLISTED_HAIR, "ManUnlistedHair", 0, 0, vec![sub(b"HNAM", fid(HAIR_UNLISTED))]),
+        &record(b"NPC_", EYES_SET, &[sub(b"EDID", z("EyesSet")), acbs(0, 0), sub(b"RNAM", fid(RACE)), sub(b"ENAM", fid(EYES_2))]),
         &record(b"NPC_", MARKER, &[sub(b"EDID", z("Marker")), sub(b"MODL", z("marker_creature.nif")), acbs(0, 0), sub(b"RNAM", fid(RACE))]),
     ]);
     let lvlo = |level: u16, item: u32| sub(b"LVLO", cat(&[&level.to_le_bytes(), &[0; 2], &fid(item), &1u16.to_le_bytes(), &[0; 2]]));
@@ -333,6 +350,35 @@ fn best_protection_is_worn_and_covers_race_parts() {
     let shape = a.shape_facegen(true).unwrap();
     assert_eq!((shape.fggs[0], shape.fggs.len(), shape.fgga.len(), shape.fgts.len()), (1.5, 50, 30, 0));
     assert_eq!(a.shape_facegen(false).unwrap().fggs[0], 1.0);
+}
+
+#[test]
+fn session_addons_replace_loaded_hands_and_mask_competing_gloves() {
+    use fnv_actor::{first_person, resolve::BipedModels};
+
+    let mut f = fixture();
+    let suit = FormId(VAULT_SUIT);
+    // With a left-hand addon the suit delegates that slot. Clearing the list
+    // makes the suit itself cover the slot and mask the separately worn glove.
+    f.actors.armors.get_mut(&suit).unwrap().slots |= slot::LEFT_HAND;
+    let r = Resolver { actors: &f.actors, forms: &f.forms };
+    let worn = [suit, FormId(PIPBOY_GLOVE)];
+    let resolve = |models: &BipedModels| {
+        let a = r.resolve_with_biped_models(
+            FormId(DWELLER), FormId(0x904), Some(&worn), None,
+            (Default::default(), fnv_sim::zones::LevelAt::plain(1)), models,
+        ).unwrap();
+        let (arms, _) = first_person::appearance(&f.actors, &a, |_| false);
+        let addons = first_person::worn_addons_with_biped_models(&f.actors, &worn, &arms, models);
+        let glove = a.parts.iter().any(|p| p.form == FormId(PIPBOY_GLOVE));
+        (addons, glove)
+    };
+    let mut models = BipedModels::default();
+    assert_eq!(resolve(&models), (vec![FormId(HAND_R)], true));
+    models.addons.insert(suit, vec![FormId(GLOVE_L)]);
+    assert_eq!(resolve(&models), (vec![FormId(GLOVE_L)], false));
+    models.addons.insert(suit, vec![]);
+    assert_eq!(resolve(&models), (vec![], false));
 }
 
 #[test]
@@ -478,7 +524,49 @@ fn female_parts_models_and_default_hair() {
     let a = r.resolve(FormId(WOMAN), FormId(0x904)).unwrap();
     assert!(a.female);
     assert_eq!(a.race_height, f64::from(0.95f32));
+    // No height of its own: the race's, for her sex.
+    assert_eq!(a.height, f64::from(0.95f32));
     assert_eq!(roles(&a), vec!["head:head headfemale.nif", "hair hairbase.nif", "armor outfitf.nif"]);
+}
+
+/// docs/spec-notes/actors.md §4.4: a hair for the other sex, or outside the race's list,
+/// gives way to the race's default, or to none when the race has none; a chosen look keeps it.
+#[test]
+fn an_npcs_invalid_hair_gives_way_to_the_races_default() {
+    let mut f = fixture();
+    let hair = |f: &Fixture, id: u32| {
+        let r = Resolver { actors: &f.actors, forms: &f.forms };
+        r.resolve(FormId(id), FormId(0x905)).unwrap().parts.iter().find(|p| p.role == "hair").map(|p| p.form)
+    };
+    assert_eq!(hair(&f, MAN_WOMENS_HAIR), Some(FormId(HAIR_DEFAULT)));
+    assert_eq!(hair(&f, WOMAN_WOMENS_HAIR), Some(FormId(HAIR_WOMEN)));
+    assert_eq!(hair(&f, MAN_UNLISTED_HAIR), Some(FormId(HAIR_DEFAULT)));
+    assert_eq!(hair(&f, HATTED), Some(FormId(HAIR)), "a valid hair stays");
+    let look = fnv_actor::Look { race: FormId(RACE), female: false, hair: Some(FormId(HAIR_UNLISTED)), hair_color: None, eyes: None, head_parts: vec![], facegen: Default::default() };
+    let r = Resolver { actors: &f.actors, forms: &f.forms };
+    let chosen = r.resolve_as(FormId(MAN_UNLISTED_HAIR), FormId(0x905), None, Some(&look)).unwrap();
+    assert!(chosen.parts.iter().any(|p| p.role == "hair" && p.form == FormId(HAIR_UNLISTED)), "a chosen look keeps its hair");
+    f.actors.races.get_mut(&FormId(RACE)).unwrap().hairs.clear();
+    assert_eq!(hair(&f, WOMAN_WOMENS_HAIR), Some(FormId(HAIR_DEFAULT)), "an empty list holds no hair");
+    f.actors.races.get_mut(&FormId(RACE)).unwrap().default_hair = [None, None];
+    assert_eq!(hair(&f, MAN_WOMENS_HAIR), None, "bald when the race has no default (ghouls)");
+}
+
+/// docs/spec-notes/actors.md §4.6: no ENAM is the first eye the race lists.
+#[test]
+fn an_npc_without_eyes_has_the_races_first() {
+    let mut f = fixture();
+    let eye = |f: &Fixture, id: u32| {
+        let r = Resolver { actors: &f.actors, forms: &f.forms };
+        let a = r.resolve(FormId(id), FormId(0x906)).unwrap();
+        let of = |role: &str| a.parts.iter().find(|p| p.role == role).unwrap().texture.clone();
+        assert_eq!(of("head:left_eye"), of("head:right_eye"));
+        of("head:left_eye")
+    };
+    assert_eq!(eye(&f, MARKER).as_deref(), Some("textures\\characters\\eyes\\eyeblue.dds"));
+    assert_eq!(eye(&f, EYES_SET).as_deref(), Some("textures\\characters\\eyes\\eyegreen.dds"));
+    f.actors.races.get_mut(&FormId(RACE)).unwrap().eyes.clear();
+    assert_eq!(eye(&f, MARKER), None, "a race that lists no eyes leaves the model's own");
 }
 
 #[test]

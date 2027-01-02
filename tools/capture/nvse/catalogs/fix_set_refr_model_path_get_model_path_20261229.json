@@ -1,0 +1,105 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "fix-set-refr-model-path-get-model-path-20261229",
+  "description": "Clean-room live FNV 1.4.0.525 probe for SetRefrModelPath immediate GetModelPath readback, isolation, and empty/omitted clearing.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "jip_nvse.dll": "57.30"
+  },
+  "batches": [
+    {
+      "id": "fix_set_refr_model_path_get_model_path_20261229",
+      "title": "SetRefrModelPath and GetModelPath readback",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "fix_rmp_01_setrefrmodelpath",
+          "bucket": "jip_models",
+          "extender": "xNVSE 6.4.9 + JIP LN 57.30",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": null,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/jip-last-14.md",
+          "spec_line": 95,
+          "functions_tested": [
+            "SetRefrModelPath",
+            "GetModelPath"
+          ],
+          "claim": "Verify SetRefrModelPath readback via GetModelPath, prefix handling, empty-string vs omitted-arg clearing, and base/sibling isolation.",
+          "expected": "Record exact GetModelPath strings and equality comparisons across base, sibling, empty string, and omitted arg.",
+          "script_lines": [
+            "ref rCaps = GetFormFromMod \"FalloutNV.esm\" \"F\"",
+            "ref rM = Player.PlaceAtMe rCaps 1",
+            "ref rM2 = Player.PlaceAtMe rCaps 1",
+            "string_var sBase0 = GetModelPath rCaps",
+            "string_var s0 = rM.GetModelPath",
+            "int iSet1 = rM.SetRefrModelPath \"meshes\\nvf_test\\probe_a.nif\"",
+            "string_var s1 = rM.GetModelPath",
+            "string_var sBase1 = GetModelPath rCaps",
+            "string_var sSib1 = rM2.GetModelPath",
+            "int iBaseIso = (sBase0 == sBase1)",
+            "int iSibIso = (s0 == sSib1)",
+            "int iSet2 = rM.SetRefrModelPath \"nvf_test\\probe_b.nif\"",
+            "string_var s2 = rM.GetModelPath",
+            "int iClrE = rM.SetRefrModelPath \"\"",
+            "string_var sE = rM.GetModelPath",
+            "int iRestE = (s0 == sE)",
+            "rM.SetRefrModelPath \"nvf_test\\probe_c.nif\"",
+            "int iClrO = -9",
+            "ref rU = CompileScript \"nvseprobe_s_fix_rmp_01_omit.gek\"",
+            "if rU",
+            "  iClrO = rM.Call rU",
+            "endif",
+            "string_var sO = rM.GetModelPath",
+            "int iRestO = (s0 == sO)",
+            "rM.Disable",
+            "rM.MarkForDelete",
+            "rM2.Disable",
+            "rM2.MarkForDelete",
+            "string_var sP1 = sv_Construct \"set=%.0f|s1=%z|s2=%z\" iSet1 s1 s2",
+            "string_var sP2 = sv_Construct \"iso(b=%.0f,s=%.0f)|emp(r=%.0f,rest=%.0f)|omit(r=%.0f,rest=%.0f)\" iBaseIso iSibIso iClrE iRestE iClrO iRestO",
+            "PrintToConsole \"PROBE|fix_rmp_01_setrefrmodelpath|%z|%z\" sP1 sP2",
+            "sv_Destruct sBase0",
+            "sv_Destruct s0",
+            "sv_Destruct s1",
+            "sv_Destruct sBase1",
+            "sv_Destruct sSib1",
+            "sv_Destruct s2",
+            "sv_Destruct sE",
+            "sv_Destruct sO",
+            "sv_Destruct sP1",
+            "sv_Destruct sP2"
+          ],
+          "helper_scripts": {
+            "nvseprobe_s_fix_rmp_01_omit.gek": [
+              "begin Function {}",
+              "int iR = SetRefrModelPath",
+              "SetFunctionValue iR"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

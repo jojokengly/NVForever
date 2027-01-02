@@ -213,6 +213,14 @@ pub fn store_choice(home: &EngineHome, on: bool) -> Result<Reports, String> {
             eprintln!("reports: {gone} benchmark result(s) not sent yet were deleted with reports turned off");
         }
     }
+    // Read and written with the home's lock held, after the settings on their way (#10911).
+    let file = home.config_file();
+    nvf_play::ini_file::alone(&file, || store(home, &r, on))??;
+    Ok(r)
+}
+
+/// The answer `r` in the INI, and the settings page's row for it.
+fn store(home: &EngineHome, r: &Reports, on: bool) -> Result<(), String> {
     r.save(home).map_err(|e| e.to_string())?;
     // The settings page stores its rows in [Settings]; its row for this must agree, or the
     // page would put the old value back at the next start.
@@ -220,10 +228,10 @@ pub fn store_choice(home: &EngineHome, on: bool) -> Result<Reports, String> {
     if let Ok(text) = std::fs::read_to_string(&file) {
         let text = fnv_install::ini_set(&text, "Settings", SETTING_KEY, if on { "1" } else { "0" });
         if fnv_install::guard_write(&file, None).is_ok() {
-            let _ = std::fs::write(&file, text);
+            let _ = fnv_install::write_whole(&file, text.as_bytes());
         }
     }
-    Ok(r)
+    Ok(())
 }
 
 /// Why reports are off for a run that may not ask or send, if one of the reasons holds.
@@ -469,11 +477,12 @@ pub fn folders() -> Option<(PathBuf, PathBuf)> {
 pub fn log_filter() -> String {
     let ini = EngineHome::user().and_then(|h| std::fs::read_to_string(h.config_file()).ok()).unwrap_or_default();
     let extra = log_directives(&ini);
+    let base = format!("{},{}", bevy::log::DEFAULT_FILTER.trim_end_matches(','), crate::change_ticks::LOG_DIRECTIVE);
     if extra.is_empty() {
-        return bevy::log::DEFAULT_FILTER.to_string();
+        return base;
     }
     eprintln!("setup: log levels from [Log]: {extra}");
-    format!("{},{extra}", bevy::log::DEFAULT_FILTER)
+    format!("{base},{extra}")
 }
 
 /// `[Log]` names and the modules they turn up.
@@ -486,7 +495,7 @@ pub const LOG_SUBSYSTEMS: &[(&str, &[&str])] = &[
     ("save", &["nvf_play::save", "fnv_save"]),
     ("quest", &["nvf_play::script", "fnv_game::quest"]),
     ("dialogue", &["nvf_play::dialogue"]),
-    ("render", &["nvforever"]),
+    ("render", &["nvforever", "nvf_platform"]),
     ("audio", &["nvf_play::audio_out", "nvf_play::voice", "nvf_play::music"]),
     ("ui", &["nvf_play::pipboy", "nvf_play::interface", "nvf_play::settings_view"]),
     ("reports", &["nvforever::reports"]),
@@ -645,6 +654,7 @@ impl Plugin for ReportsPlugin {
                 away_until: 0.0,
                 detectors: Default::default(),
             })
+            .add_plugins(crate::frame_parts::plugin)
             .add_systems(Startup, (read_gpu, read_window))
             .add_systems(Update, (track_away, collect, track_loads, list_model_sources, detect.after(nvf_play::control::enforce_locks)).chain())
             // After Bevy's window-closed exit (AppExit in Last): else a window closed by the
@@ -1045,7 +1055,9 @@ fn track_away(
 ) {
     let changed = focus.read().count() + occluded.read().count() + life.read().count() > 0;
     let unfocused = windows.single().is_ok_and(|w| !w.focused);
-    if changed || unfocused {
+    // A test run's window need not have the focus: the aid's long frame counts all the same.
+    let aid = crate::stall_watch::test_stall().is_some();
+    if (changed || unfocused) && !aid {
         c.away_until = real.elapsed_secs_f64() + AWAY_SETTLE_SECS;
     }
 }
@@ -1061,7 +1073,7 @@ fn list_model_sources(world: Option<Res<crate::world::WorldData>>) {
 /// The anomaly detectors that read the game's state each frame (anomaly.rs), and the ones
 /// the log lines found since the last frame, given where the player is.
 fn detect(
-    real: Res<Time<Real>>,
+    (real, frame): (Res<Time<Real>>, Res<crate::frame_parts::LastFrame>),
     loading: Option<Res<nvf_play::loading::Loading>>,
     intent: Option<Res<nvf_play::player::MoveIntent>>,
     (locks, seat): (Option<Res<nvf_play::control::ControlLocks>>, Option<Res<nvf_play::furniture::PlayerSeat>>),
@@ -1084,11 +1096,17 @@ fn detect(
     };
     c.detectors.drain_log(&mut c.summary, &c.here, t_s);
     // A hitch: a frame over the limit while the world runs (not behind a loading screen).
-    let ms = real.delta_secs() * 1000.0;
+    // Its length and its parts are of the same frame, from one `First` to the next
+    // (frame_parts.rs); `Time<Real>`'s can be the render thread's frame before.
+    let ms = frame.0.ms();
     let settled = real.elapsed_secs_f64() - c.load_ended > anomaly::HITCH_SETTLE_SECS && t_s > 20;
-    let away = c.away(real.elapsed_secs_f64(), real.delta_secs_f64());
+    let away = c.away(real.elapsed_secs_f64(), f64::from(ms) / 1000.0);
     if ms > anomaly::HITCH_MS && !loading_now && settled && !away && matches!(c.here.state, "playing" | "viewer") {
-        c.detectors.fire(&mut c.summary, &c.here, t_s, "hitch", serde_json::json!({ "ms": ms.round() }));
+        let parts = frame.0.detail();
+        let line = format!("reports: the long frame's parts: {parts}");
+        if c.detectors.fire(&mut c.summary, &c.here, t_s, "hitch", parts) {
+            info!("{line}");
+        }
     }
     // Movement keys held count only when the player could move: not while scripts lock
     // movement (the opening in Doc Mitchell's house: 3 of 49 installs' only player_stuck,
@@ -1189,8 +1207,7 @@ fn bring_up_to_date(c: &mut Collector, script: Option<&nvf_play::script::ScriptS
         let g = &rt.game;
         let mut stubs: std::collections::BTreeMap<String, u64> = Default::default();
         for (op, n) in g.stubbed.iter().chain(g.unhandled.iter()) {
-            let name = g.data.table.get(*op).map(|f| f.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("0x{op:04X}"));
-            *stubs.entry(name).or_default() += n;
+            *stubs.entry(fnv_game::script_misses::opcode_name(&g.data.table, *op)).or_default() += n;
         }
         c.summary.script_stubs = stubs.into_iter().collect();
         c.summary.script_misses = Some(fnv_game::script_misses::ScriptMisses::of(g).to_json());

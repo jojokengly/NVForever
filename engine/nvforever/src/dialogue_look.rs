@@ -667,7 +667,7 @@ pub(crate) fn turn_speaker(
     script: Option<Res<ScriptState>>,
     sim: Res<SimState>,
     player: Option<Res<Player>>,
-    (combat, nav, residents, staged): (Option<Res<Combat>>, Option<Res<NavState>>, Option<Res<crate::residents::Residents>>, crate::world::StagedHold),
+    (combat, nav, residents, staged, listen): (Option<Res<Combat>>, Option<Res<NavState>>, Option<Res<crate::residents::Residents>>, crate::world::StagedHold, Option<Res<nvf_play::coop_listen::ListenCamera>>),
     mut looks: ResMut<Looks>,
     mut face: ResMut<SpeakerFace>,
     actors: Query<Actor>,
@@ -678,8 +678,19 @@ pub(crate) fn turn_speaker(
 ) {
     let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     // An actor talking through an activator is not there to turn (`fnv_game::talking_activators`).
-    let talking = game.and_then(|g| g.dialogue.as_ref()).filter(|c| c.through.is_none()).map(|c| c.actor.0).filter(|_| settings.enabled);
+    // Whoever the conversation shows speaking (`fnv_game::Game::shown_speaker`).
+    let own = game.filter(|g| g.dialogue.as_ref().is_some_and(|c| c.through.is_none())).and_then(|g| g.shown_speaker()).map(|a| a.0);
+    // Co-op, listening in on another player's conversation (`nvf_play::coop_listen`): the
+    // actor here faces that player (the listening camera's eye, at their face), as it does
+    // in their own game; never while this player has a conversation of its own.
+    let heard = listen.as_deref().and_then(|l| l.now).filter(|e| !e.through && own.is_none());
+    let talking = own.or(heard.map(|e| e.actor.0)).filter(|_| settings.enabled);
     let Some(player) = player else { return };
+    // Whom the actor faces: this player, or the speaker listened to.
+    let (target_feet, target_eye) = match heard {
+        Some(e) => ([e.eye[0], e.eye[1], e.eye[2] - nvf_play::player::EYE_HEIGHT], e.eye),
+        None => (player.feet, player.eye()),
+    };
     let dt = time.delta_secs();
     // With `--menu-pause original` the picture stands still during a conversation, so a
     // turn could not be seen: it is completed at once. The pause menu holds everything
@@ -734,7 +745,7 @@ pub(crate) fn turn_speaker(
                 let parent = globals.get(child_of.parent()).ok().map(|g| g.affine());
                 let off = root.zip(parent).map(|(root, parent)| {
                     let to_actor = (parent * root.compute_affine()).inverse();
-                    yaw_pitch(to_actor.transform_point3(space::to_bevy(player.feet))).0
+                    yaw_pitch(to_actor.transform_point3(space::to_bevy(target_feet))).0
                 });
                 let body = match (&turns, root, off) {
                     (Turns::HeadAndBody, Some(root), Some(off)) => BodyTurn::plan(root.rotation, off),
@@ -823,7 +834,7 @@ pub(crate) fn turn_speaker(
                 // The player against the actor's front, and the chest against the player.
                 let off = root.zip(globals.get(child_of.parent()).ok()).map(|(root, parent)| {
                     let to_actor = (parent.affine() * root.compute_affine()).inverse();
-                    yaw_pitch(to_actor.transform_point3(space::to_bevy(player.feet))).0
+                    yaw_pitch(to_actor.transform_point3(space::to_bevy(target_feet))).0
                 });
                 let chest = off.and_then(|off| chest_off(rig, h, off, &transforms)).map_or_else(String::new, |c| format!("; its chest is {c:+.0}° off the player"));
                 info!(
@@ -920,7 +931,7 @@ pub(crate) fn turn_speaker(
             head_m *= l.compute_affine();
         }
         let head_rot = rotation(&head_m);
-        let eye = root.inverse().transform_point3(space::to_bevy(player.eye()));
+        let eye = root.inverse().transform_point3(space::to_bevy(target_eye));
         let to_eye = eye - Vec3::from(head_m.translation);
         let torso = torso_yaw(frame);
         look.torso = torso;
@@ -984,8 +995,7 @@ pub(crate) fn turn_speaker(
     // With the turning switched off nothing above says where the face is, and the
     // conversation's zoom (`nvf_play::dialogue_zoom`) still wants its distance.
     if !settings.enabled {
-        let speaker = game.and_then(|g| g.dialogue.as_ref()).filter(|c| c.through.is_none()).map(|c| c.actor.0);
-        said = speaker.and_then(|r| {
+        said = own.or(heard.map(|e| e.actor.0)).and_then(|r| {
             let rig = actors.iter().find(|a| a.1.reference == r && here(a.0))?.1;
             let human = sim.refs.get(FormId(r)).is_some_and(|p| &p.sig == b"ACHR");
             Some((r, drawn_face(rig, human, &globals)?))

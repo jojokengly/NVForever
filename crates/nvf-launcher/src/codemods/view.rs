@@ -1,9 +1,9 @@
 use super::{
     developer,
     install::{self, Local, Receipt},
-    needs,
-    UNREADABLE, *,
+    needs, UNREADABLE, *,
 };
+use crate::skin_paint;
 use crate::theme;
 use eframe::egui::{self, RichText};
 use fnv_install::EngineHome;
@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
+mod pictures;
 mod sources;
 mod store;
 mod toggle;
@@ -28,6 +29,8 @@ enum Tab {
 pub(crate) struct Browser {
     sources: Vec<Repo>,
     catalogs: Vec<(Repo, Result<Catalog, String>)>,
+    extras: Vec<(Repo, SourceExtras)>,
+    pictures: pictures::PictureCache,
     local: Option<Local>,
     refresh: Option<Receiver<Fetched>>,
     /// The sources switched off: not fetched, and their mods are not in Browse.
@@ -40,6 +43,11 @@ pub(crate) struct Browser {
     remove_aid: Option<Repo>,
     removal: Option<Removal>,
     operation: Option<Receiver<Result<Done, String>>>,
+    install_progress: Option<Arc<install::InstallProgress>>,
+    install_cancel: Option<Arc<AtomicBool>>,
+    install_label: Option<String>,
+    keep_downloads: bool,
+    keep_downloads_loaded: bool,
     /// A game or benchmark the launcher started runs; shared with the worker thread.
     running: Arc<AtomicBool>,
     /// That game was started with Developer mode, so it can refresh code mods.
@@ -57,6 +65,7 @@ pub(crate) struct Browser {
     confirmation: Option<Confirm>,
     search: String,
     source_filter: Option<Repo>,
+    tag_filter: Option<TagFilter>,
     tier_filter: Option<Tier>,
     permission_filter: Option<&'static str>,
     state_filter: StatusFilter,
@@ -73,6 +82,8 @@ pub(crate) struct Browser {
     /// Screenshot aid: the mod whose details open once a source lists it.
     open_id: Option<String>,
     rollback: Option<String>,
+    /// Whether an ordinary mod install is currently running in the launcher (`app.rs`).
+    mod_install_running: bool,
     developer: developer::Options,
     developer_popup: Option<DeveloperPopup>,
 }
@@ -88,10 +99,19 @@ struct DeveloperPopup {
     refused_f8: bool,
 }
 
+/// Room the heading's row keeps beside the search box for "Refresh", the spinner and "Checking…".
+const REFRESH_ROOM: f32 = 200.0;
 /// The filter row's fixed widths, so it stays one row in the smallest window.
-const SOURCE_WIDTH: f32 = 130.0;
-const STATUS_WIDTH: f32 = 140.0;
-const SORT_WIDTH: f32 = 116.0;
+const SOURCE_WIDTH: f32 = 104.0;
+const TAG_WIDTH: f32 = 94.0;
+const STATUS_WIDTH: f32 = 108.0;
+const SORT_WIDTH: f32 = 94.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagFilter {
+    Untagged,
+    Tag(Tag),
+}
 
 /// A combo box exactly `width` wide, its selected text cut with an ellipsis.
 fn filter_combo(
@@ -143,23 +163,74 @@ struct Done {
     sources_changed: bool,
 }
 
-/// One source's fetch: its catalog or the error, and the saved copy shown in its place.
-/// The last is why the catalog just read could not be kept, if it could not.
-type Fetched = (Repo, Result<Catalog, String>, Option<Offline>, Option<String>);
+/// One source's fetch: its catalog or the error, the saved copy shown in its place,
+/// why the catalog just read could not be kept (if it could not), and its optional extras.
+struct Fetched {
+    repo: Repo,
+    catalog: Result<Catalog, String>,
+    offline: Option<Offline>,
+    kept: Option<String>,
+    extras: SourceExtras,
+}
 
 /// A fetch's outcome as the page keeps it: a catalog just read is saved for later; a failed
 /// fetch is shown from the saved copy when there is a readable one, with why and its date.
-fn fetched(home: &EngineHome, repo: Repo, result: Result<(Catalog, Vec<u8>), String>) -> Fetched {
+fn fetched(
+    home: &EngineHome,
+    repo: Repo,
+    result: Result<(Catalog, Vec<u8>), String>,
+    extras_result: Result<Option<Vec<u8>>, String>,
+) -> Fetched {
     match result {
         Ok((catalog, index)) => {
             // Kept for when a fetch fails; the page says when it could not be.
             let kept = install::save_catalog(home, &repo, &index, &install::today()).err();
             let kept = kept.map(|e| format!("Could not keep a copy of {}'s catalog: {e}", repo.0));
-            (repo, Ok(catalog), None, kept)
+            let extras = match extras_result {
+                Ok(Some(raw_bytes)) => match SourceExtras::parse(&raw_bytes, &repo) {
+                    Ok(extras) => {
+                        let _ = install::save_extras(home, &repo, &raw_bytes);
+                        extras
+                    }
+                    Err(_) => {
+                        install::remove_extras(home, &repo);
+                        SourceExtras::default()
+                    }
+                },
+                Ok(None) => {
+                    install::remove_extras(home, &repo);
+                    SourceExtras::default()
+                }
+                Err(_) => SourceExtras::default(),
+            };
+            Fetched {
+                repo,
+                catalog: Ok(catalog),
+                offline: None,
+                kept,
+                extras,
+            }
         }
         Err(error) => match saved_catalog(home, &repo) {
-            Some((catalog, date)) => (repo, Ok(catalog), Some(Offline { date, error }), None),
-            None => (repo, Err(error), None, None),
+            Some((catalog, date)) => {
+                let extras = install::read_saved_extras(home, &repo)
+                    .and_then(|bytes| SourceExtras::parse(&bytes, &repo).ok())
+                    .unwrap_or_default();
+                Fetched {
+                    repo,
+                    catalog: Ok(catalog),
+                    offline: Some(Offline { date, error }),
+                    kept: None,
+                    extras,
+                }
+            }
+            None => Fetched {
+                repo,
+                catalog: Err(error),
+                offline: None,
+                kept: None,
+                extras: SourceExtras::default(),
+            },
         },
     }
 }
@@ -176,6 +247,8 @@ struct Checked {
     repo: Repo,
     catalog: Catalog,
     index: Vec<u8>,
+    extras: SourceExtras,
+    extras_bytes: Option<Vec<u8>>,
 }
 
 /// The Manage sources panel and its Add part.
@@ -200,6 +273,17 @@ struct Removal {
 
 enum Confirm {
     Uninstall(String, Receipt),
+    LargeInstall {
+        repo: Repo,
+        id: String,
+        name: String,
+        release: Box<Release>,
+        installed: Option<Receipt>,
+        pin: bool,
+        keep_downloads: bool,
+        needed_bytes: u64,
+        available_bytes: Result<u64, String>,
+    },
 }
 
 enum Action {
@@ -271,6 +355,74 @@ impl Browser {
         self.local = None;
     }
 
+    pub(crate) fn poll_background(&mut self) -> bool {
+        let Some(receiver) = &self.operation else {
+            return false;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("Code-mod operation stopped unexpectedly.".into())
+            }
+        };
+        self.finish_operation(result);
+        true
+    }
+
+    pub(crate) fn set_mod_install_running(&mut self, busy: bool) {
+        self.mod_install_running = busy;
+    }
+
+    pub(crate) fn install_running(&self) -> bool {
+        self.operation.is_some() && self.install_progress.is_some()
+    }
+
+    pub(crate) fn install_summary(&self) -> Option<String> {
+        let progress = self.install_progress.as_ref()?;
+        let (phase, part_idx, part_count, done, total) = progress.snapshot();
+        let label = self.install_label.as_deref().unwrap_or("Installing code mod…");
+        let part = if part_count > 1 {
+            format!(" (part {part_idx}/{part_count})")
+        } else {
+            String::new()
+        };
+        if total > 0 {
+            Some(format!(
+                "{label} {} {}/{}{part}",
+                phase.label(),
+                format_bytes(done.min(total)),
+                format_bytes(total),
+            ))
+        } else {
+            Some(format!("{label} {}{part}", phase.label()))
+        }
+    }
+
+    pub(crate) fn stop_install(&mut self) {
+        if let Some(cancel) = &self.install_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn finish_operation(&mut self, result: Result<Done, String>) {
+        self.operation = None;
+        self.install_progress = None;
+        self.install_cancel = None;
+        self.install_label = None;
+        self.local = None;
+        self.note = Some(match result {
+            Ok(done) => {
+                self.review = done.review;
+                if done.sources_changed {
+                    self.ready = false;
+                }
+                (done.note, false)
+            }
+            Err(error) => (error, true),
+        });
+    }
+
     fn set_developer_mode(&mut self, home: &EngineHome, on: bool) {
         if on && !self.developer.seen {
             self.open_developer_options(true);
@@ -321,7 +473,10 @@ impl Browser {
             self.set_developer_mode(home, on);
         }
         if ui
-            .add_enabled(idle, egui::Button::new("Developer options…"))
+            .add_enabled(
+                idle,
+                theme::button(theme::Kind::Regular, "Developer options…"),
+            )
             .clicked()
         {
             self.open_developer_options(false);
@@ -362,7 +517,7 @@ impl Browser {
         }
         let response = egui::Modal::new(egui::Id::unique("codemod-developer-options")).show(ctx, |ui| {
             ui.set_max_width(400.0);
-            ui.heading("Developer options");
+            skin_paint::heading(ui, "Developer options");
             ui.horizontal(|ui| {
                 ui.label("Refresh key");
                 let shown = if popup.listening {
@@ -372,12 +527,12 @@ impl Browser {
                 } else {
                     &popup.draft.key
                 };
-                if ui.button(shown).clicked() {
+                if ui.add(theme::button(theme::Kind::Regular, shown)).clicked() {
                     popup.listening = true;
                     popup.refused_f8 = false;
                 }
                 if ui
-                    .add_enabled(!popup.draft.key.is_empty(), egui::Button::new("Clear"))
+                    .add_enabled(!popup.draft.key.is_empty(), theme::button(theme::Kind::Regular, "Clear"))
                     .clicked()
                 {
                     popup.draft.key.clear();
@@ -401,8 +556,8 @@ impl Browser {
                 "Changes made in the launcher apply in a running game with \"Refresh code mods\" (F8) or your refresh key.",
             );
             ui.horizontal(|ui| {
-                let accept = ui.button("OK").clicked();
-                let cancel = ui.button("Cancel").clicked();
+                let accept = ui.add(theme::button(theme::Kind::Regular, "OK")).clicked();
+                let cancel = ui.add(theme::button(theme::Kind::Regular, "Cancel")).clicked();
                 (accept, cancel)
             })
             .inner
@@ -415,10 +570,14 @@ impl Browser {
 
     pub(crate) fn page(&mut self, ui: &mut egui::Ui, home: Option<&EngineHome>, ini: &str) {
         ui.horizontal(|ui| {
-            ui.heading("Code Mods");
+            let title = skin_paint::heading(ui, "Code Mods");
+            let mut row = title.rect;
             ui.add_space(12.0);
             for (tab, label) in [(Tab::Browse, "Browse"), (Tab::Installed, "Installed")] {
-                if ui.selectable_label(self.tab == tab, label).clicked() {
+                if ui
+                    .add(theme::selectable(theme::Kind::Tab, self.tab == tab, label))
+                    .clicked()
+                {
                     self.tab = tab;
                     self.selected = None;
                     self.back_to = None;
@@ -428,18 +587,46 @@ impl Browser {
             // Beside the tabs, so the filters fit one row in the smallest window.
             if self.selected.is_none() {
                 ui.add_space(12.0);
-                let width = ui.available_width().min(280.0);
+                let width = (ui.available_width() - REFRESH_ROOM).min(280.0);
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
+                    theme::text_line(&mut self.search)
                         .hint_text("Search code mods")
                         .desired_width(width),
                 );
             }
+            if let Some(home) = home {
+                if ui
+                    .add_enabled(
+                        self.refresh.is_none() && self.operation.is_none(),
+                        theme::button(theme::Kind::Regular, "Refresh"),
+                    )
+                    .clicked()
+                {
+                    self.open();
+                    self.reload(home, ui.ctx());
+                }
+            }
+            // In room of its own: the filters and the cards stay where they are when it comes.
+            if self.refresh.is_some() || self.operation.is_some() {
+                ui.spinner();
+                ui.label(if self.operation.is_some() {
+                    "Applying…"
+                } else {
+                    "Checking…"
+                });
+            }
+            row.max.x = ui.min_rect().right();
+            skin_paint::ornament(ui, row, ui.max_rect().right());
         });
         let Some(home) = home else {
             ui.label("NVForever needs a home folder before it can manage code mods.");
             return;
         };
+        if !self.keep_downloads_loaded {
+            self.keep_downloads = install::keep_downloads(home);
+            self.keep_downloads_loaded = true;
+        }
+        self.pictures.begin_frame();
         self.poll(ui);
         if self.local.is_none() {
             match developer::read(home) {
@@ -464,7 +651,10 @@ impl Browser {
             }) {
                 Ok(local) => self.local = Some(local),
                 Err(error) => {
-                    ui.colored_label(theme::p().bad, format!("Could not read installed code mods: {error}"));
+                    ui.colored_label(
+                        theme::p().bad,
+                        format!("Could not read installed code mods: {error}"),
+                    );
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_secs(2));
                 }
@@ -492,41 +682,100 @@ impl Browser {
             ui.colored_label(theme::p().gold, words);
         }
 
-        ui.horizontal_wrapped(|ui| {
+        crate::app::control_row(ui, |ui| {
             // Whole controls move to the next row, never the words inside one.
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            // Close together: all of it on one line in a window of the usual size.
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().button_padding.x = 7.0;
+            if self.selected.is_none() {
+                self.filters(ui);
+            }
             if ui
-                .add_enabled(self.operation.is_none(), egui::Button::new("Manage sources…"))
+                .add_enabled(
+                    self.operation.is_none(),
+                    theme::button(theme::Kind::Regular, "Manage sources…"),
+                )
                 .clicked()
             {
                 self.panel.get_or_insert_with(Panel::default);
             }
-            if ui
-                .add_enabled(
-                    self.refresh.is_none() && self.operation.is_none(),
-                    egui::Button::new("Refresh"),
-                )
-                .clicked()
-            {
-                self.open();
-                self.reload(home, ui.ctx());
-            }
             self.developer_row(ui, home);
-            if self.refresh.is_some() || self.operation.is_some() {
-                ui.spinner();
-                ui.label(if self.operation.is_some() {
-                    "Applying…"
-                } else {
-                    "Checking…"
-                });
+            let mut keep = self.keep_downloads;
+            if ui
+                .checkbox(&mut keep, "Keep downloaded archives")
+                .on_hover_text(
+                    "Save verified .zip parts under downloads/codemods/ so re-installs and rollbacks skip re-downloading.",
+                )
+                .changed()
+            {
+                match install::set_keep_downloads(home, keep) {
+                    Ok(()) => self.keep_downloads = keep,
+                    Err(error) => self.note = Some((error, true)),
+                }
             }
         });
+        if self.operation.is_some() {
+            if let Some(progress) = self.install_progress.clone() {
+                let (phase, part_idx, part_count, done, total) = progress.snapshot();
+                let label = self
+                    .install_label
+                    .as_deref()
+                    .unwrap_or("Installing code mod…");
+                let part = if part_count > 1 {
+                    format!(" · Part {part_idx}/{part_count}")
+                } else {
+                    String::new()
+                };
+                let mut stop = false;
+                ui.horizontal(|ui| {
+                    let text = if total > 0 {
+                        format!(
+                            "{label} — {}{part} ({} / {})",
+                            phase.label(),
+                            format_bytes(done.min(total)),
+                            format_bytes(total),
+                        )
+                    } else {
+                        format!("{label} — {}{part}", phase.label())
+                    };
+                    ui.label(RichText::new(text).small());
+                    if ui
+                        .add(theme::button(theme::Kind::Regular, "Stop").small())
+                        .clicked()
+                    {
+                        stop = true;
+                    }
+                });
+                if stop {
+                    self.stop_install();
+                }
+                let fraction = if total > 0 {
+                    (done.min(total) as f64 / total as f64) as f32
+                } else {
+                    0.0
+                };
+                ui.add(egui::ProgressBar::new(fraction).desired_height(6.0));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
         if let Some((note, error)) = &self.note {
-            ui.colored_label(if *error { theme::p().bad } else { theme::p().good }, note);
+            ui.colored_label(
+                if *error {
+                    theme::p().bad
+                } else {
+                    theme::p().good
+                },
+                note,
+            );
         }
         if let Some(id) = self.review.clone() {
             if ui
-                .add_enabled(self.can_change(), egui::Button::new("Review and turn on"))
+                .add_enabled(
+                    self.can_change(),
+                    theme::button(theme::Kind::Regular, "Review and turn on"),
+                )
                 .clicked()
             {
                 self.asked = Some((id, true));
@@ -535,19 +784,61 @@ impl Browser {
         self.open_from_aid();
         let action = if self.selected.is_some() {
             ui.separator();
-            self.details(ui)
+            self.details(ui, home)
         } else {
             self.source_note(ui);
-            self.filters(ui);
             // The third-party line takes the separator's place, to keep the first card row in.
             if !self.copies_row(ui) {
                 ui.separator();
             }
-            self.grid(ui);
+            self.grid(ui, home);
             None
         };
+        self.pictures.end_frame();
         if let Some(action) = action {
-            self.run(home.clone(), ui.ctx().clone(), ini, action);
+            match action {
+                Action::Install {
+                    repo,
+                    id,
+                    release,
+                    installed,
+                    pin,
+                } => {
+                    if install::needs_large_confirm(&release) {
+                        let keep = self.keep_downloads;
+                        let needed_bytes =
+                            install::required_free_space(home, &repo, &id, &release, keep);
+                        let available_bytes =
+                            install::available_space(&home.root).map_err(|e| e.to_string());
+                        self.confirmation = Some(Confirm::LargeInstall {
+                            repo,
+                            id,
+                            name: release.info.name.clone(),
+                            release,
+                            installed,
+                            pin,
+                            keep_downloads: keep,
+                            needed_bytes,
+                            available_bytes,
+                        });
+                    } else {
+                        self.run(
+                            home.clone(),
+                            ui.ctx().clone(),
+                            ini,
+                            Action::Install {
+                                repo,
+                                id,
+                                release,
+                                installed,
+                                pin,
+                            },
+                            self.keep_downloads,
+                        );
+                    }
+                }
+                other => self.run(home.clone(), ui.ctx().clone(), ini, other, self.keep_downloads),
+            }
         }
         self.switch_asked(home, ini);
         self.switch_dialog(ui.ctx(), home, ini);
@@ -558,50 +849,39 @@ impl Browser {
     }
 
     fn poll(&mut self, ui: &mut egui::Ui) {
+        self.pictures.poll(ui.ctx());
         if let Some(receiver) = &self.refresh {
+            let mut items = Vec::new();
+            let mut disconnected = false;
             loop {
                 match receiver.try_recv() {
-                    Ok((repo, result, offline, kept)) => {
-                        if let Some(kept) = kept {
-                            self.note = Some((kept, true));
-                        }
-                        // Switched off while its fetch ran: its mods stay out of Browse.
-                        if self.is_off(&repo) {
-                            continue;
-                        }
-                        if let Some(offline) = offline {
-                            self.offline.push((repo.clone(), offline));
-                        }
-                        self.catalogs.push((repo, result));
-                    }
+                    Ok(fetched) => items.push(fetched),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        self.refresh = None;
+                        disconnected = true;
                         break;
                     }
                 }
             }
+            if disconnected {
+                self.refresh = None;
+            }
+            for fetched in items {
+                if let Some(kept) = fetched.kept {
+                    self.note = Some((kept, true));
+                }
+                // Switched off while its fetch ran: its mods stay out of Browse.
+                if self.is_off(&fetched.repo) {
+                    continue;
+                }
+                if let Some(offline) = fetched.offline {
+                    self.offline.push((fetched.repo.clone(), offline));
+                }
+                self.upsert_extras(fetched.repo.clone(), fetched.extras);
+                self.catalogs.push((fetched.repo, fetched.catalog));
+            }
         }
-        if let Some(receiver) = &self.operation {
-            let result = match receiver.try_recv() {
-                Ok(result) => result,
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Err("Code-mod operation stopped unexpectedly.".into())
-                }
-            };
-            self.operation = None;
-            self.local = None;
-            self.note = Some(match result {
-                Ok(done) => {
-                    self.review = done.review;
-                    if done.sources_changed {
-                        self.ready = false;
-                    }
-                    (done.note, false)
-                }
-                Err(error) => (error, true),
-            });
+        if self.poll_background() {
             ui.ctx().request_repaint();
         }
     }
@@ -623,16 +903,42 @@ impl Browser {
         };
     }
 
+    pub(super) fn upsert_extras(&mut self, repo: Repo, extras: SourceExtras) {
+        if let Some((_, slot)) = self.extras.iter_mut().find(|(r, _)| r.matches(&repo)) {
+            *slot = extras;
+        } else {
+            self.extras.push((repo, extras));
+        }
+    }
+
+    pub(super) fn mod_extras(&self, repo: &Repo, id: &str) -> Option<&ModExtras> {
+        self.extras
+            .iter()
+            .find(|(r, _)| r.matches(repo))
+            .and_then(|(_, extras)| extras.mods.get(id))
+    }
+
+    pub(super) fn is_offline(&self, repo: &Repo) -> bool {
+        self.offline.iter().any(|(r, _)| r.matches(repo))
+    }
+
     fn reload(&mut self, home: &EngineHome, ctx: &egui::Context) {
         self.ready = true;
         self.read_sources(home);
         self.catalogs.clear();
+        self.extras.clear();
         self.offline.clear();
+        self.pictures.clear_failed();
         self.source_filter = self
             .source_filter
             .take()
             .filter(|r| self.sources.iter().any(|s| s.matches(r)));
-        let on: Vec<Repo> = self.sources.iter().filter(|r| !self.is_off(r)).cloned().collect();
+        let on: Vec<Repo> = self
+            .sources
+            .iter()
+            .filter(|r| !self.is_off(r))
+            .cloned()
+            .collect();
         self.fetch_sources(home, ctx, on);
     }
 
@@ -645,7 +951,13 @@ impl Browser {
         let home = home.clone();
         std::thread::spawn(move || {
             for repo in repos {
-                let fetched = fetched(&home, repo.clone(), fetch_index(&repo));
+                let catalog = fetch_index(&repo);
+                let extras = if catalog.is_ok() {
+                    fetch_extras_raw(&repo)
+                } else {
+                    Ok(None)
+                };
+                let fetched = fetched(&home, repo.clone(), catalog, extras);
                 if send.send(fetched).is_err() {
                     return;
                 }
@@ -684,6 +996,7 @@ impl Browser {
         !self.search.trim().is_empty()
             || self.state_filter != StatusFilter::All
             || self.source_filter.is_some()
+            || self.tag_filter.is_some()
             || self.tier_filter.is_some()
             || self.permission_filter.is_some()
     }
@@ -692,57 +1005,83 @@ impl Browser {
         self.search.clear();
         self.state_filter = StatusFilter::All;
         self.source_filter = None;
+        self.tag_filter = None;
         self.tier_filter = None;
         self.permission_filter = None;
     }
 
+    /// The filters, in the row the caller has open.
     fn filters(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            let source = self.source_filter.as_ref().map(|r| r.0.clone());
-            let shown = source.clone().unwrap_or_else(|| "All sources".to_owned());
-            let response = filter_combo(ui, "codemod-source", SOURCE_WIDTH, shown, |ui| {
-                ui.selectable_value(&mut self.source_filter, None, "All sources");
-                for repo in &self.sources {
-                    ui.selectable_value(&mut self.source_filter, Some(repo.clone()), &repo.0);
-                }
-            });
-            if let Some(source) = source {
-                response.on_hover_text(source);
-            }
-            let choices = [
-                (StatusFilter::All, "All statuses"),
-                (StatusFilter::Compatible, "Compatible"),
-                (StatusFilter::Incompatible, "Incompatible"),
-                (StatusFilter::Installed, "Installed"),
-                (StatusFilter::UpdateAvailable, "Update available"),
-            ];
-            let name = choices
-                .iter()
-                .find(|(s, _)| *s == self.state_filter)
-                .map_or("", |(_, name)| *name);
-            filter_combo(ui, "codemod-status", STATUS_WIDTH, name.to_owned(), |ui| {
-                for (status, name) in choices {
-                    ui.selectable_value(&mut self.state_filter, status, name);
-                }
-            })
-            .on_hover_text(name);
-            let sorts = [
-                (SortBy::Name, "By name"),
-                (SortBy::Source, "By source"),
-            ];
-            let shown = sorts[usize::from(self.sort == SortBy::Source)].1;
-            filter_combo(ui, "codemod-sort", SORT_WIDTH, shown.to_owned(), |ui| {
-                for (sort, name) in sorts {
-                    ui.selectable_value(&mut self.sort, sort, name);
-                }
-            })
-            .on_hover_text(shown);
-            self.more_filters_button(ui);
-            if self.filtered() && ui.button("Clear filters").clicked() {
-                self.clear_filters();
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.spacing_mut().button_padding.x = 7.0;
+        let source = self.source_filter.as_ref().map(|r| r.0.clone());
+        let shown = source.clone().unwrap_or_else(|| "All sources".to_owned());
+        let response = filter_combo(ui, "codemod-source", SOURCE_WIDTH, shown, |ui| {
+            theme::selectable_value(ui, &mut self.source_filter, None, "All sources");
+            for repo in &self.sources {
+                theme::selectable_value(ui, &mut self.source_filter, Some(repo.clone()), &repo.0);
             }
         });
+        if let Some(source) = source {
+            response.on_hover_text(source);
+        }
+        let tag_shown = match self.tag_filter {
+            None => "All tags",
+            Some(TagFilter::Untagged) => "Untagged",
+            Some(TagFilter::Tag(tag)) => tag.label(),
+        };
+        filter_combo(ui, "codemod-tag", TAG_WIDTH, tag_shown.to_owned(), |ui| {
+            theme::selectable_value(ui, &mut self.tag_filter, None, "All tags");
+            theme::selectable_value(
+                ui,
+                &mut self.tag_filter,
+                Some(TagFilter::Untagged),
+                "Untagged",
+            );
+            for tag in Tag::ALL {
+                theme::selectable_value(
+                    ui,
+                    &mut self.tag_filter,
+                    Some(TagFilter::Tag(tag)),
+                    tag.label(),
+                );
+            }
+        })
+        .on_hover_text(tag_shown);
+        let choices = [
+            (StatusFilter::All, "All statuses"),
+            (StatusFilter::Compatible, "Compatible"),
+            (StatusFilter::Incompatible, "Incompatible"),
+            (StatusFilter::Installed, "Installed"),
+            (StatusFilter::UpdateAvailable, "Update available"),
+        ];
+        let name = choices
+            .iter()
+            .find(|(s, _)| *s == self.state_filter)
+            .map_or("", |(_, name)| *name);
+        filter_combo(ui, "codemod-status", STATUS_WIDTH, name.to_owned(), |ui| {
+            for (status, name) in choices {
+                theme::selectable_value(ui, &mut self.state_filter, status, name);
+            }
+        })
+        .on_hover_text(name);
+        let sorts = [(SortBy::Name, "By name"), (SortBy::Source, "By source")];
+        let shown = sorts[usize::from(self.sort == SortBy::Source)].1;
+        filter_combo(ui, "codemod-sort", SORT_WIDTH, shown.to_owned(), |ui| {
+            for (sort, name) in sorts {
+                theme::selectable_value(ui, &mut self.sort, sort, name);
+            }
+        })
+        .on_hover_text(shown);
+        if self.filtered()
+            && ui
+                .add(theme::button(theme::Kind::Regular, "Clear filters"))
+                .clicked()
+        {
+            self.clear_filters();
+        }
+        self.more_filters_button(ui);
     }
 
     /// The tier and permission filters, in a pop-up so they take no room from the cards.
@@ -754,7 +1093,7 @@ impl Browser {
         } else {
             format!("More filters ({set})")
         };
-        let button = ui.add(egui::Button::new(label).selected(self.more_filters));
+        let button = ui.add(theme::button(theme::Kind::Regular, label).selected(self.more_filters));
         if button.clicked() {
             self.more_filters = !self.more_filters;
         }
@@ -772,9 +1111,14 @@ impl Browser {
             .show(|ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.tier_filter, None, "All tiers");
+                    theme::selectable_value(ui, &mut self.tier_filter, None, "All tiers");
                     for tier in [Tier::Visual, Tier::Gameplay] {
-                        ui.selectable_value(&mut self.tier_filter, Some(tier), tier_name(tier));
+                        theme::selectable_value(
+                            ui,
+                            &mut self.tier_filter,
+                            Some(tier),
+                            tier_name(tier),
+                        );
                     }
                 });
                 ui.separator();
@@ -783,14 +1127,19 @@ impl Browser {
                     .max_height(height)
                     .min_scrolled_height(height)
                     .show(ui, |ui| {
-                        ui.selectable_value(&mut self.permission_filter, None, "All permissions");
+                        theme::selectable_value(
+                            ui,
+                            &mut self.permission_filter,
+                            None,
+                            "All permissions",
+                        );
                         for (&(permission, words), count) in PERMISSIONS.iter().zip(counts) {
                             // Only what a mod on this tab has, and the one selected.
                             if count == 0 && self.permission_filter != Some(permission) {
                                 continue;
                             }
-                            ui.selectable_value(
-                                &mut self.permission_filter,
+                            theme::selectable_value(
+                                ui, &mut self.permission_filter,
                                 Some(permission),
                                 format!("{words} ({count})"),
                             );
@@ -819,24 +1168,26 @@ impl Browser {
     }
 
     fn source_dialog(&mut self, ctx: &egui::Context, home: &EngineHome, ini: &str) {
-        let Some(confirm) = &self.confirmation else {
+        let Some(confirm) = self.confirmation.take() else {
             return;
         };
-        let mut apply = false;
-        let dependents = match (confirm, &self.local) {
+        let mut apply_now = false;
+        let mut close = false;
+        let mut confirm = confirm;
+        let dependents = match (&confirm, &self.local) {
             (Confirm::Uninstall(id, _), Some(local)) => local.dependents(id),
             _ => Vec::new(),
         };
-        let allowed = !matches!(confirm, Confirm::Uninstall(..)) || self.can_change();
+        let can_change = self.can_change();
         let local = self.local.as_ref();
         let response = egui::Modal::new(egui::Id::unique("confirm-codemod-action")).show(ctx, |ui| {
-            ui.set_max_width(400.0);
-            let label = match confirm {
+            ui.set_max_width(420.0);
+            let (label, allowed) = match &mut confirm {
                 Confirm::Uninstall(id, _) => {
-                    ui.heading("Uninstall code mod");
-                    ui.label(id);
+                    skin_paint::heading(ui, "Uninstall code mod");
+                    ui.label(id.as_str());
                     ui.label("The mod's local package will be removed. Its storage stays in your saves.");
-                    if dependents.is_empty() {
+                    let label = if dependents.is_empty() {
                         "Uninstall"
                     } else {
                         ui.label("These code mods need it and are on:");
@@ -844,29 +1195,130 @@ impl Browser {
                             ui.label(format!("• {}", local.map_or(other.as_str(), |l| l.name(other))));
                         }
                         "Turn off all"
+                    };
+                    (label, can_change)
+                }
+                Confirm::LargeInstall {
+                    repo,
+                    id,
+                    name,
+                    release,
+                    keep_downloads,
+                    needed_bytes,
+                    available_bytes,
+                    ..
+                } => {
+                    skin_paint::heading(ui, "Large code mod install");
+                    ui.label(format!("{name} ({})", release.info.version));
+                    let download = release.total_download_bytes();
+                    let expanded = release.expanded_bytes.unwrap_or(download);
+                    let part_count = 1 + release.parts.len();
+                    if part_count > 1 {
+                        ui.label(format!("Download: {} across {part_count} parts", format_bytes(download)));
+                    } else {
+                        ui.label(format!("Download: {}", format_bytes(download)));
                     }
+                    ui.label(format!("Unpacked size: {}", format_bytes(expanded)));
+                    if ui
+                        .checkbox(keep_downloads, "Keep downloaded archives")
+                        .on_hover_text(
+                            "Saves verified .zip parts under downloads/codemods/ for faster re-installs and rollbacks.",
+                        )
+                        .changed()
+                    {
+                        *needed_bytes =
+                            install::required_free_space(home, repo, id, release, *keep_downloads);
+                    }
+                    let space_ok = match available_bytes {
+                        Ok(avail) if *avail >= *needed_bytes => {
+                            ui.colored_label(
+                                theme::p().good,
+                                format!(
+                                    "Disk space: {} required, {} available",
+                                    format_bytes(*needed_bytes),
+                                    format_bytes(*avail),
+                                ),
+                            );
+                            true
+                        }
+                        Ok(avail) => {
+                            ui.colored_label(
+                                theme::p().bad,
+                                format!(
+                                    "Needs {} free, only {} available.",
+                                    format_bytes(*needed_bytes),
+                                    format_bytes(*avail),
+                                ),
+                            );
+                            false
+                        }
+                        Err(err) => {
+                            ui.colored_label(
+                                theme::p().bad,
+                                format!("Could not check free disk space: {err}"),
+                            );
+                            false
+                        }
+                    };
+                    ("Install", can_change && space_ok)
                 }
             };
             ui.horizontal(|ui| {
-                apply = ui.add_enabled(allowed, egui::Button::new(label)).clicked();
-                ui.button("Cancel").clicked()
-            }).inner
+                apply_now = ui.add_enabled(allowed, theme::button(theme::Kind::Regular, label)).clicked();
+                close = ui.add(theme::button(theme::Kind::Regular, "Cancel")).clicked();
+            });
         });
-        if apply {
-            match self.confirmation.take().expect("confirmation is open") {
+        if apply_now {
+            match confirm {
                 Confirm::Uninstall(id, receipt) => self.run(
                     home.clone(),
                     ctx.clone(),
                     ini,
                     Action::Uninstall(id, receipt, dependents),
+                    self.keep_downloads,
+                ),
+                Confirm::LargeInstall {
+                    repo,
+                    id,
+                    release,
+                    installed,
+                    pin,
+                    keep_downloads,
+                    ..
+                } => self.run(
+                    home.clone(),
+                    ctx.clone(),
+                    ini,
+                    Action::Install {
+                        repo,
+                        id,
+                        release,
+                        installed,
+                        pin,
+                    },
+                    keep_downloads,
                 ),
             }
-        } else if response.inner || response.should_close() {
-            self.confirmation = None;
+        } else if !close && !response.should_close() {
+            self.confirmation = Some(confirm);
         }
     }
 
-    fn run(&mut self, home: EngineHome, ctx: egui::Context, ini: &str, action: Action) {
+    fn run(
+        &mut self,
+        home: EngineHome,
+        ctx: egui::Context,
+        ini: &str,
+        action: Action,
+        keep_downloads: bool,
+    ) {
+        if self.operation.is_some() {
+            return;
+        }
+        if self.mod_install_running && matches!(action, Action::Install { .. }) {
+            self.note = Some(("Wait for the current mod install to finish before installing a Code Mod.".into(), true));
+            return;
+        }
         let ticked = self.developer.mode;
         // Checked when the change is made, not only when its button was drawn.
         if let Err(error) = toggle::unless_running(&self.running, self.developer_game(), ticked) {
@@ -875,6 +1327,19 @@ impl Browser {
         }
         let (send, receive) = mpsc::channel();
         self.operation = Some(receive);
+        let (progress, cancel) = if let Action::Install { release, .. } = &action {
+            let p = Arc::new(install::InstallProgress::new(1 + release.parts.len()));
+            let c = Arc::new(AtomicBool::new(false));
+            self.install_progress = Some(Arc::clone(&p));
+            self.install_cancel = Some(Arc::clone(&c));
+            self.install_label = Some(format!("Installing {}…", release.info.name));
+            (Some(p), Some(c))
+        } else {
+            self.install_progress = None;
+            self.install_cancel = None;
+            self.install_label = None;
+            (None, None)
+        };
         self.note = None;
         self.review = None;
         let running = Arc::clone(&self.running);
@@ -883,10 +1348,17 @@ impl Browser {
         let ini = ini.to_owned();
         std::thread::spawn(move || {
             // Read when asked: a game may have started during the download.
-            let may_change = || {
-                toggle::unless_running(&running, aid || started.load(Ordering::Relaxed), ticked)
-            };
-            let result = apply(&home, &ini, action, &may_change);
+            let may_change =
+                || toggle::unless_running(&running, aid || started.load(Ordering::Relaxed), ticked);
+            let result = apply(
+                &home,
+                &ini,
+                action,
+                keep_downloads,
+                cancel.as_deref(),
+                progress.as_ref(),
+                &may_change,
+            );
             let _ = send.send(result);
             ctx.request_repaint();
         });
@@ -921,7 +1393,10 @@ fn after_install(
     }
     let (name, version) = (&info.name, &info.version);
     let off = needs::keep_on(home, data, before, id, updating).map_err(|error| {
-        format!("Installed {name} {version}, but these are left off: {}: {error}", names())
+        format!(
+            "Installed {name} {version}, but these are left off: {}: {error}",
+            names()
+        )
     })?;
     let mut note = format!("Installed {name} {version}.");
     if !updating {
@@ -933,7 +1408,10 @@ fn after_install(
     }
     let others: Vec<_> = off.mods.iter().filter(|m| *m != id).cloned().collect();
     if !others.is_empty() {
-        note.push_str(&format!(" Turned off as they need it: {}.", others.join(", ")));
+        note.push_str(&format!(
+            " Turned off as they need it: {}.",
+            others.join(", ")
+        ));
     }
     let review = updating && off.mods.iter().any(|m| m == id);
     Ok(Done {
@@ -948,6 +1426,9 @@ fn apply(
     home: &EngineHome,
     ini: &str,
     action: Action,
+    keep_downloads: bool,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&Arc<install::InstallProgress>>,
     may_change: &dyn Fn() -> Result<(), String>,
 ) -> Result<Done, String> {
     let done = |note| Done {
@@ -967,6 +1448,8 @@ fn apply(
         } => {
             let before = Local::read(home, BTreeSet::new(), data)?;
             let updating = installed.is_some();
+            let fallback_cancel = AtomicBool::new(false);
+            let fallback_progress = Arc::new(install::InstallProgress::new(1 + release.parts.len()));
             let result = install::install(
                 home,
                 &repo,
@@ -975,6 +1458,9 @@ fn apply(
                 installed.as_ref(),
                 pin,
                 &needs::taken_down(&before, &id),
+                keep_downloads,
+                cancel.unwrap_or(&fallback_cancel),
+                progress.unwrap_or(&fallback_progress),
                 may_change,
             );
             after_install(home, data, &before, &id, &release.info, updating, result)
@@ -982,7 +1468,10 @@ fn apply(
         Action::Pin(id, expected, pinned) => {
             may_change()?;
             install::set_pin(home, &id, &expected, pinned)?;
-            Ok(done(format!("{id} {}.", if pinned { "pinned" } else { "unpinned" })))
+            Ok(done(format!(
+                "{id} {}.",
+                if pinned { "pinned" } else { "unpinned" }
+            )))
         }
         Action::Uninstall(id, receipt, dependents) => {
             may_change()?;

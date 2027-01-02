@@ -1,0 +1,14 @@
+[[scenario]]
+name = "crafting-script-changes"
+source = "the recipe menu reads a recipe as scripts changed it (docs/spec-notes/crafting.md §1): Antivenom with one of its ingredients removed, the other's count lowered to 1 and 5 made at once, Atomic Cocktail moved to the workbench; on main before this the menu refused Antivenom and listed Atomic Cocktail at the campfire"
+areas = ["crafting", "menus", "scripts"]
+paths = ["engine/nvf-play/src/crafting.rs", "crates/fnv-game/src/crafting.rs", "crates/fnv-game/src/live_reads.rs", "crates/fnv-extender/src/nvse_lutana.rs"]
+env = { NVFOREVER_HOME = "crafting-script-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "12:player.setav survival 60;12.2:SetRecipeInputCount RecipeAntivenom 0002210F 1;12.4:RemoveRecipeInputForm RecipeAntivenom 0013B2B8;12.6:SetRecipeOutputCount RecipeAntivenom 000E2C6F 5;12.8:SetRecipeCategory RecipeAtomicCocktail WorkbenchRecipes;13:player.additem 0002210F 1;13.5:player.ShowRecipeMenu CampfireRecipes;14:close;21:player.getitemcount 0002210F", NVF_PLAY_TEST_RECIPE = "16:shot,17:accept,17.5:accept,19:exit" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700"]
+run_seconds = 23
+expect = [
+  { re = 'recipe menu: open Campfire \(\d+ recipes listed of \d+ known, 1 ready; station 0x00000014\): Antivenom \(5\), Battle Brew', label = "Antivenom can be made from one ingredient and makes 5; Atomic Cocktail is not at the campfire" },
+  { re = 'recipe menu: made "Antivenom" \(5 x Antivenom\)', label = "five are made" },
+  { re = 'console: GetItemCount on player >> 0\.00', label = "the one ingredient is used up" },
+  "recipe menu: closed",
+]

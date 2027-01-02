@@ -37,6 +37,10 @@ pub struct WinitWindows {
     pub entity_to_winit: EntityHashMap<WindowId>,
     /// Maps `winit` window identifiers to entities.
     pub winit_to_entity: HashMap<WindowId, Entity>,
+    /// NVForever: closed windows, held until the render world has let go of them, so that the
+    /// last reference is dropped on the main thread. Not in a system's `Local`: `World::clear_all`
+    /// drops that before the render world is back.
+    pub(crate) nvf_to_drop: Vec<WindowWrapper<WinitWindow>>,
     // Many `winit` window functions (e.g. `set_window_icon`) can only be called on the main thread.
     // If they're called on other threads, the program might hang. This marker indicates that this
     // type is not thread-safe and will be `!Send` and `!Sync`.
@@ -50,6 +54,7 @@ impl WinitWindows {
             windows: HashMap::new(),
             entity_to_winit: EntityHashMap::new(),
             winit_to_entity: HashMap::new(),
+            nvf_to_drop: Vec::new(),
             _not_send_sync: core::marker::PhantomData,
         }
     }

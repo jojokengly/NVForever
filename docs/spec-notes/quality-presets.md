@@ -1,7 +1,7 @@
 # Graphics quality presets (#1966)
 
 What the original's install holds for its quality presets, and how NVForever's settings
-page reads them. Implemented in `engine/nvforever/src/quality.rs`; the page's layout in
+page reads them. Implemented in `engine/nvf-platform/src/quality.rs`; the page's layout in
 `engine/nvf-play/src/settings_layout.rs` (docs/design/settings-page.md).
 
 ## The files
@@ -56,7 +56,7 @@ A key that is 0 in every file found sets nothing (no 100% to scale by) and the l
 
 The shadow distance row follows `fShadowLODStartFade` as the nearest counterpart: NVForever's
 sun shadows have no other quality key, and the original casts no sun shadows from the world (the Sun shadows row's
-note, `engine/nvforever/src/settings.rs`) [design].
+note, `engine/nvf-platform/src/settings.rs`) [design].
 
 ## Keys not used [design: #1966]
 
@@ -249,7 +249,7 @@ SMAA, Steam Deck gave 61.0, 58.8 and 58.4.
 
 ## Main-menu edit measurement (#2248)
 
-[design, #2248: engine/nvforever/src/quality_probe.rs;
+[design, #2248: engine/nvf-platform/src/quality_probe.rs;
 engine/nvf-play/src/settings.rs] While the main menu is open, each effective
 Quality choice or mapped row edit logs `quality measure begin:` and then one
 `quality measure:` line. A preset's nested row setters are one measurement. No-op
@@ -352,6 +352,17 @@ another thread could race them and lose lines; with one write per change the cos
 is one write, not ten [design]. The pipelines a renderer row asks for the house
 behind the menu are left as they are: they are the ones the world needs once the
 menu closes, so deferring them would move the wait to New Game.
+
+**What the write cost: the text, not the disk** [observed: smoke runs of
+`quality-main-menu-measure`, 2026-12-30, Windows, RTX 4070, `cargo quick` builds, on a
+machine shared with other runs]. The page writes every row's state, some 860 by now, and
+each row went through `fnv_install::ini_set`, which copies the whole file; the time grew
+with the square of the rows. `ini_set_all` sets them in one pass, with the same text as a
+result. `setter_ms` went from 34.6-61.1 ms to 1.4-2.1 ms over the thirteen edits, and
+`longest_frame_ms` from 52.6-75.9 to 31.4-36.2 (at about 60 fps, so one frame late). A
+shipped build is optimised further than these and was not measured.
+In both runs no edit asked a pipeline (the Low and `shadow-filter` ones above did, before
+the menu switched the 3D view off, #4918) and no shadow map was made.
 
 **What the code says about the house behind the menu** [design, #2248: code read on
 main 72b385a57, not yet measured]. The held new game in Doc Mitchell's house is built

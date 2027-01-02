@@ -1,0 +1,18 @@
+[[scenario]]
+name = "ttw-jury-street-pot-disabled"
+source = "#9337 (physics.md §4.3.1): loose things resting on a support stay where they are when a script disables it [observed: job p66a_support_disabled_9337, in the base game]"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). The place of ttw-jury-street-bucket: the metal pot 0x0A0CC327 under the bucket 0x0A0CC329 is disabled by console at 6 s and the bucket stays in the air, asleep. On main it falls to the crate"
+areas = ["physics"]
+paths = ["crates/fnv-phys/src/world.rs", "engine/nvf-play/src/phys.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOTO = "2:300:460:5", NVF_PLAY_TEST_LOOK = "3:70:-15", NVF_PLAY_TEST_PHYS_TRACE = "14", NVF_PLAY_TEST_CONSOLE = "6:0A0CC327.disable;6.5:close", NVF_PLAY_TEST_SHOTS = "5:jury_pot_off_before.png,13:jury_pot_off_after.png" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--cell", "zJuryStreetGrocer", "--play", "--no-voice", "--no-messages", "--size", "1280x720"]
+run_seconds = 14
+timeout = 900
+expect = [
+  { re = 'phys trace: 0A0CC329 body 0 at 0\.00 s: .*asleep', label = "the bucket is one dynamic body, asleep on the pot" },
+  { re = 'console: > 0A0CC327\.disable', label = "the pot under it is disabled" },
+  { re = 'phys trace: 0A0CC329 body 0 at 1[1-3]\.\d+ s: moved \(-?0\.0, -?0\.0, -?0\.0\).*asleep', label = "seconds later the bucket has not moved and sleeps" },
+  { re = 'phys trace: 0A0CC329 body 0 at [\d.]+ s: moved \(-?[\d.]+, -?[\d.]+, -(0\.[1-9]|[1-9])', max = 0, label = "it never falls" },
+  { re = 'test aid: screenshot .*jury_pot_off_after\.png', label = "the frame after is saved" },
+]

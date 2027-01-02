@@ -101,7 +101,7 @@ fn seed_recording_host() -> Arc<RecordingPhase2bHost> {
     p2b.set_refs_in_radius(vec![0x200]);
     p2b.set_navmesh_path(vec![[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [100.0, 0.0, 0.0]]);
     p2b.set_terrain_height(Some(42.0));
-    p2b.set_biome(Some("Goodsprings".into()));
+    p2b.set_biome(Some("Dustyhollow".into()));
     p2b.set_ray_hit(Some(RayHit {
         point: [0.0, 300.0, 300.0],
         normal: [0.0, -1.0, 0.0],
@@ -272,6 +272,54 @@ fn phase2b_two_way_rust_luau_parity() {
         ),
         "StopAnim must immediately precede its HandlesReleased event"
     );
+}
+
+#[test]
+fn an_explosion_reaches_luau_once_with_the_shooter_as_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let _ = p2b_package(dir.path(), Guest::Luau, r#""events", "save""#);
+    fs::write(
+        dir.path().join("main.luau"),
+        r#"
+        local seen, by = 0, {}
+        function on_init()
+            assert(events_v02.subscribe("explosion"))
+        end
+        function on_event_v02(kind, blast)
+            assert(kind == "explosion")
+            assert(blast.point.x == 1 and blast.point.y == 2 and blast.point.z == 3)
+            assert(blast.radius == 900 and blast.damage == 125 and blast.force == 40)
+            assert(blast.weapon == 10 and blast.explosion == 20)
+            assert(blast.shooter == 4278190081 and blast.shooter_key == "4278190081")
+            by[blast.shooter_key] = (by[blast.shooter_key] or 0) + 1
+            seen += 1
+            storage.set("seen", tostring(seen) .. ":" .. tostring(by["4278190081"]))
+        end
+    "#,
+    )
+    .unwrap();
+    let package = Package::open(dir.path()).unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let mut h = host();
+    let bridge = seed_recording_host();
+    h.set_phase2b_host(Arc::clone(&bridge) as Arc<dyn crate::phase2b::Phase2bHost>)
+        .unwrap();
+    h.load_package_in_game(&package, dir.path(), None, &mut game)
+        .unwrap();
+    for want in ["1:1", "2:2"] {
+        bridge.push_event(EventV02::Explosion {
+            point: [1.0, 2.0, 3.0],
+            radius: 900.0,
+            damage: 125.0,
+            force: 40.0,
+            weapon: 10,
+            explosion: 20,
+            shooter: 0xFF00_0001,
+        });
+        h.drain_phase2b_events(Some(&mut game));
+        assert_eq!(h.snapshot()[ID].storage["seen"], want.as_bytes());
+    }
 }
 
 #[test]

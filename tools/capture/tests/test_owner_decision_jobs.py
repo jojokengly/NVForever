@@ -60,9 +60,9 @@ class Rules:
             self.assertNotRegex(text, r"(?i)(set|let)\s+TimeScale", "TimeScale is left alone (reading it is fine)")
             if kind in ("script", "then", "drive_end"):
                 self.assertTrue(text.endswith("SetFunctionValue 1\nEnd\n"), f"action script without SetFunctionValue 1: {text}")
-            # Every name a script calls a function on is player, a ref variable or rA (the scan).
+            # Every name a script calls a function on is player or a ref variable (rA, refActA).
             for m in re.finditer(r"\b([A-Za-z_]\w*)\.\w+", re.sub(r'"[^"]*"', '""', text)):
-                self.assertRegex(m.group(1), r"^(player|r[A-Z]\w*)$", f"an Editor ID in script text? {text}")
+                self.assertRegex(m.group(1), r"^(player|r(ef)?[A-Z]\w*)$", f"an Editor ID in script text? {text}")
         for s in j["steps"]:
             if "console" in s:
                 self.assertNotRegex(s["console"], r"(?i)TimeScale")

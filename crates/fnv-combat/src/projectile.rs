@@ -43,7 +43,9 @@ pub struct WorldHit {
     pub part: Option<u8>,
     /// The placed reference hit (its FormID), for destructible objects (step C7).
     pub object: Option<u64>,
-    /// The collider is on the small-transparent layer (chain-link fences, …).
+    /// The collider is on a small-transparent layer. Of these a shot's ray meets only
+    /// Transparent Small Anim (gate leaves): it passes Transparent Small whatever the
+    /// projectile (fnv-phys `layers::shot_ignores`, #9781).
     pub small_transparent: bool,
     /// Havok material code, for impact effects.
     pub material: Option<u32>,
@@ -66,6 +68,12 @@ pub trait CombatWorld {
     /// blasts ask: proximity fuses and swings still go by `actors_near`. By default the same.
     fn blast_targets_near(&self, point: V3, radius: f32) -> Vec<(ActorId, V3)> {
         self.actors_near(point, radius)
+    }
+    /// Where a living actor stands (its reference's position, the feet): a blast's distance to
+    /// it is measured there [observed, #11176]. None by default, and for a corpse: its nearest
+    /// part then.
+    fn stands_at(&self, _actor: ActorId) -> Option<V3> {
+        None
     }
     /// Points on an actor's body to aim a blow at, the likeliest first (the centres of
     /// its body part capsules, widest first). None by default: the centre is aimed at.
@@ -192,6 +200,33 @@ const GROUND_NORMAL_Z: f32 = 0.7;
 /// Surfaces a rolling grenade slides along in one step at most [design].
 const MAX_SLIDES: u32 = 4;
 
+/// The share of a speed a contact keeps, from a value the load order gives: from none to
+/// all of it, and none for one that is no number [design: a contact never adds speed]. A
+/// mod may set `fGrenadeRestitution` far below 0 [observed: -1000 in the GMST record of the
+/// mod Vanilla SWEEP's plugin, its bytes read with a small script of ours], perhaps meaning
+/// no bounce at all [hypothesis]; taken as it is, every contact drove the grenade into the
+/// ground faster than it came.
+pub fn speed_share(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// How many times faster than in the base game a roll loses its speed under the
+/// `fGrenadeFriction` the load order gives: 1 at its own 5, and for a value that is no number;
+/// none below 0. Vanilla SWEEP.esp sets 2000 beside a restitution of -1000 [observed: a direct
+/// read of the GMSTs], meant to keep a grenade where it lands [hypothesis]. That the loss
+/// grows in proportion is [design].
+pub fn friction_scale(v: f32) -> f32 {
+    if v.is_finite() {
+        v.max(0.0) / crate::tuning::GRENADE_FRICTION
+    } else {
+        1.0
+    }
+}
+
 impl Projectile {
     /// Its speed times `mult` (a mod's "Increase Projectile Speed"); a hitscan projectile is
     /// unaffected ("Requires a Projectile with the Hitscan box unticked" [documented: GECK
@@ -236,7 +271,7 @@ impl Projectile {
             // name; taken as the share of speed kept, it was 1.0 for the frag grenade and
             // the frag mine and they bounced at full speed until their fuse ran out or for
             // ever, so a thrown mine never came to rest].
-            bounce: t.default_bounce * if p.bouncy_mult > 0.0 { p.bouncy_mult } else { 1.0 },
+            bounce: speed_share(t.default_bounce * if p.bouncy_mult > 0.0 { p.bouncy_mult } else { 1.0 }),
             landed: false,
             alive: true,
             mine,
@@ -246,9 +281,9 @@ impl Projectile {
             first_contact: None,
             rolls,
             rolling: false,
-            restitution: t.grenade_restitution,
-            roll_keep: t.grenade_roll_keep,
-            roll_friction: t.grenade_roll_friction,
+            restitution: speed_share(t.grenade_restitution),
+            roll_keep: speed_share(t.grenade_roll_keep),
+            roll_friction: t.grenade_roll_friction * friction_scale(t.grenade_friction),
         }
     }
 
@@ -256,8 +291,10 @@ impl Projectile {
         self.shooter.iter().copied().chain(self.hit_actors.iter().copied()).collect()
     }
 
-    /// The first hit on a segment, passing through small-transparent colliders when the
-    /// projectile may.
+    /// The first hit on a segment, passing through the small-transparent colliders the
+    /// world's ray still meets ([`WorldHit::small_transparent`]) when the projectile may.
+    /// A shot that ends where it hits takes a surface without a finite normal as facing it
+    /// [design, #10431]; what bounces or rolls needs the real one ([`Projectile::stop_at`]).
     fn trace(&self, world: &dyn CombatWorld, from: V3, to: V3) -> Option<WorldHit> {
         let ignore = self.ignore();
         let total = vec::len(vec::sub(to, from));
@@ -272,9 +309,35 @@ impl Projectile {
                 start = vec::add(from, vec::scale(dir, done));
                 continue;
             }
+            if !vec::finite(h.normal) && !(self.rolls || self.alt_trigger || self.detonates) {
+                h.normal = vec::scale(dir, -1.0);
+            }
             return Some(h);
         }
         None
+    }
+
+    /// Stop at `at`, the last place it is known to have been, because the surface it met or
+    /// the place that sent it is not finite: a grenade rests there until its fuse ends, a
+    /// mine or a remote charge settles there, anything else goes off there [design, #10431:
+    /// a thrown stick of dynamite rolled to a place that was no number, and its blast there
+    /// pushed every loose object of the area, which the physics then had to freeze].
+    fn stop_at(&mut self, at: V3, out: &mut Vec<ProjEvent>) {
+        self.pos = at;
+        self.vel = [0.0; 3];
+        if self.motion == Motion::Lobber && (self.rolls || self.alt_trigger || self.detonates) {
+            self.landed = true;
+            if self.mine || self.detonates {
+                self.alive = false;
+                out.push(ProjEvent::Settled { point: at, normal: [0.0, 0.0, 1.0] });
+            }
+            return;
+        }
+        self.alive = false;
+        out.push(match self.impact_explosion() {
+            Some(e) => ProjEvent::Explode { explosion: e, point: at, normal: None },
+            None => ProjEvent::Expired { point: at },
+        });
     }
 
     /// A splash where the segment goes down into water, once.
@@ -311,7 +374,8 @@ impl Projectile {
             let reach = if self.range.is_finite() { self.range } else { 100_000.0 };
             let end = vec::add(self.pos, vec::scale(dir, reach));
             self.alive = false;
-            let h = self.trace(world, self.pos, end);
+            // A hit at no place is none (#10431).
+            let h = self.trace(world, self.pos, end).filter(finite_hit);
             // The first hit lies past any water the trace went down through.
             self.splash(world, self.pos, h.as_ref().map_or(end, |h| h.point), &mut out);
             match h {
@@ -370,6 +434,10 @@ impl Projectile {
         }
         let start = self.pos;
         let mut to = vec::add(self.pos, step);
+        if !vec::finite(vel) || !vec::finite(to) {
+            self.stop_at(start, &mut out);
+            return out;
+        }
         self.vel = vel;
         let mut from = self.pos;
         // Water this step goes down through, when nothing solid comes first (a flame
@@ -389,6 +457,10 @@ impl Projectile {
         };
         let mut slides = 0;
         while let Some(h) = self.trace(world, from, to) {
+            if !finite_hit(&h) {
+                self.stop_at(from, &mut out);
+                return out;
+            }
             match (self.motion, h.actor) {
                 // A flame goes on through actors, hitting each once.
                 (Motion::Flame, Some(a)) => {
@@ -485,6 +557,11 @@ impl Projectile {
     }
 }
 
+/// Whether a hit's place, normal and distance are all numbers to go on from (#10431).
+fn finite_hit(h: &WorldHit) -> bool {
+    vec::finite(h.point) && vec::finite(h.normal) && h.distance.is_finite()
+}
+
 /// The actors a melee swing touches: a fan of rays across the swing in front of the
 /// attacker, each as long as the reach [design: rays and arc from CombatTuning]. Each
 /// actor appears once, with the nearest hit.
@@ -567,6 +644,63 @@ pub fn swing_reaching(world: &dyn CombatWorld, t: &CombatTuning, eye: V3, feet_z
     out
 }
 
+/// Select the single primary target from a melee swing's eligible hits:
+/// 1. Living actors come before dead bodies on the ground (`is_living`).
+/// 2. Within that pool, the actor met by the straight-ahead crosshair ray
+///    (`straight_ahead`) wins first.
+/// 3. Otherwise, the hit most aligned with `forward` across the ground (horizontal XY
+///    angle, so a low creature straight ahead at the player's feet beats a standing actor
+///    off to the side), breaking ties by nearest `WorldHit::distance`, then deterministic
+///    `ActorId` order [observed: 2026-12-26, #10187, Fallout: New Vegas 1.4.0.525 + xNVSE
+///    6.4.9 + JIP LN 57.30, committed probe `tools/capture/probes/melee_ordinary_target/`,
+///    18 standing lead-pipe swings against two restrained actors in `GSGasStation` each
+///    produced one `OnHit` and damaged one actor; design: living-first, crosshair-ray
+///    priority, horizontal alignment, then nearest distance, then `ActorId` tie-break].
+pub fn primary_swing_target(
+    eye: V3,
+    forward: V3,
+    straight_ahead: Option<ActorId>,
+    hits: Vec<(ActorId, WorldHit)>,
+    is_living: impl Fn(ActorId) -> bool,
+) -> Option<(ActorId, WorldHit)> {
+    if hits.len() <= 1 {
+        return hits.into_iter().next();
+    }
+    let any_living = hits.iter().any(|(id, _)| is_living(*id));
+    let mut pool: Vec<(ActorId, WorldHit)> = if any_living {
+        hits.into_iter().filter(|(id, _)| is_living(*id)).collect()
+    } else {
+        hits
+    };
+    if pool.len() <= 1 {
+        return pool.into_iter().next();
+    }
+    if let Some(i) = straight_ahead.and_then(|center| pool.iter().position(|(id, _)| *id == center)) {
+        return Some(pool.swap_remove(i));
+    }
+    let flat_fwd = [forward[0], forward[1], 0.0];
+    let has_flat = vec::len(flat_fwd) > 1e-6;
+    let flat_fwd = if has_flat { vec::normalize(flat_fwd) } else { [0.0; 3] };
+    let horiz_align = |h: &WorldHit| -> f32 {
+        if !has_flat {
+            return 0.0;
+        }
+        let across = [h.point[0] - eye[0], h.point[1] - eye[1], 0.0];
+        let len = vec::len(across);
+        if len > 1e-6 {
+            vec::dot(vec::scale(across, 1.0 / len), flat_fwd).clamp(-1.0, 1.0)
+        } else {
+            1.0
+        }
+    };
+    pool.into_iter().min_by(|(a_id, a_hit), (b_id, b_hit)| {
+        horiz_align(b_hit)
+            .total_cmp(&horiz_align(a_hit))
+            .then_with(|| a_hit.distance.total_cmp(&b_hit.distance))
+            .then_with(|| a_id.cmp(b_id))
+    })
+}
+
 /// One actor caught in a blast.
 #[derive(Debug, Clone, Serialize)]
 pub struct BlastHit {
@@ -586,17 +720,23 @@ const BLAST_LIFT: f32 = 16.0;
 
 /// `contact_normal`, when finite and nonzero, clears the visibility origins 0.5 units
 /// outward from an impact; `None` preserves explosions without a known contact [design].
-/// The actors an explosion at `center` reaches: every one whose body lies within its
-/// radius, and in line of sight of the centre unless the EXPL ignores it [documented:
-/// GECK wiki Explosion]; damage falls off with distance [design]. Only the world shields:
+/// The actors an explosion at `center` reaches: every one within its radius, and in line of
+/// sight of the centre unless the EXPL ignores it [documented: GECK wiki Explosion]; damage
+/// falls off with distance ([`explosion_damage`]). A living actor's distance is to where it
+/// stands, whatever its size: one that stands past the radius takes nothing though its body
+/// reaches in [observed, #11176: a trooper, a deathclaw and the player alike, blasts at their
+/// feet, beside and above them]. Only the world shields:
 /// another body in the way does not, or one creature at the front of a pack took the
 /// blast for all those behind it (the owner's playtest, a grenade into a mantis swarm)
 /// [design]. A body is seen when any of its parts is, from the centre or from just
-/// above it, and is as far as its nearest part; one whose body reaches into the radius
-/// with every part beyond it takes the edge's damage. Grenades beside a giant radscorpion
-/// did it no harm: the centre of its bounds lay past the radius, or out of sight under
-/// the ground the line from the blast ran along (the owner, 2026-10-27) [design].
+/// above it. Grenades beside a giant radscorpion did it no harm: the centre of its bounds
+/// lay past the radius, or out of sight under the ground the line from the blast ran along
+/// (the owner, 2026-10-27) [design]. A corpse is as far as its nearest part [design].
 pub fn blast(world: &dyn CombatWorld, t: &CombatTuning, e: &ExplosionStats, center: V3, contact_normal: Option<V3>) -> Vec<BlastHit> {
+    // A blast at no place reaches nobody (#10431).
+    if !vec::finite(center) {
+        return Vec::new();
+    }
     let los = !e.flags.iter().any(|f| f == "Ignore LOS Check");
     // Clear only a known contact, by the same bounded distance as a bouncing shot.
     // The physical centre still controls radius, falloff and push [design: combat-rules.md section 11].
@@ -617,7 +757,10 @@ pub fn blast(world: &dyn CombatWorld, t: &CombatTuning, e: &ExplosionStats, cent
         if los && !points.iter().any(|&p| origins.iter().any(|&o| seen(o, p))) {
             continue;
         }
-        let d = points.iter().map(|&p| vec::len(vec::sub(p, center))).fold(f32::INFINITY, f32::min).min(e.radius);
+        let d = match world.stands_at(a) {
+            Some(feet) => vec::len(vec::sub(feet, center)),
+            None => points.iter().map(|&p| vec::len(vec::sub(p, center))).fold(f32::INFINITY, f32::min).min(e.radius),
+        };
         let damage = explosion_damage(t, e.damage, e.radius, d);
         if damage <= 0.0 {
             continue;

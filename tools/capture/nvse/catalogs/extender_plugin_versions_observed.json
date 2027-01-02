@@ -1,0 +1,107 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "extender_plugin_versions_observed",
+  "description": "Read-only clean-room probes capturing registered GetPluginVersion, IsPluginInstalled, and IsDLLLoaded (bare stem and .dll suffix) values plus negative alias queries for built-in and tail NVSE extenders in isolated staging runs.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "xNVSE": "6.4.9",
+    "JohnnyGuitarNVSE": "528",
+    "SUP NVSE Plugin": "855",
+    "AnhNVSE": "131",
+    "ClimateControl": "0",
+    "MLF": "7",
+    "ttw_nvse": "333",
+    "Book Menu Restored": "1",
+    "pn_nvse": "2",
+    "JIP PP LN": "57.54",
+    "Extensions for NVSE": "20",
+    "Plugins+": "17600",
+    "CacheUI": "125",
+    "One One One One": "120",
+    "vheyes-nvse": "22"
+  },
+  "batches": [
+    {
+      "id": "ext_plugin_versions_core",
+      "title": "Observed NVSE Plugin Versions and IsDLLLoaded Bare Stems",
+      "extender": "xNVSE 6.4.9 + JohnnyGuitarNVSE 528 + Built-in/Optional Extenders",
+      "required_plugins": [
+        "johnnyguitar.dll"
+      ],
+      "probes": [
+        {
+          "id": "ext_ver_01_builtin_plugins_and_stems",
+          "bucket": "plugin_versions",
+          "extender": "xNVSE 6.4.9 + JohnnyGuitarNVSE 528 + SUP/AnhNVSE/ClimateControl/MLF/TTW/BMR/PN",
+          "required_plugins": [
+            "johnnyguitar.dll"
+          ],
+          "optional_extender": true,
+          "requires_world": false,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-version.md",
+          "spec_line": 203,
+          "functions_tested": [
+            "IsPluginInstalled",
+            "GetPluginVersion",
+            "IsDLLLoaded"
+          ],
+          "claim": "Verify exact registered GetPluginVersion / IsPluginInstalled values and IsDLLLoaded bare-stem vs .dll-suffix matching (1 bare, 0 with .dll) for SUP NVSE Plugin, AnhNVSE, ClimateControl, MLF, ttw_nvse, Book Menu Restored, and pn_nvse.",
+          "expected": "SUP=855, AnhNVSE=131, ClimateControl=0 (installed=1), MLF=7, ttw_nvse=333, Book Menu Restored=1, pn_nvse=2; every bare stem returns 1 and every .dll suffix returns 0.",
+          "script_lines": [
+            "PrintToConsole \"PROBE|ext_ver_01_builtin_plugins_and_stems|sup=%g/%g/%g/%g|anh=%g/%g/%g/%g\" (IsPluginInstalled \"SUP NVSE Plugin\") (GetPluginVersion \"SUP NVSE Plugin\") (IsDLLLoaded \"supnvse\") (IsDLLLoaded \"supnvse.dll\") (IsPluginInstalled \"AnhNVSE\") (GetPluginVersion \"AnhNVSE\") (IsDLLLoaded \"anhnvse\") (IsDLLLoaded \"anhnvse.dll\")",
+            "PrintToConsole \"PROBE|ext_ver_01_builtin_plugins_and_stems|cc=%g/%g/%g/%g|mlf=%g/%g/%g/%g\" (IsPluginInstalled \"ClimateControl\") (GetPluginVersion \"ClimateControl\") (IsDLLLoaded \"climatecontrol\") (IsDLLLoaded \"climatecontrol.dll\") (IsPluginInstalled \"MLF\") (GetPluginVersion \"MLF\") (IsDLLLoaded \"mlf\") (IsDLLLoaded \"mlf.dll\")",
+            "PrintToConsole \"PROBE|ext_ver_01_builtin_plugins_and_stems|ttw=%g/%g/%g/%g|bmr=%g/%g/%g/%g|pn=%g/%g/%g/%g\" (IsPluginInstalled \"ttw_nvse\") (GetPluginVersion \"ttw_nvse\") (IsDLLLoaded \"ttw_nvse\") (IsDLLLoaded \"ttw_nvse.dll\") (IsPluginInstalled \"Book Menu Restored\") (GetPluginVersion \"Book Menu Restored\") (IsDLLLoaded \"bookmenurestored\") (IsDLLLoaded \"bookmenurestored.dll\") (IsPluginInstalled \"pn_nvse\") (GetPluginVersion \"pn_nvse\") (IsDLLLoaded \"pn_nvse\") (IsDLLLoaded \"pn_nvse.dll\")"
+          ],
+          "wait_ticks_after": 1,
+          "extra_steps": []
+        },
+        {
+          "id": "ext_ver_02_tail_extenders_and_jippp",
+          "bucket": "plugin_versions",
+          "extender": "xNVSE 6.4.9 + JohnnyGuitarNVSE 528 + JIP PP LN / NX / Plugins+ / CacheUI / One111 / vheyes-nvse",
+          "required_plugins": [
+            "johnnyguitar.dll"
+          ],
+          "optional_extender": true,
+          "requires_world": false,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-version.md",
+          "spec_line": 209,
+          "functions_tested": [
+            "IsPluginInstalled",
+            "GetPluginVersion",
+            "IsDLLLoaded"
+          ],
+          "claim": "Verify exact registered GetPluginVersion / IsPluginInstalled values, negative unregistered alias queries (VanillaPluginsPlus, ppNVSE, CUI, OneOneOneOne, One111, 1111), and IsDLLLoaded bare-stem vs .dll-suffix matching for JIP PP LN (57.54), Extensions for NVSE (20), Plugins+ (17600), CacheUI (125), One One One One (120), and vheyes-nvse (22).",
+          "expected": "JIP PP LN=57.54, Extensions for NVSE=20, Plugins+=17600 (VanillaPluginsPlus/ppNVSE return 0/-1), CacheUI=125 (CUI returns 0/-1), One One One One=120 (OneOneOneOne/One111/1111 return 0/-1), vheyes-nvse=22; every bare DLL stem returns 1 and .dll suffix returns 0.",
+          "script_lines": [
+            "PrintToConsole \"PROBE|ext_ver_02_tail_extenders_and_jippp|jippp=%g/%.2f/%g/%g|nx=%g/%g/%g/%g|pplus=%g/%g/%g/%g\" (IsPluginInstalled \"JIP PP LN\") (GetPluginVersion \"JIP PP LN\") (IsDLLLoaded \"jip_nvse\") (IsDLLLoaded \"jip_nvse.dll\") (IsPluginInstalled \"Extensions for NVSE\") (GetPluginVersion \"Extensions for NVSE\") (IsDLLLoaded \"nvse_extender\") (IsDLLLoaded \"nvse_extender.dll\") (IsPluginInstalled \"Plugins+\") (GetPluginVersion \"Plugins+\") (IsDLLLoaded \"vanillapluginsplus\") (IsDLLLoaded \"vanillapluginsplus.dll\")",
+            "PrintToConsole \"PROBE|ext_ver_02_tail_extenders_and_jippp|pplus_neg=%g/%g/%g/%g|cui=%g/%g/%g/%g/%g/%g\" (IsPluginInstalled \"VanillaPluginsPlus\") (GetPluginVersion \"VanillaPluginsPlus\") (IsPluginInstalled \"ppNVSE\") (GetPluginVersion \"ppNVSE\") (IsPluginInstalled \"CacheUI\") (GetPluginVersion \"CacheUI\") (IsPluginInstalled \"CUI\") (GetPluginVersion \"CUI\") (IsDLLLoaded \"cacheui\") (IsDLLLoaded \"cacheui.dll\")",
+            "PrintToConsole \"PROBE|ext_ver_02_tail_extenders_and_jippp|one=%g/%g/%g/%g|vh=%g/%g/%g/%g\" (IsPluginInstalled \"One One One One\") (GetPluginVersion \"One One One One\") (IsDLLLoaded \"oneoneoneone\") (IsDLLLoaded \"oneoneoneone.dll\") (IsPluginInstalled \"vheyes-nvse\") (GetPluginVersion \"vheyes-nvse\") (IsDLLLoaded \"vheyes-nvse\") (IsDLLLoaded \"vheyes-nvse.dll\")",
+            "PrintToConsole \"PROBE|ext_ver_02_tail_extenders_and_jippp|one_neg=%g/%g,%g/%g,%g/%g\" (IsPluginInstalled \"OneOneOneOne\") (GetPluginVersion \"OneOneOneOne\") (IsPluginInstalled \"One111\") (GetPluginVersion \"One111\") (IsPluginInstalled \"1111\") (GetPluginVersion \"1111\")"
+          ],
+          "wait_ticks_after": 1,
+          "extra_steps": []
+        }
+      ]
+    }
+  ]
+}

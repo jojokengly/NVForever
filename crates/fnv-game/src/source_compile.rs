@@ -106,6 +106,36 @@ pub fn calls_unknown(p: &Program, table: &FunctionTable) -> bool {
     stmts(&p.top, table) || p.blocks.iter().any(|b| stmts(&b.body, table))
 }
 
+/// Log, once at load, every unit that still runs with pieces its bytes could not explain
+/// (after the source compile): its key and the first reason. Those pieces are skipped
+/// when they run (and reported then too); this says up front which units and why.
+pub fn log_unread(units: &[Compiled], table: &FunctionTable) {
+    const LINES: usize = 200;
+    let unread: Vec<&Compiled> = units.iter().filter(|c| c.raw > 0).collect();
+    if unread.is_empty() {
+        return;
+    }
+    let mut by_plugin: std::collections::BTreeMap<&str, usize> = Default::default();
+    for c in &unread {
+        *by_plugin.entry(c.unit.plugin.as_str()).or_default() += 1;
+    }
+    tracing::warn!(
+        "script build: {} unit(s) hold pieces the engine cannot read and will skip them when run; by plugin: {}",
+        unread.len(),
+        by_plugin.iter().map(|(p, n)| format!("{p} {n}")).collect::<Vec<_>>().join(", ")
+    );
+    for c in unread.iter().take(LINES) {
+        let d = fnv_script::decode_unit(&c.unit, table);
+        let first = d.report.issues.iter().find(|i| matches!(i.kind, "nvse_unread" | "raw_statement" | "raw_token" | "raw_params" | "native_decode_deferred" | "unknown_opcode"));
+        let why = first.map(|i| format!("statement {}: {} {}", i.statement, i.kind, i.detail)).unwrap_or_else(|| "no reason recorded".into());
+        let from = if c.unit.source.is_some() { "has source" } else { "no source" };
+        tracing::warn!("script build: unread pieces: {} ({from}, {} piece(s)): {why}", c.key(), c.raw);
+    }
+    if unread.len() > LINES {
+        tracing::warn!("script build: unread pieces: {} more unit(s) not listed", unread.len() - LINES);
+    }
+}
+
 /// Whether the source declares a `string_var` or `array_var`: the record's variable list
 /// can only say Integer or FloatOrRef [documented: xEdit SLSD], so such a unit runs from
 /// its source, where the compiler knows the types (script-compiler.md §7).
@@ -228,6 +258,7 @@ pub(crate) fn compile_picked(lo: &LoadOrder<'_>, schema: &Schema, table: &Functi
                     && (m == Mode::Always
                         || calls_unknown(&c.program, table)
                         || c.raw > 0
+                        || c.nvse > 0
                         || declares_extender_vars(src)))
         })
         .collect();
@@ -235,10 +266,38 @@ pub(crate) fn compile_picked(lo: &LoadOrder<'_>, schema: &Schema, table: &Functi
     if picked.is_empty() {
         return Recompiled(Vec::new());
     }
+    let scripts = index_units(lo, schema);
+    let ix = LoadOrderIndex::build(lo, &scripts);
+    tracing::info!("script build: source compile: load order indexed: {:.0} ms", clock.elapsed().as_secs_f64() * 1e3);
+    let results = picked
+        .par_iter()
+        .map(|&i| {
+            let u = &units[i].unit;
+            let env = ix.env(ix.plugin_index(&u.plugin).unwrap_or(0));
+            let c = compile(u.source.as_deref().unwrap_or(""), table, &env, Some(Seed { variables: &u.variables, refs: &u.refs, unknown_calls: true }));
+            let first = c.errors().next().map(|e| SourceError { line: e.line, kind: e.kind, detail: e.detail.clone() });
+            let (unknown_functions, unknown_enums) = (warned(&c, "unknown_function"), warned(&c, "unknown_enum_name"));
+            let result = match first {
+                Some(e) => Err(e),
+                None => {
+                    let d = c.decode(table);
+                    Ok((c.bytes, d.program, d.report.raw_total(), c.refs, c.variables))
+                }
+            };
+            Made { at: i, result, unknown_functions, unknown_enums }
+        })
+        .collect();
+    tracing::info!("script build: source compile: done: {:.0} ms", clock.elapsed().as_secs_f64() * 1e3);
+    Recompiled(results)
+}
+
+/// Every SCPT version of the load order with its variables only, for the compiler's
+/// name index.
+fn index_units(lo: &LoadOrder<'_>, schema: &Schema) -> Vec<ScriptUnit> {
+    let mut scripts = Vec::new();
     // Execution holds only winning units. A compiling plugin can instead see an earlier
     // master's script variables, so the name index needs every SCPT version (§4 of
     // script-compiler.md). These metadata units never enter the execution list.
-    let mut scripts = Vec::new();
     for (pi, plugin) in lo.plugins.iter().enumerate() {
         let versions: Vec<ScriptUnit> = lo.records[pi]
             .par_iter()
@@ -268,28 +327,52 @@ pub(crate) fn compile_picked(lo: &LoadOrder<'_>, schema: &Schema, table: &Functi
             .collect();
         scripts.extend(versions);
     }
+    scripts
+}
+
+/// One unit of [`lineup`]: its key, whether its source compiled, and how its bytes'
+/// reading compares with the source's tree.
+#[derive(Debug, Clone)]
+pub struct LineUp {
+    pub key: String,
+    pub plugin: String,
+    /// Pieces of the extender's byte forms the decoder read.
+    pub nvse: usize,
+    /// Pieces it could not read, and the reasons (`kind: detail`).
+    pub unread: usize,
+    pub reasons: Vec<String>,
+    /// The source's first compile error, when it has one (then there is no comparison).
+    pub source_error: Option<String>,
+    /// The first difference between the bytes' tree and the source's, when both exist.
+    pub diff: Option<fnv_script::lineup::Diff>,
+}
+
+/// Line up every unit with bytes and source whose bytes use the extender's byte forms:
+/// the decoder's reading of the bytes against the compiler's tree of the source
+/// (`fnvtool ext lineup`). Reads the plugins only.
+pub fn lineup(lo: &LoadOrder<'_>, schema: &Schema, table: &FunctionTable, units: &[ScriptUnit]) -> Vec<LineUp> {
+    let scripts = index_units(lo, schema);
     let ix = LoadOrderIndex::build(lo, &scripts);
-    tracing::info!("script build: source compile: load order indexed: {:.0} ms", clock.elapsed().as_secs_f64() * 1e3);
-    let results = picked
+    units
         .par_iter()
-        .map(|&i| {
-            let u = &units[i].unit;
+        .filter(|u| u.has_scda && u.source.is_some())
+        .filter_map(|u| {
+            let d = fnv_script::decode_unit(u, table);
+            let unread = d.report.raw_total();
+            if d.report.nvse == 0 && unread == 0 {
+                return None;
+            }
+            let reasons = d.report.issues.iter().filter(|i| i.kind == "nvse_unread" || i.kind.starts_with("raw_")).map(|i| format!("{}: {}", i.kind, i.detail)).collect();
             let env = ix.env(ix.plugin_index(&u.plugin).unwrap_or(0));
             let c = compile(u.source.as_deref().unwrap_or(""), table, &env, Some(Seed { variables: &u.variables, refs: &u.refs, unknown_calls: true }));
-            let first = c.errors().next().map(|e| SourceError { line: e.line, kind: e.kind, detail: e.detail.clone() });
-            let (unknown_functions, unknown_enums) = (warned(&c, "unknown_function"), warned(&c, "unknown_enum_name"));
-            let result = match first {
-                Some(e) => Err(e),
-                None => {
-                    let d = c.decode(table);
-                    Ok((c.bytes, d.program, d.report.raw_total(), c.refs, c.variables))
-                }
+            let source_error = c.errors().next().map(|e| format!("line {}: {}", e.line, e.kind));
+            let diff = match source_error {
+                Some(_) => None,
+                None => fnv_script::lineup::compare(&d.program, &c.decode(table).program, table),
             };
-            Made { at: i, result, unknown_functions, unknown_enums }
+            Some(LineUp { key: u.key(), plugin: u.plugin.clone(), nvse: d.report.nvse, unread, reasons, source_error, diff })
         })
-        .collect();
-    tracing::info!("script build: source compile: done: {:.0} ms", clock.elapsed().as_secs_f64() * 1e3);
-    Recompiled(results)
+        .collect()
 }
 
 /// Put [`compile_picked`]'s results in, in place. Units whose source does not compile keep
@@ -310,6 +393,7 @@ pub(crate) fn apply(units: &mut [Compiled], recompiled: Recompiled, issues: &mut
                 c.unit.refs = refs;
                 c.unit.variables = variables;
                 c.program = program;
+                c.mechanism = Default::default();
                 c.raw = raw;
                 None
             }

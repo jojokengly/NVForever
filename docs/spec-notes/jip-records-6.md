@@ -1,6 +1,6 @@
 # JIP LN NVSE, batch 6 (2026-11-01, #1006)
 
-Destruction data, creature data and messages, in `crates/fnv-game/src/nvse_jip6.rs`.
+Destruction data, creature data and messages, in `crates/fnv-extender/src/nvse_jip6.rs`.
 Sources: the GECK wiki export, each function's page [documented: the page named]; the
 fields: xEdit's record definitions as the schema keeps them (`schemas/fnv/common.json`
 DEST/DSTD/DMDL, `gameplay.json` CREA and MESG). Not probed in the original: the extender
@@ -84,6 +84,10 @@ from its whole list (follow-up: drawing only the models toggled on).
 | SetMessageDisplayTime `message seconds` | TNAM, the seconds a corner message stays; a negative value, one past the u32 field, NaN or infinity is not set [hypothesis] |
 | Get/SetMessageDisabled `messageOrList [0/1]` | a disabled message is never shown [documented]: by ShowMessage, nor as the box the engine shows on refusing power armour without the training; a form list disables or enables each message in it [documented] |
 | ToggleCraftingMessages `0/1` | the recipe menu's "added" corner lines off or on [documented]; returns the state before the call, 1 shown [observed: jip6 msg.crafting, jip6b msg.crafting.twice] |
+
+A message's text is the one SetFormDescription gave it this session, else its record's DESC
+(`Game::message_text`): ShowMessage's corner lines and boxes, the tutorial menu's pages and a
+message a co-op host sends show it [hypothesis: the boxes show what GetFormDescription reads].
 
 ToggleCraftingMessages' page names its argument's type but not the argument, and the
 compiler counts only named ones, so the catalogue row got a name

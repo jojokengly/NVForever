@@ -21,7 +21,7 @@
 //!   so a long one costs no more memory than its file. Placed loops are panned
 //!   ([`crate::sfx::Panned`], as the sound effects are, their gains eased over
 //!   [`crate::sfx::PAN_EASE`]), the background loop is not.
-//! - The Esc pause menu, a loading screen and the poker table (`crate::poker`) hold the
+//! - The Esc pause menu, a loading screen and the poker table (`nvf_minigames::poker`) hold the
 //!   loops; other menus do not [design].
 //! - **SOUN flags** (audio.md §15.2): a 2D sound is not panned; a loop with Start at
 //!   Random Position starts somewhere in its file; while the listener is under water a
@@ -51,7 +51,7 @@
 use crate::music::{cell_at, game_hour, AudioPlaces, LayeredMusic, Space};
 use crate::pause::Paused;
 use crate::player::Player;
-use crate::sfx::{distance_gain, folder_unlisted, heard_distance, heard_gain, heard_pan, one_shot_heard, resolve, static_gain, OneShotNow, Out, Pan, Panned, PcmSound, Resolved, SecondListener, Sfx, SfxSettings, SoundSource};
+use crate::sfx::{distance_gain, folder_unlisted, heard_distance, heard_gain, heard_pan, one_shot_heard, resolve, static_gain, unpanned, OneShotNow, Out, Pan, Panned, PcmSound, Resolved, SecondListener, Sfx, SfxSettings, SoundSource};
 use crate::sim::SimState;
 use crate::sound_cover::SoundCover;
 use crate::sound_grid::FixedGrid;
@@ -323,7 +323,7 @@ fn play(
     places: Option<Res<AudioPlaces>>,
     sfx: Option<ResMut<Sfx>>,
     (d, loc, sim): (Res<PlayWorld>, Res<Location>, Res<SimState>),
-    (state, paused, poker): (Res<State<PlayState>>, Res<Paused>, Option<Res<crate::poker::PokerScreen>>),
+    (state, paused, minigames): (Res<State<PlayState>>, Res<Paused>, Option<Res<crate::minigame_hooks::MinigameState>>),
     (player, intro, second): (Option<Res<Player>>, Option<Res<crate::intro::Intro>>, Option<Res<SecondListener>>),
     data: Option<Res<nvf_assets::GameData>>,
     mut pcm: ResMut<Assets<PcmSound>>,
@@ -340,12 +340,12 @@ fn play(
         return;
     };
     let (amb, sfx) = (&mut *amb, &mut *sfx);
-    // The poker table holds them too: it plays its casino's sounds (`crate::poker`). A
+    // The poker table holds them too: it plays its casino's sounds (`nvf_minigames::poker`). A
     // film holds them unless its PlayBink said `muteAudio 0` (`crate::intro`).
     let film_keeps = intro.as_deref().and_then(|i| i.film_keeps_world_sound());
     let held_why = if *state.get() == PlayState::Loading {
         Some("loading")
-    } else if poker.is_some_and(|p| p.0.is_some()) {
+    } else if minigames.is_some_and(|m| m.poker_open) {
         Some("the poker table")
     } else if crate::intro::world_sound_held(paused.0, film_keeps) {
         Some(if film_keeps.is_some() { "a film, PlayBink muteAudio 1" } else { "the game is held" })
@@ -467,8 +467,8 @@ fn play(
                     }
                 }
             } else if !held {
-                // A 2D sound is not panned (audio.md §15.2).
-                let pan = (!s.has("2D")).then(|| Pan::new(heard_pan(eye, player.heading, second.as_deref(), m.at)));
+                // A 2D or 2D Radius sound is not panned (audio.md §15.6).
+                let pan = (!unpanned(s)).then(|| Pan::new(heard_pan(eye, player.heading, second.as_deref(), m.at)));
                 if file_pending(amb, sfx, &data.vfs, m.sound) {
                     continue;
                 }

@@ -1,11 +1,11 @@
 //! [design] Session authoring. The owner executes its own commands with its
 //! normal permissions and lifecycle. Never edit a package or a game archive.
 use super::*;
-use nvf_play::codemod_p2a::fnv_codemod::{
+use nvf_codemods::codemod_p2a::fnv_codemod::{
     phase3b::{self, Phase3bHost},
     ApiVersion,
 };
-use nvf_play::codemod_p3b::{EnvironmentKind, EnvironmentSpec};
+use nvf_codemods::codemod_p3b::{EnvironmentKind, EnvironmentSpec};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -390,7 +390,7 @@ pub(super) fn eval(scene: &mut Scene, owner: &str, source: &str) -> Result<Strin
         .as_deref_mut()
         .ok_or("Script runtime unavailable")?;
     let sim = scene.sim.as_deref_mut().ok_or("World unavailable")?;
-    let result = nvf_play::codemods::eval_layout(script, sim, owner, source)?;
+    let result = nvf_codemods::codemods::eval_layout(script, sim, owner, source)?;
     if result.ok {
         Ok(result.output)
     } else {
@@ -401,7 +401,7 @@ pub(super) fn eval(scene: &mut Scene, owner: &str, source: &str) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nvf_play::codemod_p2a::fnv_codemod::{Host, Package};
+    use nvf_codemods::codemod_p2a::fnv_codemod::{Host, Package};
     use std::{sync::Arc, time::Duration};
 
     #[test]
@@ -426,7 +426,7 @@ mod tests {
         let mut script = nvf_play::script::fixtures::over_plugins(&[]);
         let game = &mut script.rt.as_mut().unwrap().game;
         let mut host = Host::new(None, 123, Duration::ZERO).unwrap();
-        let builder = nvf_play::codemod_p3b::Phase3bBridge::new();
+        let builder = nvf_codemods::codemod_p3b::Phase3bBridge::new();
         let content = Phase2cBridge::default();
         host.set_dev_mode(true);
         host.set_phase3b_host(Arc::new(builder.clone())).unwrap();

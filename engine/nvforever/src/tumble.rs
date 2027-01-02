@@ -51,6 +51,17 @@ pub const GUST: f32 = 3.0;
 /// [hypothesis: the original's slowed from about 200 units a second to rest in 2–5 s].
 pub const SETTLE: f32 = 50.0;
 
+/// How fast a body's spin slows once its gust is over, radians a second squared: a
+/// tumbleweed pinned against a rock or in a hollow kept the spin the wind's push gave
+/// it and turned in place, as reported by a tester of Forever-Sunset [design].
+pub const SPIN_SETTLE: f32 = 4.0;
+
+/// A body driven by its gust that moves slower than this (game units a second,
+/// horizontally) for [`PINNED_SECS`] is held by something: its gust ends there, so the
+/// wind does not go on turning it in place [design, same report].
+pub const PINNED_SPEED: f32 = 30.0;
+pub const PINNED_SECS: f32 = 0.5;
+
 /// The wind in game space: (x, y) in game units a second, by the game's weather fade
 /// (`tree::game_wind_vector`): physics, the same with the graphics rows on or off [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
 pub fn wind_velocity(sky: &crate::sky::SkyState) -> [f32; 2] {
@@ -76,6 +87,10 @@ struct WindStats {
     most_us: u128,
     /// Seconds each awake body has been driven since it woke.
     driven: HashMap<u32, f32>,
+    /// Seconds each driven body has been held in place (slower than [`PINNED_SPEED`]).
+    pinned: HashMap<u32, f32>,
+    /// Gusts ended early because the body was held in place.
+    ended_pinned: usize,
 }
 
 fn blow(time: Res<Time>, sky: Option<Res<crate::sky::SkyState>>, phys: Option<ResMut<PhysState>>, paused: Option<Res<nvf_play::pause::Paused>>, mut stats: ResMut<WindStats>, coop: Option<Res<crate::coop::Coop>>, hold: Option<Res<nvf_play::coop_hold::CoopHold>>) {
@@ -101,13 +116,32 @@ fn blow(time: Res<Time>, sky: Option<Res<crate::sky::SkyState>>, phys: Option<Re
     let mut n = 0;
     for (id, at) in phys.world.wind_refs() {
         stats.first.entry(id).or_insert(at);
-        if phys.world.ref_bodies(id).iter().all(|b| b.sleeping) {
+        let bodies = phys.world.ref_bodies(id);
+        if bodies.iter().all(|b| b.sleeping) {
             stats.driven.remove(&id);
+            stats.pinned.remove(&id);
             continue;
         }
-        let driven = stats.driven.entry(id).or_insert(0.0);
-        *driven += dt;
-        n += if *driven <= GUST { phys.world.blow(id, wind, WIND_ACCEL, dt) } else { phys.world.blow(id, [0.0, 0.0], SETTLE, dt) };
+        let speed = bodies.iter().filter(|b| !b.sleeping).map(|b| b.linvel[0].hypot(b.linvel[1])).fold(0.0f32, f32::max);
+        let mut driven = stats.driven.get(&id).copied().unwrap_or(0.0) + dt;
+        // Held in place while driven (past its first moments): the gust is over.
+        if driven <= GUST && driven > PINNED_SECS {
+            let held = stats.pinned.entry(id).or_insert(0.0);
+            *held = if speed < PINNED_SPEED { *held + dt } else { 0.0 };
+            if *held >= PINNED_SECS {
+                driven = GUST + dt;
+                stats.ended_pinned += 1;
+            }
+        }
+        stats.driven.insert(id, driven);
+        n += if driven <= GUST {
+            phys.world.blow(id, wind, WIND_ACCEL, dt)
+        } else {
+            if speed < PINNED_SPEED {
+                phys.world.slow_spin(id, SPIN_SETTLE, dt);
+            }
+            phys.world.blow(id, [0.0, 0.0], SETTLE, dt)
+        };
     }
     stats.most = stats.most.max(n);
     stats.most_us = stats.most_us.max(t.elapsed().as_micros());
@@ -125,9 +159,10 @@ fn report(mut exit: MessageReader<AppExit>, stats: Res<WindStats>, phys: Option<
         .max_by(|a, b| a.1.total_cmp(&b.1));
     let far = far.map_or("none".into(), |(id, d, h)| format!("{id:08X} {d:.0} units heading {h:.0}° (clockwise from north)"));
     info!(
-        "wind summary: {} bodies respond to the wind, {} blown at most in a frame; the farthest went {far}; {} µs a frame at most",
+        "wind summary: {} bodies respond to the wind, {} blown at most in a frame; the farthest went {far}; {} gusts ended early, the body held in place; {} µs a frame at most",
         stats.first.len(),
         stats.most,
+        stats.ended_pinned,
         stats.most_us
     );
 }

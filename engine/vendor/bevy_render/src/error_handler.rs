@@ -132,6 +132,8 @@ impl DeviceErrorHandler {
             // we log errors as soon as they are captured so they stay chronological in logs
             // and only keep the first error, as it often causes other errors downstream
             device.set_device_lost_callback(move |reason, str| {
+                // NVForever (#10017): first, for a thread making a buffer right now.
+                crate::renderer::nvf_note_device_lost();
                 bevy_log::error!("Caught DeviceLost error: {reason:?} {str}");
                 assert!(device_lost.lock().unwrap().replace((reason, str)).is_none());
             });

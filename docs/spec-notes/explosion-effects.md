@@ -72,7 +72,16 @@ Survey of the 76 files under `meshes\effects\` whose names hold "explosion", "im
 - **How long the model stays** [hypothesis]: an explosion's model stays for its clip's
   length (5.03 s for the frag grenade), else 5 s [design]; its particles live on in the
   world (particles.md §2). An impact's model stays for its IPCT's effect duration
-  [documented: xEdit IPCT "Effect - Duration"].
+  [documented: xEdit IPCT "Effect - Duration"], one whose puff comes from add-on nodes for
+  its own animation's length [observed: p97b_impact_dirt_still_10052 and two more jobs,
+  particles.md §2].
+- **Ready before the first shot** (#10406) [design]: a draw whose pipeline is still compiling
+  is skipped. A weapon's muzzle flash, impact models and marks are loaded in the background
+  when it comes to hand (another actor's: when it is drawn) and drawn once too small to see.
+  `NVF_SHOTS_READY=0` turns it off. With an empty pipeline cache a pistol's first shot shows
+  its flash and its hole after 0.05 s; without this neither is there then, and the hole comes
+  between 0.13 and 0.18 s [observed: the issue queue's pictures of our own build, one run
+  each]. It is not why the short column of dust on wood and concrete is missing.
 - **Not played**: `NiGeomMorpherController` (`explosionsplash.nif`). Played since
   2026-10-20 (particles.md §6): `NiPSysGravityStrengthCtlr`, `NiPSysEmitterSpeedCtlr`,
   `NiPSysEmitterInitialRadiusCtlr` and the other emitter float controllers, keyed birth
@@ -235,3 +244,100 @@ the surface's, the audit's reading of the flag, and that the ground below stands
 the surface hit; a wall hit still gives the floor's normal]. Log at exit: `shot fx: N
 explosions turned to the ground under them, M upright` (smoke
 `explosion-ground-orientation`, `missile-explosion`).
+
+**Placed by a script** (`ref.PlaceAtMe <EXPL>`, #10059): the model takes the rotation of the
+reference it is placed at, as any other object placed that way does, and not the ground's
+normal [hypothesis: nothing documents it for explosions; one marker's angle fits only
+that]. The case: Megaton's explosion, seen from Tenpenny Tower's balcony.
+`fxmegatonnuke01.nif` is nearly flat, up to 12,000 units wide along x and mostly under
+4,000 along y; its marker `DemoNukeMarker` is turned 55.9° and the direction from the
+balcony to it is 55.8°, so the marker turns the cloud's face to the player [observed: TTW's
+records and the model, fnvtool]. "Always Uses World Orientation" still stands upright, with
+no turn [documented: the flag's name; hypothesis: that it also overrides the marker].
+
+- A reference with all three angles 0 has no rotation to give: its blast follows the
+  ground as before [design].
+- At the player only the heading counts, as for everything placed at it.
+- A blast of a hit, a mine, a charge or a destructible's stage has no such reference and
+  is unchanged. So is a co-op guest's quest weapon's, which the host places by itself (the
+  request carries a point only) [design].
+- Co-op: the angles go with the blast to the other games (optional wire feature 10059). A
+  game without the feature gets the blast without them and draws it upright, as before.
+
+Log: `shot fx: explosion <name> turned (x, y, z) deg as the reference it was placed at`
+(smoke `ttw-megaton-explosion-turn`; observer check 10059-placed-explosion-turn).
+
+**The original's Megaton cloud** [observed: p83a_megaton_from_the_balcony_10059, TTW, the
+explosion placed by script at its marker, seen from Tenpenny Tower's balcony, pictures 1,280
+wide, sizes by eye to 10 to 20 pixels]:
+
+| After the blast | Cap's width | Look |
+|---|---|---|
+| 3 s | 140 | a white and yellow fireball, dust at its foot |
+| 9 s | 265 | a burning cap on a pillar of fire |
+| 15 s | 385 | grey-brown, fire only in patches |
+| 30 s | 540 | dark grey |
+| 45 s | 640 | the same, wider and softer |
+
+A ring of dust runs along the ground across the whole picture from 9 s on.
+
+## 11. Size: the model is scaled to the blast radius [2026-12-27, #10168]
+
+The size of an explosion's model goes with the EXPL record's radius [observed:
+p95a_explosion_size_by_radius_10168, p95b_explosion_size_in_the_air_10168]. Two pairs of
+records that share a model were set off in the air against the sky, three rounds each:
+
+| Pair | Ratio of the widths seen | By the rule |
+|---|---|---|
+| `GrenadeFragExplosion` / `MineNVPowderChargeExplosion` | 4.8 | 4.7 |
+| `MissileExplosion` / `MissExplosionSmall` | 7.6 | 7.8 |
+
+The smaller of each pair, set off nearer by the rule's factor, looked as wide as the larger one
+(243 against 227 pixels, 346 against 350). Smoke has soft edges and a different shape each time:
+single rounds of the first pair range from 4.2 to 5.5. Only the visible width was measured, not
+the damage or the push.
+
+- [observed: the original with TTW, #10168] Megaton's cloud, seen from Tenpenny Tower, is
+  about nine times as wide 9 s after the blast as the model drawn at its file's size.
+- [observed: `fnvtool nif decode`, #10168] 38 of the 46 models explosions use have an empty
+  node `BlastRadiusNode`. For several of them the record's blast radius is the node's
+  distance from the model's origin, as if the model was made at the size of its blast.
+- **Rule**: an explosion's model is drawn at its record's radius over the distance of its
+  `BlastRadiusNode` from the model's origin (the nodes above it included).
+  - That the node's distance is what the radius is divided by [observed: the original,
+    `p95b_explosion_size_in_the_air_10168` and `p121a_mini_nuke_size_10168`, beside
+    NVForever from the same place, view, hour and weather, 2026-12-27]. Two models, set
+    off 3,000 units away; widths in pixels of a 1,280-wide picture, by eye, about ±15:
+
+    | Explosion, moment | Original | At the file's size | By the rule |
+    |---|---|---|---|
+    | `MissileExplosion`, fireball at 0.3 s | 315, 336, 399 | about 130 | about 320 |
+    | `FatManNukeExplosion`, ring of dust at 1.0 s | about 740 | about 300 | about 720 |
+    | `FatManNukeExplosion`, fireball at 2 s | 297, 281, 280 | about 110 | about 250 |
+
+    Open: the mini nuke's fireball is still about a tenth narrower than the original's.
+  - A model without the node, and a record with radius 0, stay at the file's size
+    [hypothesis]. A node within one unit of the origin counts as none [design]. In code the
+    rule is one function, `shot_fx::blast_scale`.
+- What takes the scale: the meshes and the clip's movement (the holder's scale), and the
+  particle systems, the model's own and its add-on nodes': where they start, their speed
+  and gravity (as for any scaled emitter, particles.md §7.7), and for these effects also
+  their radius, the push and reach of their bombs and the distance they fade out over
+  towards a surface behind them (nif.md §6 "Soft intersections", held to the same longest
+  fade) [hypothesis: all of it scales alike]. Effects of one model at different sizes each
+  have a particle system of their own, as a system has one material.
+  The number of particles stays the same, so a larger blast covers more of the screen for
+  the same count.
+- A stump's or gore effect (dismemberment.md §5) is an explosion too and follows the rule,
+  its spray from the bone as well.
+- What does not: the EXPL's own light, whose radius is the LIGH record's; the heat haze's
+  strength, a share of the screen (§7); the water surface thrown up, which is our choice of
+  model and not the record's; a radius changed by a perk or a script, which changes whom
+  the blast reaches, not what is drawn [design].
+- A placed reference's scale still leaves its particles' radius alone (particles.md §7.7,
+  #3673): that question is separate and stays open.
+- Co-op: nothing on the wire; each game reads its own record and model.
+
+Log, once per explosion and model: `shot fx: explosion <name> drawn at <k> times the size of
+<model>, by its blast radius` (smokes `ttw-megaton-explosion-turn`,
+`explosion-ground-orientation`; observer check 10168-explosion-size).

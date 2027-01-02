@@ -7,7 +7,7 @@ the NIF block values (material properties; translation and rotation into script
 variables). The owner's mod lists call ToggleHUDCursor (20 calls) and
 SetMaterialPropertyValue (21) most of what JIP had left (xnvse-remaining.md §3).
 
-Game side: `crates/fnv-game/src/nvse_jip9.rs` (the switches, `Jip9State`) and
+Game side: `crates/fnv-extender/src/nvse_jip9.rs` (the switches, `Jip9State`) and
 `crates/fnv-game/src/nif_blocks.rs` (the NIF block values, on the scene mirror). Engine
 side: `engine/nvf-play/src/script_switches.rs` (the switches reach the controls, the
 engine tells the cursor, the window, the volumes and the health bar's actor) and
@@ -36,7 +36,7 @@ nothing of saves].
 
 | Function | NVForever |
 |---|---|
-| GetHotkeyItemRef `key` | an inventory reference of the key's item in the player's inventory (the same eight keys GetHotkeyItem reads); 0 for an empty key or an item no longer carried [documented: "an Inventory Reference"; hypothesis: not carried] |
+| GetHotkeyItemRef `key` | an inventory reference of the key's item in the player's inventory (the same eight keys GetHotkeyItem reads, which are the player's own: `nvf_play::hotkeys::sync_scripts`); 0 for an empty key or an item no longer carried [documented: "an Inventory Reference"; hypothesis: not carried] |
 | SetHotkeyItemRef `key` on an inventory reference | keys 1 and 3-8 [documented: the page's values; 2 is Ammo Swap]; the player's items only [hypothesis]; 1 when set |
 | GetPipboyRadio | the station's placed reference while the Pip-Boy radio plays, else 0 [documented] |
 | GetGameVolume `type` | 0 master, 1 footsteps, 2 voice, 3 effects, 4 music, 5 radio, 0-100 [documented], as the engine plays them; past 5, 0 |
@@ -61,8 +61,9 @@ The NIF block values use the scene mirror (docs/design/nif-blocks.md): the tree 
 engine's, told once a script asks, so the first call on a reference reads 0. At the
 original implementation, pcModel was not read and the mirror held one model. A provisional
 implementation now separates JIP player-model selection; its checks and limitations
-are in [Player model selection](nif-player-model-selection.md). The world place turns the model by the
-reference's angles as a node's are turned [hypothesis]. A block name with a `:n` suffix
+are in [Player model selection](nif-player-model-selection.md). The world place turns the model as the
+engine draws the reference, `Rx(-x)·Ry(-y)·Rz(-z)` of its angles ([world.md](world.md) §4
+[observed]; #9109). A block name with a `:n` suffix
 the mirror gave a repeated name reads the material of its unsuffixed name in the file
 [hypothesis].
 
@@ -133,8 +134,6 @@ the next UI batch.
 - SetSystemColor: NVForever draws the HUD's alt colour, the terminal and the main menu in
   fixed colours (`reticle.rs`, `terminal/screen.rs`, `main_menu.rs`); interfaces 2, 3 and 5
   are kept by the game (`Jip9State::colours`) for when those read it.
-- The hotkeys: the engine's hotkey slots (`nvf_play::hotkeys`) and the scripts' table
-  (GetHotkeyItem, SetHotkeyItem, this batch) are not one yet.
 - SetMaterialPropertyValue on actors: the actor meshes are spawned by `nvf_assets::actor`,
   which the mirror's material table (read from the reference's MODL) does not cover; an
   actor's body parts read 0.

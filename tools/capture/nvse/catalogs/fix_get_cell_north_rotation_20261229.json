@@ -1,0 +1,108 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "fix-get-cell-north-rotation-20261229",
+  "description": "Compare an interior before and after travel with exterior, worldspace and null controls.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "jip_nvse.dll": "57.30",
+    "johnnyguitar.dll": "528"
+  },
+  "batches": [
+    {
+      "id": "fix_get_cell_north_rotation_20261229",
+      "title": "Compare an interior before and after travel with exterior, worldspace and null controls.",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30 + JohnnyGuitar 528",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "johnnyguitar.dll"
+      ],
+      "probes": [
+        {
+          "id": "north",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9 + JIP LN 57.30",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/jip-world-12.md",
+          "spec_line": 136,
+          "functions_tested": [
+            "GetCellNorthRotation",
+            "GetCellBuffered"
+          ],
+          "claim": "Compare an interior before and after travel with exterior, worldspace and null controls.",
+          "expected": "Compare the printed controls before and after the change in one disposable session.",
+          "script_lines": [
+            "ref rHere = Player.GetParentCell",
+            "ref rRot = GetFormFromMod \"FalloutNV.esm\" \"B9352\"",
+            "int iIn = Player.IsInInterior",
+            "ref rWorld = GetFormFromMod \"FalloutNV.esm\" \"DA726\"",
+            "ref rNull",
+            "int iMem = GetCellBuffered rRot",
+            "float fHere = GetCellNorthRotation rHere",
+            "float fRot = GetCellNorthRotation rRot",
+            "float fWorld = GetCellNorthRotation rWorld",
+            "float fNull = GetCellNorthRotation rNull",
+            "PrintToConsole \"PROBE|north|here=%i,%.4f|rot=%i,%g,%.4f|interior=%g|world=%i,%.4f|null=%.4f\" rHere fHere rRot iMem fRot iIn rWorld fWorld fNull",
+            "CenterOnCell \"NovacMcBrideHouse\""
+          ],
+          "wait_ticks_after": 8,
+          "extra_steps": [
+            {
+              "suffix": "loaded",
+              "wait_ticks": 10,
+              "script_lines": [
+                "ref rHere = Player.GetParentCell",
+                "ref rRot = GetFormFromMod \"FalloutNV.esm\" \"B9352\"",
+                "int iIn = Player.IsInInterior",
+                "ref rWorld = GetFormFromMod \"FalloutNV.esm\" \"DA726\"",
+                "ref rNull",
+                "int iMem = GetCellBuffered rRot",
+                "float fHere = GetCellNorthRotation rHere",
+                "float fRot = GetCellNorthRotation rRot",
+                "float fWorld = GetCellNorthRotation rWorld",
+                "float fNull = GetCellNorthRotation rNull",
+                "PrintToConsole \"PROBE|north|here=%i,%.4f|rot=%i,%g,%.4f|interior=%g|world=%i,%.4f|null=%.4f\" rHere fHere rRot iMem fRot iIn rWorld fWorld fNull",
+                "CenterOnCell \"Goodsprings\""
+              ]
+            },
+            {
+              "suffix": "outside",
+              "script_lines": [
+                "ref rHere = Player.GetParentCell",
+                "ref rRot = GetFormFromMod \"FalloutNV.esm\" \"B9352\"",
+                "int iIn = Player.IsInInterior",
+                "ref rWorld = GetFormFromMod \"FalloutNV.esm\" \"DA726\"",
+                "ref rNull",
+                "int iMem = GetCellBuffered rRot",
+                "float fHere = GetCellNorthRotation rHere",
+                "float fRot = GetCellNorthRotation rRot",
+                "float fWorld = GetCellNorthRotation rWorld",
+                "float fNull = GetCellNorthRotation rNull",
+                "PrintToConsole \"PROBE|north|here=%i,%.4f|rot=%i,%g,%.4f|interior=%g|world=%i,%.4f|null=%.4f\" rHere fHere rRot iMem fRot iIn rWorld fWorld fNull"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

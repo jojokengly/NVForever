@@ -1,7 +1,7 @@
 # Bundled Script Host Notices
 
 NVForever ships one unified `wasm32-wasip2` script-host component serving API versions
-0.1, 0.2, 0.3, 0.3.1, 0.4, 0.5 and 0.6:
+0.1, 0.2, 0.3, 0.3.1, 0.4, 0.4.1, 0.5 and 0.6:
 
 - `luau_host.wasm`: corresponding source: [the Luau Script Host guest](../luau-host/) (`mlua 0.12.3`, `luau0-src 0.24.1+luau748`, `wit-bindgen 0.64.0`)
 

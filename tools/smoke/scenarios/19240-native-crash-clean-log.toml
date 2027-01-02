@@ -1,8 +1,8 @@
 [[scenario]]
 name = "native-crash-clean-log"
-source = "#2167: a clean --run-seconds exit writes only the clean-exit line, so the previous-run check (crash.rs) still reads it and nothing looks like a crash (engine/nvforever/src/native_crash_unix.rs)"
+source = "#2167: a clean --run-seconds exit writes only the clean-exit line, so the previous-run check (crash.rs) still reads it and nothing looks like a crash (engine/nvf-platform/src/native_crash_unix.rs)"
 areas = ["crash"]
-paths = ["engine/nvforever/src/native_crash_unix.rs"]
+paths = ["engine/nvf-platform/src/native_crash_unix.rs"]
 env = { NVFOREVER_HOME = "native-crash-clean-home" }
 args = ["--cell", "Goodsprings"]
 run_seconds = 10

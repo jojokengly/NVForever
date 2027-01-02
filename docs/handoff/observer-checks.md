@@ -254,9 +254,9 @@ engine if needed, and delete the item here.
    given a sound with no sight line at all (npc-behaviour-compare.md §11): its
    GetIsAlerted, procedure, package and combat target.
 7. **Casino payouts.**
-   - Slots: ours pays back about 1.35 per chip, so max winnings come fast. Check the
-     reading of "= BET × N", the cherry rule and the middle row.
-   - Blackjack: the dealer doesn't peek, split aces play on, one split only, surrender
+   - Slots: answered 2026-12-29 (#10499, slots.md §3): a win comes on top of the bet, a cherry
+     pays on any reel, the payline is the middle row.
+   - Blackjack: split aces play on, one split only, surrender
      returns half rounded up, comps come at ¼ / ½ / ¾ of max winnings.
    To check: drive many hands and spins by key taps and read caps and chips.
    ([slots](../spec-notes/slots.md), [blackjack](../spec-notes/blackjack.md))
@@ -398,13 +398,9 @@ engine if needed, and delete the item here.
     ground and a cleared area: the `nvfairport` save (campaign `creature_runs`).
     ([actors §8.9–§8.10](../spec-notes/actors.md), [physics §6.4.2](../spec-notes/physics.md))
 14. **Script rules that differ from the wiki.**
-    - A call on an empty ref is skipped — partly answered 2026-10-31 (o5_00): in a
-      function script run through xNVSE's CallFunction, `rE.GetDisabled` on an unset
-      `ref`, alone or as an `if` condition, let the script go on (the next line ran). Ours
-      stopped the script (scripts.md §4.2). An object script run by the game goes on too:
-      the Nellis artillery trigger's script makes such a call every frame and the
-      original's barrage fires (issue #1600). Ours goes on since 2026-11-05. Still open:
-      a quest script.
+    - A call on an empty ref: answered (o5_00, p169 to p172, p180, p196, p197; #10551, #10586). On a
+      line of its own it stops a quest script and not an object's; ours follows
+      ([scripts §4.2](../spec-notes/scripts.md)).
     - Return ends one block only.
     - Scripted items in other inventories don't run.
     - Message boxes don't freeze the player, and MenuMode 1002 is our guess.
@@ -486,9 +482,10 @@ engine if needed, and delete the item here.
     ([animation §9.8](../spec-notes/animation.md), [ragdoll §4](../spec-notes/ragdoll.md),
     [physics §4.3.1, §6.8, §6.10–§6.11](../spec-notes/physics.md))
 18. **NPC odds and ends.**
-    - Doors stay open behind NPCs.
+    - Doors stay open behind NPCs. (Answered: they do, doors.md §3.1.)
     - No ledge links.
-    - Locked doors are closed to NPCs unless they carry the key.
+    - Locked doors are closed to NPCs unless they carry the key. (Answered: or own the door;
+      they unlock it for good, doors.md §3.1.)
     - Idle conditions ignored for PlayIdle.
     - Sitting is instant for the player and holsters the weapon.
     - Followers arrive 160 units to your left (captured) and every teammate follows
@@ -1427,11 +1424,49 @@ The numbers above stay put so links to them hold; each item here gives its own p
     `hud_container_*`, parts c, d and g retaken since, with shots.) With a long list on both
     sides at 1280 x 720: (a) does a selected row show a faint fill beside its lines, and how
     faint against NVForever's `_NVFHotrectFill`? (b) DAM and DPS on a weapon's card: do they
-    fade into each other at one place, how fast, and is DPS ever above DAM? (c) what does
+    fade into each other at one place, how fast, and is DPS ever above DAM? [Partly answered
+    2026-12-23, #9474, combat-rules.md §17: in turn at one place, one fading into the other.]
+    (c) what does
     `CNDArrows` (`repair_meter_pips.dds`) show at a weapon's and armour's condition, and does it
     move with it? (d) keys: do the arrow keys and W/S move a row, A the Take All only?
-    (e) the wheel: does `_wheelmoved` move the list and not the selection, and by what? (f)
-    the marker's drag: `dragstarty`, `dragy` and `dragoffsety` through a drag and after it.
+    (e) the wheel: does `_wheelmoved` move the list and not the selection, and by what?
+    (f) **Answered** (menu-xml.md §3.2). [observed] 2026-12-27, original Fallout: New Vegas 1.4.0.525 (040020D0),
+    xNVSE 6.4.9, JIP LN NVSE 57.30 (5730), 1280×720 windowed,
+    GSProspectorSaloonInterior, isolated copy with 10 official masters (in order):
+    FalloutNV, DeadMoney, HonestHearts, OldWorldBlues, LonesomeRoad,
+    GunRunnersArsenal, CaravanPack, ClassicPack, MercenaryPack, TribalPack.
+    No DLL, PDB or third-party source consulted.
+
+    Probes in `tools/capture/nvse/catalogs/issue10351_ui_drag_traits.json`.
+    The original runners used SetCursorPos x y 1 (XML units), Win32 left-button
+    input and WriteStringToFile. For console-only replay, run each ID's GetUIFloat
+    and PrintToConsole lines separately at the indicated phase in the open menu.
+    Supply the input yourself. The catalog neither drives the pointer nor writes files.
+
+    - v7 TraitMenu (1084), scrollbar_vert_marker, parent Y 156: `vert_before`,
+      `vert_down0` at Y 179, `vert_drag90` at 269, `vert_after` on release.
+    - v8 TraitMenu LUM_ResetButton: `btn_hover`, `btn_down`, `btn_up`.
+    - v8 SleepWaitMenu (1012), scrollbar_horiz_marker, parent X 535.8:
+      `horiz_before`, `horiz_down0` at requested X 552.8, `horiz_drag140`
+      after moving right 140, `horiz_after` on release. The v7 Wait attempt
+      had no open menu. Only v8 supplies the horizontal evidence.
+
+    ```text
+    PROBE|vert_before|dsy=-1.0 dy=0.0 doy=0.0 y=0.0
+    PROBE|vert_down0|dsy=179.0 dy=23.0 doy=23.0 y=0.0
+    PROBE|vert_drag90|dsy=179.0 dy=113.0 doy=23.0 y=90.0
+    PROBE|vert_after|dsy=-1.0 dy=113.0 doy=23.0 y=90.0
+    PROBE|btn_hover|md=-999.0 mo=1.0 cl=0.0
+    PROBE|btn_down|md=-999.0 mo=1.0 cl=0.0
+    PROBE|btn_up|md=-999.0 mo=1.0 cl=0.0
+    PROBE|horiz_before|dsx=-1.0 dx=0.0 dox=0.0 md=-999.0 x=0.0
+    PROBE|horiz_down0|dsx=552.0 dx=17.0 dox=17.0 md=-999.0 x=0.0
+    PROBE|horiz_drag140|dsx=552.0 dx=157.0 dox=17.0 md=-999.0 x=140.0
+    PROBE|horiz_after|dsx=-1.0 dx=157.0 dox=17.0 md=-999.0 x=140.0
+    ```
+
+    Release reset only the start. Position stayed parent-relative and the
+    grab offset stayed fixed. Both v8 targets returned -999 for mousedown.
     (g) how dark is the backing at 193.8 compared with NVForever's at that value?
 
 ## Added 2026-11-06 (the trait menu from its file, issue #1519)
@@ -1472,6 +1507,11 @@ north-north-west until they rest; wind.md §2). Open:
     §4.) Force HVDustStorm (127) and then load the save (or `coc` away and back) so the
     tumbleweeds wake under it; compare their speeds with o27_tumble's 150–210 units a
     second under 50. Then watch one at rest for an hour of game time at TimeScale 30.
+    Answered [observed, 2026-11-25, job o32_tumble]: a dust storm's 127 rolls them no
+    faster than the usual 50 (wind.md §2.1), so NVForever rolls them at 200 units a second
+    in any windy weather (#4924). They do start again without a load, rarely: one wake in
+    an hour, three at once, no actor near. What woke them is observer check
+    1401-what-wakes-a-tumbleweed.
 95. **Holotapes: subtitles and the radio.** (P2; holotapes.md §3, #986.) Tried
     2026-11-06 (o27_holotape, `nvfairport`): the job gives VMQ01BeagleJournalNote and
     waits; the Pip-Boy was to be driven by hand (computer use) with the game's sound
@@ -1955,17 +1995,24 @@ Fallout Behavior, Weapon Drawn, Continue During Combat).
 
 ## Added 2026-11-12 (the versions the built-in extender plugins report)
 
-119. **What do GetPluginVersion and IsDLLLoaded answer for the plugins NVForever builds
-    but never read a version of?** (P2; ext-version.md §5, §6.) NVForever now reports SUP,
-    JIP PP LN, AnhNVSE, NX, UIO, CacheUI and hNVSE as installed, the first five at a
-    placeholder version (9999) because no page names one and none was read [design]. With
-    each plugin installed, one runtime query per name: `GetPluginVersion "SUP NVSE Plugin"`,
-    `"JIP PP LN"`, `"AnhNVSE"`, `"Extensions for NVSE"`, `"UI Organizer Plugin"`, `"CUI"`,
-    `"hNVSE"`; and for the plugins whose registered name no page gives (ITR, One111,
-    ppNVSE, vheyes-nvse), the name each prints in `nvse.log` and its version. In the same
-    run `IsDLLLoaded` with each plugin's file name without `.dll`, for
-    `fnv_game::nvse_plugins::DLLS`, which still lists only the five plugins of the first
-    probe install.
+119. **[PARTIALLY RESOLVED 2026-12-28] What do GetPluginVersion and IsDLLLoaded answer
+    for the built-in extender plugins?** (P2; ext-version.md §5, §6.) Observed live in
+    isolated FNV 1.4.0.525 + xNVSE 6.4.9 staging runs (catalog
+    `tools/capture/nvse/catalogs/extender_plugin_versions_observed.json`, zero
+    DLL/PDB/source consulted): `SUP NVSE Plugin` (855), `AnhNVSE` (131),
+    `ClimateControl` (0), `MLF` (7), `ttw_nvse` (333), `Book Menu Restored` (1),
+    `pn_nvse` (2), `JIP PP LN` (observed `57.54`; reported at `57.55` `[design]` to
+    satisfy `>= 57.54` dependents while avoiding `> 57.30 && <= 57.54` incompatibility
+    gates such as MCM Extender 1.6.3 `Data\NVSE\Plugins\Scripts\gr_MCMExtender.txt`
+    line 34, overridable via `[PluginVersions]` in `NVForever.ini`), `Extensions for
+    NVSE` (20), `Plugins+` (17600), `CacheUI` (125; observed `"CUI"` `-1`, legacy wiki
+    alias `"CUI"` retained at `120` `[design]`), `One One One One` (120), and
+    `vheyes-nvse` (22), plus bare `IsDLLLoaded` stems (`1` bare, `0` with `.dll`) for
+    each of those plugins. Zero `9999` (`PresentUnversioned`) placeholders remain in
+    `PLUGINS`. **Still open to observe:** `GetPluginVersion "hNVSE"` (`120` remains
+    `[documented]` from GECK wiki `"added in 1.2"`) and `IsDLLLoaded` for `ui_organizer`,
+    `improved_console`, `hnvse`, `engineoptimizations`, `highreslocalmaps`,
+    `nvse_stewie_tweaks`, and `yui` (tagged `[hypothesis]` in `nvse_plugins.rs`).
 
 ## Added 2026-11-12 (created actors' editor location, issue #2278)
 
@@ -2041,7 +2088,7 @@ heading 75) with NVFExtProbe.esp loaded, as the jip-probes sets run.
 
 127. **Do a quest's conditions open its lines to a voice type without Allow Default
      Dialog?** (P1; #2378, actor-flags.md §9.) Ours since #2378: yes [hypothesis from the
-     data: ED-E's greetings, the securitrons' "Engaging target." and the first-generation
+     data: ED-E's greetings, the securitrons' attack line and the first-generation
      super mutants' death lines have no conditions of their own, only their quests name
      the speaker]. One consequence to check: the Generic quest's conditions list
      FemaleAdult11, so Julie Farkas (Old Mormon Fort) now has Generic's Goodbye
@@ -2094,6 +2141,10 @@ heading 75) with NVFExtProbe.esp loaded, as the jip-probes sets run.
      leave a metal impact on the link? Then the same at the gate leaves (28, where a 9mm
      should stop) as a control. The same question for a utility room's ceiling grate
      (layer 3 at 183 units, e.g. utlrmwall01.nif), shot from below.
+     **For layer 26, answered 2026-12-24** (#9781, combat-rules.md "The world"): 9mm, 10mm and
+     laser shots pass a barbed wire body on Transparent Small, without the projectile flag.
+     So the gate leaves (28) may let a 9mm through too and are no control: shoot at a wall
+     or post on layer 1 for that.
 
 ## Added 2026-11-14 (the drinking idle, #2349)
 
@@ -2196,9 +2247,13 @@ heading 75) with NVFExtProbe.esp loaded, as the jip-probes sets run.
      `setstage VMS15 20` from the console; walk out and back. Does the shelling stop, at
      once, on leaving, or never? And does a save and load inside the field reset it?
      Also, before Pearl: fast travel out of the field while shelled and back. Does the
-     trigger run its OnTriggerLeave for a player who travels away (ours does since #2449,
-     engine/nvf-play/src/script_trigger.rs `leave_reported`, [design]): does the barrage
-     start afresh on the return, or never stop?
+     trigger run its OnTriggerLeave for a player who travels away (ours did from #2449
+     to #10248, [design]): does the barrage start afresh on the return, or never stop?
+     **Partly answered, 2026-12-27** [observed: p129a_leave_of_a_box_in_another_cell_10248,
+     ordinary boxes, not the field]: no Leave while away; on the return a Leave if the
+     player comes back outside the box, nothing if back inside it. The engine does so
+     since #10248 (docs/spec-notes/trigger-occupancy.md §5). The field itself is open:
+     observer check 10248-player-away-from-a-trigger.
 
 ## Added 2026-11-14 (OnTrigger timing, #2455)
 
@@ -2623,6 +2678,9 @@ already talking takes over at once, same topic or another; nothing is queued or 
      from the Mojave outside Freeside and inside the dam's visitor centre. Also: does
      the World Map draw a second marker at the Strip's gate while the player is on the
      Strip?
+     **Partly answered 2026-12-24** (#9772, pipboy.md): from Zion with VMQ01 active, the
+     World Map marks the target's own outdoor coordinates on the map shown, not the way
+     out, and the compass points at the door out. VMQ05 and the Strip were not tried.
 
 ## Added 2026-11-14 (allies of an actor given StartCombat, #2520)
 
@@ -2638,6 +2696,16 @@ already talking takes over at once, same topic or another; nothing is queued or 
      player, what stage is VMS29a afterwards (`GetStage VMS29a`), and does the customer
      (00124121) run out without swinging? Then again, hitting the customer once as he
      runs: do the Van Graffs turn on the player then?
+     **Answered 2026-12-24** (#9901; captures obs_silver_rush_intro_01_alone, p55k, p55l,
+     p55o, p55p, p55q, p55r; the player stood still) [observed]: they do, once the actor has
+     detected the player, and not before. The customer does only 0.8 to 1.3 s after his
+     fight, which the package his script gives him ends after about 0.1 s: nobody draws, VMS29a stays at 0
+     and he is gone 3 to 5 s later (6 runs, 3 of them with a companion). A thug given
+     the same order notices the player within 0.3 s and the others join from 0.4 s on, VMS29a
+     200 (2 runs); the volunteer made brave after 7.5 to 7.7 s, and they join 0.1 to 0.3 s
+     later (2 runs); the volunteer as he is, cowardly, not in 5.7 s, and nobody joins (1 run).
+     Ours does the same now (combat-ai.md §10.3). Hitting the customer as he runs was not
+     tried.
 
 ## Added 2026-11-14 (Mr. House's screens after his death, #2431)
 
@@ -2730,14 +2798,14 @@ already talking takes over at once, same topic or another; nothing is queued or 
     Bleak Venom: note the prompt's words and buttons. Then hit a target and count the hits
     until the poison's effect stops coming (watch its Health or the Pip-Boy's weapon
     card). Try it with a pistol in hand too: refused (sPoisonNoWeaponMessage) or not?
-190. **Where does the grenade indicator stand?** (P3; `nvf_play::grenade_indicator`.) The menu
-    files give its picture (`template_explosive_indicator`, an arc with a point) and an
-    empty `Explosive_positioning_rect` the game's code moves [documented]. NVForever puts
-    it on the grenade upright while the grenade is in view, else on the view's edge
-    turned to point at it, for a grenade whose blast radius + 64 reaches the player
-    [hypothesis: all of it]. Throw a frag grenade near your feet, then one behind you, and
-    take a frame of each: where is the mark, is it turned, does it show for one landing
-    far off, and does it show for your own grenade?
+190. **How near does a grenade show its indicator, and does your own?** (P3;
+    `nvf_play::grenade_indicator`.) The place and the turn are settled by the owner's word
+    (2026-12-22, #9664; hud.md §15): the mark stays round the crosshair and turns so its
+    point faces the explosive. Left to answer: NVForever shows it for a grenade whose blast
+    radius + 64 reaches the player [hypothesis], and for the player's own once it is 0.5 s
+    out of the hand [design]. Have a frag grenade land near you, then others farther and
+    farther off, and take a frame of each: at what distance does the mark stop showing?
+    Then throw one of your own at your feet: does it show, and how soon after the throw?
 191. **What does the idle vanity camera do?** (P3; `nvf_play::vanity`.) The master sets
     `fVanityModeAutoDelay` to 120 [observed]; NVForever takes it as the seconds without
     input before the camera circles the player, turning 0.15 rad/s, ended by any input
@@ -2860,7 +2928,7 @@ already talking takes over at once, same topic or another; nothing is queued or 
      favour of the setting's description: fSneakCombatMod applies to a detector in
      Combat against actors outside its combat target list, giving 0.8 at defaults;
      its own targets retain 1 + fSneakAlertMod = 1.2. The wiki formula's IsCombatTarget
-     reading and the Fallout Wiki's 0.8 / 1.2 table are reversed (§2.1).
+     reading is reversed (§2.1).
 
      [observed: captures run15b_t1 and run15b_t2, 2026-11-15] `SetRestrained 1` on a
      combatant ended combat (IsInCombat 0 from the next sample), as `tcai` did.
@@ -3054,36 +3122,6 @@ already talking takes over at once, same topic or another; nothing is queued or 
      barkers turn and shoot at this shelter from the fight markers, and compare an
      unrelated-worldspace object and a sibling-worldspace actor target (neither
      receives this projection). Pacer's cover pose is outside this check.
-
-## Added 2026-11-15 (old-head hair outside the race list, #2714)
-
-210. **Which hair does the original use when an NPC's HAIR is outside its race's
-     list?** (P3; #2714; actors.md section 4.4.) [documented: #2714, spooknik's
-     2026-11-15 record/archive audit at main 1790ab94a] Roy, VFSRoyREF
-     0x0011365D / base VFSLocalVictim03 0x00113649, is CaucasianOldAged
-     0x000987DF (`headold.nif`) with HairAfricanAmericanBase 0x000306BE
-     (`hairbase.nif`, `hairafricanamericanbase.dds`, HCLR 192,192,192, no hat).
-     This hair is outside the race's old-hair-only HNAM list; the default male
-     hair is HairBaldingOld. Old-head alternatives exist: HairBaseOld 0x00044528
-     (`hairbaseold.nif`, `hairbaseoldnohat.egm` / `hairbaseoldhat.egm`) and
-     HairAfricanAmericanBaseOld 0x000987D9 (`hairafricanamericanbaseold.nif`).
-     The second case, VNovacDoctorMerc2, uses `hairraiderspike.nif` on an old
-     head and has no old version [documented: the same audit]. In the original,
-     at Old Mormon Fort courtyard during VMS19 objective 60, capture Roy from
-     behind and from the side, close enough to compare the scalp/hair seam;
-     also capture VNovacDoctorMerc2 from those angles. Does Roy retain the
-     record's hair with the same gap, wear the old-head version, or wear the
-     race default? Does the second case retain its hair or use a default when
-     no old version exists? [hypothesis, #2714] NVForever provisionally keeps
-     the record's model and its own EGM; a young-head model on an old head
-     could explain the reported gap. Resolve this before changing hair selection.
-     [hypothesis, actors.md section 4.4: a one-off look at the model files, tool
-     not kept] Roy's head and hair follow Bip01 Head alike on the chair, and
-     `hairbase.nif` fits `headhuman.nif` while `hairbaseold.nif` fits `headold.nif`,
-     so the young hair on his old head sinks into the scalp in places. Smoke
-     `roy-hair-seated` frames him (and Arcade Gannon as a seated control) for a side by
-     side with the original's capture. In the original, look for scalp showing through
-     the buzz cut at the back and sides.
 
 ## Added 2026-11-15 (Mick secret door, #2716)
 
@@ -3432,8 +3470,8 @@ already talking takes over at once, same topic or another; nothing is queued or 
        and more joined. None had been in combat before the call. Ours turned the first member
        in FormID order (0x0011F654) and let the combat-group alarm spread it; since #7055 it
        turns every member present, alive, loaded and not ignoring crime within 1,900 units
-       of the player (crime-karma.md §3.5): whether that gives the same 9 is to be checked
-       in a headless run.
+       of the player (crime-karma.md §3.5): 9 in a headless run from the marker whose
+       distances fit (smoke `techatticup-alarm-reach`).
      Not covered: crime gold (the job's `player.GetCrimeGold` did not compile), the
      guards at the entrance outside the cell.
 
@@ -3464,6 +3502,10 @@ already talking takes over at once, same topic or another; nothing is queued or 
      [design: `hitvol::sync_volumes`, #2535] The wider circle also stays when a
      fighter stops and its walking character is removed; standing attack blocks
      therefore retain both creatures' widths.
+
+     **More creatures, 2026-12-24** (#9452, combat-rules.md §10.2): eight creatures and a
+     super mutant with a sledge, three fights each, medians of 1.6 to 3.4 s between blows,
+     with uneven pauses for all of them.
 
      **Still open:** the original's extra pause after action 4 (3/14 attacks at once,
      others after 0.1–2.1 s) is not built; what chooses its duration? Against a player
@@ -3520,49 +3562,6 @@ already talking takes over at once, same topic or another; nothing is queued or 
      and without Microfusion Breeder rounds carried: count the beams (a video at 30 fps
      does it), watch for a reload, and read the ammo count before and after.
 
-## Added 2026-11-21 (what GetDestructionStage counts, #3053)
-
-247. **Does GetDestructionStage give the stage counted from 1 (DSTD index + 1) or the
-     stage's DSTD damage-stage field?** (P2; #3053, scripts.md.) The wiki says it returns
-     "the current Damage Stage" [documented: GECK wiki GetDestructionStage]. Counting from
-     0 cannot be it: Zeta's generator core tests 8 with eight stages, the Brain waits for 7
-     with seven [observed: their scripts and DEST]. Ours: index + 1 [hypothesis]; the
-     damage-stage field fits every case found too. They differ on Point Lookout's
-     DLC04DarMuckBubble (0x0A012C5E: index 1, damage stage 3, at 40 %): damage one to under
-     40 % with the console (`DamageObject`) and print `GetDestructionStage` (2 or 3).
-     A second case, in the base game and needing no console (#3298): the mantis egg in the
-     Goodsprings schoolhouse (0x0010AC54, V22MantisOotheca: health 1; stages index 0 at
-     100 %, index 1 at 99 % with Cap Damage and Destroy and 50 points a second of its own
-     damage, index 2 at 0 %; damage-stage fields 0, 1, 2 [observed: fnvtool esm decode]).
-     Its script places 12 nymphs (four `PlaceAtMe … 3`) on each OnDestructionStageChange
-     where `GetDestructionStage` is 1 or 2 [observed: fnvtool script decompile, SCPT
-     0x000EF406]. Shoot the egg once and count the nymphs. 12 says index + 1 (our two
-     stage changes, to index 1 and then 2, read 2 and 3). 24 does not settle it: the
-     damage-stage field gives it (the changes read 1 and 2), and so does index + 1 if
-     the original also runs the block for index 0 (reading 1, 2, 3). Ours: 12 since
-     #3053; the smoke scenario `mantis-egg-spawn` expected at least 20 before it.
-
-## Added 2026-11-21 (greetings of two quests at equal priority, #3199, #3061)
-
-248. **Which greeting does an actor say when two quests of the same priority both have
-     one it can say?** (P1: All or Nothing cannot be finished on House's path without the
-     answer; #3199, #3061, dialogue.md §7 item A.) The runtime takes the one stored first
-     (rule 2, an owner statement of 2026-10-10). Two cases where the shipped quest needs
-     the later one [observed: records]:
-     - On House's path, install the override chip in the Hoover Dam control room
-       (VHDControlOverrideBoxSCRIPT runs `VHDMainControlPanel1REF.StartConversation
-       Player, Greeting`). Does the panel say 0x001554D8 ("I knew you'd make it.
-       Resourceful, as always."; VHDHouseBattle, Say Once) or House's generic Lucky 38
-       greeting 0x00125EBD ("The Legion's assault could begin at any moment.";
-       VDialogueMrHouse)? Both quests are priority 55; the generic line is stored first.
-     - In Fallout 3 (or TTW), talk to Doctor Zimmer in Rivet City before The Replicated
-       Man starts: the hire line 0x0002026A (MS08, Say Once) or MS08Fin's goodbye
-       0x000C84FF ("Our dealings are done...")? Both priority 50; the goodbye is stored first.
-     Our [hypothesis]: at equal priority a Say Once line of one quest wins over another
-     quest's plain line. If both come out as the quests need, any further pair that tells
-     "Say Once first" from "later quest first" (the second case has the earlier quest win)
-     is worth a frame.
-
 ## Added 2026-11-15 (the Camp McCarran observation window, #2462)
 
 249. **How does the observation window at Camp McCarran look from each side?** (P3;
@@ -3606,6 +3605,14 @@ already talking takes over at once, same topic or another; nothing is queued or 
      the bars (`player.drop` then nudge it in, or one placed there with `PlaceAtMe`), is it
      offered? A screenshot of each prompt answers it; `GetCrosshairRef` printed at the
      bars says which reference the crosshair holds.
+     **Evidence for activators (#8964, 2026-12-19)**: Fallout 3's Harold's Heart
+     (`MS10HaroldsHeartNoDD`, ref 0x00076EE5, `OasisCave01`) is enclosed by `Haroldroots`
+     (ref 0x000AB4EF, one body on layer 3), and MS10 ends by activating the heart, so the
+     original's crosshair reaches at least an activator through layer 3 [hypothesis, from
+     the data; the scene was played through in the original]. Ours now lets activators
+     (ACTI, TACT) through as well as Talk (simulation.md §5). To check: in TTW or Fallout 3,
+     stand against the roots and look at the heart: does the prompt show, and does
+     `GetCrosshairRef` name the heart or the roots?
 
 ## Added 2026-11-21 (GetMapMarkerVisible on a marker authored Visible, #3268)
 
@@ -3741,7 +3748,7 @@ already talking takes over at once, same topic or another; nothing is queued or 
      (press and release within 6 units) away from any marker does what X does (the same
      question box, or under the No Place Marker Popup tweak an answer at once), of the place
      under the highlight box; a click with a World Map marker under the box asks to travel;
-     a right click does nothing. On the World Map at 1280x720, click once an
+     a right click does what X does even on a marker (#10133, a player's report). On the World Map at 1280x720, click once an
      empty spot well away from any marker, once a spot about 20 px from one (inside the
      highlight box's reach), and once with the right button; repeat on the Local Map, once
      on a door icon. Screenshot each result: whether a box asks (and its words) or the
@@ -3851,16 +3858,25 @@ already talking takes over at once, same topic or another; nothing is queued or 
 266. **What does the Pip-Boy radio do to the music?** (P2; #3311, audio.md §13.2 item 9,
      radio.md §8.) A player's report says the place's music should stop while the radio
      is on. Ours: while the Pip-Boy plays its station (a line or song sounding now or
-     within 8 s) the place's music is turned down to silence over 3 s and plays on
-     unheard, battle music keeps its level over the radio, a placed radio leaves the
-     music alone, and the place's music fades back in over 3 s where it has got to when
-     the radio is turned off [hypothesis]. In Goodsprings at noon
+     within 8 s) the place's music and battle music are turned down to silence over 0.5 s
+     and play on unheard, in the Esc menu too, a placed radio leaves the music alone, and
+     the music fades back in over 3 s where it has got to when the radio is turned off
+     (#10983). **Partly answered 2026-12-30** [observed: p320], Goodsprings, two rounds
+     with the radio off and two with it on: under the radio only the station is heard,
+     before, in and after a fight (no battle loop, no opening or closing sound) and in and
+     after the Esc menu, as in ours; the station itself goes on in the Esc menu, where
+     ours is paused. With the radio off the place's track started again from its beginning
+     about 3 s later (seen once: at 4 s, where it would have been at about 34 s), where
+     ours goes on from where it has got to. Still open: how fast the music goes as the
+     radio comes on, the radio turned off in the middle of a fight, and the last cases
+     below (static, out of reception, the Radio volume at 0). As asked: in Goodsprings at noon
      (`player.setpos x -69000`, `y 3500`, `z 8900`), with the music playing, turn the
      Pip-Boy radio on to Mojave Music Radio: does the music fade or cut, and how fast?
      Turn the radio off: does the music come back at once, after a wait, or only on the
      next place, and does it resume or start its track again? With the radio on, let
      Violet's dogs see the player (north of town): does the battle music play over the
-     radio, and does the radio go quiet under it? Then two cases apart, which ours
+     radio, and does the radio go quiet under it? Open and close the Esc menu: is any other
+     music heard in it or after it? Then two cases apart, which ours
      treats differently: (a) at the edge of a Radius station's range, where the station
      is still received but heard as nearly all static (Black Mountain Radio near
      `x -47300`, `y 5300`, `z 9000`, radio.md §8), does the music stay away (ours: yes
@@ -4285,8 +4301,9 @@ capture setup, so every part of a check that needs an interior is still open.
 
 290. **Where is the plate of a table eating idle?** (P3; #3610, idles.md §10 "Objects
      hung from the accumulation root".) Ours [hypothesis, #6944]: `aogenericmeal.nif`
-     hangs from `Bip01 NonAccum` as the eating clip poses it, so the plate lies flat about
-     41 units in front of the seated actor and 92 above the floor. In Primm's NCR tent (cell PrimmTentsHayes), when Lt.
+     takes the turn of `Bip01 NonAccum` as the eating clip poses it, not its height
+     (#8593), so the plate lies flat about 41 units in front of the seated actor and 56
+     above the floor. In Primm's NCR tent (cell PrimmTentsHayes), when Lt.
      Hayes (PrimmHayesREF) sits at the table and plays `SitTableChairEatB` (or
      `PrimmHayesREF.PlayIdle SitTableChairEatB` once he is seated), say whether a plate
      of food appears on the table in front of him, and roughly where it sits relative to
@@ -4432,4 +4449,3 @@ capture setup, so every part of a check that needs an interior is still open.
      10 % health (`SetEquippedCurrentHealth <points> 5`): the card's DAM and DPS. Ours
      moves the card to the heading's figure if (a) shows the card falling below half
      condition [hypothesis: the issue's "done when"].
-

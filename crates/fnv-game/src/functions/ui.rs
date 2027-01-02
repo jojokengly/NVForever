@@ -17,6 +17,91 @@ pub enum SpecialMenu {
     Set(i32),
 }
 
+/// What a script asked of the character menu (1048) when it opened it: the rules of its
+/// attributes page or of its tag-skill page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharMenuRequest {
+    /// AddSPECIALPoints, SetSPECIALPoints, ShowSPECIALBookMenuParams: the attributes page.
+    Special(SpecialMenu),
+    /// AddTagSkills: that many skills more to tag.
+    AddTags(usize),
+    /// SetTagSkills: the skills tagged in all, and whether those tagged before show.
+    SetTags(usize, bool),
+}
+
+impl UiRequests {
+    /// A request of the character menu not taken by its opening yet.
+    pub fn char_menu_waiting(&self) -> bool {
+        self.special.is_some() || self.extra_tags.is_some() || self.set_tags.is_some()
+    }
+
+    /// Make `r` the request of the character menu's next opening, alone.
+    fn take_char_menu_request(&mut self, r: CharMenuRequest) {
+        self.special = None;
+        self.extra_tags = None;
+        self.set_tags = None;
+        match r {
+            CharMenuRequest::Special(m) => self.special = Some(m),
+            CharMenuRequest::AddTags(n) => self.extra_tags = Some(n),
+            CharMenuRequest::SetTags(n, show) => self.set_tags = Some((n, show)),
+        }
+    }
+}
+
+/// A script opens the character menu (1048) with request `r`. While the menu is open for
+/// an earlier request its opening has not taken yet, or while requests wait for it, `r`
+/// waits its turn ([`UiRequests::char_menu_queue`]): two perks' stages at one level-up
+/// would otherwise share one menu, and the later request would be dropped or left over
+/// (#9265) [design].
+pub fn request_char_menu(g: &mut Game, r: CharMenuRequest) {
+    if g.menu == Some(menus::TAG_SKILLS) && (g.ui.char_menu_waiting() || !g.ui.char_menu_queue.is_empty()) {
+        g.ui.char_menu_queue.push_back(r);
+        return;
+    }
+    match r {
+        CharMenuRequest::Special(m) => g.ui.special = Some(m),
+        CharMenuRequest::AddTags(n) => g.ui.extra_tags = Some(n),
+        CharMenuRequest::SetTags(n, show) => g.ui.set_tags = Some((n, show)),
+    }
+    g.open_menu(menus::TAG_SKILLS);
+}
+
+/// The character menu closed with nothing open after it: the oldest waiting request
+/// opens it again, as the only request of that opening (`Game::close_menu`).
+pub fn open_next_char_menu(g: &mut Game) {
+    if g.menu.is_some() {
+        return;
+    }
+    let Some(r) = g.ui.char_menu_queue.pop_front() else { return };
+    g.ui.take_char_menu_request(r);
+    g.ui.char_menu_reopens += 1;
+    tracing::info!("ui: the character menu opens again for a waiting request ({r:?}); {} more waiting", g.ui.char_menu_queue.len());
+    g.open_menu(menus::TAG_SKILLS);
+}
+
+impl UiRequests {
+    /// A script or a quest makes `quest` the active one (the Pip-Boy takes each new count).
+    pub fn force_active(&mut self, quest: FormId) {
+        self.active_quest = Some(quest);
+        self.active_quest_count += 1;
+        self.no_active_quest = false;
+    }
+
+    /// A script leaves no quest active, whatever the Pip-Boy has picked.
+    pub fn clear_active(&mut self) {
+        self.active_quest = None;
+        self.active_quest_count += 1;
+        self.no_active_quest = true;
+    }
+
+    /// The player's own choice in the Pip-Boy (`None`: the active quest chosen again), which
+    /// the Pip-Boy has already.
+    pub fn choose_active(&mut self, quest: Option<FormId>) {
+        self.active_quest = quest;
+        self.no_active_quest = quest.is_none();
+    }
+}
+
 /// What scripts asked of the menus, for the engine to take.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UiRequests {
@@ -24,6 +109,10 @@ pub struct UiRequests {
     /// times a quest was forced (the Pip-Boy takes each new count once).
     pub active_quest: Option<FormId>,
     pub active_quest_count: u64,
+    /// No quest is active by choice: the player chose the active one again in the Pip-Boy, or
+    /// a script called ClearActiveQuest (#10773). Nothing picks one by itself then, until the
+    /// player or a script does or a quest shows a new objective (`Game::set_objective`).
+    pub no_active_quest: bool,
     /// The rules of the next S.P.E.C.I.A.L. menu (`crate::chargen::SpecialSheet::for_menu`).
     pub special: Option<SpecialMenu>,
     /// AddTagSkills: skills to tag in the next tag-skill menu besides those tagged
@@ -32,6 +121,15 @@ pub struct UiRequests {
     /// SetTagSkills: how many skills the next tag-skill menu has tagged in all, and
     /// whether the skills tagged before show (`crate::chargen::TagSheet::for_menu`).
     pub set_tags: Option<(usize, bool)>,
+    /// Requests of the character menu (1048) made while an earlier one had not been
+    /// taken yet, oldest first: each opens the menu again when the one before closes
+    /// (`Game::close_menu`). Perks taken at one level-up whose stages each open it (Tag!'s
+    /// AddTagSkills, Intense Training's AddSPECIALPoints, with Perks per Level above 1)
+    /// get their pages one after another (#9265) [design].
+    pub char_menu_queue: std::collections::VecDeque<CharMenuRequest>,
+    /// How many times a queued request opened the character menu again: the engine's
+    /// menu, still open with the same code, builds its sheet anew on each new count.
+    pub char_menu_reopens: u64,
     /// The unit whose SetGlobalTimeMultiplier set it last (for the log, so a slow-motion
     /// that never ends names the script that asked, from forever-sunset 7b8d4d0a8).
     pub time_multiplier_by: String,
@@ -80,6 +178,10 @@ pub struct UiRequests {
     /// ShowOff's ToggleQuestMessages 0: the HUD shows no quest line (added, completed,
     /// failed, objectives) until it is turned on again (`nvf_play::script`).
     pub quest_messages_off: bool,
+    /// JIP's SuppressQuestMessages ([hypothesis]): holds for the rest of the frame's
+    /// script run and clears when that run ends, suppressing new quest notices created
+    /// while set.
+    pub suppress_quest_messages: bool,
     /// SUP's CaptureScreenshot and CaptureScreenshotAlt calls the engine has not taken
     /// yet (`crate::nvse_sup5`; `nvf_play::sup_shots`).
     pub screenshots: Vec<crate::image_files::ShotRequest>,
@@ -140,6 +242,8 @@ pub struct SplatterRequests {
     pub triggers: Vec<SplatterTrigger>,
     /// ClearScreenSplatter calls so far (the engine clears on each new count).
     pub clears: u64,
+    /// ClearScreenBlood commands so far: the blood of the player's hurts goes too.
+    pub blood_clears: u64,
     /// SetScreenSplatterFade: the share of a splat's time after which it starts to
     /// fade, and whether splats fade (`None`: never called, the game settings).
     pub fade: Option<(f32, bool)>,
@@ -256,9 +360,7 @@ pub fn force_active_quest(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, S
     if !g.data.quests.contains_key(&q) {
         return Err(format!("{} is not a quest", g.data.name(q)));
     }
-    g.ui.active_quest = Some(q);
-    g.ui.active_quest_count += 1;
-    g.refresh_current_objective();
+    g.ui.force_active(q);
     none()
 }
 
@@ -279,8 +381,7 @@ pub fn force_terminal_back(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value,
 /// character-generation Attributes page"], the menu the tag-skill page is (1048)
 /// [hypothesis: its MenuMode code is not captured].
 pub fn add_special_points(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
-    g.ui.special = Some(SpecialMenu::Add(a.int(0)?));
-    g.open_menu(menus::TAG_SKILLS);
+    request_char_menu(g, CharMenuRequest::Special(SpecialMenu::Add(a.int(0)?)));
     none()
 }
 
@@ -297,12 +398,11 @@ pub fn set_special_points(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
     if revision {
         n = n.max(sum);
     }
-    g.ui.special = Some(SpecialMenu::Set(n));
     // Always the attributes page: the Vigor Tester is ShowLoveTesterMenuParams's menu
     // alone, New Vegas's call at Doc Mitchell's [design: owner 2026-11-02, Tale of Two
     // Wastelands' character rebuild at Vault 101's exit (SetSPECIALPoints 40) showed the
     // Vigor Tester; one function, one menu, instead of telling the calls apart].
-    g.open_menu(menus::TAG_SKILLS);
+    request_char_menu(g, CharMenuRequest::Special(SpecialMenu::Set(n)));
     none()
 }
 
@@ -312,8 +412,7 @@ pub fn set_special_points(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
 /// as SetSPECIALPoints does [design: owner 2026-11-02, "the intense training special
 /// menu"; Tale of Two Wastelands' CG01SpecialBookSCRIPT calls `ssbmp 40`].
 pub fn show_special_book_menu(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
-    g.ui.special = Some(SpecialMenu::Set(a.int(0)?));
-    g.open_menu(menus::TAG_SKILLS);
+    request_char_menu(g, CharMenuRequest::Special(SpecialMenu::Set(a.int(0)?)));
     none()
 }
 
@@ -321,7 +420,6 @@ pub fn show_special_book_menu(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Valu
 /// before cannot be untagged [documented: GECK wiki AddTagSkills; its note that only
 /// four tags take effect is not applied: the Tag! perk's own rule is the perk system's].
 pub fn add_tag_skills(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
-    g.ui.extra_tags = Some(a.int(0)?.max(0) as usize);
-    g.open_menu(menus::TAG_SKILLS);
+    request_char_menu(g, CharMenuRequest::AddTags(a.int(0)?.max(0) as usize));
     none()
 }

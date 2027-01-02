@@ -263,7 +263,7 @@ pub enum Msg {
     /// Caravan: the sender's move.
     CaravanMove { nonce: u16, mv: CaravanMove },
     /// Caravan: the sender's caps, and the stake it offers, if it has made an offer;
-    /// `agreed`: the inviter announces that `offer` is the stake (`crate::stake`).
+    /// `agreed`: the inviter announces that `offer` is the stake (`nvf_minigames::stake`).
     CaravanBet { nonce: u16, funds: u32, offer: Option<u32>, agreed: bool },
 }
 

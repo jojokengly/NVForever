@@ -3,7 +3,7 @@ name = "perf-overlay-upscaling-fsr"
 source = "[design, #2242] perf_overlay/{readings,mod}.rs, upscaler/prep.rs: with FSR 3.1 Quality at 1280x720 the Upscaling row reads the render size the render world drew (853x480, as fsr-quality) and follows the settings page's switch to Performance (640x360, FSR's ratio of 2)"
 note = "Between the switch and the first frame the render world draws at the new mode, the row reads the effective choice and -- for a frame or two; only the sized line is expected"
 areas = ["renderer", "settings", "graphics"]
-paths = ["engine/nvforever/src/perf_overlay/*", "engine/nvforever/src/upscaler*", "engine/nvforever/src/upscaler/**", "engine/nvforever/src/settings.rs", "engine/nvforever/src/fsr*"]
+paths = ["engine/nvforever/src/perf_overlay/*", "engine/nvforever/src/upscaler*", "engine/nvforever/src/upscaler/**", "engine/nvf-platform/src/settings.rs", "engine/nvforever/src/platform_rows.rs", "engine/nvforever/src/fsr*"]
 env = { WGPU_BACKEND = "vulkan", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_FPS_LOG = "0.5", NVF_PLAY_TEST_PAUSE = "10:16", NVF_PLAY_TEST_SETTINGS = "11:fps-counter-upscaling,13:upscaler-quality=Performance" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--fps", "--size", "1280x720", "--upscaler", "fsr", "--upscaler-quality", "quality"]
 run_seconds = 18

@@ -30,7 +30,7 @@ fn empty_game() -> (GameData, FormStore, RefTable) {
 }
 
 fn call(name: &str, args: Vec<XExpr>) -> XExpr {
-    XExpr::Call { call: XCall { on: None, func: FuncId::Name(name.into()), args } }
+    XExpr::Call { call: XCall { on: None, func: FuncId::Name(name.into()), args, cache: Default::default() } }
 }
 
 fn var() -> XExpr {
@@ -39,7 +39,7 @@ fn var() -> XExpr {
 
 /// `let a := <value>` in a GameMode block.
 fn program_letting(value: XExpr) -> Program {
-    let stmt = Stmt::Let { expr: XExpr::Assign { op: XAssign::Set, target: Box::new(var()), value: Box::new(value) } };
+    let stmt = Stmt::Let { expr: XExpr::Assign { op: XAssign::Set, target: Box::new(var()), value: Box::new(value), classic: false } };
     Program { script_name: true, blocks: vec![Block { event: crate::game::event::GAME_MODE, params: None, body: vec![stmt] }], top: Vec::new() }
 }
 
@@ -47,7 +47,7 @@ fn program_letting(value: XExpr) -> Program {
 fn nif_program() -> Program {
     let inner = program_letting(call("GetChildBlocks", vec![XExpr::Str { s: "Bip01 Head".into() }]));
     let lambda = XExpr::Lambda { params: Vec::new(), body: inner.blocks[0].body.clone(), value: None, index: 0 };
-    let looped = Stmt::While { cond: XExpr::Num { value: 0.0, text: "0".into() }, body: vec![Stmt::Let { expr: XExpr::Assign { op: XAssign::Set, target: Box::new(var()), value: Box::new(lambda) } }] };
+    let looped = Stmt::While { cond: XExpr::Num { value: 0.0, text: "0".into() }, body: vec![Stmt::Let { expr: XExpr::Assign { op: XAssign::Set, target: Box::new(var()), value: Box::new(lambda), classic: false } }] };
     Program { script_name: true, blocks: vec![Block { event: crate::game::event::GAME_MODE, params: None, body: vec![looped] }], top: Vec::new() }
 }
 
@@ -91,7 +91,7 @@ fn finder_reaches_calls_in_loops_lambdas_and_aliases() {
     assert!(finder.program(&program_letting(call("GetNifTrans", vec![XExpr::Str { s: "Bip01 Head".into() }]))));
     // A call as another call's argument, and on a calling reference expression.
     assert!(finder.program(&program_letting(call("Ar_Size", vec![call("getnibound", Vec::new())]))));
-    let on = XExpr::Call { call: XCall { on: Some(Box::new(call("GetSelf", Vec::new()))), func: FuncId::Name("ModelHasBlock".into()), args: Vec::new() } };
+    let on = XExpr::Call { call: XCall { on: Some(Box::new(call("GetSelf", Vec::new()))), func: FuncId::Name("ModelHasBlock".into()), args: Vec::new(), cache: Default::default() } };
     assert!(finder.program(&program_letting(on)));
     // A result script's top statements.
     let result = Program { top: program_letting(call("SetNifBlockScale", Vec::new())).blocks.remove(0).body, ..Default::default() };
@@ -129,4 +129,100 @@ fn load_order_without_one_keeps_created_trees_closed_until_a_runtime_unit_uses_o
     assert!(!g.scene.tells_created_trees());
     g.note_runtime_unit(&compiled(nif_program()));
     assert!(g.scene.tells_created_trees());
+}
+
+#[test]
+fn scene_mirror_sync_actor_3d_tracks_load_unload_replace_and_dedup() {
+    let mut mirror = SceneMirror::default();
+    mirror.use_separate_player_models();
+
+    // Disabled by default: zero transitions recorded.
+    assert!(!mirror.tracks_code_mod_transitions());
+    mirror.sync_actor_3d([(FormId(0x200), 20), (FormId(0x100), 10)]);
+    assert!(mirror.take_code_mod_transitions().is_empty());
+
+    // Enable tracking (simulates attaching a code-mod runtime).
+    mirror.track_code_mod_transitions(true);
+    assert!(mirror.tracks_code_mod_transitions());
+
+    // Unwatched actors emit load-3d in deterministic FormId order regardless of input order.
+    mirror.sync_actor_3d([(FormId(0x200), 20), (FormId(0x100), 10)]);
+    assert_eq!(
+        mirror.take_code_mod_transitions(),
+        vec![(FormId(0x100), true), (FormId(0x200), true)]
+    );
+
+    // Steady frame emits nothing.
+    mirror.sync_actor_3d([(FormId(0x100), 10), (FormId(0x200), 20)]);
+    assert!(mirror.take_code_mod_transitions().is_empty());
+
+    // A non-actor watched ref published via set_tree stays loaded across sync_actor_3d
+    // until explicitly forgotten.
+    mirror.set_tree(FormId(0x300), Vec::new());
+    assert_eq!(mirror.take_code_mod_transitions(), vec![(FormId(0x300), true)]);
+    mirror.sync_actor_3d([(FormId(0x100), 10), (FormId(0x200), 20)]);
+    assert!(mirror.take_code_mod_transitions().is_empty());
+    mirror.forget(FormId(0x300));
+    assert_eq!(mirror.take_code_mod_transitions(), vec![(FormId(0x300), false)]);
+
+    // Becoming watched later via set_identified_model_for must not duplicate load-3d.
+    mirror.set_identified_model_for(FormId(0x100), ModelView::Reference, 10, Vec::new());
+    assert!(mirror.take_code_mod_transitions().is_empty());
+
+    // A watched actor published before sync_actor_3d must not duplicate load-3d either.
+    mirror.set_identified_model_for(FormId(0x400), ModelView::Reference, 40, Vec::new());
+    mirror.sync_actor_3d([(FormId(0x100), 10), (FormId(0x200), 20), (FormId(0x400), 40)]);
+    assert_eq!(mirror.take_code_mod_transitions(), vec![(FormId(0x400), true)]);
+
+    // In-place rig replacement on 0x100 emits unload-3d then load-3d; 0x200 despawn emits unload-3d.
+    mirror.sync_actor_3d([(FormId(0x100), 11), (FormId(0x400), 40)]);
+    assert_eq!(
+        mirror.take_code_mod_transitions(),
+        vec![
+            (FormId(0x200), false),
+            (FormId(0x100), false),
+            (FormId(0x100), true),
+        ]
+    );
+
+    // Explicit forget (e.g. ModelRefresh) on an unwatched actor emits unload-3d, and the next
+    // sync_actor_3d emits load-3d again even if the entity bits were reused.
+    mirror.forget(FormId(0x400));
+    mirror.sync_actor_3d([(FormId(0x100), 11), (FormId(0x400), 40)]);
+    assert_eq!(
+        mirror.take_code_mod_transitions(),
+        vec![(FormId(0x400), false), (FormId(0x400), true)]
+    );
+
+    // Dual player views (ThirdPerson + FirstPerson) must emit load-3d once and must not
+    // emit unload-3d when only FirstPerson is forgotten.
+    mirror.set_identified_model_for(FormId::PLAYER_REF, ModelView::ThirdPerson, 100, Vec::new());
+    mirror.set_identified_model_for(FormId::PLAYER_REF, ModelView::FirstPerson, 101, Vec::new());
+    mirror.sync_actor_3d([
+        (FormId::PLAYER_REF, 100),
+        (FormId(0x100), 11),
+        (FormId(0x400), 40),
+    ]);
+    assert_eq!(
+        mirror.take_code_mod_transitions(),
+        vec![(FormId::PLAYER_REF, true)]
+    );
+    mirror.forget_model(FormId::PLAYER_REF, ModelView::FirstPerson);
+    mirror.sync_actor_3d([
+        (FormId::PLAYER_REF, 100),
+        (FormId(0x100), 11),
+        (FormId(0x400), 40),
+    ]);
+    assert!(mirror.take_code_mod_transitions().is_empty());
+    mirror.forget_model(FormId::PLAYER_REF, ModelView::ThirdPerson);
+    mirror.sync_actor_3d([(FormId(0x100), 11), (FormId(0x400), 40)]);
+    assert_eq!(
+        mirror.take_code_mod_transitions(),
+        vec![(FormId::PLAYER_REF, false)]
+    );
+
+    // Re-attaching a code-mod runtime resets loaded state so live actors emit load-3d again.
+    mirror.track_code_mod_transitions(true);
+    mirror.sync_actor_3d([(FormId(0x100), 11)]);
+    assert_eq!(mirror.take_code_mod_transitions(), vec![(FormId(0x100), true)]);
 }

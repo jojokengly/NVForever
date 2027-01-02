@@ -44,14 +44,15 @@ struct NifSurface {
     holes: vec4<f32>,
     // The edge band's colour (linear).
     holes_edge: vec4<f32>,
-    // Soft intersections: x the fade distance (game units), 0 for none.
+    // Soft intersections: x the fade distance (game units), 0 for none. w 1: an alpha-tested
+    // shape whose texture is black where it is clear (NifSurface::clear_black), 0 otherwise.
     soft: vec4<f32>,
     // PIPBOY_SCREEN (nif_material.rs NifSurface::pipboy_a): x the roll up (share of the
     // canvas's height), y the wash (gain 1 - y on display values), z display value added,
     // w the canvas's share of the texture's height.
     pipboy_a: vec4<f32>,
     // PIPBOY_SCREEN (NifSurface::pipboy_b): x the softening's reach (view pixels), y the
-    // noise's reach (display values), z the canvas's share of the texture's width; w unused.
+    // noise's reach (display values), z the canvas's share of the texture's width, w scene blur radius.
     pipboy_b: vec4<f32>,
     // Landscape anti-tiling (nif_material.rs NifSurface::terrain_repeat): x world units per
     // texture repeat of a landscape material, 0 on every other shape; y an authored set's

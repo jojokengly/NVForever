@@ -1,0 +1,53 @@
+# Synthetic legacy MCM mod for the opt-in Native MCM smoke scenario (#10522).
+# Built by tools/smoke/smoke/esp.py [design: our own; the handshake traits are the guide's,
+# docs/spec-notes/mcm.md 1].
+
+[[form]]
+type = "MISC"
+id = 0x801
+edid = "NVFNativeMcmItem"
+name = "Native Smoke Legacy"
+
+[[form]]
+type = "SCPT"
+id = 0x810
+edid = "NVFNativeMcmScript"
+quest = true
+source = '''
+scn NVFNativeMcmScript
+short iListed
+short iToggle
+ref rList
+
+Begin MenuMode 1013
+  if IsModLoaded "The Mod Configuration Menu.esp" == 0
+    return
+  endif
+  if iListed == 0
+    let rList := GetFormFromMod "The Mod Configuration Menu.esp" "0AE6"
+    ListAddForm rList NVFNativeMcmItem
+    set iListed to 1
+  endif
+  if GetUIFloat "StartMenu/MCM/_ActiveMod" != GetSelfModIndex
+    return
+  endif
+  if GetUIFloat "StartMenu/MCM/_NewValue" == 1
+    set iToggle to GetUIFloat "StartMenu/MCM/_Value"
+    SetUIFloat "StartMenu/MCM/_NewValue" 0
+    SetUIFloat "StartMenu/MCM/_Reset" 1
+  endif
+  if GetUIFloat "StartMenu/MCM/_Reset" == 1
+    SetUIString "StartMenu/MCM/MCM_Options/Option1/title/string" "Legacy toggle"
+    SetUIFloat "StartMenu/MCM/MCM_Options/Option1/_type" 5
+    SetUIFloat "StartMenu/MCM/MCM_Options/Option1/_enable" 1
+    SetUIFloat "StartMenu/MCM/MCM_Options/Option1/_value" iToggle
+    SetUIFloat "StartMenu/MCM/_Reset" 0
+  endif
+End
+'''
+
+[[form]]
+type = "QUST"
+id = 0x811
+edid = "NVFNativeMcmQuest"
+script = 0x810

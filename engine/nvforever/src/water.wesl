@@ -17,6 +17,8 @@ import bevy_pbr::{
 // sun's highlight, only while the view has the plumbing.
 @if(NVF_SUN_VISIBILITY) import bevy_pbr::render::mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_NVF_OUTDOOR_SUN_BIT;
 @if(NVF_SUN_VISIBILITY) import nvforever::sun_visibility::nvf_sun_visibility;
+@if(DISTANCE_FOG) import bevy_pbr::render::mesh_view_bindings::fog as view_fog;
+@if(DISTANCE_FOG) import bevy_pbr::render::mesh_view_types::FOG_MODE_LINEAR;
 import nvforever::caustics::nvf_caustics_filtered;
 import nvf_assets::first_person_depth::FIRST_PERSON_DEPTH_SHARE;
 // The lamps above the surface on the bed seen through it (#4829, `lamps_through_water`).
@@ -69,7 +71,7 @@ struct WaterParams {
     // x = Bevy y of the plane the reflection texture shows, y = 1 when it is in use,
     // z = 1 when screen-space reflections stand in where it is not (enhanced graphics),
     // w = 1 when the texture is looked up by reflection_clip_from_world (another camera
-    // than the one the mirror follows draws water: a scope's lens, a picture-in-picture)
+    // than the one the mirror follows draws water: a code mod's, a picture-in-picture)
     reflection_plane: vec4<f32>,
     // ripple grid: game x, y of its corner, units per cell, height scale (0: none)
     ripple: vec4<f32>,
@@ -454,57 +456,66 @@ fn ssr(pos: vec3<f32>, R: vec3<f32>) -> SsrHit {
     @if(DEPTH_PREPASS) var t0 = 0.0;
     @if(DEPTH_PREPASS) var t = SSR_FIRST;
     @if(DEPTH_PREPASS) var stride = SSR_FIRST;
-    @if(DEPTH_PREPASS) for (var i = 0; i < SSR_STEPS; i++) {
+    @if(DEPTH_PREPASS) let near = view.clip_from_view[3][2];
+    // The march only finds the step that passes behind something; the rest of the work is
+    // after it. FXC (DX12 without dxcompiler.dll) unrolls a march that returns from inside
+    // the hit's block, for minutes, and then gives up with error X3511 (#10203).
+    @if(DEPTH_PREPASS) var i = 0;
+    @if(DEPTH_PREPASS) var found = false;
+    @if(DEPTH_PREPASS) for (; i < SSR_STEPS; i++) {
         let p = o + d * t;
         if p.z >= -1.0 {
-            return SsrHit(vec3(0.0), 0.0, 0.0);
+            break;
         }
         let clip = view.clip_from_view * vec4(p, 1.0);
         let uv = ndc_to_uv(clip.xy / clip.w);
         if any(uv < vec2(0.0)) || any(uv > vec2(1.0)) {
-            return SsrHit(vec3(0.0), 0.0, 0.0);
+            break;
         }
         let scene = prepass_utils::prepass_depth(vec4(view.main_pass_viewport.xy + uv * size, 0.0, 1.0), 0u);
         // Distance along the view axis of the ray's point and of the scene there
         // (reverse infinite z: distance = near / depth; the sky, depth 0, and the
         // first-person shapes are never hit: the ray passes on).
         let ray_z = -p.z;
-        let near = view.clip_from_view[3][2];
         let scene_z = select(1.0e9, near / scene, is_world_depth(scene));
         // Behind the scene, by less than a step's length (else it passed behind an object
         // it does not touch).
         if ray_z > scene_z && ray_z - scene_z < stride * 2.0 + 20.0 {
-            // Halve the last step four times.
-            var lo = t0;
-            var hi = t;
-            for (var k = 0; k < 4; k++) {
-                let m = 0.5 * (lo + hi);
-                let pm = o + d * m;
-                let cm = view.clip_from_view * vec4(pm, 1.0);
-                let um = ndc_to_uv(cm.xy / cm.w);
-                let sm = prepass_utils::prepass_depth(vec4(view.main_pass_viewport.xy + um * size, 0.0, 1.0), 0u);
-                if is_world_depth(sm) && -pm.z > near / sm {
-                    hi = m;
-                } else {
-                    lo = m;
-                }
-            }
-            let ph = o + d * hi;
-            let ch = view.clip_from_view * vec4(ph, 1.0);
-            if ch.w <= 0.0 {
-                return SsrHit(vec3(0.0), 0.0, 0.0);
-            }
-            let uh = ndc_to_uv(ch.xy / ch.w);
-            let c = textureSampleLevel(view_transmission_texture, view_transmission_sampler, transmission_uv(uh), 0.0).rgb;
-            // Smoothly feather near the picture's edges, toward the end of the march, and for
-            // rays turning back toward the camera.
-            let edge = min(min(uh.x, 1.0 - uh.x), min(uh.y, 1.0 - uh.y));
-            let trust = smoothstep(0.0, SSR_EDGE_FADE, edge) * (1.0 - smoothstep(0.6, 1.0, f32(i) / f32(SSR_STEPS))) * back_fade;
-            return SsrHit(c, trust, length(ph));
+            found = true;
+            break;
         }
         t0 = t;
         stride *= SSR_GROWTH;
         t += stride;
+    }
+    @if(DEPTH_PREPASS) if found {
+        // Halve the last step four times.
+        var lo = t0;
+        var hi = t;
+        for (var k = 0; k < 4; k++) {
+            let m = 0.5 * (lo + hi);
+            let pm = o + d * m;
+            let cm = view.clip_from_view * vec4(pm, 1.0);
+            let um = ndc_to_uv(cm.xy / cm.w);
+            let sm = prepass_utils::prepass_depth(vec4(view.main_pass_viewport.xy + um * size, 0.0, 1.0), 0u);
+            if is_world_depth(sm) && -pm.z > near / sm {
+                hi = m;
+            } else {
+                lo = m;
+            }
+        }
+        let ph = o + d * hi;
+        let ch = view.clip_from_view * vec4(ph, 1.0);
+        if ch.w <= 0.0 {
+            return SsrHit(vec3(0.0), 0.0, 0.0);
+        }
+        let uh = ndc_to_uv(ch.xy / ch.w);
+        let c = textureSampleLevel(view_transmission_texture, view_transmission_sampler, transmission_uv(uh), 0.0).rgb;
+        // Smoothly feather near the picture's edges, toward the end of the march, and for
+        // rays turning back toward the camera.
+        let edge = min(min(uh.x, 1.0 - uh.x), min(uh.y, 1.0 - uh.y));
+        let trust = smoothstep(0.0, SSR_EDGE_FADE, edge) * (1.0 - smoothstep(0.6, 1.0, f32(i) / f32(SSR_STEPS))) * back_fade;
+        return SsrHit(c, trust, length(ph));
     }
     return SsrHit(vec3(0.0), 0.0, 0.0);
 }
@@ -537,27 +548,116 @@ fn sky_colour(y: f32) -> vec3<f32> {
 
 // [design] Use the reconstructed receiver normal so a vertical wall makes
 // less wash. Reject widely separated samples at depth discontinuities.
-fn shoreline_bed_fade(bed: vec3<f32>) -> f32 {
+fn shoreline_bed_fade(bed: vec3<f32>) -> vec2<f32> {
     let dx = dpdx(bed);
     let dy = dpdy(bed);
     let normal = cross(dx, dy);
     let upward = abs(normal.y) / max(length(normal), 1e-4);
     let support = 1.0 - smoothstep(9.0, 28.0, max(length(dx), length(dy)));
-    return smoothstep(0.30, 0.82, upward) * support;
+    // [design] Keep wind shelter on level beds, but require a 3-16% grade
+    // for wash. The horizontal normal measures rise/run without view scaling.
+    let grade = length(normal.xz) / max(abs(normal.y), 1e-4);
+    return vec2(smoothstep(0.30, 0.82, upward) * support, smoothstep(0.03, 0.16, grade));
 }
 
-// [design] A broken wash advances and retreats over the undistorted bed depth.
-// World-space phase and breakup keep sparse patches attached to the shallows.
+// [design] Smooth world-space value noise, independent of the water record's texture.
+fn shore_hash(cell: vec2<f32>) -> f32 {
+    let p = fract(cell.xyx * vec3(0.1031, 0.1030, 0.0973));
+    let q = p + dot(p, p.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+fn shore_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let u = smoothstep(vec2(0.0), vec2(1.0), fract(p));
+    return mix(mix(shore_hash(i), shore_hash(i + vec2(1.0, 0.0)), u.x),
+               mix(shore_hash(i + vec2(0.0, 1.0)), shore_hash(i + vec2(1.0)), u.x), u.y);
+}
+
+// [design] Vary crest timing over broad stretches and warp the smaller flecks.
 fn shoreline_foam(g: vec2<f32>, depth: f32, t: f32) -> f32 {
-    let phase = dot(g, vec2(0.023, -0.018));
-    let wash = 0.5 + 0.5 * sin(2.1 * t + 1.4 * sin(phase));
+    let warp = shore_noise(g / 96.0) - 0.5;
+    let wash = 0.5 + 0.5 * sin(2.1 * t + 5.0 * warp);
     let crest_depth = mix(2.5, 12.0, wash);
     let crest = 1.0 - smoothstep(0.7, 5.6, abs(depth - crest_depth));
-    let flow = g + t * vec2(2.2, -1.1);
-    let breakup = sin(dot(flow, vec2(0.072, 0.049)))
-        + 0.55 * sin(dot(flow, vec2(-0.051, 0.083)) + 0.7 * sin(phase));
-    let patches = smoothstep(0.16, 1.22, breakup);
+    let flow = g + t * vec2(2.2, -1.1) + warp * vec2(32.0, -47.0);
+    let breakup = mix(shore_noise(flow / 31.0), shore_noise(flow / 11.0), 0.35);
+    let patches = smoothstep(0.43, 0.76, breakup);
     return 0.24 * crest * smoothstep(0.8, 3.2, depth) * patches * mix(0.35, 1.0, wash);
+}
+
+// [design] Estimate per-axis angular variance over a pixel (box variance
+// 1/12, doubled angle on reflection, shared between two tangent axes).
+fn reflection_variance(n: vec3<f32>) -> f32 {
+    let dx = dpdx(n);
+    let dy = dpdy(n);
+    return (dot(dx, dx) + dot(dy, dy)) / 6.0;
+}
+
+// [design] Estimate planar reflection UV footprint in texels. Must run in uniform
+// control flow (outside `if above`) for strict WGSL derivative uniformity.
+fn reflection_uv_footprint(uv: vec2<f32>) -> f32 {
+    let tex_size = vec2<f32>(textureDimensions(reflection_texture));
+    let uv_clamped = clamp(uv, vec2(0.0), vec2(1.0));
+    let duv_dx = dpdx(uv_clamped) * tex_size;
+    let duv_dy = dpdy(uv_clamped) * tex_size;
+    return max(length(duv_dx), length(duv_dy));
+}
+
+fn reflection_karis_weight(c: vec3<f32>, karis: f32) -> f32 {
+    let peak = max(0.0, max(c.r, max(c.g, c.b)));
+    return 1.0 / (1.0 + karis * peak);
+}
+
+// [design] Anti-aliased planar reflection lookup: clamp wild ripple UV jumps toward
+// the pixel's coherent mirror sample and suppress single-texel HDR fireflies across
+// unresolved wave footprints, while leaving calm/resolved reflections untouched.
+fn sample_world_reflection(uv: vec2<f32>, uv_anchor: vec2<f32>, variance: f32, uv_spread: f32) -> vec3<f32> {
+    let tex_size = vec2<f32>(textureDimensions(reflection_texture));
+    let uv_clamped = clamp(uv, vec2(0.0), vec2(1.0));
+    let anchor_clamped = clamp(uv_anchor, vec2(0.0), vec2(1.0));
+    let var_term = sqrt(max(variance, 0.0)) * 22.0;
+    let activity = max(uv_spread, var_term);
+    // Keep calm/resolved reflections untouched; damp only high-frequency scatter.
+    let damp = smoothstep(1.5, 6.5, activity);
+    let center = mix(uv_clamped, anchor_clamped, damp * 0.90);
+    let radius = clamp((activity - 0.8) * 0.85, 0.0, 5.0) / tex_size;
+    let karis = smoothstep(0.8, 3.0, activity);
+    let c0 = textureSampleLevel(reflection_texture, reflection_sampler, center, 0.0).rgb;
+    if all(radius <= vec2(0.0)) {
+        return c0;
+    }
+    let o1 = vec2(0.866, 0.5) * radius;
+    let o2 = vec2(-0.5, 0.866) * radius;
+    let c1 = textureSampleLevel(reflection_texture, reflection_sampler, clamp(center + o1, vec2(0.0), vec2(1.0)), 0.0).rgb;
+    let c2 = textureSampleLevel(reflection_texture, reflection_sampler, clamp(center - o1, vec2(0.0), vec2(1.0)), 0.0).rgb;
+    let c3 = textureSampleLevel(reflection_texture, reflection_sampler, clamp(center + o2, vec2(0.0), vec2(1.0)), 0.0).rgb;
+    let c4 = textureSampleLevel(reflection_texture, reflection_sampler, clamp(center - o2, vec2(0.0), vec2(1.0)), 0.0).rgb;
+    // Use peak channel so saturated blue/yellow/red HDR bulbs are damped equally with white.
+    let w0 = reflection_karis_weight(c0, karis);
+    let w1 = reflection_karis_weight(c1, karis);
+    let w2 = reflection_karis_weight(c2, karis);
+    let w3 = reflection_karis_weight(c3, karis);
+    let w4 = reflection_karis_weight(c4, karis);
+    return (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) / (w0 + w1 + w2 + w3 + w4);
+}
+
+// The surface seen from under water (#2916) [hypothesis, nothing fitted: world.md §6 "Under-water
+// colour"]: with f the share of the camera's under-water fog over the `dist` units up to the
+// surface, the surface is the water's deep colour over what lies behind it by f, and that
+// picture takes the same fog again, so (1 - f)^2 of the sky's clouds comes through. Mixed as
+// display values, as the game's fog is (fog.rs), with what is behind held to white. The
+// colours are not lit, as the under-water fog's is not (underwater.rs). rgb the picture, a 1;
+// a 0 when the view has no under-water fog (the only linear one).
+fn seen_from_below(behind: vec3<f32>, dist: f32) -> vec4<f32> {
+    @if(DISTANCE_FOG && !TONEMAP_IN_SHADER) if view_fog.mode == FOG_MODE_LINEAR {
+        let f = clamp((dist - view_fog.be.x) / max(view_fog.be.y - view_fog.be.x, 1.0), 0.0, 1.0) * view_fog.base_color.a;
+        let shown = min(pow(max(behind, vec3(0.0)), vec3(1.0 / 2.2)), vec3(1.0));
+        let surface = mix(shown, pow(water.deep.rgb, vec3(1.0 / 2.2)), f);
+        let veiled = mix(surface, pow(max(view_fog.base_color.rgb, vec3(0.0)), vec3(1.0 / 2.2)), f);
+        return vec4(pow(veiled, vec3(2.2)), 1.0);
+    }
+    return vec4(0.0);
 }
 
 @fragment
@@ -610,8 +710,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         if above && behind0.w > 0.5 && shore_depth > 0.0 && shore_depth < 40.0 && dist < 2200.0 {
             let near = 1.0 - smoothstep(1200.0, 2200.0, dist);
             let wind_scale = mix(0.48, 1.0, smoothstep(0.0, 40.0, shore_depth));
-            s *= mix(1.0, wind_scale, near * bed_fade);
-            shore_foam = shoreline_foam(g, shore_depth, t) * (near * bed_fade);
+            s *= mix(1.0, wind_scale, near * bed_fade.x);
+            shore_foam = shoreline_foam(g, shore_depth, t) * (near * bed_fade.x * bed_fade.y);
         }
     }
     s += ripple_slope(g);
@@ -619,6 +719,10 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     s += shot.xy;
     // Game-space normal (-sx, -sy, 1) in Bevy space.
     var N = normalize(vec3(-s.x, 1.0, s.y));
+    // [design] Soften unresolved wave slopes before they steer Fresnel,
+    // mirror, SSR and refraction. Keep coherent waves intact at any depth.
+    let variance = select(0.0, reflection_variance(N), above);
+    N = normalize(vec3(N.x, N.y * sqrt(1.0 + 128.0 * variance), N.z));
     var up = vec3(0.0, 1.0, 0.0);
     if !above {
         N = -N;
@@ -768,46 +872,53 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var sky = vec3(0.0);
     // Screen-space reflection where the mirror camera does not cover (the copy's values).
     var traced = SsrHit(vec3(0.0), 0.0, 0.0);
+    // Project the planar reflection lookup and its UV-footprint derivatives outside `if above`
+    // (strict WGSL derivative uniformity).
+    let R = reflect(-V, N);
+    // The mirror image of the wavy reflected ray's point, seen from the camera; for a
+    // flat surface that is this very pixel. Projected without the view's temporal
+    // jitter (FSR, TAA): the reflection camera draws without it, so the jittered
+    // projection put each lookup up to half a render pixel off, differently in every
+    // frame, and the reflections wobbled. Without jitter the two are the same.
+    //
+    // A steep wave seen at a grazing angle reflects the ray down into the water
+    // (R.y < 0), where it would meet the surface again: its mirror image lies above the
+    // plane and the lookup lands on the wrong side of the reflection's horizon (and the
+    // trace marches into the bed). Both lookups take the ray turned level instead, what
+    // a ray skimming the surface sees; continuous as R.y crosses 0 [design]. The floor
+    // above 0 keeps a straight-down R a direction for normalize().
+    let R_level = normalize(vec3(R.x, max(R.y, 1.0e-3), R.z));
+    let mirrored = pos + vec3(R_level.x, -R_level.y, R_level.z) * REFLECTION_SAMPLE_DISTANCE;
+    // The texture holds the view of the camera the mirror follows (the main view). A
+    // camera with another projection or place (a code mod's, a picture in
+    // picture) looks it up by that view's matrix, passed in the material while one is
+    // on (#5071); a point outside that view is not in the texture, and the sky or
+    // the screen-space trace stands in.
+    let other_view = water.reflection_plane.w > 0.5;
+    // (WGSL's select takes no matrices.)
+    var lookup = view.unjittered_clip_from_world;
+    if other_view {
+        lookup = water.reflection_clip_from_world;
+    }
+    let clip = lookup * vec4(mirrored, 1.0);
+    // Behind the camera (no projection): this pixel's own point, also without jitter.
+    let here = lookup * vec4(pos, 1.0);
+    var uv_here = vec2(0.5);
+    if here.w > 1e-4 {
+        uv_here = ndc_to_uv(here.xy / here.w);
+    }
+    let uv_here_valid = here.w > 1e-4 && all(uv_here >= vec2(0.0)) && all(uv_here <= vec2(1.0));
+    var refl_uv = uv_here;
+    if clip.w > 1e-4 {
+        refl_uv = ndc_to_uv(clip.xy / clip.w);
+    }
+    let uv_anchor = select(refl_uv, uv_here, uv_here_valid);
+    let refl_footprint = reflection_uv_footprint(refl_uv);
     if above {
-        let R = reflect(-V, N);
         let schlick = 0.02 + 0.98 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 5.0);
         fr = clamp(water.surface.x * mix(1.0, schlick, water.surface.y), 0.0, 1.0);
-        // Sampled unconditionally (uniform control flow), used when it shows this plane.
-        // The mirror image of the wavy reflected ray's point, seen from the camera; for a
-        // flat surface that is this very pixel. Projected without the view's temporal
-        // jitter (FSR, TAA): the reflection camera draws without it, so the jittered
-        // projection put each lookup up to half a render pixel off, differently in every
-        // frame, and the reflections wobbled. Without jitter the two are the same.
-        //
-        // A steep wave seen at a grazing angle reflects the ray down into the water
-        // (R.y < 0), where it would meet the surface again: its mirror image lies above the
-        // plane and the lookup lands on the wrong side of the reflection's horizon (and the
-        // trace marches into the bed). Both lookups take the ray turned level instead, what
-        // a ray skimming the surface sees; continuous as R.y crosses 0 [design]. The floor
-        // above 0 keeps a straight-down R a direction for normalize().
-        let R_level = normalize(vec3(R.x, max(R.y, 1.0e-3), R.z));
-        let mirrored = pos + vec3(R_level.x, -R_level.y, R_level.z) * REFLECTION_SAMPLE_DISTANCE;
-        //
-        // The texture holds the view of the camera the mirror follows (the main view). A
-        // camera with another projection or place (the 3D scope's lens, a picture in
-        // picture) looks it up by that view's matrix, passed in the material while one is
-        // on (#5071); a point outside that view is not in the texture, and the sky or
-        // the screen-space trace stands in.
-        let other_view = water.reflection_plane.w > 0.5;
-        // (WGSL's select takes no matrices.)
-        var lookup = view.unjittered_clip_from_world;
-        if other_view {
-            lookup = water.reflection_clip_from_world;
-        }
-        let clip = lookup * vec4(mirrored, 1.0);
-        // Behind the camera (no projection): this pixel's own point, also without jitter.
-        let here = lookup * vec4(pos, 1.0);
-        var uv = ndc_to_uv(here.xy / here.w);
-        if clip.w > 0.0 {
-            uv = ndc_to_uv(clip.xy / clip.w);
-        }
-        let world_reflection = textureSampleLevel(reflection_texture, reflection_sampler, clamp(uv, vec2(0.0), vec2(1.0)), 0.0).rgb;
-        let in_texture = here.w > 0.0 && all(uv >= vec2(0.0)) && all(uv <= vec2(1.0));
+        let world_reflection = sample_world_reflection(refl_uv, uv_anchor, variance, refl_footprint);
+        let in_texture = here.w > 1e-4 && all(refl_uv >= vec2(0.0)) && all(refl_uv <= vec2(1.0));
         let mirror_here = water.reflection_plane.y > 0.5 && abs(pos.y - water.reflection_plane.x) < 2.0 && (!other_view || in_texture);
         sky = select(sky_colour(R.y), world_reflection, mirror_here);
         // Discarded lanes can keep running as helpers. They need no reflection ray.
@@ -828,7 +939,11 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
                 }
             }
             let sun = lights.directional_lights[sun_index];
-            let spec = pow(max(dot(R, sun.direction_to_light), 0.0), max(water.surface.z, 1.0));
+            // [design] Near its peak cos(theta)^n has Gaussian variance 1/n.
+            // Add the pixel variance and reduce the peak as the lobe spreads.
+            let power = max(water.surface.z, 1.0);
+            let peak = 1.0 / (1.0 + power * variance);
+            let spec = peak * pow(clamp(dot(R, sun.direction_to_light), 0.0, 1.0), power * peak);
             // In a world view the sun's colour holds display values (nvforever lights.rs
             // DISPLAY_HELPERS): its light is that value raised to the display gamma.
             let sun_light = select(sun.color.rgb * view.exposure, 3.14159265 * pow(max(sun.color.rgb * view.exposure / 3.14159265, vec3(0.0)), vec3(2.2)), lights.ambient_color.a < 0.0);
@@ -885,6 +1000,10 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let shore_tint = mix(body_colour, vec3(0.52, 0.56, 0.49), 0.58);
         let foam = pbr_functions::main_pass_post_lighting_processing(pbr, vec4(diffuse * shore_tint, 1.0));
         result = mix(result, foam.rgb, shore_foam);
+    }
+    if !above {
+        let below = seen_from_below(refracted, dist);
+        result = mix(result, below.rgb, below.a);
     }
     return vec4(result, 1.0);
 }

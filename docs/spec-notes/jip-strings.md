@@ -66,7 +66,7 @@ The upper-case hex and the dropped leading zeros come from the observed keys.
 
 | Function | Origin | Arguments | Returns | Behaviour | Observed |
 |---|---|---|---|---|---|
-| LNGetName | LU | form (optional; else the calling reference) | string | the full name of a reference or base form, any named type; unlike GetName it sees names set with SetRefName [documented: LNGetName] | Doc Mitchell = "Doc Mitchell"; the Prospector Saloon cell = "Prospector Saloon" [observed: lngetname.*] |
+| LNGetName | LU | form (optional; else the calling reference) | string | the full name of a reference or base form, any named type; unlike GetName it sees names set with SetRefName [documented: LNGetName] | Doc Mitchell = "Doc Mitchell"; the Prospector Saloon cell = "Prospector Saloon" [observed: lngetname.*]; a text in place of a form = "" and the script goes on [observed: #11418] |
 | GetFormDescription | JIP | base form | string_var | the Description text of a note, perk, message, terminal, weapon mod, challenge, loading screen … [documented: GetFormDescription] | perk Action Boy: 84 characters; an NPC (no description): "" [observed: formdesc.*] |
 | GetObjectiveText | JIP | quest, objective index | string_var | the objective's display text [documented: GetObjectiveText] | VCG02 objective 30: 28 characters; objective 9999: "" [observed: objective.*] |
 | GetBodyPartName | JIP | body-part data, part 0–14 | string_var | the name of a part. Parts: 0 torso, 1–2 head, 3–4 left arm, 5–6 right arm, 7–9 left leg, 10–12 right leg, 13 brain, 14 weapon [documented: GetBodyPartName] | NVGecko part 0 = "Torso"; part 14 = "" [observed: bodypart.*] |
@@ -75,7 +75,7 @@ The upper-case hex and the dropped leading zeros come from the observed keys.
 | GetProjectileMuzzleFlash | JIP | projectile | string | the muzzle-flash model path [documented] | 9mmBulletProjectile = `effects\MuzzleFlashes\handgunmuzzleflash01.nif` (case kept) [observed: muzzleflash] |
 | GetFontFile | JIP | font type 1–8, 10–89 | string_var | the font's .fnt path [documented: GetFontFile] | 2 = `Textures\Fonts\Monofonto_Large.fnt`; 9 (outside the range) = "" [observed: fontfile.*] |
 | GetStringSetting | LU | game setting name | string | a string game setting [documented: GetStringSetting] | sTraitMenuTitleText = its value, with `%d` left in [observed: stringsetting] |
-| GetMapMarkerName | LU | — (map marker reference) | string | the marker's name [documented] | not probed |
+| GetMapMarkerName | LU | — (map marker reference) | string | the marker's name [documented] | authored name, session rename and empty text for an unnamed non-marker [observed: w6d10_37 below] |
 | GetUIString | JIP | "Menu/element/…/trait" | string_var | a UI trait's string (J8, UI) [documented] | not probed |
 
 A missing entry, part or objective gives an empty string, not an error [observed]. Text
@@ -83,11 +83,20 @@ comes from the loaded records (with later plugins overriding), so NVForever read
 same fields fnv-esm already decodes: FULL, DESC, objective NNAM, BPTD part names, LSCR
 ICON, PROJ muzzle-flash model.
 
-**Setters** (not probed; they change the game). LNSetName sets the **base form's** name,
+**Setters** (most not probed; they change the game). LNSetName sets the **base form's** name,
 even when called on a reference [documented: LNSetName]. SetFullNameAlt (alias
 SetActorFullNameAlt) also changes the base form, and the change is **permanent and kept
-in the save**, unlike SetName and LNSetName [documented: SetFullNameAlt]. SetRefName
-names one reference (read back by LNGetName). SetFormDescription, SetObjectiveText,
+in the save**, unlike SetName and LNSetName [documented: SetFullNameAlt]. `SetRefName`
+names only the called reference (session-only [documented: GECK wiki `SetRefName`];
+dropped on save reload within a session [design]), leaving `GetName`, sibling references,
+and the base form unchanged, while both `SetRefName ""` and 0-arg `SetRefName` restore the
+base name [observed: Fallout: New Vegas 1.4.0.525 (`040020D0`) + xNVSE 6.4.9 + JIP LN
+NVSE 57.30, 2026-12-28, isolated clean-room staging, probe `sa_02_set_ref_name_and_clear`
+(`tools/capture/nvse/catalogs/stubs_a_set_ref_name.json`); zero DLL, PDB, or third-party
+source consulted]; NVForever routes per-reference overrides through `World::renamed` so
+crosshair prompts (`nvf-play` `activate::describe`), containers, dialogue, and `LNGetName`
+display the reference's name first while keeping base-name fallback for nameless doors and
+activators [design]. SetFormDescription, SetObjectiveText,
 SetBodyPartName, SetMapMarkerName, SetStringSetting, SetLoadScreenTexture and
 SetProjectileMuzzleFlash replace the field the matching getter reads; `SetMapMarkerName`
 (`Game::map_marker_name_override`) also reaches the Pip-Boy World and Local Maps,

@@ -10,7 +10,7 @@ fn climate_control_passes_the_runtime_presence_gate() {
     assert_eq!(query(&mut game, r#"IsPluginInstalled "ClimateControl""#), XVal::Num(1.0));
     assert_eq!(
         query(&mut game, r#"GetPluginVersion "ClimateControl""#),
-        XVal::Num(9999.0),
+        XVal::Num(0.0),
     );
 }
 
@@ -32,22 +32,25 @@ fn outgoing_weather_agrees_for_named_and_compiled_calls_at_transition_edges() {
     expect_outgoing(&mut game, 0);
     game.set_shown_weather(first, false);
     game.set_shown_weather_sample(1.0, 1, true);
-    expect_outgoing(&mut game, 0);
+    // Live ClimateControl 1.0 (`fix_ow_01_getoutgoingweather`): settled cold start returns shown weather.
+    expect_outgoing(&mut game, first.0);
     // Request alone does not alter the current or previous displayed sky.
     game.run_source("SetWeather NVGoodspringsWeather", Default::default()).unwrap();
     assert_eq!(game.take_weather_request().unwrap().weather, second);
-    expect_outgoing(&mut game, 0);
+    expect_outgoing(&mut game, first.0);
 
+    // Mid-transition (settled == false): returns the outgoing weather being blended out.
     game.set_shown_weather(second, false);
     game.set_shown_weather_sample(0.0, 1, false);
     expect_outgoing(&mut game, first.0);
     game.set_shown_weather(second, false);
     game.set_shown_weather_sample(0.5, 1, false);
     expect_outgoing(&mut game, first.0);
+    // Once settled (or instant ForceWeather 1): returns the current shown weather.
     game.set_shown_weather(second, false);
     game.set_shown_weather_sample(1.0, 1, true);
-    expect_outgoing(&mut game, first.0);
+    expect_outgoing(&mut game, second.0);
     game.set_shown_weather(first, false);
     game.set_shown_weather_sample(1.0, 1, true);
-    expect_outgoing(&mut game, second.0);
+    expect_outgoing(&mut game, first.0);
 }

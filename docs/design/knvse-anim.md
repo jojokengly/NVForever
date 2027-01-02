@@ -22,7 +22,7 @@ original game (kNVSE 37) `[observed]`. No kNVSE source is read.
 
 ## 2. The split
 
-- **Game side (`fnv_game::nvse_anim`, slice 1, built):** what scripts asked (the
+- **Game side (`fnv_extender::nvse_anim`, slice 1, built):** what scripts asked (the
   replacement paths by actor or weapon and by view; the sequences scripts played) and
   the getters, answered from what the engine tells: the clip each actor's body plays
   (`AnimState::clip`, a path under meshes) and its movement group.
@@ -48,7 +48,7 @@ original game (kNVSE 37) `[observed]`. No kNVSE source is read.
 ## 3. The folders (2026-11-03, #1461)
 
 kNVSE's AnimGroupOverride folders (`meshes\AnimGroupOverride`, JSON files naming a form,
-a folder of KF files and a condition) are read by `fnv_game::nvse_anim_folders`
+a folder of KF files and a condition) are read by `fnv_extender::nvse_anim_folders`
 (docs/spec-notes/knvse-anim-folders.md). Each drawn actor's holding entries give files
 that come before SetActorAnimationPath's in `Game::anim_overrides`, which the engine's
 slice 2 plays; CopyAnimationsToForm copies the entries too.
@@ -65,6 +65,36 @@ alignment (`CrossFadeAnims`, `BlendToAnim`, `BlendToAnimFromPose`), and clip met
 publication (`Game::set_sequence_info` from `anim_state.rs` and `script_sequences.rs`)
 [design].
 
+### 4.1 The engine's own clips (2026-12-26)
+
+SetAnimSequenceFrequency, SetAnimCurrentTime, SetAnimWeight, AddAnimTextKey and
+SetAnimTextKeys also act on the clips the engine plays by itself, on the player and on
+drawn actors (`nvforever` `clip_edits.rs`; the player's in `player_body.rs`). Before, they
+reached only sequences a script had started: a pistol reload at frequency 0.5 took its usual
+1.28 s, a set time moved nothing, and an added `ScriptLine:` never ran [observed: NVForever,
+2026-12-26]. Now that reload takes 2.6 s, and a key on a standing clip runs four times as
+often at frequency 4 and not at all at 0 [observed: NVForever, 2026-12-26].
+
+- **Which clip:** the file's path, the sequence's name, then `"*"` (a frequency); the path
+  alone for the others.
+- **Frequency:** in place of the file's own [documented: GECK wiki
+  SetAnimSequenceFrequency sets a sequence's frequency]. The engine's rate for the clip
+  (Agility on a reload, a weapon's speed, a walk's pace) still multiplies it [design]. 0
+  holds the clip, and with it the reload or the blow it times.
+- **The weapon goes with its clip [design]:** the cycle counts its phases by itself, so each
+  frame it is told how much further the clip went than the time that passed
+  (`Cycle::move_clip`): a reload at half speed loads the magazine after twice the time. An
+  automatic weapon's pause between shots is its Fire Rate, not a clip's length, and stays.
+  An attack's up and down forms go at the level form's frequency.
+- **Time and weight** are for the clip as it plays now: started again, it is whole
+  [design]. A time set on the player's weapon clip in one view moves the other view's too.
+- **Text keys** come in place of the file's wherever the engine reads them: sounds,
+  `ScriptLine:`, `Hit`, the next attack and the rest. The clips stay the shared, read-only
+  ones (`KeyEdits`), one copy of each file whichever thread read it
+  (`GameData::shared_clip`), told by its address. An NPC's gun takes new key times the next time its clips are read.
+- **Left:** special idles, furniture and jump clips; a weight on an actor's movement, draw
+  or holster clip.
+
 ## 5. The player, conditions and folders (2026-11-13)
 
 - **Conditions** [documented: SetActorAnimationPath, `pollConditionFunction
@@ -75,17 +105,18 @@ publication (`Game::set_sequence_info` from `anim_state.rs` and `script_sequence
   when `pollConditionFunction` is 1 and its condition turns false]. `Game::anim_overrides`
   (shared borrow, NPCs) leaves conditional paths out.
 - **Folders** [documented: "Path may also be a folder containing KF files"]: a path
-  that is not a file gives the `.kf` files directly in the folder (`nvse_anim::kf_files`,
-  loose files only); SetActorAnimationPath returns 0 when a path gives none.
+  that is not a file gives the `.kf` files directly in the folder (`nvse_anim::kf_files`),
+  loose or in an archive [hypothesis: the archived ones]; SetActorAnimationPath returns 0
+  when a path gives none.
 - **Stacking** [documented: "the previous override will be restored once the other mod
   disables"]: enabling a path again puts it on top; a later file of a clip's name wins.
 - **The player** (`nvforever` player_body.rs, `apply_anim_overrides`): each frame the
   game's list for each view (third person: first person off; first person: on) gives each
-  rig a map of file names to replacement paths. `Rig::clip` takes a replacement before
-  the rig's own folder: the one whose path ends as the clip's candidate does
-  (`locomotion\male\mtforward.kf`), else one of that file name not in the other sex's
-  folder [hypothesis: a replacement is named as the clip it replaces, as the mods'
-  folders do]. A change clears the rig's chosen clips. [design] Newly selected replacement
+  rig a map of clip names to the replacement paths that could stand for each. `Rig::clip`
+  takes a replacement before the rig's own folder: one in a folder that ends as the clip's
+  candidate's does (`locomotion\male\`), else one not in the other sex's folder
+  [hypothesis: a replacement is named as the clip it replaces, as the mods' folders do, or
+  as it with more after that; docs/spec-notes/knvse-anim-folders.md §3, #9842]. A change clears the rig's chosen clips. [design] Newly selected replacement
   paths start reading and parsing on the asset read pool. Completed reads are cached for
   the next pick. Each view keeps its last complete map until the replacement reads
   settle, then activates the new map as a unit. The rig reuses parsed clip metadata by
@@ -116,9 +147,9 @@ publication (`Game::set_sequence_info` from `anim_state.rs` and `script_sequence
   rig's main body clip is reported in `AnimState::clip` and its header published via
   `Game::set_sequence_info` for both player and NPCs [design].
 - **Idles and `ForcePlayIdle` / `ForceStopIdle` POV** (`nvforever` idles.rs): kNVSE
-  filename overrides apply to idle clips (`clip_path_for`) while leaving actors without
-  overrides unchanged [hypothesis: idle overrides match the overridden file name as
-  `Rig::clip` does]. `ForcePlayIdle` and `ForceStopIdle` accept optional `playerPOV`
+  overrides apply to idle clips by the file's name (`clip_path_for`) while leaving actors
+  without overrides unchanged [hypothesis: an idle's override stands for it by its name as
+  `Rig::clip`'s do]. `ForcePlayIdle` and `ForceStopIdle` accept optional `playerPOV`
   (`1` third-person, `2` first-person) [documented: GECK wiki ForcePlayIdle, ForceStopIdle];
   first-person arm-only idles without `Camera1st` play on the first-person rig without
   locking camera/movement [design].

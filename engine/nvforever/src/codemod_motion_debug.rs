@@ -19,8 +19,8 @@
 use crate::codemod_devtools::{CodemodDevToolsConfig, CodemodDevToolsState};
 use bevy::prelude::*;
 use nvf_assets::bone_overrides::BoneOverrideSystems;
-use nvf_play::codemod_p4a::fnv_codemod::phase4a::DebugShape;
-use nvf_play::codemod_p4a::{MotionFrame, Phase4aBridge};
+use nvf_codemods::codemod_p4a::fnv_codemod::phase4a::DebugShape;
+use nvf_codemods::codemod_p4a::{MotionFrame, Phase4aBridge};
 
 /// Labels on screen at most (every mod's together); more are not shown.
 const MOST_LABELS: usize = 256;

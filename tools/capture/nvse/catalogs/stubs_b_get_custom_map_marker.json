@@ -1,0 +1,75 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "stubs_b_get_custom_map_marker",
+  "description": "Isolated observer probe for JohnnyGuitar GetCustomMapMarker lifecycle: unset, placed, moved, and cleared via SetCustomMapMarker / ClearCustomMapMarker.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JohnnyGuitarNVSE": "528"
+  },
+  "batches": [
+    {
+      "id": "stubs_b_custom_map_marker",
+      "title": "GetCustomMapMarker lifecycle (unset, set, moved, cleared)",
+      "extender": "JohnnyGuitarNVSE 528",
+      "required_plugins": [
+        "johnnyguitar.dll"
+      ],
+      "probes": [
+        {
+          "id": "stubs_b_01_get_custom_map_marker_lifecycle",
+          "bucket": "A",
+          "extender": "JohnnyGuitarNVSE 528",
+          "required_plugins": [
+            "johnnyguitar.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-jg8.md",
+          "spec_line": 60,
+          "functions_tested": [
+            "GetCustomMapMarker",
+            "SetCustomMapMarker",
+            "ClearCustomMapMarker"
+          ],
+          "claim": "GetCustomMapMarker returns 0 when unset, a valid live reference at the placed coordinates after SetCustomMapMarker, updated coordinates after moving, and 0 after ClearCustomMapMarker.",
+          "expected": "m0Z=1|set1=1,m1Z=0,m1v=1,x1=120.0,y1=240.0,z1=360.0|set2=1,m2Z=0,x2=500.0,y2=600.0,z2=700.0|clr=1,m3Z=1",
+          "script_lines": [
+            "ClearCustomMapMarker",
+            "ref rM0 = GetCustomMapMarker",
+            "int iSet1 = SetCustomMapMarker 120.0 240.0 360.0",
+            "ref rM1 = GetCustomMapMarker",
+            "int iM1V = IsFormValid rM1",
+            "float fX1 = rM1.GetPos X",
+            "float fY1 = rM1.GetPos Y",
+            "float fZ1 = rM1.GetPos Z",
+            "int iSet2 = SetCustomMapMarker 500.0 600.0 700.0",
+            "ref rM2 = GetCustomMapMarker",
+            "float fX2 = rM2.GetPos X",
+            "float fY2 = rM2.GetPos Y",
+            "float fZ2 = rM2.GetPos Z",
+            "int iClr = ClearCustomMapMarker",
+            "ref rM3 = GetCustomMapMarker",
+            "PrintToConsole \"PROBE|stubs_b_01_get_custom_map_marker_lifecycle|m0Z=%g|set1=%g,m1Z=%g,m1v=%g,x1=%.1f,y1=%.1f,z1=%.1f\" (rM0 == 0) iSet1 (rM1 == 0) iM1V fX1 fY1 fZ1",
+            "PrintToConsole \"PROBE|stubs_b_01_get_custom_map_marker_move_clear|set2=%g,m2Z=%g,x2=%.1f,y2=%.1f,z2=%.1f|clr=%g,m3Z=%g\" iSet2 (rM2 == 0) fX2 fY2 fZ2 iClr (rM3 == 0)"
+          ]
+        }
+      ]
+    }
+  ]
+}

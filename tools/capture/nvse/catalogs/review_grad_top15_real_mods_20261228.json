@@ -1,0 +1,755 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "review_grad_top15_real_mods_20261228",
+  "description": "Clean-room live FNV 1.4.0.525 observer probe batch targeting 13 non-file-writing Top-15 real-mod review rows.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "JohnnyGuitarNVSE": "5.28 (528)",
+    "ShowOffNVSE": "1.84 (184)",
+    "SUP NVSE": "8.55 (855)",
+    "ClimateControl": "1.0"
+  },
+  "batches": [
+    {
+      "id": "top15_real_mod_reviews",
+      "title": "Top 15 Real-Mod Review Row Live Parity Probes",
+      "extender": "xNVSE 6.4.9 + JIP LN 57.30 + JohnnyGuitar 5.28 + ShowOff 1.84 + SUP 8.55 + ClimateControl 1.0",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "johnnyguitar.dll",
+        "ShowOffNVSE.dll",
+        "supNVSE.dll"
+      ],
+      "default_wait_ticks": 1,
+      "probes": [
+        {
+          "id": "t15_01_getquestflag",
+          "bucket": "A",
+          "extender": "JIP LN 57.30",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/jip-traits-4.md",
+          "spec_line": 134,
+          "functions_tested": [
+            "GetQuestFlag",
+            "SetQuestFlag"
+          ],
+          "claim": "Verify GetQuestFlag flag 5 across StartQuest, SetObjectiveDisplayed (1/0), SetObjectiveCompleted, and CompleteQuest, plus flag 7 initial state and SetQuestFlag 7 toggle.",
+          "expected": "Record exact flag 5 transitions on VMS01 (080664) and flag 7 initial/toggle behavior.",
+          "script_lines": [
+            "ref rV = GetFormFromMod \"FalloutNV.esm\" \"080664\"",
+            "ref rC = GetFormFromMod \"FalloutNV.esm\" \"104C1C\"",
+            "int iV0 = GetQuestFlag rV 0",
+            "int iV5 = GetQuestFlag rV 5",
+            "int iV7 = GetQuestFlag rV 7",
+            "int iC0 = GetQuestFlag rC 0",
+            "int iC5 = GetQuestFlag rC 5",
+            "int iC7 = GetQuestFlag rC 7",
+            "StartQuest rV",
+            "int iS0 = GetQuestFlag rV 0",
+            "int iS5 = GetQuestFlag rV 5",
+            "SetObjectiveDisplayed rV 10 1",
+            "int iD5 = GetQuestFlag rV 5",
+            "SetObjectiveDisplayed rV 10 0",
+            "int iH5 = GetQuestFlag rV 5",
+            "SetObjectiveCompleted rV 10 1",
+            "int iK5 = GetQuestFlag rV 5",
+            "CompleteQuest rV",
+            "int iP1 = GetQuestFlag rV 1",
+            "int iP5 = GetQuestFlag rV 5",
+            "int iP7 = GetQuestFlag rV 7",
+            "SetQuestFlag rV 7 1",
+            "int i7a = GetQuestFlag rV 7",
+            "SetQuestFlag rV 7 0",
+            "int i7b = GetQuestFlag rV 7",
+            "string_var sOut = sv_Construct \"init(v0=%.0f,v5=%.0f,v7=%.0f,c0=%.0f,c5=%.0f,c7=%.0f)\" iV0 iV5 iV7 iC0 iC5 iC7",
+            "let sOut := sOut + (sv_Construct \"|f5(st=%.0f,d1=%.0f,d0=%.0f,co=%.0f,cp=%.0f)|f7(cp=%.0f,on=%.0f,off=%.0f,p1=%.0f)\" iS5 iD5 iH5 iK5 iP5 iP7 i7a i7b iP1)",
+            "PrintToConsole \"PROBE|t15_01_getquestflag|%z\" sOut",
+            "sv_Destruct sOut"
+          ]
+        },
+        {
+          "id": "t15_02_ar_unique",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9",
+          "required_plugins": [],
+          "optional_extender": false,
+          "requires_world": false,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/ext-arrays.md",
+          "spec_line": 1,
+          "functions_tested": [
+            "ar_Unique"
+          ],
+          "claim": "Verify ar_Unique on List, Map (key preservation + case-insensitive strings), StringMap (key preservation), nested arrays (identity vs deep equality), and Ar_Null.",
+          "expected": "Record array types, sizes, preserved keys, and nested-array deduplication behavior.",
+          "script_lines": [
+            "array_var aL = ar_List 10, 20, 10, 30",
+            "array_var aLU = ar_Unique aL",
+            "int iLSz = ar_Size aLU",
+            "array_var aM = ar_Construct \"map\"",
+            "let aM[10] := \"A\"",
+            "let aM[20] := \"b\"",
+            "let aM[30] := \"a\"",
+            "let aM[40] := \"B\"",
+            "array_var aMU = ar_Unique aM",
+            "string_var sMT = TypeOf aMU",
+            "int iMSz = ar_Size aMU",
+            "int iMK10 = ar_HasKey aMU 10",
+            "int iMK20 = ar_HasKey aMU 20",
+            "int iMK30 = ar_HasKey aMU 30",
+            "array_var aS = ar_Construct \"stringmap\"",
+            "let aS[\"k1\"] := 5",
+            "let aS[\"k2\"] := 5",
+            "let aS[\"k3\"] := 9",
+            "array_var aSU = ar_Unique aS",
+            "string_var sST = TypeOf aSU",
+            "int iSSz = ar_Size aSU",
+            "int iSK1 = ar_HasKey aSU \"k1\"",
+            "int iSK2 = ar_HasKey aSU \"k2\"",
+            "int iSK3 = ar_HasKey aSU \"k3\"",
+            "array_var aN1 = ar_List 1, 2",
+            "array_var aN2 = ar_List 1, 2",
+            "array_var aOut = ar_List aN1, aN2, aN1",
+            "array_var aOU = ar_Unique aOut",
+            "int iOSz = ar_Size aOU",
+            "array_var aNU = ar_Unique ar_Null",
+            "int iNSz = ar_Size aNU",
+            "string_var sOut = sv_Construct \"list(sz=%.0f)|map(t=%z,sz=%.0f,k10=%.0f,k20=%.0f,k30=%.0f)|smap(t=%z,sz=%.0f,k1=%.0f,k2=%.0f,k3=%.0f)|nest(sz=%.0f)|null(sz=%.0f)\" iLSz sMT iMSz iMK10 iMK20 iMK30 sST iSSz iSK1 iSK2 iSK3 iOSz iNSz",
+            "PrintToConsole \"PROBE|t15_02_ar_unique|%z\" sOut",
+            "sv_Destruct sMT",
+            "sv_Destruct sST",
+            "sv_Destruct sOut"
+          ]
+        },
+        {
+          "id": "t15_03_listremoventhform",
+          "bucket": "A",
+          "extender": "xNVSE 6.4.9",
+          "required_plugins": [],
+          "optional_extender": false,
+          "requires_world": false,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/ext-console-generic.md",
+          "spec_line": 136,
+          "functions_tested": [
+            "ListRemoveNthForm"
+          ],
+          "claim": "Verify exact removed element identity for ListRemoveNthForm with -2, -1, omitted index, 0, positive OOB (99), and empty list on FLST 020427.",
+          "expected": "Record exact form removed for each call (1=Caps, 2=Stim, 3=Jet, 4=Ammo, 0=null) and remaining count.",
+          "script_lines": [
+            "ref rL = GetFormFromMod \"FalloutNV.esm\" \"020427\"",
+            "ref rA = GetFormFromMod \"FalloutNV.esm\" \"F\"",
+            "ref rB = GetFormFromMod \"FalloutNV.esm\" \"15169\"",
+            "ref rC = GetFormFromMod \"FalloutNV.esm\" \"15164\"",
+            "ref rD = GetFormFromMod \"FalloutNV.esm\" \"4241\"",
+            "ListClear rL",
+            "ListAddForm rL rA -2 0",
+            "ListAddForm rL rB -2 0",
+            "ListAddForm rL rC -2 0",
+            "ListAddForm rL rD -2 0",
+            "int iOrd = ((ListGetNthForm rL 0) == rA) + 2*((ListGetNthForm rL 1) == rB) + 4*((ListGetNthForm rL 2) == rC) + 8*((ListGetNthForm rL 3) == rD)",
+            "ref rM2 = ListRemoveNthForm rL -2",
+            "int iW2 = (rM2 == rA) + 2*(rM2 == rB) + 3*(rM2 == rC) + 4*(rM2 == rD)",
+            "int iC2 = ListGetCount rL",
+            "ref rM1 = ListRemoveNthForm rL -1",
+            "int iW1 = (rM1 == rA) + 2*(rM1 == rB) + 3*(rM1 == rC) + 4*(rM1 == rD)",
+            "int iC1 = ListGetCount rL",
+            "ref rOm = ListRemoveNthForm rL",
+            "int iW0 = (rOm == rA) + 2*(rOm == rB) + 3*(rOm == rC) + 4*(rOm == rD)",
+            "int iC0 = ListGetCount rL",
+            "ref rZ = ListRemoveNthForm rL 0",
+            "int iWZ = (rZ == rA) + 2*(rZ == rB) + 3*(rZ == rC) + 4*(rZ == rD)",
+            "int iCZ = ListGetCount rL",
+            "ref rEmp = ListRemoveNthForm rL 0",
+            "ref rOob = ListRemoveNthForm rL 99",
+            "ListClear rL",
+            "PrintToConsole \"PROBE|t15_03_listremoventhform|ord=%.0f|m2=%.0f(c=%.0f)|m1=%.0f(c=%.0f)|om=%.0f(c=%.0f)|z0=%.0f(c=%.0f)|emp=%.0f|oob=%.0f\" iOrd iW2 iC2 iW1 iC1 iW0 iC0 iWZ iCZ (rEmp == 0) (rOob == 0)"
+          ]
+        },
+        {
+          "id": "t15_04_getlocationname",
+          "bucket": "A",
+          "extender": "JohnnyGuitarNVSE 5.28",
+          "required_plugins": [
+            "johnnyguitar.dll",
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/ext-jg5.md",
+          "spec_line": 35,
+          "functions_tested": [
+            "GetLocationName"
+          ],
+          "claim": "Verify GetLocationName bare call (completion + actual string/length) and exterior XCLR order vs priority after SetRegionMapName on GSWeatherRegion (123CE3).",
+          "expected": "Record interior, exterior, bare-call completion/string, and post-SetRegionMapName exterior result.",
+          "helper_scripts": {
+            "nvseprobe_s_t15_04_bare.gek": [
+              "begin Function {}",
+              "Player.AuxVarSetFlt \"*t15_04_b\" 1",
+              "string_var sB = GetLocationName",
+              "Player.AuxVarSetFlt \"*t15_04_blen\" (sv_Length sB)",
+              "Player.AuxVarSetStr \"*t15_04_bstr\" sB",
+              "Player.AuxVarSetFlt \"*t15_04_b\" 2",
+              "sv_Destruct sB"
+            ]
+          },
+          "script_lines": [
+            "ref rGsM = GetFormFromMod \"FalloutNV.esm\" \"0CDF51\"",
+            "ref rGsW = GetFormFromMod \"FalloutNV.esm\" \"123CE3\"",
+            "string_var sInt = Player.GetLocationName",
+            "string_var sExt0 = rGsM.GetLocationName",
+            "Player.AuxVarSetFlt \"*t15_04_b\" 0",
+            "Player.AuxVarSetFlt \"*t15_04_blen\" -1",
+            "Player.AuxVarSetStr \"*t15_04_bstr\" \"UNSET\"",
+            "Call (CompileScript \"nvseprobe_s_t15_04_bare.gek\")",
+            "int iB = Player.AuxVarGetFlt \"*t15_04_b\"",
+            "int iBLen = Player.AuxVarGetFlt \"*t15_04_blen\"",
+            "string_var sBStr",
+            "let sBStr := Player.AuxVarGetStr \"*t15_04_bstr\"",
+            "int iRm1 = SetRegionMapName rGsW \"T15RegFirst\"",
+            "string_var sExt1 = rGsM.GetLocationName",
+            "PrintToConsole \"PROBE|t15_04_getlocationname|int=[%z]|ext0=[%z]|bare(st=%.0f,len=%.0f,s=[%z])|rm=%.0f|ext1=[%z]\" sInt sExt0 iB iBLen sBStr iRm1 sExt1",
+            "sv_Destruct sInt",
+            "sv_Destruct sExt0",
+            "sv_Destruct sBStr",
+            "sv_Destruct sExt1"
+          ]
+        },
+        {
+          "id": "t15_05_getlifestate",
+          "bucket": "A",
+          "extender": "JohnnyGuitarNVSE 5.28",
+          "required_plugins": [
+            "johnnyguitar.dll",
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/ext-jg6.md",
+          "spec_line": 1,
+          "functions_tested": [
+            "GetLifeState"
+          ],
+          "claim": "Verify GetLifeState across alive, fatigue knockout, PushActorAway ragdoll knockdown, Kill (same tick and +1/+2 ticks), SetUnconscious on dead, non-actor ref, and bare call.",
+          "expected": "Record exact GetLifeState enum values for each actor state and non-actor/bare edges.",
+          "helper_scripts": {
+            "nvseprobe_s_t15_05_bare.gek": [
+              "begin Function {}",
+              "Player.AuxVarSetFlt \"*t15_05_bst\" 1",
+              "int iR = GetLifeState",
+              "Player.AuxVarSetFlt \"*t15_05_bv\" iR",
+              "Player.AuxVarSetFlt \"*t15_05_bst\" 2"
+            ]
+          },
+          "script_lines": [
+            "ref rBase = GetFormFromMod \"FalloutNV.esm\" \"2E29D\"",
+            "ref rDr = GetFormFromMod \"FalloutNV.esm\" \"103E37\"",
+            "ref rT = Player.PlaceAtMe rBase 1 120 0",
+            "Player.AuxVarSetRef \"*t15_05_t\" rT",
+            "rT.SetAV Health 500",
+            "Player.AuxVarSetFlt \"*t15_05_ls0\" (rT.GetLifeState)",
+            "Player.AuxVarSetFlt \"*t15_05_non\" (rDr.GetLifeState)",
+            "Player.AuxVarSetFlt \"*t15_05_bst\" 0",
+            "Player.AuxVarSetFlt \"*t15_05_bv\" -9",
+            "Call (CompileScript \"nvseprobe_s_t15_05_bare.gek\")",
+            "rT.DamageAV Fatigue 500"
+          ],
+          "wait_ticks_after": 2,
+          "extra_steps": [
+            {
+              "suffix": "s1_fat_push",
+              "wait_ticks": 2,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*t15_05_t\"",
+                "Player.AuxVarSetFlt \"*t15_05_lsF\" (rT.GetLifeState)",
+                "Player.AuxVarSetFlt \"*t15_05_knF\" (rT.GetKnockedState)",
+                "rT.RestoreAV Fatigue 500",
+                "Player.PushActorAway rT 10"
+              ]
+            },
+            {
+              "suffix": "s2_push_kill",
+              "wait_ticks": 1,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*t15_05_t\"",
+                "Player.AuxVarSetFlt \"*t15_05_lsP\" (rT.GetLifeState)",
+                "Player.AuxVarSetFlt \"*t15_05_knP\" (rT.GetKnockedState)",
+                "rT.Kill",
+                "Player.AuxVarSetFlt \"*t15_05_lsK0\" (rT.GetLifeState)"
+              ]
+            },
+            {
+              "suffix": "s3_k1",
+              "wait_ticks": 1,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*t15_05_t\"",
+                "Player.AuxVarSetFlt \"*t15_05_lsK1\" (rT.GetLifeState)"
+              ]
+            },
+            {
+              "suffix": "s4_done",
+              "wait_ticks": 1,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*t15_05_t\"",
+                "int iK2 = rT.GetLifeState",
+                "rT.SetUnconscious 1",
+                "int iDU = rT.GetLifeState",
+                "int iDD = rT.GetDead",
+                "int i0 = Player.AuxVarGetFlt \"*t15_05_ls0\"",
+                "int iF = Player.AuxVarGetFlt \"*t15_05_lsF\"",
+                "int iKF = Player.AuxVarGetFlt \"*t15_05_knF\"",
+                "int iP = Player.AuxVarGetFlt \"*t15_05_lsP\"",
+                "int iKP = Player.AuxVarGetFlt \"*t15_05_knP\"",
+                "int iK0 = Player.AuxVarGetFlt \"*t15_05_lsK0\"",
+                "int iK1 = Player.AuxVarGetFlt \"*t15_05_lsK1\"",
+                "int iNon = Player.AuxVarGetFlt \"*t15_05_non\"",
+                "int iBst = Player.AuxVarGetFlt \"*t15_05_bst\"",
+                "int iBv = Player.AuxVarGetFlt \"*t15_05_bv\"",
+                "rT.Disable",
+                "rT.MarkForDelete",
+                "string_var sOut = sv_Construct \"init=%.0f|fat(ls=%.0f,kn=%.0f)|push(ls=%.0f,kn=%.0f)|kill(t0=%.0f,t1=%.0f,t2=%.0f)|deadUnc(ls=%.0f,d=%.0f)|non=%.0f|bare(st=%.0f,v=%.0f)\" i0 iF iKF iP iKP iK0 iK1 iK2 iDU iDD iNon iBst iBv",
+                "PrintToConsole \"PROBE|t15_05_getlifestate|%z\" sOut",
+                "sv_Destruct sOut"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "t15_06_setvelex",
+          "bucket": "A",
+          "extender": "JohnnyGuitarNVSE 5.28",
+          "required_plugins": [
+            "johnnyguitar.dll",
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/ext-jg9.md",
+          "spec_line": 94,
+          "functions_tested": [
+            "SetVelEx"
+          ],
+          "claim": "Verify SetVelEx return values on non-zero velocities (NPC and Player), non-actor static ref, and bare call without calling reference.",
+          "expected": "Record exact return values and bare-call completion state.",
+          "helper_scripts": {
+            "nvseprobe_s_t15_06_bare.gek": [
+              "begin Function {}",
+              "Player.AuxVarSetFlt \"*t15_06_bst\" 1",
+              "int iR = SetVelEx 10 20 30",
+              "Player.AuxVarSetFlt \"*t15_06_bv\" iR",
+              "Player.AuxVarSetFlt \"*t15_06_bst\" 2"
+            ]
+          },
+          "script_lines": [
+            "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+            "ref rDr = GetFormFromMod \"FalloutNV.esm\" \"103E37\"",
+            "int iR1 = rDoc.SetVelEx 10 20 30",
+            "int iR2 = Player.SetVelEx 0 0 0",
+            "int iR3 = rDr.SetVelEx 10 20 30",
+            "Player.AuxVarSetFlt \"*t15_06_bst\" 0",
+            "Player.AuxVarSetFlt \"*t15_06_bv\" -9",
+            "Call (CompileScript \"nvseprobe_s_t15_06_bare.gek\")",
+            "int iBst = Player.AuxVarGetFlt \"*t15_06_bst\"",
+            "int iBv = Player.AuxVarGetFlt \"*t15_06_bv\"",
+            "PrintToConsole \"PROBE|t15_06_setvelex|doc=%.0f|plr=%.0f|non=%.0f|bare(st=%.0f,v=%.0f)\" iR1 iR2 iR3 iBst iBv"
+          ]
+        },
+        {
+          "id": "t15_07_getworldmapposmults",
+          "bucket": "A",
+          "extender": "JIP LN 57.30",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": false,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/ext-unlisted-rest.md",
+          "spec_line": 546,
+          "functions_tested": [
+            "GetWorldMapPosMults"
+          ],
+          "claim": "Verify GetWorldMapPosMults on real child-worldspace persistent references (FreesideWorld 10BEEA and TheStripWorldNew 13B308) with ONAM/WNAM inheritance.",
+          "expected": "Record exact ref FormID, world X/Y, return value, and (u, v) for FreesideWorld and TheStripWorldNew.",
+          "script_lines": [
+            "ref rFree = GetFormFromMod \"FalloutNV.esm\" \"10BEEA\"",
+            "ref rFreeC = GetWorldspacePersistentCell rFree",
+            "ref rFreeR = GetFirstRefInCell rFreeC",
+            "float fFX = -9",
+            "float fFY = -9",
+            "int iFR = rFreeR.GetWorldMapPosMults (fFX) (fFY)",
+            "float fFPX = rFreeR.GetPos X",
+            "float fFPY = rFreeR.GetPos Y",
+            "ref rStrip = GetFormFromMod \"FalloutNV.esm\" \"13B308\"",
+            "ref rStripC = GetWorldspacePersistentCell rStrip",
+            "ref rStripR = GetFirstRefInCell rStripC",
+            "float fSX = -9",
+            "float fSY = -9",
+            "int iSR = rStripR.GetWorldMapPosMults (fSX) (fSY)",
+            "float fSPX = rStripR.GetPos X",
+            "float fSPY = rStripR.GetPos Y",
+            "string_var sOut = sv_Construct \"free(ref=%i,pos=%.1f,%.1f,r=%.0f,uv=%.4f,%.4f)|strip(ref=%i,pos=%.1f,%.1f,r=%.0f,uv=%.4f,%.4f)\" rFreeR fFPX fFPY iFR fFX fFY rStripR fSPX fSPY iSR fSX fSY",
+            "PrintToConsole \"PROBE|t15_07_getworldmapposmults|%z\" sOut",
+            "sv_Destruct sOut"
+          ]
+        },
+        {
+          "id": "t15_08_movetonode",
+          "bucket": "A",
+          "extender": "JIP LN 57.30",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/jip-physics-13.md",
+          "spec_line": 30,
+          "functions_tested": [
+            "MoveToNode"
+          ],
+          "claim": "Verify MoveToNode exact destination delta against GetNifBlockTranslation with offsets (10,20,30), missing node return 0, unloaded target actor (TrudyRef 104C6D) return and cell, and bare call.",
+          "expected": "Record exact return values, position delta (dx,dy,dz), unloaded-actor result, and bare-call status.",
+          "helper_scripts": {
+            "nvseprobe_s_t15_08_bare.gek": [
+              "begin Function {}",
+              "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+              "Player.AuxVarSetFlt \"*t15_08_bst\" 1",
+              "int iR = MoveToNode rDoc \"Bip01 Head\" 0 0 0",
+              "Player.AuxVarSetFlt \"*t15_08_bv\" iR",
+              "Player.AuxVarSetFlt \"*t15_08_bst\" 2"
+            ]
+          },
+          "script_lines": [
+            "ref rDoc = GetFormFromMod \"FalloutNV.esm\" \"104C0F\"",
+            "ref rTrudy = GetFormFromMod \"FalloutNV.esm\" \"104C6D\"",
+            "ref rCaps = GetFormFromMod \"FalloutNV.esm\" \"F\"",
+            "ref rM = Player.PlaceAtMe rCaps 1",
+            "float fNx = 0",
+            "float fNy = 0",
+            "float fNz = 0",
+            "int iNt = rDoc.GetNifBlockTranslationAlt \"Bip01 Head\" (fNx) (fNy) (fNz) 1",
+            "int iOk = rM.MoveToNode rDoc \"Bip01 Head\" 10 20 30",
+            "float fDx = (rM.GetPos X) - fNx",
+            "float fDy = (rM.GetPos Y) - fNy",
+            "float fDz = (rM.GetPos Z) - fNz",
+            "int iSameC = (rM.GetParentCell) == (rDoc.GetParentCell)",
+            "int iBad = rM.MoveToNode rDoc \"NoSuchNodeXYZ\" 0 0 0",
+            "int iUnl = rM.MoveToNode rTrudy \"Bip01 Head\" 0 0 0",
+            "int iUnlC = (rM.GetParentCell) == (rTrudy.GetParentCell)",
+            "Player.AuxVarSetFlt \"*t15_08_bst\" 0",
+            "Player.AuxVarSetFlt \"*t15_08_bv\" -9",
+            "Call (CompileScript \"nvseprobe_s_t15_08_bare.gek\")",
+            "int iBst = Player.AuxVarGetFlt \"*t15_08_bst\"",
+            "int iBv = Player.AuxVarGetFlt \"*t15_08_bv\"",
+            "rM.Disable",
+            "rM.MarkForDelete",
+            "PrintToConsole \"PROBE|t15_08_movetonode|ok=%.0f,d=%.1f,%.1f,%.1f,sameC=%.0f|bad=%.0f|unl=%.0f,unlC=%.0f|bare(st=%.0f,v=%.0f)\" iOk fDx fDy fDz iSameC iBad iUnl iUnlC iBst iBv"
+          ]
+        },
+        {
+          "id": "t15_09_gethitlimbdamage",
+          "bucket": "A",
+          "extender": "JIP LN 57.30",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/jip-hit-info.md",
+          "spec_line": 1,
+          "functions_tested": [
+            "GetHitLimbDamage"
+          ],
+          "claim": "Verify GetHitLimbDamage pre-hit baseline, inside SetOnHitEventHandler during MineFragExplosion (07078B), and post-hit persistence on the target actor.",
+          "expected": "Record pre-hit, in-handler (health + limb damage), and post-hit GetHitLimbDamage values.",
+          "helper_scripts": {
+            "nvseprobe_s_t15_09_cb.gek": [
+              "begin Function { ref rArg1 }",
+              "ref rTgt = GetSelfAlt",
+              "Player.AuxVarSetFlt \"*t15_09_n\" ((Player.AuxVarGetFlt \"*t15_09_n\") + 1)",
+              "Player.AuxVarSetFlt \"*t15_09_hd\" (rTgt.GetHitHealthDamage)",
+              "Player.AuxVarSetFlt \"*t15_09_ld\" (rTgt.GetHitLimbDamage)"
+            ]
+          },
+          "script_lines": [
+            "ref rBase = GetFormFromMod \"FalloutNV.esm\" \"2E29D\"",
+            "ref rT = Player.PlaceAtMe rBase 1 120 0",
+            "Player.AuxVarSetRef \"*t15_09_t\" rT",
+            "Player.AuxVarSetFlt \"*t15_09_n\" 0",
+            "Player.AuxVarSetFlt \"*t15_09_pre\" (rT.GetHitLimbDamage)",
+            "rT.SetAV Health 10000",
+            "rT.SetAV DamageThreshold 0",
+            "rT.SetAV DamageResist 0",
+            "rT.SetRestrained 1",
+            "ref rCb = CompileScript \"nvseprobe_s_t15_09_cb.gek\"",
+            "Player.AuxVarSetRef \"*t15_09_cb\" rCb",
+            "SetOnHitEventHandler rCb 1 rT"
+          ],
+          "wait_ticks_after": 2,
+          "extra_steps": [
+            {
+              "suffix": "s1_boom",
+              "wait_ticks": 3,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*t15_09_t\"",
+                "ref rExpl = GetFormFromMod \"FalloutNV.esm\" \"7078B\"",
+                "rT.PlaceAtMe rExpl 1"
+              ]
+            },
+            {
+              "suffix": "s2_done",
+              "wait_ticks": 1,
+              "script_lines": [
+                "ref rT = Player.AuxVarGetRef \"*t15_09_t\"",
+                "ref rCb = Player.AuxVarGetRef \"*t15_09_cb\"",
+                "float fPre = Player.AuxVarGetFlt \"*t15_09_pre\"",
+                "int iN = Player.AuxVarGetFlt \"*t15_09_n\"",
+                "float fHd = Player.AuxVarGetFlt \"*t15_09_hd\"",
+                "float fLd = Player.AuxVarGetFlt \"*t15_09_ld\"",
+                "float fPost = rT.GetHitLimbDamage",
+                "SetOnHitEventHandler rCb 0 rT",
+                "rT.Disable",
+                "rT.MarkForDelete",
+                "PrintToConsole \"PROBE|t15_09_gethitlimbdamage|pre=%.2f|n=%.0f|cb(hd=%.2f,ld=%.2f)|post=%.2f\" fPre iN fHd fLd fPost"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "t15_10_setontimerupdatehandler",
+          "bucket": "A",
+          "extender": "ShowOffNVSE 1.84",
+          "required_plugins": [
+            "ShowOffNVSE.dll",
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/ext-showoff.md",
+          "spec_line": 1,
+          "functions_tested": [
+            "SetOnTimerUpdateHandler"
+          ],
+          "claim": "Verify SetOnTimerUpdateHandler alias registration/removal return values, null calling ref (GetSelf==0), owner/delta arguments, and set=0 removal stopping subsequent ticks.",
+          "expected": "Record reg/unreg returns, callback count before/after removal, GetSelf==0, owner match, and positive delta.",
+          "helper_scripts": {
+            "nvseprobe_s_t15_10_upd.gek": [
+              "begin Function { string_var sName, ref rOwner, float fDelta }",
+              "ref rSelf = GetSelf",
+              "Player.AuxVarSetFlt \"*t15_10_cnt\" ((Player.AuxVarGetFlt \"*t15_10_cnt\") + 1)",
+              "Player.AuxVarSetFlt \"*t15_10_snul\" (rSelf == 0)",
+              "Player.AuxVarSetFlt \"*t15_10_own\" (rOwner == Player)",
+              "Player.AuxVarSetFlt \"*t15_10_dt\" fDelta"
+            ]
+          },
+          "script_lines": [
+            "ref rP = GetFormFromMod \"FalloutNV.esm\" \"14\"",
+            "Player.AuxVarSetFlt \"*t15_10_cnt\" 0",
+            "Player.AuxVarSetFlt \"*t15_10_snul\" -1",
+            "Player.AuxVarSetFlt \"*t15_10_own\" -1",
+            "Player.AuxVarSetFlt \"*t15_10_dt\" -1",
+            "ref rCb = CompileScript \"nvseprobe_s_t15_10_upd.gek\"",
+            "Player.AuxVarSetRef \"*t15_10_cb\" rCb",
+            "int iReg = SetOnTimerUpdateHandler 1 rCb \"*t15_upd_timer\" rP",
+            "Player.AuxVarSetFlt \"*t15_10_reg\" iReg"
+          ],
+          "wait_ticks_after": 2,
+          "extra_steps": [
+            {
+              "suffix": "s0_start",
+              "wait_ticks": 3,
+              "script_lines": [
+                "ref rP = GetFormFromMod \"FalloutNV.esm\" \"14\"",
+                "rP.AuxTimerStart \"*t15_upd_timer\" 5.0 260"
+              ]
+            },
+            {
+              "suffix": "s1_unreg",
+              "wait_ticks": 3,
+              "script_lines": [
+                "ref rP = GetFormFromMod \"FalloutNV.esm\" \"14\"",
+                "ref rCb = Player.AuxVarGetRef \"*t15_10_cb\"",
+                "Player.AuxVarSetFlt \"*t15_10_c1\" (Player.AuxVarGetFlt \"*t15_10_cnt\")",
+                "int iUnreg = SetOnTimerUpdateHandler 0 rCb \"*t15_upd_timer\" rP",
+                "Player.AuxVarSetFlt \"*t15_10_unreg\" iUnreg"
+              ]
+            },
+            {
+              "suffix": "s2_done",
+              "wait_ticks": 1,
+              "script_lines": [
+                "int iReg = Player.AuxVarGetFlt \"*t15_10_reg\"",
+                "int iUnreg = Player.AuxVarGetFlt \"*t15_10_unreg\"",
+                "int iC1 = Player.AuxVarGetFlt \"*t15_10_c1\"",
+                "int iC2 = Player.AuxVarGetFlt \"*t15_10_cnt\"",
+                "int iSnul = Player.AuxVarGetFlt \"*t15_10_snul\"",
+                "int iOwn = Player.AuxVarGetFlt \"*t15_10_own\"",
+                "float fDt = Player.AuxVarGetFlt \"*t15_10_dt\"",
+                "Player.AuxTimerStop \"*t15_upd_timer\"",
+                "PrintToConsole \"PROBE|t15_10_setontimerupdatehandler|reg=%.0f,unreg=%.0f|c1=%.0f,c2=%.0f|snul=%.0f,own=%.0f,dt=%.4f\" iReg iUnreg iC1 iC2 iSnul iOwn fDt"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "t15_11_showskillmenu_and_clickmenutile",
+          "bucket": "A",
+          "extender": "ShowOffNVSE 1.84 + JIP LN 57.30",
+          "required_plugins": [
+            "ShowOffNVSE.dll",
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/ext-showoff.md",
+          "spec_line": 1,
+          "functions_tested": [
+            "ShowSkillMenu",
+            "ClickMenuTile"
+          ],
+          "claim": "Verify ShowSkillMenu with 0 points (showDespiteNoPoints 0 vs 1) and refusal when LevelUpMenu is already open, plus ClickMenuTile return values on missing path, non-target HUD/LUM tiles, and clickable LUM_ResetButton.",
+          "expected": "Record ShowSkillMenu returns/MenuMode and ClickMenuTile return values across target/non-target/missing tiles.",
+          "script_lines": [
+            "int iCMiss = ClickMenuTile \"HUDMainMenu/NoSuchTileXYZ\"",
+            "int iCHud = ClickMenuTile \"HUDMainMenu/HUDMainRect\"",
+            "int iS00 = ShowSkillMenu 0 0",
+            "int iM00 = GetActiveMenuMode",
+            "int iS01 = ShowSkillMenu 0 1",
+            "int iM01 = GetActiveMenuMode",
+            "int iSBusy = ShowSkillMenu 3 1",
+            "int iCNon = ClickMenuTile \"LevelUpMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_HeadlineRect/LUM_Headline_Title\"",
+            "int iCTgt = ClickMenuTile \"LevelUpMenu/NOGLOW_BRANCH/LUM_MainRect/LUM_ButtonRect/LUM_ResetButton\"",
+            "CloseActiveMenu",
+            "int iMAft = GetActiveMenuMode",
+            "PrintToConsole \"PROBE|t15_11_showskillmenu_and_clickmenutile|sm(z0=%.0f/m=%.0f,z1=%.0f/m=%.0f,busy=%.0f,aft=%.0f)|clk(miss=%.0f,hud=%.0f,non=%.0f,tgt=%.0f)\" iS00 iM00 iS01 iM01 iSBusy iMAft iCMiss iCHud iCNon iCTgt"
+          ]
+        },
+        {
+          "id": "t15_12_getoutgoingweather",
+          "bucket": "A",
+          "extender": "ClimateControl 1.0",
+          "required_plugins": [
+            "ClimateControl.dll",
+            "jip_nvse.dll"
+          ],
+          "optional_extender": true,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": false,
+          "spec_file": "docs/spec-notes/ext-small.md",
+          "spec_line": 42,
+          "functions_tested": [
+            "GetOutgoingWeather"
+          ],
+          "claim": "Verify GetOutgoingWeather opcode, cold-start indoors, after ForceWeather transitions (settled), and during SetWeather fade.",
+          "expected": "Record opcode, current and outgoing weather across cold-start, ForceWeather 1, and SetWeather 0.",
+          "script_lines": [
+            "int iOp = GetCommandOpcode \"GetOutgoingWeather\"",
+            "ref rW0 = GetCurrentWeather",
+            "ref rO0 = GetOutgoingWeather",
+            "Player.AuxVarSetFlt \"*t15_12_op\" iOp",
+            "Player.AuxVarSetRef \"*t15_12_w0\" rW0",
+            "Player.AuxVarSetRef \"*t15_12_o0\" rO0",
+            "ref rCld = GetFormFromMod \"FalloutNV.esm\" \"0154E5\"",
+            "ForceWeather rCld 1"
+          ],
+          "wait_ticks_after": 2,
+          "extra_steps": [
+            {
+              "suffix": "s1_force2",
+              "wait_ticks": 2,
+              "script_lines": [
+                "Player.AuxVarSetRef \"*t15_12_w1\" (GetCurrentWeather)",
+                "Player.AuxVarSetRef \"*t15_12_o1\" (GetOutgoingWeather)",
+                "ref rClr = GetFormFromMod \"FalloutNV.esm\" \"0FFC88\"",
+                "ForceWeather rClr 1"
+              ]
+            },
+            {
+              "suffix": "s2_set",
+              "wait_ticks": 2,
+              "script_lines": [
+                "Player.AuxVarSetRef \"*t15_12_w2\" (GetCurrentWeather)",
+                "Player.AuxVarSetRef \"*t15_12_o2\" (GetOutgoingWeather)",
+                "ref rDust = GetFormFromMod \"FalloutNV.esm\" \"0E3792\"",
+                "SetWeather rDust 0"
+              ]
+            },
+            {
+              "suffix": "s3_done",
+              "wait_ticks": 1,
+              "script_lines": [
+                "ref rW3 = GetCurrentWeather",
+                "ref rO3 = GetOutgoingWeather",
+                "float fPct3 = GetCurrentWeatherPercent",
+                "int iOp = Player.AuxVarGetFlt \"*t15_12_op\"",
+                "ref rW0 = Player.AuxVarGetRef \"*t15_12_w0\"",
+                "ref rO0 = Player.AuxVarGetRef \"*t15_12_o0\"",
+                "ref rW1 = Player.AuxVarGetRef \"*t15_12_w1\"",
+                "ref rO1 = Player.AuxVarGetRef \"*t15_12_o1\"",
+                "ref rW2 = Player.AuxVarGetRef \"*t15_12_w2\"",
+                "ref rO2 = Player.AuxVarGetRef \"*t15_12_o2\"",
+                "ReleaseWeatherOverride",
+                "ref rDef = GetFormFromMod \"FalloutNV.esm\" \"064609\"",
+                "ForceWeather rDef 0",
+                "string_var sOut = sv_Construct \"op=%.0f|o0nul=%.0f,o1nul=%.0f,o2nul=%.0f,o3nul=%.0f|o1eq0=%.0f,o2eq1=%.0f,o3eq2=%.0f,pct3=%.2f\" iOp (rO0 == 0) (rO1 == 0) (rO2 == 0) (rO3 == 0) (rO1 == rW0) (rO2 == rW1) (rO3 == rW2) fPct3",
+                "PrintToConsole \"PROBE|t15_12_getoutgoingweather|%z\" sOut",
+                "sv_Destruct sOut"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

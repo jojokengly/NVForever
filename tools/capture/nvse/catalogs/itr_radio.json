@@ -1,0 +1,70 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "itr_radio",
+  "description": "Clean-room live FNV 1.4.0.525 + ITR NVSE 2.3.0 black-box probe for ChangeRadioTrack and SetRadioQueueLoop.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30 (5730)",
+    "ITR NVSE": "2.3.0 (20300)"
+  },
+  "batches": [
+    {
+      "id": "itr_radio",
+      "title": "ITR ChangeRadioTrack and SetRadioQueueLoop",
+      "extender": "ITR NVSE 2.3.0",
+      "required_plugins": [
+        "jip_nvse.dll",
+        "itr-nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "itr_radio_skip_loop",
+          "bucket": "A",
+          "extender": "ITR NVSE 2.3.0",
+          "required_plugins": [
+            "jip_nvse.dll",
+            "itr-nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/ext-itr.md",
+          "spec_line": 253,
+          "functions_tested": [
+            "ChangeRadioTrack",
+            "SetRadioQueueLoop",
+            "QueueRadioTrack",
+            "GetRadioQueueSize",
+            "ClearRadioQueue"
+          ],
+          "claim": "ChangeRadioTrack returns 0 when nothing is playing; SetRadioQueueLoop returns 1 for 1 and 0; QueueRadioTrack/GetRadioQueueSize/ClearRadioQueue manage the queue.",
+          "expected": "skip0=0 loop1=1 loop0=1 q1=1 sz=1 clr=1",
+          "script_lines": [
+            "int rSkip0 = ChangeRadioTrack",
+            "int rLoop1 = SetRadioQueueLoop 1",
+            "int rLoop0 = SetRadioQueueLoop 0",
+            "int rQ1 = QueueRadioTrack \"nvf\\probe.ogg\"",
+            "int rSz = GetRadioQueueSize",
+            "int rClr = ClearRadioQueue",
+            "PrintToConsole \"PROBE|itr_radio_skip_loop|skip0=%g loop1=%g loop0=%g q1=%g sz=%g clr=%g\" rSkip0 rLoop1 rLoop0 rQ1 rSz rClr"
+          ]
+        }
+      ]
+    }
+  ]
+}

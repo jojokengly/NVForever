@@ -1,0 +1,14 @@
+[[scenario]]
+name = "loop-group"
+source = "docs/spec-notes/activators.md §5, §7 (hypothesis). Request two passes on the standing actor from anim-state."
+note = "The actor slot should start Forward and release it without a PlayGroup Idle command. The actor_groups unit test checks the exact pass count."
+areas = ["actors", "scripts"]
+paths = ["crates/fnv-actor/src/idle_play.rs", "crates/fnv-game/src/anims.rs", "engine/nvforever/src/actor_groups.rs"]
+args = ["--cell", "GSGeneralStore", "--play", "--hour", "12", "--no-voice"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "8:GSChetRef.LoopGroup Forward 2 2;8.2:GSChetRef.IsAnimPlaying Forward;8.4:close;16:GSChetRef.IsAnimPlaying Forward;16.2:close" }
+run_seconds = 20
+expect = [
+  { re = 'actor group: .* plays Forward from the locomotion set, .*flag 2', label = "the actor starts Forward" },
+  { re = 'console: IsAnimPlaying on GSChetRef >> 1\.00', label = "Forward is active" },
+  { re = 'console: IsAnimPlaying on GSChetRef >> 0\.00', label = "Forward ends on its own" },
+]

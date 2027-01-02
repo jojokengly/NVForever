@@ -166,9 +166,6 @@ pub fn fit_circle_yz(
 
 fn is_named_lens(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("k9000") || lower.contains("eyeball") || lower.contains("glasses") {
-        return false;
-    }
     let stem = lower.split(':').next().unwrap_or(&lower);
     matches!(
         stem,
@@ -687,13 +684,13 @@ mod tests {
         assert!((tube.centre.z + 1.2).abs() < 1e-2);
         assert!((tube.radius - 0.92).abs() < 1e-2);
 
-        // 3. Reject false positives: tiny peep sight + cylinder + muzzle K9000 sensor + camera.
+        // 3. Reject false positives: tiny peep sight + cylinder + off-axis sensor ring + camera.
         let mut fp = Vec::new();
         fp.extend(ring_points(2.0, 8.5, 0.0, 0.28, 16)); // peep sight (too small)
         fp.extend(ring_points(5.0, 8.5, 0.0, 0.28, 16));
         fp.extend(ring_points(6.0, 5.5, 0.0, 1.4, 16)); // revolver cylinder (at barrel height)
         fp.extend(ring_points(9.0, 5.5, 0.0, 1.4, 16));
-        let k9000_sensor = ring_points(68.0, -8.0, -6.8, 0.75, 16);
+        let off_axis_sensor = ring_points(68.0, -8.0, -6.8, 0.75, 16);
         assert!(discover_optic_in_shapes(
             &[
                 ShapeVertices {
@@ -701,8 +698,8 @@ mod tests {
                     positions: &fp,
                 },
                 ShapeVertices {
-                    name: Some("##K9000Lens:0"),
-                    positions: &k9000_sensor,
+                    name: Some("##ScopeLens:1"),
+                    positions: &off_axis_sensor,
                 },
             ],
             Some(Vec3::new(22.0, 5.8, 0.0)),

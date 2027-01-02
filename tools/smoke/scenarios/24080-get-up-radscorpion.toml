@@ -1,0 +1,16 @@
+[[scenario]]
+name = "get-up-radscorpion"
+source = "#10474: a creature with a left and a right get-up clip plays the one that starts with the side up that it lies with (docs/spec-notes/unconscious.md §4)"
+note = "a small radscorpion (VCrTier1RadscorpionSmallNR) placed at the player at 9 s, moved 400 units north and pushed from the player at 14 s; the log names the side that is up and the clip. Whether its record lets it be knocked down was not looked up when this was written"
+areas = ["combat", "knockouts", "creatures"]
+paths = ["engine/nvforever/src/get_ups.rs", "engine/nvforever/src/knockouts.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "9:call:player:PlaceAtMe:VCrTier1RadscorpionSmallNR:1", NVF_PLAY_TEST_CONSOLE = "10.5:ff000000.moveto player 0 400 0;10.7:close;14:player.pushactoraway ff000000 10;14.6:close" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--heading", "0", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 36
+expect = [
+  { re = 'knockout: .*FF000000 knocked down \(pushed\)', label = "the push knocks it down" },
+  { re = 'knockout: FF000000 falls', label = "it falls" },
+  { re = 'knockout: FF000000 gets up face (up|down) \([\d.]+ s clip\): .*, plays \S*radscorpion\\idleanims\\mtspecialidle_knockdownface(left|right)\.kf', label = "it gets up with a left or right clip of its own" },
+  { re = 'knockout: FF000000 is up: it may move again', label = "it is up once the clip ends" },
+  { re = 'knockout: FF000000 stands up', count = 0, label = "it does not stand up without a clip" },
+]

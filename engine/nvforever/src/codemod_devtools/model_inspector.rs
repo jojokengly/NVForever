@@ -1,6 +1,6 @@
 //! F8 Model Inspector & Point Editor (`Code Mods 0.5`).
 //!
-//! Reads live scene models through `nvf_play::codemod_p3c::Phase3cBridge::scene()`
+//! Reads live scene models through `nvf_codemods::codemod_p3c::Phase3cBridge::scene()`
 //! (`fnv_codemod::phase5::Scene`), supports cursor/tap ray picking against
 //! world-space `Model::raycast`, converts picked poses/normals into the native
 //! NIF model-local frame (`Scene::model_point` / `Scene::model_direction`), drives
@@ -11,8 +11,8 @@ use super::{CodemodDevToolsState, DevToolsTab};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_egui::egui;
-use nvf_play::codemod_p2a::fnv_codemod::phase5::{self, Attachment, Model, Node, Scene};
-use nvf_play::codemod_p3c::Phase3cBridge;
+use nvf_codemods::codemod_p2a::fnv_codemod::phase5::{self, Attachment, Model, Node, Scene};
+use nvf_codemods::codemod_p3c::Phase3cBridge;
 use nvf_play::space::{to_bevy, to_game};
 use nvf_play::PlayerCamera;
 use serde::{Deserialize, Serialize};

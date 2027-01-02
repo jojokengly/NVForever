@@ -1141,12 +1141,14 @@ where
                     usage: buffer_usages,
                     mapped_at_creation: true,
                 });
+                // NVForever (#10017): not filled when the device is lost.
+                if let Some(mut slice) =
+                    crate::renderer::nvf_mapped_at_creation(&buffer, len as u64)
                 {
-                    let mut slice = buffer.slice(..).get_mapped_range_mut().unwrap();
-
                     fill_data(slice.slice(..len));
+                    drop(slice);
+                    buffer.unmap();
                 }
-                buffer.unmap();
                 large_object_slab.buffer = Some(buffer);
             }
         }

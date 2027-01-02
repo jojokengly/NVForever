@@ -115,12 +115,41 @@ Design: docs/design/navmesh.md §6.1 (doors and actors following paths). Code:
 
 ## 3. Open questions (not answered by the data)
 
-1. Do doors close by themselves (behind an actor, after a time)?
+1. Do doors close by themselves (behind an actor, after a time)? One an NPC opened does not:
+   §3.1.
 2. How close must an NPC be to open a door: does it have to touch it, or does it open it
    from a distance as it approaches?
 3. What "Sliding Door" changes, given that hinged-looking doors carry it.
 4. Whether NPCs wait for the open animation to finish in the original game (NVForever's
    followers do, by owner decision 2026-10-09).
+
+### 3.1 A locked door that opens in place [observed, #11173]
+
+Measured in the original (Fallout: New Vegas 1.4.0.525, xNVSE, JIP LN; jobs p393, p396 and
+p397, December 31, 2026) at the inner door of Gomorrah's upper floor (0x0010DAFA, level 50 or
+75, key 0x0011BC7F, owned), with NPCs made on one side and sent to the player on the other:
+
+| The NPC | What happened |
+|---|---|
+| carries the key (twice) | the door starts to open and its lock is off in the same reading; open about 1 s later |
+| no key, belongs to the owning faction | the same |
+| neither | did not open it: went another way round |
+| any, door not locked | opens it |
+
+- **Opening it unlocks it for good**, as the player's key does (lockpicking.md §4). Nobody
+  shuts or locks it again: open and unlocked for the 55 s watched, with the NPC 100 units and
+  more past it, and as they came back through.
+- **`Lock` on a door standing open shuts it**: open state 1 before, 3 (closed) and locked 2.5 s
+  after. So neither leaves a door that is open and locked at once.
+- NVForever: `fnv_ai::Ai::ask_door` takes the lock off for the key's bearer and the owner,
+  `fnv_game::functions::refs::lock` shuts the door. Before, an NPC with the key left the door
+  open with its lock on, and the player's prompt went on saying Locked (#11173).
+- Still as before [design, not measured]: an actor nobody sees passes a locked door with the
+  lock left on, and so does one the door's script lets through by name.
+- A script's `SetOpenState 1` on the locked door crashed the original both times it was tried
+  (jobs p394 and p401), so what an open door with its lock on does there is not known. In
+  NVForever an older save or a script can leave one: its prompt says Close, and closing it
+  takes the lock off, so nobody is shut in [design].
 
 ## 4. Later: solid again only once the space is clear (not built; to test)
 
@@ -276,8 +305,8 @@ to the player.
   settled by the block when the actor gets there.
 - Not counted [design: the narrowest rule]: a block that lets everyone but the player
   through without naming anyone (`if IsActionRef player == 0 … Activate`, §5.1's 111
-  doors): its locked doors keep NPCs out as before. Whether the original lets an NPC
-  through such a locked door is open.
+  doors): its locked doors keep NPCs out as before while the player is there. Whether the
+  original lets an NPC through such a locked door then is open.
 - Code: `fnv_game::Game::door_script_admits` (`crates/fnv-game/src/npc_doors.rs`),
   `fnv_ai` `path_params` and `ask_door` (`crates/fnv-ai/src/carry.rs`). Tests (synthetic
   data): `crates/fnv-ai/tests/carry.rs`
@@ -354,8 +383,7 @@ to the player.
   the lock as shut, the package's place was out of reach, and Desmond never set out; the
   player walked through trigger 1 five times, which opens nothing while Desmond lives.
 - The rule [hypothesis: the scene is written for the actor to set out towards the locked
-  door; what the original's path planning makes of a locked door in general is not
-  known]: a locked door is open to an actor's path planning when a scripted reference
+  door; what the original makes of a locked door in general: packages.md §8.1]: a locked door is open to an actor's path planning when a scripted reference
   of the door's cell that is in the world has an OnTriggerEnter block that reaches
   `<door>.Unlock` or `<door>.SetOpenState <not 0>` under conditions that are not false
   for the actor and that name it, read without running it as §5.3 reads a door's own
@@ -372,6 +400,13 @@ to the player.
   trigger stands (it need not lie on the way); triggers of other cells; blocks that open
   the door for anyone without naming the actor; quest stages and other scripts that
   unlock a door.
+- A creature flagged "Can't Open Doors" at a shut door without a lock: the same rule
+  (packages.md §7.1, #10153) [design].
+- The trigger of Evergreen Mills' cage (TTW) keeps `GetActionRef` in a local, compares that with
+  the behemoth, and opens the gate only once the generator's `GetDestroyed` is 1 [observed:
+  its script, read for #10238]; it is the second way out, the first being the end script of the
+  behemoth's own package (packages.md §7.1). So a local that the block sets to `GetActionRef` and to
+  nothing else names the actor, and `GetDestroyed` is read as it is now.
 - Code: `fnv_game::Game::trigger_opens_door_for`, `npc_door_kept_shut`
   (`crates/fnv-game/src/npc_doors.rs`), `fnv_ai` `path_params` and `ask_door`
   (`crates/fnv-ai/src/carry.rs`). Tests (synthetic data): `crates/fnv-ai/tests/carry.rs`
@@ -443,6 +478,49 @@ to the player.
   there is observer check `docs/handoff/observer-checks/6249-bison-steve-elevator.md`].
   Smoke `bison-steve-elevator-repair` repairs and rides down and up at once.
 
+## 8. A door's script that takes the controls and nobody gives them back (#9468)
+
+Gomorrah's street doors (`GomorrahHotelDoorScript`, 0x00127959) run
+`DisablePlayerControls` as the player goes in, unless the entrance guard is dead or his
+faction the player's enemy; his greeting (INFO 0x0012793D) gives the controls back. The
+Tops' (`TopsExteriorDoorSCRIPT`, 0x00129016) does the same for its greeter [observed:
+SCTX]. Neither asks whether the greeter can greet: a guard in a fight with the player
+shoots instead, and the controls stay off [observed: smoke `softlock-gomorrah-guard-fights`
+before the fix].
+
+- The player who reported it says the original locks up the same way [hypothesis: not
+  checked]. Ending the hold is NVForever's own [design]: 10 s of a fight with no
+  conversation, or 30 s with no conversation, line, menu or quest stage.
+- Only while every hold on the movement controls is a load door's own script. Doors take
+  the controls for scenes too (16 door scripts in the masters and TTW, Hoover Dam's and
+  the add-ons' endings among them [observed: survey of SCPT and DOOR]), hence what starts
+  the wait again. Any other script's hold is only reported
+  (`fnv_game::softlock::DoorWatch`).
+
 ## Wave 6D-9 Live Observation (2026-11-25)
 
 - **Load door teleport getters & `SetDoorTeleport` degrees / omitted coords** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_28_load_door_teleport_coords_cell_and_setteleport`: `PROBE|w6d9_28_load_door_teleport_coords_cell_and_setteleport|ext(is=1,lk=1,c=0,r=72.8)|int(is=1,lk=1,c=1)|set(0->1,lk=1,c=1,xyz=100.5:200.2:300.0)|r=90.00|om(lk=1,x=2430.0)`]: confirms `GetTeleportCell` returns null (`0`) on an exterior-bound load door (`0x00103E61`) and the interior cell (`1`) on an interior-to-interior load door (`0x000840AC`), confirms `GetDoorTeleportRot` returns **degrees** (`r=90.00` after `SetDoorTeleport ... 90.0`), and confirms omitted coordinates default to the target reference's position (`om(lk=1,x=2430.0)`).
+
+## 8. A load door posed ajar for a seamless crossing (#8227)
+
+- NVForever's own design, not the original's behaviour [design, #8227]: under the
+  Seamless doors Door transition row's third value (Fade, door opens a little;
+  docs/design/seamless-doors.md §5), the door used is drawn a little open before the
+  crossing: it swings as one piece about the vertical edge of its opening, outward
+  (toward the side the player stands on), by 0.07 rad (`LEAF_ANGLE`, about 4°) at full
+  progress, easing in over 0.45 s (`AJAR_SECS`, `fade::ajar_progress`), before the black
+  rises (0.35 s to 0.65 s). It is closed again from the swap on.
+- It needs only the door's bounds (the DOOR record's OBND, else the model's), so every
+  load door moves, with or without "Open"/"Close" sequences: a static door's shapes go
+  under a holder of their own that swings, a rigged one's root swings. [owner
+  2026-12-15: the town houses' doors did not move when only models with the sequences
+  and a rig were asked]
+- The hinge is the frame edge away from the handle, which the model shows as the
+  thickest slice across its width (`nvgoodspringshomeextdoor.nif`: a knob 7.1 units out
+  of one face, the leaf centred on its origin); with no clear handle, the edge nearest
+  the model's origin (the animated house doors' origin is at their hinge). [design,
+  #8227]
+- The swing touches nothing else: not the door's open state, its collision bodies, the
+  simulation (`nvf_play::doors::Doors`), its locks or its sounds. §2's rule that
+  teleport doors stay static is otherwise unchanged; this pose is the one exception,
+  and it is never walked through. [design, #8227]

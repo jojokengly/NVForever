@@ -13,11 +13,24 @@ the crosshair. The game does not stop for it.
 | Key (the player's binding) | What it does |
 |---|---|
 | Activate (E) | takes the selected stack (a pocket: steals it, rolling its chance); on an empty list, opens the full menu as Wait does (#9163) |
+| Shift + Activate (E) | With Quick Use on, take one and use aid or a skill book, or equip the selected weapon or zero-DT apparel. Match weapon mods and condition. Already-worn apparel and non-teaching books keep the normal take action. |
 | Ready Item (R) | takes everything; not from a pocket, where each item is its own roll |
 | Wait (T) | opens the full container or pickpocket menu, as Activate would without Quick Loot |
 | mouse wheel | moves the selection (up moves it up) |
 
-Activate on an empty list opens the full container or pickpocket menu, as it does without
+The keys are the player's own bindings. A press that takes never opens the menu too, on any
+key: only the next press, on the emptied container, does. With Activate moved off E the
+container and pickpocket menus also close on the player's Activate key, as they do on E and
+Tab [design, #10963], so a press too many opens and closes the menu as it does by default. A
+key those menus use themselves (W, A, S, D, R, Space, Enter, the arrows and the like) keeps
+its use there, and with a controller B closes them (`menu.rs::activate_closes`).
+
+Empty containers, bodies and pockets are not shown in Quick Loot; they fall back to the
+native crosshair prompt (`[Empty]` on containers and bodies via `activate::holds_nothing`;
+pockets show the plain pickpocket prompt without `[Empty]`), so Activate still opens an
+empty container or pocket without displaying an empty Quick Loot box [design, #10543].
+
+Activate on an empty list (if a list ever opens empty) opens the full container or pickpocket menu, as it does without
 Quick Loot [design, #9163]: an empty, owned dresser in TTW's Andale took no key at all
 before, and to a player it looked like one that could not be opened (player report
 R-8W95B72J). The menu shows it holds nothing and lets the player put items in. Ready Item on
@@ -37,9 +50,37 @@ The activation target (`activate::Target`) is:
 - a pocket the player may pick (`Action::Steal` with no refusal,
   `fnv_game::Game::pickpocket_refusal`). One that has caught the player keeps its prompt.
 
-Not on a container or body whose script has an OnActivate block, one set off by its activate
-parents only, or one that cannot be activated: the game's own activation decides those, so
-their prompt stays and E acts as it always did. A pocket follows what E does while sneaking:
+Not on a container or body whose script's OnActivate block replaces or may block the search,
+one set off by its activate parents only, or one that cannot be activated: the game's own
+activation decides those, so their prompt stays and E acts as it always did.
+
+An OnActivate block that **passes the activation on** only adds to the search, so the list
+shows (#9700, player report: Quick Loot never opened on the bodies of Primm's residents).
+`PrimmResidentScript` (FalloutNV.esm SCPT 0x000E4490, on Johnson Nash, Ruby Nash and the
+Primm Residents) notes the citizen for the sheriff petition on a condition and then calls a
+bare `Activate`, the default action for whoever activated it [observed: `fnvtool script
+decompile`; documented: GECK wiki Activate]. The rule is read from the compiled block, never
+from a name (`fnv_game::data::Compiled::on_activate_passes_on`) [design, #9700: the narrow
+rule]:
+
+- the block reaches a bare `Activate` (no reference before it, no arguments) whatever its
+  conditions come to: one in the block's own list of statements, or in every arm of an `If`
+  that has an `Else`;
+- a `Return` that may run before it, a `GoTo`, a loop as the only place it is called, or a
+  statement the decoder could not explain make the answer no. So does `Activate` on a
+  condition only (a trunk that opens once a quest allows it): that block may refuse the
+  search, and what it shows in the search's place is its own.
+
+Looking at the body runs nothing. The block runs at the **first take of each showing of the
+list**, with everything it does, as E's activation runs it (the extender's OnActivate and
+ShowOff:OnPreActivate first, whose veto stops the take); the block's own `Activate` opens no
+menu, the list being what the player takes from (`script::Runtime::quick_loot_block`). Once
+per showing and not per take: one search with E runs the block once however many items are
+then taken, and a block that counts or shows a message would do so for every item otherwise
+[design, #9700]. The list is shown anew when the crosshair comes back to the target or play
+resumes, as the menu is opened anew. T's full menu is E's activation, block and all.
+
+A pocket follows what E does while sneaking:
 `activate::activate` opens the pickpocket menu for `Action::Steal` before any script runs,
 asking only `pickpocket_refusal`, so a living actor whose script has an OnActivate block
 (Fallout 3's Lucas Simms, `LucasSimmsScript`, as #6530 read `Fallout3.esm`) gets its list [design: matches our E;
@@ -49,7 +90,9 @@ Fallout 3's `VendorMerchantContainerScript` fills a vendor trunk only once its l
 so the full menu opens it, lid first. A perk's activate choices on a body (Cannibal and the like) are
 not offered by E or R; T's full menu path offers them as before. Not under the weapon wheel, VATS, the character
 creator, a kill camera, an idle that holds the camera, or a script's DisablePlayerControls
-(movement or rollover text). Not while the HUD is hidden (its keys then do what they always do).
+(movement or rollover text). Not while the Hide HUD key hides a part of the HUD (its keys then do what they always do); with
+none of the key's four parts chosen it hides nothing and the list shows, after a load under
+Hidden After Loading too (#11172).
 Not while a scripted HUD quick-loot mod is active (`quick_loot::mod_quick_loot_active` [design]):
 for Just Assorted Mods' Just Loot Menu (`JustAssortedMods.esp` / `menus/prefabs/JLM/JLM.xml`,
 injected into `HUDMainMenu/JLM`; no DLL or source consulted), NVForever suppresses its own list
@@ -119,9 +162,15 @@ or what overlaps; the unit tests run it for every combination of columns in both
   mouse only.
 - MenuMode 1008 scripts (GetMenuTargetRef), the menu's open and close events and a
   container's open animation and sounds do not run for the list; T's full menu runs them.
-  Each take from a container or a body (E or R) is the player's activation of it without
-  the menu: the extender's OnActivate and ShowOff:OnPreActivate run first, as for E's full
-  menu, and a veto from the latter stops that take (`Game::quick_loot_activation`) [design,
-  #9036: so that loot-animation mods such as B42 Loot hear a take; which event B42 Loot uses
-  is [hypothesis], observer check 9036-b42-loot-container-hook]. A pocket's take sends none,
-  as E's pickpocket menu sends none.
+  Each take from a container or a body (E or R) notifies the extender's `OnActivate`
+  handlers and checks whether activation on the target is refused
+  (`Game::quick_loot_activation`), without firing `ShowOff:OnPreActivate` [design, #9036].
+  T still uses the cancellable opening path. [hypothesis] B42 Interact may veto an
+  opening there. B42 Loot may listen to `ShowOff:OnAdd`, but the missing calling
+  reference may prevent animation. See `docs/handoff/observer-checks/9036-b42-loot-container-hook.md`.
+  The first take through a pass-through script keeps the veto because it executes a
+  real activation including the block's side effects. Skipping that guard could run
+  a script that a handler blocked [design]. A
+  pocket's take sends none, as E's pickpocket menu sends none. On a target whose OnActivate
+  block passes the activation on (§2, #9700) the first take of a showing is the whole
+  activation, block included; the later ones send the `OnActivate` event only.

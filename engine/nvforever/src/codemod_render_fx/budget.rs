@@ -4,7 +4,7 @@
 //! scheduling behavior while capping per-frame GPU pixel load when 0.5 mods
 //! allocate up to `2048x2048` RTT targets and adapting to frame-time pressure.
 
-use nvf_play::codemod_p2a::fnv_codemod::phase3c::{MAX_GLOBAL_RENDER_CAMERAS, MAX_RTT_DIM, MAX_RTT_DIM_V05};
+use nvf_codemods::codemod_p2a::fnv_codemod::phase3c::{MAX_GLOBAL_RENDER_CAMERAS, MAX_RTT_DIM, MAX_RTT_DIM_V05};
 
 /// Legacy global per-frame pixel budget (`6 * 512 * 512 = 1_572_864` px).
 /// Workloads at or below this ceiling are never throttled or deferred.
